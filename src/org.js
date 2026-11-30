@@ -1,4 +1,4 @@
-/**
+﻿/**
  * 组织层 —— 席位与技能引用的可查面（v3 第一刀：只做「这个席位能不能装配」）。
  *
  * 两条由 lead 拍定的硬口径：
@@ -527,23 +527,37 @@ export function renderPending(db) {
  */
 export function sessionBlock(db, opts = {}) {
   const rows = catalog(db);
-  // 同理：`catalog(db)` 是**全量**（不按 viewer 过滤），所以不能叫"我的"。
-  // 对照：`headlines` 那条是经 `viewerScopes` 过滤的，它叫「我的记忆分布」是准确的——两者不是一回事。
-  const memory = rows.length ? `## 记忆存量（全部 scope）\n${rows.map((r) => `${r.scope}(${r.n})`).join(' · ')}` : '';
-
-  const seatsAll = seatStatus(db, opts);
   const sessionId = typeof opts.sessionId === 'string' && opts.sessionId ? opts.sessionId : null;
   // 本会话绑定的**全部**活跃席位（不是只取一个）：席位展示可折叠，任务不能折叠。
   // 取不到会话 id / 没绑 / 绑了但席位已归档 → 都走"未绑定"分支，**不许抛**
   // （这是每轮装配都要跑的一段，抛一次就把用户整轮主干弄崩）。
   let mySeatIds = [];
+  let myProjects = [];
   if (sessionId) {
     try {
-      mySeatIds = db.prepare(
-        "SELECT seat_id FROM b_seats WHERE session_id = ? AND state = 'active' ORDER BY project_id, seat_id",
-      ).all(sessionId).map((r) => r.seat_id);
-    } catch { mySeatIds = []; }
+      const bound = db.prepare(
+        "SELECT seat_id, project_id FROM b_seats WHERE session_id = ? AND state = 'active' ORDER BY project_id, seat_id",
+      ).all(sessionId);
+      mySeatIds = bound.map((r) => r.seat_id);
+      myProjects = [...new Set(bound.map((r) => r.project_id))];
+    } catch { mySeatIds = []; myProjects = []; }
   }
+
+  // **记忆存量只有"我"在的时候才说得清**：全量目录（上一版）带的 scope 我根本取不回
+  // （`viewerScopes` 不给别人的项目和岗位），而它下一句就是"用 recall 取详情"——
+  // 看得见、取不回，比只给本地存量更糟。没绑席位时退回全量，并**明写它可能取不回**。
+  // 口径与 `recall` 的缺省视角一致：项目取本会话绑定的席位所属项目。
+  const visible = myProjects.length
+    ? new Set(['org', ...myProjects.map((p) => `project:${p}`), ...mySeatIds.map((s) => `seat:${s}`)])
+    : null;
+  const shown = visible ? rows.filter((r) => visible.has(r.scope)) : rows;
+  const memory = shown.length
+    ? (visible
+      ? `## 记忆存量（我能取回的）\n${shown.map((r) => `${r.scope}(${r.n})`).join(' · ')}`
+      : `## 记忆存量（全部 scope）\n${shown.map((r) => `${r.scope}(${r.n})`).join(' · ')}\n（本会话未绑席位：这些默认不可见，要取先 \`org bind\`）`)
+    : '';
+
+  const seatsAll = seatStatus(db, opts);
 
   const mine = mySeatIds.length ? seatsAll.find((s) => s.seatId === mySeatIds[0]) : undefined;
   let seatText;

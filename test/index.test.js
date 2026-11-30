@@ -1168,6 +1168,42 @@ test('【生产入口】批量写入也认 pinned：一条批量里钉住的那�
     assert.deepEqual(hl.items.map((x) => x.title), ['批量里的钉住条']);
   } finally { side.close(); }
 });
+// ── 目录层的"我能取回的存量"必须和 recall 的视角一致 ──
+//
+// 上一版目录层给的是**全量** scope 计数，而它下一句就是"要正文就 recall"。
+// 没绑席位的会话按 `viewerScopes` 只能看见 org + seat:<自己>，别人的项目和岗位根本取不回
+// ——"看得见、取不回"比只给本地存量更糟：模型会以为那些记忆随便都能调出来。
+
+test('绑了席位的会话：记忆存量只列"我能取回的"（与本会话的项目一致）', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'mind-cat-'));
+  const dbFile = join(dir, 'idx.db');
+  const h = boot({ db: dbFile, postsDir: join(dir, 'no-posts') });
+  const session = 'session-cat-1';
+  const asHost = { agent: { session: { id: session, header: {} } } };
+
+  await h.tools.get('org').execute({ action: 'open', seat_id: 'art-p1', post_id: 'plugin-eng', project_id: 'repos' }, asHost);
+  await h.tools.get('org').execute({ action: 'bind', seat_id: 'art-p1' }, asHost);
+  const mk = (title, scope) => h.tools.get('remember').execute(single(title, { scope }), asHost);
+  await mk('本项目的一条', 'project:repos');
+  await mk('别的项目的一条', 'project:gameX');
+  await mk('本席位的一条', 'seat:art-p1');
+
+  const block = h.sections.find((s) => s.name === 'mind:catalog').text({ agent: { session: { id: session } } });
+  assert.match(block, /记忆存量（我能取回的）/, '绑了席位就该给自己的视图');
+  assert.match(block, /project:repos\(1\)/);
+  assert.match(block, /seat:art-p1\(1\)/);
+  assert.doesNotMatch(block, /project:gameX/, '取不回的东西不许摆在"存量"里');
+});
+
+test('没绑席位的会话：退回全量，但必须明写"默认看不见"（不许让模型误以为能取回）', async () => {
+  const h = boot();
+  await h.tools.get('remember').execute(single('没绑席位也能看见存量', { scope: 'project:gameX' }), {});
+  const block = h.sections.find((s) => s.name === 'mind:catalog').text({ agent: { session: { id: 'session-cat-2' } } });
+  assert.match(block, /记忆存量（全部 scope）/);
+  assert.match(block, /project:gameX/, '没绑席位时仍然给全量目录（让人知道有什么）');
+  assert.match(block, /默认不可见/, '但要说清楚这些取不回，别让它以为能调');
+  assert.match(block, /org bind/);
+});
 test('【生产入口】org bind / intent submit / intent delegate（共用一次装配）', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'mind-oi-'));
   const dbFile = join(dir, 'idx.db');
