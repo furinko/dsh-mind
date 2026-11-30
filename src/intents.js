@@ -1,4 +1,4 @@
-/**
+﻿/**
  * 任务载体（`b_intents`）—— 开任务 / 派活 / 交卷 / 列任务。
  *
  * **唯一的派发入口是 `intent delegate`（工具调用触发），没有任何"每轮自动派活"**：
@@ -19,6 +19,7 @@
  * @module mind/intents
  */
 import { randomBytes, randomUUID } from 'node:crypto';
+import { loadPostBody } from './posts.js';
 
 /** 任务 5 态。`abandoned` 任何状态可达；`done` 只能由 `submitted` 验收而来。 */
 export const INTENT_STATES = ['open', 'delegated', 'submitted', 'done', 'abandoned'];
@@ -234,18 +235,25 @@ function newSubmitToken() {
  * 反引号包住的每个字段名都必须是 `intent` 工具的参数（测试会钉住：把 `token` 换成
  * `secret` 必须红）——模型照着这段文字调工具，名字写错就被拒，而那时没人会回来查模板。
  *
- * @param {{seatId:string, postId:string|null, id:string, title:string, criteria:string, token:string}} v
+ * @param {{seatId:string, postId:string|null, id:string, title:string, criteria:string, token:string,
+ *   identity?:string|null, rules?:string|null}} v
  * @returns {{role:'user', content:{type:'text', text:string}[]}}
  */
 export function firstContactMessage(v) {
   const text = [
     `你是席位 ${v.seatId}（岗位 ${v.postId ?? '未知'}）。`,
+    // 岗位卡的**身份部分**：被派的那一方读不到卡（卡在 Lead 那边扫进了库），
+    // 不给它就会按"通用助手"的方式干活，而岗位的价值恰恰在"不做什么"。
+    ...(v.identity ? ['', '你的身份核心：', v.identity] : []),
+    ...(v.rules ? ['', '你的作业规则：', v.rules] : []),
+    '',
     `你被派了一件事：任务 id ${v.id}；要做：${v.title}；判据：${v.criteria}`,
     `交卷凭据：${v.token}（下面调用若被拒，把它原样带上）`,
     '完成后必须做两件事，缺一不算交付：',
     // 字段名**各自用反引号包住**：测试按「反引号里的名字」逐个查 intent 的 schema
     // （把 `token` 改名成 `secret` 必须红）——所以这里不许写成整段 JSON 再包一个大反引号。
-    `1. 调 intent submit，三个参数：\`id\` = ${v.id}，\`result\` = 产物引用或结论，\`token\` = ${v.token}`,
+    `1. 调 intent submit，参数：\`id\` = ${v.id}，\`result\` = 产物引用或结论，\`token\` = ${v.token}，` +
+      '`artifacts` = [{ ref, kind, note }]（一条交付物一行，ref 要能直接打开）',
     '2. 回复末尾写一行：交付：<逐条说明判据是否满足>',
     '做不完、做不了、或需要澄清，也调 intent submit，在 result 里写明卡在哪。不要静默结束。',
   ].join('\n');
@@ -385,8 +393,12 @@ export async function delegateIntent(db, input = {}) {
   //   非 batch  `{ callId, rootCallId, parent, agent, name, arguments: args, signal }`
   //   差别是**致命的**（`calls[]` vs 平铺；`arguments` 是字符串 vs 对象），判定照抄 v1.10：
   //   `typeof tools?.selectExecutor === 'function'`。抄一半等于没抄——另一半决定这一半什么时候用。
+  // 岗位卡的身份部分：只读库（扫描时已投影），**这里不做文件 IO**
+  const card = seat.post_id ? loadPostBody(db, seat.post_id) : null;
   const contact = firstContactMessage({
     seatId, postId: seat.post_id, id: key, title: task.title, criteria: task.criteria, token,
+    identity: card?.identity ?? null,
+    rules: card?.rules ?? null,
   });
   // 判定也要抄：v1.10 是 `typeof tools?.selectExecutor === 'function'`
   const batchApi = typeof tools.selectExecutor === 'function';

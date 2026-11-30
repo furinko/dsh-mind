@@ -1,4 +1,4 @@
-/**
+﻿/**
  * 成员卡（岗位卡）——从文件到可查询状态。
  *
  * 权威在文件（`members/_template.md` 的四段格式），这里只做「扫描 + 解析 + 落库」。
@@ -75,7 +75,37 @@ export function parseCard(text) {
     if (inSkills && item) { skills.push(item[1]); continue; }
     if (inSkills && /^\S/.test(line) && line.trim()) inSkills = false;   // 别的顶格键 → 技能列表结束
   }
-  return { ok: true, id, skills };
+  return { ok: true, id, skills, body: cardBody(src) };
+}
+
+/**
+ * 取**一张卡的身份部分**（`## 身份核心` 与 `## 规则` 的正文）。
+ *
+ * 为什么这两个段要进上下文：把活派给一个席位时，被派的那一方**不知道自己是干什么的**——
+ * 它读不到岗位卡（卡在 Lead 进程里扫进了库，子代理只拿到一条首条消息）。
+ * 于是它按"一个通用助手"的方式干活，而岗位的价值恰恰是"不做什么"。
+ *
+ * **只给这两段，不给技能段**：技能正文在宿主的 `ctx.skills` 里按需加载，
+ * 内嵌进派单消息就成了第二份副本（这正是 org-skeleton「为什么不让技能卡内嵌脚本」的同一条理由）。
+ *
+ * @param {string} src 卡片全文
+ * @returns {{identity:string, rules:string}|null} 两段都缺时返回 null
+ */
+export function cardBody(src) {
+  const text = String(src ?? '');
+  const grab = (heading) => {
+    const i = text.indexOf(heading);
+    if (i < 0) return '';
+    const from = text.indexOf('\n', i + heading.length);
+    if (from < 0) return '';
+    const rest = text.slice(from + 1);
+    const next = rest.search(/\n## /);
+    return (next >= 0 ? rest.slice(0, next) : rest).trim();
+  };
+  const identity = grab('## 身份核心');
+  const rules = grab('## 规则');
+  if (!identity && !rules) return null;
+  return { identity, rules };
 }
 
 /**
@@ -114,6 +144,7 @@ export function scanPostsDir(dir = postsDir()) {
       ok: parsed.ok,
       reason: parsed.reason,
       skills: parsed.skills ?? [],
+      body: parsed.body ?? null,
       file: name,
     });
   }
@@ -126,6 +157,92 @@ function mark(db, key, value, now) {
     INSERT INTO b_evolve(key, value, alpha, beta, updated_at) VALUES(?,?,1,1,?)
     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
   `).run(key, value, now);
+}
+
+/**
+ * 一张卡的**身份部分**（身份核心 + 规则），供派活时带进首条消息。
+ *
+ * 只在扫描时调用（有文件 IO），所以结果落进 `b_evolve` 而不是每次派活再读文件——
+ * `delegateIntent` 是工具调用路径，那里不该有同步文件 IO。
+ *
+ * 编码：`b_evolve` 的 value 是 REAL。中文塞不进 REAL，所以走**字符码 JSON**
+ * （`JSON.stringify(Array.from(str))` → `[25105,26159,…]`，纯数字，可逆、无精度损失）。
+ * 这不是为了让 `b_evolve` 兼任文本表，只是"派生投影存在它已经住得下的地方"。
+ *
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {{post_id:string, ok:boolean, body?:{identity:string, rules:string}|null, file?:string}[]} cards
+ * @param {number} now
+ * @returns {number} 写入的条数
+ */
+export function savePostBodies(db, cards, now = Date.now()) {
+  const upsert = db.prepare(`
+    INSERT INTO b_evolve(key, value, alpha, beta, updated_at) VALUES(?,?,1,1,?)
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+  `);
+  let n = 0;
+  const rows = [];
+  for (const c of cards) {
+    if (!c.ok) continue;
+    // **投影里带 post_id**：一个键装全部卡，读的时候只能靠它认人
+    rows.push(JSON.stringify({ post_id: c.post_id, body: c.body ?? null, file: c.file ?? null }));
+    n += 1;
+  }
+  // **一个键装全部卡**：整表重写 ⇒ 卡被删 / 变坏时投影自然跟着消失，
+  // 不会留下"某张卡的旧身份还挂在库里，下次派活把它带进新任务"的孤儿键。
+  upsert.run(POST_BODIES_KEY, packText(JSON.stringify({ v: 1, cards: rows })), now);
+  return n;
+}
+
+/** 全部卡的投影共用的键。 */
+const POST_BODIES_KEY = 'post.bodies';
+
+/** 文本 → `b_evolve.value`（REAL）能装下的数字串；`unpackText` 是它唯一的逆。 */
+export function packText(text) {
+  // b_evolve.value 是 REAL：**顶层必须是数字数组**（`JSON.stringify('abc')` 会给字符串，读不回来）
+  return JSON.stringify(Array.from(String(text), (ch) => ch.codePointAt(0)));
+}
+
+/**
+ * @param {unknown} value `b_evolve.value`
+ * @returns {string} 解不出来就是空串（调用方据此**不冒充有卡**）
+ *
+ * ⚠ `b_evolve.value` 的类型是 REAL：SQLite 读回来的可能是**字符串**（`node:sqlite` 的绑定里
+ * 常见 `'["{","\\"",…]'`），所以先接受字符串、再兜底当数组——两种形状都要能吃。
+ */
+export function unpackText(value) {
+  let arr;
+  try {
+    arr = typeof value === 'string' ? JSON.parse(value) : value;
+  } catch { return ''; }
+  if (!Array.isArray(arr) || arr.some((x) => !Number.isFinite(Number(x)))) return '';
+  // **顶层元素就是字符码**（`{"v":1,"n":文件数,"codes":[…]}` 包在外层，见 savePostBodies）
+  let out = '';
+  for (let i = 0; i < arr.length; i += 4096) {
+    out += String.fromCodePoint(...arr.slice(i, i + 4096).map(Number));
+  }
+  return out;
+}
+
+/**
+ * 读一张卡的**身份部分**（派活时用；只读库，零文件 IO）。
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {string} postId
+ * @returns {{identity:string, rules:string}|null}
+ */
+export function loadPostBody(db, postId) {
+  const row = db.prepare('SELECT value FROM b_evolve WHERE key = ?').get(POST_BODIES_KEY);
+  if (!row) return null;
+  const raw = unpackText(row.value);
+  if (!raw) return null;
+  try {
+    const pack = JSON.parse(raw);
+    if (!pack || pack.v !== 1 || !Array.isArray(pack.cards)) return null;
+    for (const s of pack.cards) {
+      const one = JSON.parse(s);
+      if (one?.post_id === postId) return one.body ?? null;
+    }
+    return null;
+  } catch { return null; }
 }
 
 /**
@@ -158,6 +275,9 @@ export async function indexPosts(db, opts = {}) {
 
   mark(db, 'posts.scanned', now, now);
   mark(db, 'posts.dir_missing', dirMissing ? 1 : 0, now);
+  // 卡的**身份部分**投影进 b_evolve：派活时要把"你是谁、你的规矩"带进首条消息
+  // （子代理读不到岗位卡）。目录不存在时清空——没有卡就没有身份，不冒充。
+  savePostBodies(db, dirMissing ? [] : cards, now);
 
   // 自愈 + 权威重算：扫描成功时 `b_posts` 才可信，此刻从 b_items × b_posts **全量重算**，
   // 不是"只删行"——重扫后同一 scope 的真实条数可能变了（增删过），累加值不再可信。

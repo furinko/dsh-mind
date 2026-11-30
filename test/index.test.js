@@ -8,6 +8,8 @@ import { apply, name, inject } from '../src/index.js';
 import { firstContactMessage, INTENT_STATES } from '../src/intents.js';
 import { bigrams } from '../src/db.js';
 import { headlines } from '../src/headlines.js';
+import { savePostBodies, loadPostBody } from '../src/posts.js';
+import { openIndex } from '../src/db.js';
 
 /*
  * 用例命名约定：
@@ -1203,6 +1205,65 @@ test('没绑席位的会话：退回全量，但必须明写"默认看不见"（
   assert.match(block, /project:gameX/, '没绑席位时仍然给全量目录（让人知道有什么）');
   assert.match(block, /默认不可见/, '但要说清楚这些取不回，别让它以为能调');
   assert.match(block, /org bind/);
+});
+// ── 派活时把岗位卡的「身份核心 + 规则」带进首条消息 ──
+//
+// 被派的那一方读不到岗位卡：卡在 Lead 进程里扫进了库，子代理只拿到一条首条消息。
+// 不给它身份，它就按"通用助手"的方式干活——而岗位的价值恰恰在"不做什么"。
+
+test('派活首条消息带上身份核心与规则（子代理读不到卡，必须由 Lead 带过去）', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'mind-card-'));
+  const dbFile = join(dir, 'idx.db');
+  const postsDir = mkPostsDir([{ id: 'art-lead', skills: [] }]);
+  const h = boot({ db: dbFile, postsDir });
+  const captured = [];
+  h.services.tools = {
+    execute: async (args) => {
+      captured.push(args);
+      return { isError: false, value: { ok: true } };
+    },
+  };
+  await settle();   // 等岗位卡扫描（apply 之后异步跑的）
+
+  const asHost = { agent: { session: { id: 'session-card-1' } } };
+  await h.tools.get('org').execute({ action: 'open', seat_id: 's1', post_id: 'art-lead', project_id: 'repos' });
+  const t = await h.tools.get('intent').execute({ action: 'open', title: '写一张图', criteria: '图能打开' }, asHost);
+  const d = await h.tools.get('intent').execute({ action: 'delegate', id: t.id, seat_id: 's1' }, asHost);
+  assert.equal(d.ok, true, `派活失败：${d.reason ?? ''}`);
+
+  const prompt = String(captured.at(-1)?.arguments?.prompt ?? JSON.stringify(captured.at(-1)));
+  assert.match(prompt, /我是art-lead/, '必须把身份核心带过去');
+  assert.match(prompt, /你的作业规则/, '必须把规则带过去');
+  assert.match(prompt, /提交前跑测试/, '规则正文要在');
+  assert.match(prompt, /artifacts/, '交卷契约要提到 artifacts');
+  assert.match(prompt, /判据/, '判据要带过去');
+  rmSync(postsDir, { recursive: true, force: true });
+});
+
+test('岗位卡不存在 / 卡被删 → 不带身份，也不冒充（不许塞一段空白或旧卡）', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'mind-card-'));
+  const h = boot({ db: join(dir, 'idx.db'), postsDir: join(dir, 'no-posts') });
+  const captured = [];
+  h.services.tools = { execute: async (args) => { captured.push(args); return { isError: false, value: {} }; } };
+  await settle();
+  const asHost = { agent: { session: { id: 'session-card-2' } } };
+  await h.tools.get('org').execute({ action: 'open', seat_id: 's2', post_id: 'ghost-post', project_id: 'repos' });
+  const t = await h.tools.get('intent').execute({ action: 'open', title: '无卡任务', criteria: '任意' }, asHost);
+  await h.tools.get('intent').execute({ action: 'delegate', id: t.id, seat_id: 's2' }, asHost);
+  const prompt = String(captured.at(-1)?.arguments?.prompt ?? '');
+  assert.doesNotMatch(prompt, /身份核心/, '没有卡就不许编一段身份');
+  assert.match(prompt, /岗位 ghost-post/, '但要说清它是哪个岗位（未知也是信息）');
+});
+
+test('卡的投影可逆：中文身份段经 b_evolve 的 REAL 列往返不丢字', async () => {
+  const db = openIndex(':memory:');
+  // 用一个不存在的岗位当哨兵，确保断言是"真写进去了"而不是"恰好为空"
+  const cards = [{ post_id: 'p1', ok: true, body: { identity: '我是插件工程师。', rules: '1. 提交前跑测试。' }, file: 'p1.md' }];
+  savePostBodies(db, cards, 1);
+  assert.deepEqual(loadPostBody(db, 'p1'), cards[0].body, '中文必须原样回来');
+  savePostBodies(db, [], 2);              // 卡被删 ⇒ 投影跟着消失
+  assert.equal(loadPostBody(db, 'p1'), null, '卡没了，投影不许留着');
+  db.close();
 });
 test('【生产入口】org bind / intent submit / intent delegate（共用一次装配）', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'mind-oi-'));
