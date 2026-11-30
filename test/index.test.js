@@ -138,10 +138,10 @@ test('生产入口：recall 工具把 MATURITY_WEIGHT 传下去了（以前它�
 
 // ── 能力库：自产技能登记进宿主的 ctx.skills（不是另建技能目录） ──
 
-test('生产入口：有 skills 服务时，apply 把两张自产技能登记进去（宿主注册表是唯一去处）', async () => {
+test('生产入口：有 skills 服务时，apply 把三张自产技能登记进去（宿主注册表是唯一去处）', async () => {
   const registered = [];
   const h = boot({ services: { skills: { register: (def) => { registered.push(def); return () => {}; } } } });
-  assert.deepEqual(registered.map((d) => d.name).sort(), ['mind-memory', 'mind-org']);
+  assert.deepEqual(registered.map((d) => d.name).sort(), ['mind-memory', 'mind-org', 'mind-workflow']);
   for (const d of registered) {
     // 宿主会校验：名字必须是 kebab-case、description 非空、正文是字符串
     assert.match(d.name, /^[a-z0-9]+(?:-[a-z0-9]+)*$/, '技能名必须是 kebab-case');
@@ -153,7 +153,7 @@ test('生产入口：有 skills 服务时，apply 把两张自产技能登记进
     assert.equal(typeof d.source, 'string', `${d.name} 缺 source（宿主加载时会抛 source must be a string）`);
     assert.ok(d.source.length > 0, `${d.name} 的 source 是空串`);
   }
-  assert.ok(h.logs.some((m) => m.includes('自产技能 2 张')), '注册成功要留一行日志');
+  assert.ok(h.logs.some((m) => m.includes('自产技能 3 张')), '注册成功要留一行日志');
 
   // 卡上写的操作必须真的能调：正文里出现的 `intent { action: "x" }` 与 `remember {…}` 的字段名，
   // 都得在对应工具的 schema 里。模型是**照着卡做**的，卡写错了没人会回来查。
@@ -173,6 +173,19 @@ test('生产入口：有 skills 服务时，apply 把两张自产技能登记进
     assert.match(mindMem, new RegExp(f), `mind-memory 应提到 ${f}`);
     assert.ok(rememberProps.has(f), `remember 必须真的有 ${f} 参数`);
   }
+
+  // 流程卡也要按同一把尺子查：它教的每个 `intent <动作>` 都得是真的
+  const mindFlow = registered.find((d) => d.name === 'mind-workflow').content;
+  const taughtActions = [...mindFlow.matchAll(/intent ([a-z]+)/g)].map((m) => m[1])
+    .filter((a) => !['submit', 'action', 'show'].includes(a) || true);
+  assert.ok(taughtActions.length >= 4, `流程卡应教至少 4 个动作，实际 ${taughtActions.join(',')}`);
+  for (const a of taughtActions) {
+    // `intent { action: "x" }` 里的 action 与 `intent x` 两种写法都要真的存在
+    if (a === 'action') continue;
+    assert.ok(intentActions.has(a), `mind-workflow 教的动作 "${a}" 不在枚举里（${[...intentActions].join('/')}）`);
+  }
+  assert.match(mindFlow, /判据/, '流程必须以判据为准绳');
+  assert.match(mindFlow, /Lead 是唯一的对外出口/, '成员协作边界要写清楚');
 });
 
 test('宿主注册期的校验真能咬人：把 source 删掉，这条断言必须变红（负对照）', async () => {
@@ -190,7 +203,7 @@ test('宿主注册期的校验真能咬人：把 source 删掉，这条断言必
 
 test('没有 skills 服务时不自作多情：一张都不注册，也不报错', async () => {
   const h = boot();   // fakeHost 默认没有 skills
-  assert.equal(h.logs.some((m) => m.includes('自产技能 2 张')), false);
+  assert.equal(h.logs.some((m) => m.includes('自产技能 3 张')), false);
   assert.ok(h.logs.some((m) => m.includes('自产技能未注册')), '没有能力就该说一句，而不是静默');
 });
 
