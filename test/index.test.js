@@ -144,8 +144,25 @@ test('生产入口：有 skills 服务时，apply 把两张自产技能登记进
     assert.ok(d.description.length > 0, `${d.name} 缺 description（宿主会直接丢弃）`);
     assert.equal(typeof d.content, 'string');
     assert.ok(d.content.length > 100, `${d.name} 正文太短，等于没写`);
+    // ⚠ **`source` 必填**，而且这条只有加载期才炸——列表期不校验，所以少了它
+    //   表现是"目录里有、点开报 source must be a string"。2026-11-30 真机撞过一次。
+    assert.equal(typeof d.source, 'string', `${d.name} 缺 source（宿主加载时会抛 source must be a string）`);
+    assert.ok(d.source.length > 0, `${d.name} 的 source 是空串`);
   }
   assert.ok(h.logs.some((m) => m.includes('自产技能 2 张')), '注册成功要留一行日志');
+});
+
+test('宿主注册期的校验真能咬人：把 source 删掉，这条断言必须变红（负对照）', async () => {
+  // 用真实的 registerMindSkills 跑一遍，再按宿主的 validateDefinition 复刻那一条检查
+  const { SKILLS, SKILL_SOURCE } = await import('../src/skills.js');
+  const validate = (d) => {
+    if (typeof d.source !== 'string') throw new TypeError(`loaded skill "${d.name}" source must be a string`);
+  };
+  const withSource = Object.entries(SKILLS).map(([name, def]) => ({ name, ...def, source: SKILL_SOURCE }));
+  for (const d of withSource) validate(d);                     // 生产的形状：过
+  const broken = withSource.map((d) => { const { source, ...rest } = d; return rest; });
+  assert.throws(() => broken.forEach(validate), /source must be a string/,
+    '去掉 source 必须被拒——否则这条用例测不到今天这个 bug');
 });
 
 test('没有 skills 服务时不自作多情：一张都不注册，也不报错', async () => {

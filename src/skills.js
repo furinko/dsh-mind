@@ -13,6 +13,13 @@
  * @module mind/skills
  */
 
+/**
+ * 技能来源标记。宿主 `SkillSource` 里有 `runtime` 这个值，语义也对：
+ * 这张卡不是从某个目录扫出来的，是插件在运行时登记进来的。
+ * **必填**——缺了它，技能列得出来但一加载就抛 `source must be a string`。
+ */
+export const SKILL_SOURCE = 'runtime';
+
 /** 每张卡的正文。key = 技能名。 */
 export const SKILLS = {
   'mind-memory': {
@@ -101,6 +108,12 @@ remember { kind: "lesson", title: "…", derivedFrom: [{ id: "i_a", polarity: "s
  * 把技能登记进 `ctx.skills`。**只在 apply 里调一次**，异常一律吞掉但留日志：
  * 技能注册失败不该让整个插件不加载（记忆是主功能，技能是补充）。
  *
+ * ⚠ **`source` 必须给**：宿主 `SkillRegistration` 的类型里它看着可省（`provider` 和 `invocation`
+ * 有默认值，`source` 没有），但真正卡人的是加载期的 `validateDefinition`：
+ * `if (typeof source !== 'string') throw new TypeError('loaded skill "x" source must be a string')`。
+ * 少了它 → 技能**能列出来、一加载就炸**（列表走 `SkillSummary`，不跑这条校验），
+ * 表现是"目录里有，点开报错"。2026-11-30 就栽在这上面一次。
+ *
  * 幂等：宿主对同名运行时技能是 first-wins，重复 register 只打警告并给空 disposer。
  *
  * @param {any} ctx
@@ -116,7 +129,13 @@ export function registerMindSkills(ctx) {
   let n = 0;
   for (const [name, def] of Object.entries(SKILLS)) {
     try {
-      skills.register({ name, description: def.description, whenToUse: def.whenToUse, content: def.content });
+      skills.register({
+        name,
+        description: def.description,
+        whenToUse: def.whenToUse,
+        content: def.content,
+        source: SKILL_SOURCE,
+      });
       n += 1;
     } catch (e) {
       ctx.logger?.warn?.(`[mind] 技能注册失败 ${name}：${e?.message ?? e}`);
