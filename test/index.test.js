@@ -1,4 +1,4 @@
-﻿import { test } from 'node:test';
+import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -336,6 +336,37 @@ test('提示词里的字段名必须和 remember 的 schema 一字不差（防�
       `提示词里的字段名 \`${n}\` 不在 remember schema 里——模型会照着提示词写，写错就被拒（schema: ${[...schemaKeys].join(',')}）`);
   }
   assert.doesNotMatch(hint, /claim/, 'claim 不是 remember 的参数（它只是批量 items 里的旧别名）');
+});
+
+test('【生产入口】提示词教了"把两条观察收成一条结论"，且字段名/枚举与工具一致', async () => {
+  const h = boot();
+  const t = h.sections.find((s) => s.name === 'mind:extract').text();
+  assert.match(t, /## 什么时候把观察升级成结论/, '缺少这一节 —— 没有它，成熟度永远不会升级');
+
+  // ① 必须点名 derivedFrom，否则模型不知道靠什么建证据边
+  assert.match(t, /`derivedFrom`/, '要点名 derivedFrom');
+
+  // ② 极性只许 supports / refutes：neutral 既不进分子也不进分母，教它等于教了个空。
+  //    ⚠ 极性是**边对象里的字段**（`derivedFrom: [{ id, polarity }]`），不是 remember 的顶层参数——
+  //    所以提示词里不许出现反引号包的 `polarity`（上面那条"字段名一字不差"会红），
+  //    此处只断言"说明里给了两个合法方向、且没把 neutral 写上"。
+  assert.match(t, /supports/, '要给出支持极性');
+  assert.match(t, /refutes/, '要给出推翻极性');
+  assert.doesNotMatch(t, /neutral/, '不许把 neutral 写进"怎么填"——那是没表态，不是证据方向');
+
+  // ③ 提示词说的形状，maturity 必须认：照它写一遍，stage 得是 concluded。
+  //    这条把"提示词"和"算成熟度的那段代码"绑在一起——任何一边改口径，这里都会红。
+  const e1 = (await h.tools.get('remember').execute(single('观察一：部署流程走灰度', { outcome: 'success' }), {})).id;
+  const e2 = (await h.tools.get('remember').execute(single('观察二：灰度期间告警提前', { outcome: 'success' }), {})).id;
+  const c = await h.tools.get('remember').execute(single('灰度是回滚风险的正解', {
+    kind: 'lesson',
+    scope: 'seat:lead',
+    derivedFrom: [{ id: e1, polarity: 'supports' }, { id: e2, polarity: 'supports' }],
+  }), {});
+  assert.equal(c.ok, true, `结论条目没写进去：${c.reason ?? JSON.stringify(c)}`);
+  const r = await h.tools.get('recall').execute({ ids: [c.id] }, {});
+  assert.equal(r.items[0].stage, 'concluded', `照提示词写出来的条目必须升到结论级，实际 ${r.items[0].stage}`);
+  assert.match(r.items[0].why, /结论级/, 'why 要能自解释');
 });
 
 test('【生产入口】两段并存、互不覆盖：目录层一字不变', async () => {
