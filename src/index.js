@@ -181,6 +181,55 @@ function callerSessionId(args2) {
 }
 
 /**
+ * 本会话的**默认视角**——「我现在在哪个项目、戴的是哪个席位」。
+ *
+ * 为什么需要它：`recall` 的 `projects` 一旦缺省成 `[]`，可见集就只剩 `org` + `seat:lead`；
+ * 而真库里 64/70 条不在这个集合里（`project:*` 28 + `post:*` 33 + `seat:<项目>/<席位>` 3）。
+ * 结果是最糟的一种：**目录层顶部写着「记忆存量（全部 scope）…」，模型一搜却是空，且不报错。**
+ * 2026-11-30 真机实测：同一个查询「记忆」，不带 projects 得 0 条，带 `["repos"]` 得 3 条。
+ *
+ * 取值顺序（**会话 id 只认宿主**，不从 args 读）：
+ * 1. `member`：本会话在 `b_seats` 里绑定的活跃席位（没有就 `lead`）
+ * 2. `projects`：该席位的 `project_id` + 会话 header 里的 `cwd` 末段（git 根之前的目录名）
+ *
+ * 两个来源都取不到时**返回空数组而不是猜一个**：猜错的项目名 = 静默查错范围，
+ * 比"只看到 org"更难发现。`status.callerSession` 能让人看出这一路是不是真拿到了会话。
+ *
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {any} args2 - 宿主传给 execute 的第二个参数
+ * @param {{member?:string, projects?:string[]}} args - 调用方显式给的就**不覆盖**
+ * @returns {{member:string, projects:string[], auto:boolean}}
+ */
+function viewerOf(db, args2, args = {}) {
+  const sessionId = callerSessionId(args2);
+  let seatMember = null;
+  let seatProject = null;
+  if (sessionId) {
+    try {
+      const row = db.prepare(
+        "SELECT seat_id, project_id FROM b_seats WHERE session_id = ? AND state = 'active' ORDER BY project_id, seat_id LIMIT 1",
+      ).get(sessionId);
+      if (row) { seatMember = row.seat_id; seatProject = row.project_id; }
+    } catch { /* 读不出来就当没绑：不猜 */ }
+  }
+
+  const member = args.member ?? seatMember ?? 'lead';
+
+  let projects = Array.isArray(args.projects) ? [...args.projects] : [];
+  let auto = false;
+  if (projects.length === 0) {
+    if (seatProject) { projects.push(seatProject); auto = true; }
+    // 会话 header 的 cwd：`.../repos/dsh-mind` → `dsh-mind`；取不到就什么都不加
+    const cwd = args2?.agent?.session?.header?.cwd;
+    if (typeof cwd === 'string' && cwd) {
+      const leaf = cwd.replace(/[\\/]+$/, '').split(/[\\/]/).pop();
+      if (leaf && !projects.includes(leaf)) { projects.push(leaf); auto = true; }
+    }
+  }
+  return { member, projects, auto };
+}
+
+/**
  * 9 个原语。前四个实装，后四件如实标未实现。
  *
  * `env` 是**宿主的三个可选项**（都软取，拿不到也不装做有）：
@@ -198,6 +247,7 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
       name: 'recall',
       description:
         '取记忆详情。给 ids 按 id 取正文；给 query 重新检索。' +
+        '不传 member / projects 时按**本会话绑定的席位与所在项目**取视角（不需要自己指定）。' +
         '每条的 why 字段说明它是哪个 scope、多可信、到什么成熟度。',
       parameters: {
         type: 'object',
@@ -205,12 +255,12 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
           ids: { type: 'array', items: { type: 'string' }, description: '标题层看到的 id' },
           query: { type: 'string', description: '没看到想要的标题时，换个说法再查' },
           limit: { type: 'number', description: '默认 8，上限 32' },
-          member: { type: 'string', description: '当前成员 id，如 gameX/art' },
-          projects: { type: 'array', items: { type: 'string' } },
+          member: { type: 'string', description: '可选：换一个成员视角，如 gameX/art（缺省=本会话绑定的席位）' },
+          projects: { type: 'array', items: { type: 'string' }, description: '可选：换项目视角（缺省=本会话所在项目）' },
         },
       },
       output: out({ type: 'object', properties: { items: { type: 'array' } }, required: ['items'] }),
-      async execute(args) {
+      async execute(args, args2) {
         // **权重的另一维在 `kinds` 的名字里**：每一项必须带 `kind`，否则 `weightTable` 整批作废。
         // 维度只有两维：(kind, stage)。`kind` 的全集是 `KINDS`。
         const kinds = KINDS.flatMap((kind) => Object.entries(MATURITY_WEIGHT)
@@ -219,7 +269,8 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
           ids: args.ids,
           query: args.query,
           limit: args.limit,
-          viewer: { member: args.member ?? 'lead', projects: args.projects ?? [] },
+          // 调用方显式给的就用给的；没给就按本会话（席位 + 项目）补，见 viewerOf
+          viewer: viewerOf(db, args2, args),
           // **成熟度权重在这里接上**（生产入口：工具 → recall）。以前 `MATURITY_WEIGHT`
           // 只在优先级测试里被读过，`why` 里那句「结论级 / 单次观察」也就只是个装饰——
           // 「结论比观察更值得先看」这条规则从来没有作用于任何真实路径。

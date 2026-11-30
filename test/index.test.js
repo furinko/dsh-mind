@@ -1,4 +1,4 @@
-import { test } from 'node:test';
+﻿import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -931,6 +931,46 @@ test('【生产入口】intent open：缺 criteria 拒（写不出"怎样算完�
  * 约束（别在下次"优化"时丢掉）：每个子测试**各自有名字、各自能单独红**——定位精度不降；
  * 而且**不许靠加大 settle 换稳定性**，那不是减法。
  */
+// ── recall 的默认视角：不传 projects 时按本会话（席位 + 所在项目）补 ──
+//
+// 真机事故（2026-11-30）：同一个查询「记忆」，不带 projects 得 0 条、带 ["repos"] 得 3 条。
+// 原因是缺省 `projects: []` ⇒ 可见集只剩 org + seat:lead，而真库 64/70 条不在这两个集合里。
+// 最糟的是它**不报错**：目录层写着「记忆存量（全部 scope）…」，模型一搜却是空。
+
+test('【生产入口】recall 不传 projects：已绑席位的会话自动补上席位与所属项目', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'mind-view-'));
+  const dbFile = join(dir, 'idx.db');
+  const h = boot({ db: dbFile, postsDir: join(dir, 'no-posts') });
+  const session = 'session-aaaa-bbbb-cccc-verw';
+  const asHost = { agent: { session: { id: session, header: {} } } };
+  try {
+    // ① 本会话绑上 repos/art-p1；② 写一条**只在本项目可见**的记忆
+    assert.equal((await h.tools.get('org').execute(
+      { action: 'open', seat_id: 'art-p1', post_id: 'plugin-eng', project_id: 'repos' }, asHost,
+    )).ok, true);
+    assert.equal((await h.tools.get('org').execute({ action: 'bind', seat_id: 'art-p1' }, asHost)).ok, true);
+
+    const id = (await h.tools.get('remember').execute(
+      single('灰度发布的回滚脚本必须先跑', { scope: 'project:repos' }), asHost,
+    )).id;
+
+    // ③ 同一句查询，**不传 projects** —— 必须能搜到
+    const auto = await h.tools.get('recall').execute({ query: '回滚脚本' }, asHost);
+    assert.deepEqual(auto.items.map((x) => x.id), [id],
+      '绑了席位就该按它的项目取视角；搜不到=回到"看得到、查不到"的老毛病');
+
+    // ④ 显式传 projects 的优先级最高：换成别的项目就搜不到（不是"自动 + 显式"的并集）
+    const other = await h.tools.get('recall').execute({ query: '回滚脚本', projects: ['gameY'] }, asHost);
+    assert.deepEqual(other.items.map((x) => x.id), [], '显式给了 projects 就只用它，不许偷偷并入自动推断');
+
+    // ⑤ 没有任何项目线索时**不猜**：只剩 org + seat:lead 的可见集，搜不到是诚实的
+    const bare = await h.tools.get('recall').execute({ query: '回滚脚本' }, { agent: { session: { id: 'session-no-seat', header: {} } } });
+    assert.deepEqual(bare.items.map((x) => x.id), [], '拿不到会话/项目线索时不许猜一个项目名');
+  } finally {
+    try { rmSync(dir, { recursive: true, force: true }); } catch { /* 清不掉也不影响结论 */ }
+  }
+});
+
 test('【生产入口】org bind / intent submit / intent delegate（共用一次装配）', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'mind-oi-'));
   const dbFile = join(dir, 'idx.db');
