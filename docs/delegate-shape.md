@@ -1,0 +1,79 @@
+﻿# 派活形状 · 实现者照此写
+
+> **设计稿，不是实现契约**。以真机事实为准（第七节是实测，`t-2` 已跑完一次完整闭环）。
+## 一、状态机 5 态
+
+| 状态 | 入口 → 出口 | 谁有权写 |
+|---|---|---|
+| `open` | 新建（Lead 写 title+criteria）→ `delegated` / `abandoned` | Lead |
+| `delegated` | delegate 投递成功 → `submitted` / `abandoned` | **只有该次派发的子会话**（见三） |
+| `submitted` | 子代理交卷 → `done` / `abandoned` | Lead（`intent close`） |
+| `done` / `abandoned` | 终态 | Lead |
+
+**每个非终态都必须有出边**——已写成枚举断言（构造 5 个状态，断言每个都能被某个动作推走）。这条比任何单点修复值钱：它今天拦下过两次死锁，两次都是靠人眼发现的。
+## 二、`b_intents` 列
+业务列 8 + `id` + 两个时间戳 + `submit_auth` = 12 物理列（按"业务列"数是 8）。
+
+```sql
+CREATE TABLE b_intents (
+  id TEXT PRIMARY KEY, title TEXT NOT NULL, criteria TEXT NOT NULL,
+  seat_id TEXT,                 -- NULL=未派；指向 b_seats.seat_id
+  state TEXT NOT NULL,          -- open|delegated|submitted|done|abandoned
+  result TEXT,                  -- 交卷时写（产物引用/结论）；close 不许覆盖
+  child_session_id TEXT,        -- **历史**：会话死了仍为真，永不判死
+  last_error TEXT,              -- 最近一次投递失败原因（不是状态）
+  submit_token TEXT,            -- 一次性凭据；寿命见第三节
+  submit_auth TEXT,             -- 'session'|'token'：哪种授权写进来的
+  created_at INTEGER NOT NULL, closed_at INTEGER);
+```
+**命名纪律**：`b_seats.session_id` 是**活指针**（要判死）；`child_session_id` 是**历史**（永不判死）。`submit_auth` 必须落库——只放返回值就"事后分不清"，正是 `checked_at` 只写不读那条路。
+**"未结"只有一处定义**：`state NOT IN ('done','abandoned')`（归档闸、我的任务两处同写）。枚举写法在加 `submitted` 那一刻就漏过一次。
+## 三、授权：主路 + 备路（**生产上只有备路真的在跑**）
+
+| | 授权 | 来源 | 失效表现 |
+|---|---|---|---|
+| **主** | `callerSessionId === child_session_id` | `execute` 第二参 **`args2.agent.session.id`**（唯一正路） | 不等 → 拒，理由点名 |
+| **备** | 注入文本带一次性 `submit_token`，submit 必须带且匹配 | 仅当拿不到 `callerSessionId` 或它不等于 `child_session_id` | 缺/不匹配 → 拒，理由点名 |
+
+⚠ **主路在生产上通常不可用**：宿主 `subagent` 工具**不回传会话 id**（实测 `t-2`），`child_session_id` 恒为 NULL ⇒ 比对永不成立。**`submit_auth` 全是 `token` 不等于主路实现有问题**，不要据此删掉主路。
+⚠ **不许写 `ctx.session` / `ctx.sessionId` / `ctx.agent`**：真机上抛 `cannot get property … without inject`。会话身份只有一个来源：`args2.agent.session.id`。
+`submit_token` **不是密码学安全**——只防"另一个会话顺手替别人交卷"，不防恶意。**它现在是唯一实际生效的授权，这个边界要按"唯一防线"对待。**
+**token 的寿命 = 状态**：`submit 接受 token ⟺ state === 'delegated' AND token 匹配`。离开 `delegated` 即自动失效，**不要加"放弃时置 NULL"**——状态已表达这件事，再用一个 NULL 说一遍就是第二处写入点。
+## 四、三种失败（**走 `tools.execute({name:'subagent'})`，不再自己 `agents.create`**）
+
+| 失败 | state | last_error | 谁清理 |
+|---|---|---|---|
+| 无 `tools.execute` / `execute` 抛错 | 回 `open` | `派发失败：<msg>` | 无 |
+| 回执 `isError !== false` / 形状不可靠 | 回 `open` | `宿主 subagent 工具未返回可靠成功` | 无（无本地资源） |
+| 子代理跑失败 / 不回 | **停在 `delegated`** | 不写 | 无；靠 `close abandoned` 收 |
+
+第三条不许回 `open`——那会抹掉"有人试过"，重派会第二次投进同一个死会话。**它的出口是 `close abandoned`**（`done` 只从 `submitted` 来）。
+## 五、注入首条消息（照抄）
+
+```
+你是席位 <seat_id>（岗位 <post_id>）。
+你被派了一件事：任务 id <intent_id>；要做：<title>；判据：<criteria>
+交卷凭据：<submit_token>（下面调用若被拒，把它原样带上）
+完成后必须做两件事，缺一不算交付：
+1. 调 intent submit：{ "id": "<intent_id>", "result": "<产物引用或结论>", "token": "<submit_token>" }
+2. 回复末尾写一行：交付：<逐条说明判据是否满足>
+做不完、做不了、或需要澄清，也调 intent submit，在 result 里写明卡在哪。不要静默结束。
+```
+
+**防漂移断言**：模板里反引号包住的每个字段名，都必须在 `intent open` / `intent submit` 的 schema 里；反证——`title` 改成 `claim` 必须红。
+## 六、`## 待处理`：只做一行
+```
+## 待处理
+· 1 条已交卷待验收：t-3 整理 docs 过期步骤
+```
+
+**第二行「已派发、目标会话尚无事件」→ 删除，不实现。** 原判据要用 `child_session_id` 查 `b_watermark`，而它**恒为 NULL**（见三）——输入不存在，判据永远不会触发。若将来真要做，得先让 id 有第二个来源（事件流的 `sessionsSeen` 增量），并把那个探针字段升成产品数据。
+## 七、依赖（实测）
+1. `import('@deepseek-ai/dsh-llm')` → **证伪**：`Cannot find package`。模块面拿不到，helper 要自己造或从服务面取。
+2. 工具侧会话 id → **成立**：`args2.agent.session.id`；其它路径一律抛 `without inject`。
+3. 事件流经 hook → 成立（收到 `permission/preset`）；子代理事件是否也流经已实测为**是**。
+4. **宿主 `subagent` 工具不回传会话 id** → 成立（`t-2`：`child_session_id=null`、`submit_auth='token'`，闭环仍跑通）。
+## 八、我最可能错在哪
+
+1. **把"全是 token"读成"主路坏了"**：它更可能是"宿主不给素材"。删主路前先看 `child_session_id` 是否全为 NULL——全 NULL 就是环境事实，不是实现问题。
+2. **`submit_auth` / `closed_at` 都可能没人读**：两者现在都没有消费者。三个月后若仍没人跑那条 SQL，它们就是第二个 `checked_at`。

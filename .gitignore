@@ -1,0 +1,18 @@
+node_modules/
+*.log
+*.tgz
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# 临时调试输出（批次调试时的 shell 转储，不是产物）
+.w[0-9]*
+.w*-*.txt
+.tasks-fixed-draft.js
+
+# 一次性取证、旧源码副本与运维材料放到仓外 audits/，当前目录只留归档指引。
+.recovery/*
+!.recovery/README.md
+ops/*
+!ops/README.md

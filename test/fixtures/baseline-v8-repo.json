@@ -1,0 +1,440 @@
+{
+  "schema": 2,
+  "capturedAt": "2026-11-24T09:18:00.722Z",
+  "source": "<DSH_HOME>/mind-data/mind-index.db",
+  "openMode": "readonly",
+  "openNote": "",
+  "userVersion": 8,
+  "tables": [
+    "b_edges",
+    "b_evolve",
+    "b_fts",
+    "b_fts_config",
+    "b_fts_data",
+    "b_fts_docsize",
+    "b_fts_idx",
+    "b_intents",
+    "b_items",
+    "b_orphan_scope",
+    "b_posts",
+    "b_seats",
+    "b_skill_refs",
+    "b_vocab",
+    "b_watermark"
+  ],
+  "counts": {
+    "b_edges": 0,
+    "b_evolve": 3,
+    "b_fts": 30,
+    "b_fts_config": 1,
+    "b_fts_data": 19,
+    "b_fts_docsize": 30,
+    "b_fts_idx": 17,
+    "b_intents": 0,
+    "b_items": 30,
+    "b_orphan_scope": 0,
+    "b_posts": 0,
+    "b_seats": 0,
+    "b_skill_refs": 0,
+    "b_vocab": 4,
+    "b_watermark": 2
+  },
+  "items": [
+    {
+      "id": "i_75438388",
+      "title": "本项目包管理器用 pnpm，用户 2026-11-23 确认",
+      "state": "active",
+      "updatedAt": "1795435151837",
+      "kind": "preference",
+      "toolVersion": null,
+      "scopeKind": "org",
+      "scopeId": ""
+    },
+    {
+      "id": "i_3e50e620",
+      "title": "界面部署检查与真实客户端验收分开",
+      "state": "active",
+      "updatedAt": "1792985125000",
+      "kind": "fact",
+      "toolVersion": null,
+      "scopeKind": "project",
+      "scopeId": "repos"
+    },
+    {
+      "id": "i_64bc007e",
+      "title": "本项目的操作区应支持模块化与自定义",
+      "state": "active",
+      "updatedAt": "1792985563000",
+      "kind": "preference",
+      "toolVersion": null,
+      "scopeKind": "project",
+      "scopeId": "repos"
+    },
+    {
+      "id": "i_9bd23b42",
+      "title": "插件布局与宿主布局避免双重管理",
+      "state": "active",
+      "updatedAt": "1792985563000",
+      "kind": "fact",
+      "toolVersion": null,
+      "scopeKind": "project",
+      "scopeId": "repos"
+    },
+    {
+      "id": "i_d5be3b3a",
+      "title": "用旧版本作为布局回归测试的负对照",
+      "state": "active",
+      "updatedAt": "1792988593000",
+      "kind": "fact",
+      "toolVersion": null,
+      "scopeKind": "project",
+      "scopeId": "repos"
+    },
+    {
+      "id": "i_b6b2dd60",
+      "title": "隔离复现文件占用与权限错误",
+      "state": "active",
+      "updatedAt": "1793102957000",
+      "kind": "fact",
+      "toolVersion": null,
+      "scopeKind": "project",
+      "scopeId": "repos"
+    },
+    {
+      "id": "i_83b902c7",
+      "title": "记忆查重兼顾正式知识、来源与并发",
+      "state": "active",
+      "updatedAt": "1793102957000",
+      "kind": "fact",
+      "toolVersion": null,
+      "scopeKind": "project",
+      "scopeId": "repos"
+    },
+    {
+      "id": "i_e536532d",
+      "title": "本项目的工作台目标是整窗改造，而非侧栏扩展",
+      "state": "active",
+      "updatedAt": "1793154082000",
+      "kind": "preference",
+      "toolVersion": null,
+      "scopeKind": "project",
+      "scopeId": "repos"
+    },
+    {
+      "id": "i_5447fa44",
+      "title": "整窗改造先用线框图对齐设计层级",
+      "state": "active",
+      "updatedAt": "1793154082000",
+      "kind": "fact",
+      "toolVersion": null,
+      "scopeKind": "project",
+      "scopeId": "repos"
+    },
+    {
+      "id": "i_c2973eba",
+      "title": "整窗改造不意味着聊天必须参与编排",
+      "state": "active",
+      "updatedAt": "1793154684000",
+      "kind": "preference",
+      "toolVersion": null,
+      "scopeKind": "project",
+      "scopeId": "repos"
+    },
+    {
+      "id": "i_47f71b50",
+      "title": "工作台以操作为主，右侧聊天为辅",
+      "state": "active",
+      "updatedAt": "1793154744000",
+      "kind": "preference",
+      "toolVersion": null,
+      "scopeKind": "project",
+      "scopeId": "repos"
+    },
+    {
+      "id": "i_1f52ab2d",
+      "title": "共享操作现场不等于共享执行权限",
+      "state": "active",
+      "updatedAt": "1793322064000",
+      "kind": "fact",
+      "toolVersion": null,
+      "scopeKind": "project",
+      "scopeId": "repos"
+    },
+    {
+      "id": "i_0addd45d",
+      "title": "Git 认证失败先区分登录状态与凭据接线",
+      "state": "active",
+      "updatedAt": "1793322077000",
+      "kind": "fact",
+      "toolVersion": null,
+      "scopeKind": "project",
+      "scopeId": "repos"
+    },
+    {
+      "id": "i_0c2cad07",
+      "title": "优雅鲸鱼娘与“铁盆防御形态”的反差",
+      "state": "active",
+      "updatedAt": "1793584993000",
+      "kind": "preference",
+      "toolVersion": null,
+      "scopeKind": "project",
+      "scopeId": "repos"
+    },
+    {
+      "id": "i_85d0395f",
+      "title": "角色不只需要一张微笑立绘",
+      "state": "active",
+      "updatedAt": "1793584993000",
+      "kind": "preference",
+      "toolVersion": null,
+      "scopeKind": "project",
+      "scopeId": "repos"
+    },
+    {
+      "id": "i_82a9bda6",
+      "title": "评估开源方案时分开核对宣称、公开范围与代码保障",
+      "state": "active",
+      "updatedAt": "1793844594000",
+      "kind": "fact",
+      "toolVersion": null,
+      "scopeKind": "project",
+      "scopeId": "repos"
+    },
+    {
+      "id": "i_9d71c615",
+      "title": "分层验证不等于分批交付简化版",
+      "state": "active",
+      "updatedAt": "1793844880000",
+      "kind": "preference",
+      "toolVersion": null,
+      "scopeKind": "project",
+      "scopeId": "repos"
+    },
+    {
+      "id": "i_b7692e29",
+      "title": "把运行内保活与重启恢复拆成不同状态契约",
+      "state": "active",
+      "updatedAt": "1793844880000",
+      "kind": "fact",
+      "toolVersion": null,
+      "scopeKind": "project",
+      "scopeId": "repos"
+    },
+    {
+      "id": "i_126cdf2e",
+      "title": "将可信授权上限与任务权限划分衔接，而非重复维护目录白名单",
+      "state": "active",
+      "updatedAt": "1794376809000",
+      "kind": "fact",
+      "toolVersion": null,
+      "scopeKind": "project",
+      "scopeId": "repos"
+    },
+    {
+      "id": "i_a00030aa",
+      "title": "服务恢复测试要核对消费者重新接线，而不只检查内容保活",
+      "state": "active",
+      "updatedAt": "1794376840000",
+      "kind": "fact",
+      "toolVersion": null,
+      "scopeKind": "project",
+      "scopeId": "repos"
+    },
+    {
+      "id": "i_bcc90cf2",
+      "title": "用反例筛选模块边界，再用后续变更核算收益",
+      "state": "active",
+      "updatedAt": "1794462080000",
+      "kind": "fact",
+      "toolVersion": null,
+      "scopeKind": "project",
+      "scopeId": "repos"
+    },
+    {
+      "id": "i_ac28b52f",
+      "title": "证明复用应由工具依赖驱动失效，而非靠模型猜测",
+      "state": "active",
+      "updatedAt": "1794462080000",
+      "kind": "fact",
+      "toolVersion": null,
+      "scopeKind": "project",
+      "scopeId": "repos"
+    },
+    {
+      "id": "i_10c5b786",
+      "title": "将可复用流程、项目契约与验证证据分层承载",
+      "state": "active",
+      "updatedAt": "1794462329000",
+      "kind": "fact",
+      "toolVersion": null,
+      "scopeKind": "project",
+      "scopeId": "repos"
+    },
+    {
+      "id": "i_bbe57508",
+      "title": "把方法选择推回用户，也可能是在转移判断责任",
+      "state": "active",
+      "updatedAt": "1794540068000",
+      "kind": "preference",
+      "toolVersion": null,
+      "scopeKind": "project",
+      "scopeId": "repos"
+    },
+    {
+      "id": "i_53feaa2d",
+      "title": "重构前先审查行为价值，避免用契约固化冗余设计",
+      "state": "active",
+      "updatedAt": "1794540068000",
+      "kind": "fact",
+      "toolVersion": null,
+      "scopeKind": "project",
+      "scopeId": "repos"
+    },
+    {
+      "id": "i_9a8a3a57",
+      "title": "解释完整，不等于让对方容易理解",
+      "state": "active",
+      "updatedAt": "1794540080000",
+      "kind": "preference",
+      "toolVersion": null,
+      "scopeKind": "project",
+      "scopeId": "repos"
+    },
+    {
+      "id": "i_cc5d86e6",
+      "title": "将交付验收与知识整理解耦",
+      "state": "active",
+      "updatedAt": "1794540080000",
+      "kind": "fact",
+      "toolVersion": null,
+      "scopeKind": "project",
+      "scopeId": "repos"
+    },
+    {
+      "id": "i_f77bca81",
+      "title": "将专长资料与执行准入解耦",
+      "state": "active",
+      "updatedAt": "1794540127000",
+      "kind": "fact",
+      "toolVersion": null,
+      "scopeKind": "project",
+      "scopeId": "repos"
+    },
+    {
+      "id": "i_13e3c4a0",
+      "title": "部署前用冻结目标的兼容声明做只读检查",
+      "state": "active",
+      "updatedAt": "1794822868000",
+      "kind": "fact",
+      "toolVersion": null,
+      "scopeKind": "project",
+      "scopeId": "p-fix-mind-memory-continuity-329e925c2db953a622aed169"
+    },
+    {
+      "id": "i_402feeea",
+      "title": "体积排行会把工作树副本与源文件并列，比较前应先归并",
+      "state": "active",
+      "updatedAt": "1794905978000",
+      "kind": "fact",
+      "toolVersion": null,
+      "scopeKind": "project",
+      "scopeId": "repos"
+    }
+  ],
+  "itemsHash": {
+    "algo": "json-lines-sha256/v1",
+    "value": "f584f172371018748dc771ff97de4bcdd68b0fd0054db639765112dab39bdf08"
+  },
+  "itemsHashCols": [
+    "id",
+    "title",
+    "state",
+    "scopeKind",
+    "scopeId",
+    "updatedAt"
+  ],
+  "itemsHashLegacy": {
+    "algo": "legacy-join-sha256/v0",
+    "value": "9bb56dd92f26d844e971a2a86db52cb3862977488a30dcf33d97ee4f287a9ee5"
+  },
+  "vocab": [
+    {
+      "scopeKind": "org",
+      "scopeId": "",
+      "dim": "type",
+      "value": "preference",
+      "cnt": 1,
+      "key": "[\"org\",\"\",\"type\",\"preference\"]"
+    },
+    {
+      "scopeKind": "project",
+      "scopeId": "p-fix-mind-memory-continuity-329e925c2db953a622aed169",
+      "dim": "type",
+      "value": "fact",
+      "cnt": 1,
+      "key": "[\"project\",\"p-fix-mind-memory-continuity-329e925c2db953a622aed169\",\"type\",\"fact\"]"
+    },
+    {
+      "scopeKind": "project",
+      "scopeId": "repos",
+      "dim": "type",
+      "value": "fact",
+      "cnt": 19,
+      "key": "[\"project\",\"repos\",\"type\",\"fact\"]"
+    },
+    {
+      "scopeKind": "project",
+      "scopeId": "repos",
+      "dim": "type",
+      "value": "preference",
+      "cnt": 9,
+      "key": "[\"project\",\"repos\",\"type\",\"preference\"]"
+    }
+  ],
+  "titles": [
+    "本项目包管理器用 pnpm，用户 2026-11-23 确认",
+    "界面部署检查与真实客户端验收分开",
+    "本项目的操作区应支持模块化与自定义",
+    "插件布局与宿主布局避免双重管理",
+    "用旧版本作为布局回归测试的负对照",
+    "隔离复现文件占用与权限错误",
+    "记忆查重兼顾正式知识、来源与并发",
+    "本项目的工作台目标是整窗改造，而非侧栏扩展",
+    "整窗改造先用线框图对齐设计层级",
+    "整窗改造不意味着聊天必须参与编排",
+    "工作台以操作为主，右侧聊天为辅",
+    "共享操作现场不等于共享执行权限",
+    "Git 认证失败先区分登录状态与凭据接线",
+    "优雅鲸鱼娘与“铁盆防御形态”的反差",
+    "角色不只需要一张微笑立绘",
+    "评估开源方案时分开核对宣称、公开范围与代码保障",
+    "分层验证不等于分批交付简化版",
+    "把运行内保活与重启恢复拆成不同状态契约",
+    "将可信授权上限与任务权限划分衔接，而非重复维护目录白名单",
+    "服务恢复测试要核对消费者重新接线，而不只检查内容保活",
+    "用反例筛选模块边界，再用后续变更核算收益",
+    "证明复用应由工具依赖驱动失效，而非靠模型猜测",
+    "将可复用流程、项目契约与验证证据分层承载",
+    "把方法选择推回用户，也可能是在转移判断责任",
+    "重构前先审查行为价值，避免用契约固化冗余设计",
+    "解释完整，不等于让对方容易理解",
+    "将交付验收与知识整理解耦",
+    "将专长资料与执行准入解耦",
+    "部署前用冻结目标的兼容声明做只读检查",
+    "体积排行会把工作树副本与源文件并列，比较前应先归并"
+  ],
+  "files": {
+    "mind-index.db": {
+      "size": 184320,
+      "mtimeMs": 1795507125915
+    },
+    "mind-index.db-wal": {
+      "size": 988832,
+      "mtimeMs": 1795511865866
+    },
+    "mind-index.db-shm": {
+      "size": 32768,
+      "mtimeMs": 1795507130282
+    }
+  }
+}

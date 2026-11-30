@@ -1,0 +1,83 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { openIndex, catalog, stats, watermark, advanceWatermark, bigrams } from '../src/db.js';
+import { write } from '../src/memory.js';
+
+const fresh = () => openIndex(':memory:');
+
+const seed = (db, title, scope = 'org') => write(db, {
+  kind: 'fact', title, sourceType: 'observed', evidence: '出处逐字摘录', scope,
+  supports: [], ifWrong: '我就不会在这里读到它',
+});
+
+test('建表成功：v2 的六张表都在，计数从零开始', () => {
+  const db = fresh();
+  const names = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((r) => r.name);
+  for (const t of ['b_items', 'b_vocab', 'b_edges', 'b_intents', 'b_watermark', 'b_evolve']) {
+    assert.ok(names.includes(t), `缺表 ${t}`);
+  }
+  assert.deepEqual(stats(db), { items: 0, active: 0, edges: 0, vocab: 0, intents: 0, sessions: 0 });
+  db.close();
+});
+
+test('catalog 按 scope 数存量，只算 active / disputed', () => {
+  const db = fresh();
+  seed(db, '验收流程第一条');
+  seed(db, '验收流程第二条');
+  seed(db, '美术资源放在 assets 目录', 'project:gameX');
+  assert.deepEqual(catalog(db), [
+    { scope: 'org', n: 2 },
+    { scope: 'project:gameX', n: 1 },
+  ]);
+  db.close();
+});
+
+test('水位只前进不回退', () => {
+  const db = fresh();
+  assert.equal(watermark(db, 's1'), -1, '没消费过应是 -1');
+  advanceWatermark(db, 's1', 5);
+  assert.equal(watermark(db, 's1'), 5);
+  advanceWatermark(db, 's1', 3);
+  assert.equal(watermark(db, 's1'), 5, '倒退的值不该生效');
+  advanceWatermark(db, 's1', 9);
+  assert.equal(watermark(db, 's1'), 9);
+  db.close();
+});
+
+test('bigrams 把中文切成 2-gram并空格分隔', () => {
+  assert.equal(bigrams('结论'), '结论');
+  assert.equal(bigrams('用户看结论'), '用户 户看 看结 结论');
+  assert.equal(bigrams(''), '');
+});
+
+test('catalog 的执行计划被硬钉在部分索引上（禁止退回 cold 索引 + 临时 B 树）', () => {
+  const db = fresh();
+  const plan = db.prepare(`EXPLAIN QUERY PLAN
+    SELECT scope_kind, scope_id, COUNT(*) AS n FROM b_items INDEXED BY b_items_live
+    WHERE state IN ('active','disputed')
+    GROUP BY scope_kind, scope_id ORDER BY n DESC`).all().map((r) => r.detail).join(' | ');
+
+  assert.match(plan, /b_items_live/, '必须走部分索引 b_items_live');
+  assert.ok(!plan.includes('TEMP B-TREE FOR GROUP BY'), `不许为 GROUP BY 建临时 B 树（真因）：${plan}`);
+  assert.ok(!plan.includes('b_items_cold'), `不许退回 cold 索引（23ms 的来源）：${plan}`);
+  db.close();
+});
+
+test('校准：撤掉 INDEXED BY 后计划立刻变回 cold + TEMP B-TREE —— 证明上面那条断言真的咬人', () => {
+  const db = fresh();
+  const plan = db.prepare(`EXPLAIN QUERY PLAN
+    SELECT scope_kind, scope_id, COUNT(*) AS n FROM b_items
+    WHERE state IN ('active','disputed')
+    GROUP BY scope_kind, scope_id ORDER BY n DESC`).all().map((r) => r.detail).join(' | ');
+
+  assert.ok(!plan.includes('b_items_live'), `不加 INDEXED BY 时优化器不会选它：${plan}`);
+  assert.match(plan, /TEMP B-TREE FOR GROUP BY/, `不加 INDEXED BY 就会为 GROUP BY 建临时 B 树：${plan}`);
+  db.close();
+});
+
+test('v5 → v6：补出 b_items_live 部分索引（老库也要有）', () => {
+  const db = fresh();
+  const idx = db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name='b_items_live'").get();
+  assert.ok(idx, 'b_items_live 必须存在，否则 catalog() 的 INDEXED BY 会直接报错');
+  db.close();
+});

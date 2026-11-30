@@ -1,0 +1,103 @@
+{
+  "capturedAt": "2026-11-24T07:59:30.207Z",
+  "source": "<DSH_HOME>\\mind-data\\mind-index.db",
+  "openMode": "readonly",
+  "openNote": "",
+  "userVersion": 8,
+  "tables": [
+    "b_edges",
+    "b_evolve",
+    "b_fts",
+    "b_fts_config",
+    "b_fts_data",
+    "b_fts_docsize",
+    "b_fts_idx",
+    "b_intents",
+    "b_items",
+    "b_orphan_scope",
+    "b_posts",
+    "b_seats",
+    "b_skill_refs",
+    "b_vocab",
+    "b_watermark"
+  ],
+  "counts": {
+    "b_edges": 0,
+    "b_evolve": 3,
+    "b_fts": 30,
+    "b_fts_config": 1,
+    "b_fts_data": 19,
+    "b_fts_docsize": 30,
+    "b_fts_idx": 17,
+    "b_intents": 0,
+    "b_items": 30,
+    "b_orphan_scope": 0,
+    "b_posts": 0,
+    "b_seats": 0,
+    "b_skill_refs": 0,
+    "b_vocab": 4,
+    "b_watermark": 2
+  },
+  "items": 30,
+  "itemsHash": "9bb56dd92f26d844e971a2a86db52cb3862977488a30dcf33d97ee4f287a9ee5",
+  "itemsHashCols": [
+    "id",
+    "title",
+    "state",
+    "scope_kind",
+    "scope_id",
+    "updated_at"
+  ],
+  "vocab": {
+    "org:|type|preference": 1,
+    "project:p-fix-mind-memory-continuity-329e925c2db953a622aed169|type|fact": 1,
+    "project:repos|type|fact": 19,
+    "project:repos|type|preference": 9
+  },
+  "files": {
+    "mind-index.db": {
+      "size": 184320,
+      "mtimeMs": 1795507125915
+    },
+    "mind-index.db-wal": {
+      "size": 276072,
+      "mtimeMs": 1795507130672
+    },
+    "mind-index.db-shm": {
+      "size": 32768,
+      "mtimeMs": 1795507130282
+    }
+  },
+  "titles": [
+    "Git 认证失败先区分登录状态与凭据接线",
+    "优雅鲸鱼娘与“铁盆防御形态”的反差",
+    "将可复用流程、项目契约与验证证据分层承载",
+    "将可信授权上限与任务权限划分衔接，而非重复维护目录白名单",
+    "部署前用冻结目标的兼容声明做只读检查",
+    "共享操作现场不等于共享执行权限",
+    "界面部署检查与真实客户端验收分开",
+    "体积排行会把工作树副本与源文件并列，比较前应先归并",
+    "工作台以操作为主，右侧聊天为辅",
+    "重构前先审查行为价值，避免用契约固化冗余设计",
+    "整窗改造先用线框图对齐设计层级",
+    "本项目的操作区应支持模块化与自定义",
+    "本项目包管理器用 pnpm，用户 2026-11-23 确认",
+    "评估开源方案时分开核对宣称、公开范围与代码保障",
+    "记忆查重兼顾正式知识、来源与并发",
+    "角色不只需要一张微笑立绘",
+    "解释完整，不等于让对方容易理解",
+    "插件布局与宿主布局避免双重管理",
+    "分层验证不等于分批交付简化版",
+    "服务恢复测试要核对消费者重新接线，而不只检查内容保活",
+    "证明复用应由工具依赖驱动失效，而非靠模型猜测",
+    "隔离复现文件占用与权限错误",
+    "把运行内保活与重启恢复拆成不同状态契约",
+    "把方法选择推回用户，也可能是在转移判断责任",
+    "用反例筛选模块边界，再用后续变更核算收益",
+    "整窗改造不意味着聊天必须参与编排",
+    "将交付验收与知识整理解耦",
+    "用旧版本作为布局回归测试的负对照",
+    "本项目的工作台目标是整窗改造，而非侧栏扩展",
+    "将专长资料与执行准入解耦"
+  ]
+}
