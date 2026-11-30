@@ -1,4 +1,4 @@
-/**
+﻿/**
  * 标题层 —— 每轮自动装配的「我可能记得什么」。
  *
  * 三条设计要点：
@@ -8,7 +8,7 @@
  *
  * @module mind/headlines
  */
-import { scopeKey, viewerScopes } from './db.js';
+import { scopeKey, viewerScopes, queryTerms } from './db.js';
 
 /** 命中不足这个数就切坐标系。低于它说明词面基本没起作用。 */
 const VOCAB_THRESHOLD = 8;
@@ -30,22 +30,26 @@ const GRAPH_SLOTS = 5;
  * @param {string} q.query
  * @param {Viewer} q.viewer
  * @param {number} [q.limit=20]
- * @returns {{mode:'titles'|'vocab', items:object[], vocab?:object}}
+ * @returns {{mode:'titles'|'vocab', items:object[], vocab?:object, lexicalError?:string}}
+ *   `lexicalError` 非空 = **词面查询本身坏了**（不是"没命中"）。此时 `mode` 仍是 `vocab`，
+ *   但退化的原因必须一路带到渲染层——否则"检索坏了"会被读成"我什么都不记得"。
  */
 export function headlines(db, q) {
   const limit = q.limit ?? 20;
   const scopes = viewerScopes(db, q.viewer);
 
   const lexical = lexicalHits(db, q.query, scopes, limit);
+  const lexicalError = Array.isArray(lexical) ? undefined : lexical.error;
 
-  // 词面几乎没命中 → 词面这条路当前无效，改给坐标系
+  // 词面几乎没命中（或查询坏了）→ 词面这条路当前无效，改给坐标系
   // ⚠ pinned 必须保留：vocab 模式恰是「几乎什么都没找到」的时刻，
   //   也正是最需要把「用户钉住的那几条」摆出来的时刻。开场「继续」就会走到这里。
-  if (lexical.length < VOCAB_THRESHOLD) {
+  if (!Array.isArray(lexical) || lexical.length < VOCAB_THRESHOLD) {
     return {
       mode: 'vocab',
       items: pinnedHits(db, scopes).map((r) => toHeadline(r, 'pinned', q.query)),
       vocab: vocabView(db, scopes),
+      ...(lexicalError ? { lexicalError } : {}),
     };
   }
 
@@ -106,9 +110,10 @@ function scopePairs(scopes, alias = '') {
  * @param {number} limit
  */
 function lexicalHits(db, query, scopes, limit) {
-  const bis = tokenize(query).slice(0, 6);
+  const bis = queryTerms(query).slice(0, 6);
   if (bis.length === 0) return [];
-  const expr = bis.map((b) => `"${b.replace(/"/g, '""')}"`).join(' OR ');
+  // `queryTerms` 返回的就是 FTS5 片段（bigram 已加引号，单字是 `x*`），这里只拼 OR
+  const expr = bis.join(' OR ');
   const cond = scopePairs(scopes, 'i');
   try {
     return db.prepare(`
@@ -117,8 +122,8 @@ function lexicalHits(db, query, scopes, limit) {
       WHERE b_fts MATCH ? AND i.state IN ('active','disputed') AND (${cond.sql})
       ORDER BY bm25(b_fts) LIMIT ?
     `).all(expr, ...cond.params, limit);
-  } catch {
-    return [];
+  } catch (e) {
+    return { error: String(e?.message ?? e) };
   }
 }
 
@@ -193,7 +198,7 @@ function hitWords(title, query) {
   const byWord = words.filter((w) => title.includes(w));
   if (byWord.length) return byWord.slice(0, 3);
 
-  const q = new Set(tokenize(query));
+  const q = new Set(queryTerms(query));
   const found = [];
   for (let i = 0; i < title.length - 1 && found.length < 3; i++) {
     const bi = title.slice(i, i + 2).toLowerCase();
@@ -203,21 +208,8 @@ function hitWords(title, query) {
 }
 
 /**
- * 查询切 bigram（中文必须），保持与入库一致。
- * @param {string} text
- * @returns {string[]}
- */
-function tokenize(text) {
-  const s = String(text ?? '').replace(/\s+/g, '').toLowerCase();
-  if (s.length < 2) return s ? [s] : [];
-  const out = [];
-  for (let i = 0; i < s.length - 1; i++) out.push(s.slice(i, i + 2));
-  return out;
-}
-
-/**
  * 把标题层结果渲染成注入文本。
- * @param {{mode:string, items:object[], vocab?:object}} r
+ * @param {{mode:string, items:object[], vocab?:object, lexicalError?:string}} r
  * @returns {string}
  */
 export function renderHeadlines(r) {
@@ -230,6 +222,9 @@ export function renderHeadlines(r) {
       lines.push('');
     }
     lines.push('## 我的记忆分布');
+    // **"检索坏了"与"我什么都不记得"必须分开说**：前者是缺陷，后者是事实。
+    // 写成同一句，人就会以为只是没记忆——这个仓库栽过同型的"静默失败"。
+    if (r.lexicalError) lines.push(`⚠️ 标题检索暂不可用（${r.lexicalError}）——下面是分布，不是检索结果`);
     const type = (r.vocab?.dist?.type ?? []).map((x) => `${x.value}(${x.n})`).join(' · ');
     if (type) lines.push(`类型：${type}`);
     const tag = (r.vocab?.dist?.tag ?? []).map((x) => `${x.value}(${x.n})`).join(' · ');

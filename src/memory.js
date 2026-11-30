@@ -109,7 +109,15 @@ export function write(db, input) {
   const trust = TRUST_OF[input.sourceType];
 
   // 正常写入才做 Jaccard 合并。重放不能合并——事件说新增两条就是两条。
-  if (!input.skipDedup) {
+  //
+  // ⚠ **带证据的条目不合并**（2026-11-30）：合并只更新 body/updated_at，会把
+  // `derived_from` 静默丢掉。现场实证：先写一条同标题的 lesson（无证据）、再写一条带
+  // 两条 supports 边的同名 lesson → 返回 `action:'merged'`，库里 `derived_from` 仍是 `[]`。
+  // 成熟度是**算的**，丢证据边 = 那条结论永远停在「单次观察」，而且没有任何报错。
+  // Jaccard 0.9 只拦得住"几乎逐字相同"，挡不住"同一个标题、不同证据"——
+  // 而后者恰恰是「观察补强成结论」的正常写法。宁可多一条，不许把证据吃掉。
+  const hasEdges = Array.isArray(input.derivedFrom) && input.derivedFrom.length > 0;
+  if (!input.skipDedup && !hasEdges) {
     const dup = findDuplicate(db, title);
     if (dup) {
       db.prepare(`
@@ -145,7 +153,13 @@ export function write(db, input) {
     now, now,
   );
 
-  indexVocab(db, { scope: scopeKey(scope.kind, scope.id), kind: input.kind, toolVersion: input.toolVersion });
+  indexVocab(db, {
+    scope: scopeKey(scope.kind, scope.id),
+    kind: input.kind,
+    toolVersion: input.toolVersion,
+    // `owner` 是现成列：`project:<id>` 时推出这条岗位级经验属于哪个项目（见 vocabScopes）
+    project: projectOfOwner(input.owner ?? 'lead'),
+  });
   // 写侧引用校验：岗位级条目的 post_id 若还没登记，记一笔无主（O(1) 点查 + 一次 upsert）
   bumpOrphanIfUnknown(db, scope, now);
   return { ok: true, id, action: 'added', trust };
@@ -227,9 +241,42 @@ function jaccard(a, b) {
 }
 
 /**
+ * 坐标系的 **scope 投影**（纯函数，`b_vocab` 与 `b_orphan_scope` 共用）。
+ *
+ * 为什么一条 `post:`（岗位级）条目要**同时**记进 `project:<该项目>`：`viewerScopes` 只给
+ * 「org + 本项目 + 本席位 + 所属岗位」。栖息在某个项目里的会话**通常没绑席位**，
+ * 于是它看不见任何 `post:` 条目——而「成员的经验积累」恰恰是岗位级的。
+ * 现场实测（2026-11-30 真库）：27 条岗位级记忆在只有项目作用域的视图里**一条都数不到**，
+ * 目录层显示"记忆存量"却把最大的一块漏掉。
+ *
+ * 反过来**不**把 `project:` 记进 `post:`：项目内的事不该泄露到别的项目。
+ *
+ * ⚠ 这条派生只作用于**计数表**（可重算）；`b_items.scope_*` 仍是唯一权威，
+ * 回滚就是跑一次 `rebuildVocab` / `rebuildOrphans`。
+ *
+ * @param {{kind:string, id:string}} scope
+ * @param {string|null} [project] `post:` 条目所属项目（由 `owner` 为 `project:<id>` 时推出）
+ * @returns {{kind:string, id:string}[]} 至少含它自己
+ */
+export function vocabScopes(scope, project) {
+  const p = typeof project === 'string' ? project.trim() : '';
+  if (scope.kind !== 'post' || !scope.id || !p) return [scope];
+  return [scope, { kind: 'project', id: p }];
+}
+
+/**
+ * `owner` → 项目 id。只认 `project:<id>`（其余 = 不属于任何项目）：
+ * `owner` 是现成的列，不为此加新列——加了就是第二份"这条属于哪个项目"的真相。
+ * @param {string} [owner]
+ * @returns {string|null}
+ */
+export function projectOfOwner(owner) {
+  const m = /^project:(.+)$/.exec(String(owner ?? '').trim());
+  return m ? m[1] : null;
+}
+
+/**
  * 坐标系增量维护：写入时 +1，退役时 -1。不重算、不扫表。
- * **导出**：事件路径（replay）也必须调它，否则真实数据下坐标系永远是空的。
- * @param {import('node:sqlite').DatabaseSync} db
  * @param {{scope?:string, kind:string, toolVersion?:string, tags?:string[]}} item
  * @param {number} [delta=1]
  */
@@ -240,11 +287,14 @@ export function indexVocab(db, item, delta = 1) {
     ON CONFLICT(scope_kind, scope_id, dim, value) DO UPDATE SET cnt = cnt + excluded.cnt
   `);
   try {
-    upsert.run(scope.kind, scope.id, 'type', item.kind, delta);
-    if (item.kind === 'tool' && item.toolVersion) {
-      upsert.run(scope.kind, scope.id, 'tag', item.toolVersion, delta);
+    // 每个投影 scope 各记一次（岗位级额外投影到它所属项目，见 vocabScopes）
+    for (const s of vocabScopes(scope, item.project)) {
+      upsert.run(s.kind, s.id, 'type', item.kind, delta);
+      if (item.kind === 'tool' && item.toolVersion) {
+        upsert.run(s.kind, s.id, 'tag', item.toolVersion, delta);
+      }
+      for (const t of item.tags ?? []) upsert.run(s.kind, s.id, 'tag', t, delta);
     }
-    for (const t of item.tags ?? []) upsert.run(scope.kind, scope.id, 'tag', t, delta);
   } catch {
     // 计数表只是索引，坏了不影响主流程
   }

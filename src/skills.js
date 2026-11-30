@@ -1,0 +1,126 @@
+/**
+ * dsh-mind 自产技能。
+ *
+ * 为什么注册成**运行时技能**而不是建 `.dsh/skills/` 目录：
+ * - 默认根是**按 cwd 的 git 根**发现的（`.dsh/skills`、`.agents/skills`），用户很可能从 `C:\Users\kuro\.dsh`
+ *   启动会话 ⇒ git 根 = 用户目录，那份技能跟"项目"根本没有关系；
+ * - 放在 `<repo>/.dsh/skills/` 里，`ctx.skills` 断线时它**静默消失**，且每次迁移要重新扫；
+ * - `ctx.skills.register()` 是宿主自己的入口，不需要另建第二套目录约定，也不用给 profile 改配置。
+ *
+ * 内容口径：只写**怎么用**（判据、何时不该做），不重复工具自身的 description——
+ * 工具 description 已经进了模型上下文，技能卡只补那些"看着像能用、其实不该这么用"的地方。
+ *
+ * @module mind/skills
+ */
+
+/** 每张卡的正文。key = 技能名。 */
+export const SKILLS = {
+  'mind-memory': {
+    description: '心智记忆：什么时候写、怎么写才值得记、召回怎么用',
+    whenToUse: '准备调用 remember / recall / correct / forget 时；或发现"我好像记得这件事但想不起来"',
+    content: `
+# 心智记忆怎么用
+
+## 一句话
+**记的是"下次能用上的判断"，不是"这次做了什么"。**
+
+## 什么时候该记（逐条判断，不要对整个任务下结论）
+- 用户明确表态、纠正你，或定下一个偏好
+- 你做了一个判断，并且**自己验证过**（跑过、读过码、查过文件）
+- 你发现某处说法与现状不一致（文档过期、路径不存在、接口变了）
+- 你踩到一个可复用的坑
+
+## 什么时候不该记
+- 过程流水账（"我先看了 A 又看了 B"）
+- 你自己的猜测，没有验证
+- 一次性的、下次不会再遇到的东西
+- 已经有一条几乎一样的记忆 —— 先 \`recall\` 查，别堆重复
+
+## 每条必须给
+- \`evidence\`：**逐字摘录**，≤50 字。写不出原文说明你没有出处
+- \`ifWrong\`：这条若是错的，哪个**具体行为**会不同。填不出这句，说明它不重要，别记
+- \`scope\`：跨项目复用写 \`post:<岗位>\`；本项目通用写 \`project:<项目>\`；只对某个席位有用写 \`seat:<项目>/<席位>\`
+
+## 什么时候该把观察升级成结论
+单独一条观察只能算「单次观察」。当你手里已经有两条**都验证过**的观察支持同一个结论时，
+用 \`derivedFrom\` 建一条结论级条目，并在两边写清极性：
+
+\`\`\`
+remember { kind: "lesson", title: "…", derivedFrom: [{ id: "i_a", polarity: "supports" }, { id: "i_b", polarity: "supports" }], … }
+\`\`\`
+
+**没有证据边的条目永远停在「单次观察」**——成熟度是算出来的，不是写出来的。
+反过来，一次失败就是负证据：把 \`outcome: "failure"\` 记在观察上，指向它的结论会自动降级。
+
+## 召回
+- 每轮系统提示里已经给了「我的记忆存量 / 我的记忆分布」，那是**地图**，不是条目
+- 要正文就 \`recall { ids: [...] }\`；换说法重查用 \`recall { query }\`
+- \`why\` 字段告诉你它属于哪个 scope、多可信、到什么成熟度、命中了哪几个词
+- 结论级（\`stage: "concluded"\`/\`"actionable"\`）会排在单次观察前面；**但还是你自己判断它适不适用**
+
+## 改了主意怎么办
+- 有更好的版本：\`correct\`（旧条转 superseded，不是删除）
+- 不要了但想留痕：\`forget\`（退役，随时可恢复）
+- **不要物理删除**——回滚能力是这套东西的底座
+`.trim(),
+  },
+
+  'mind-org': {
+    description: '组织：席位、派活、交卷、验收的规矩',
+    whenToUse: '要开席位 / 派任务 / 收子代理的交卷 / 关任务时',
+    content: `
+# 组织怎么用
+
+## 三个对象，别混
+- **岗位（post）**：持久的专业身份，跨项目。文件在 \`members/<id>.md\`，库里投影成 \`b_posts\`
+- **席位（seat）**：一个岗位在某一个项目里的存在。\`org open\` 建，\`org archive\` 归档（不删行）
+- **任务（intent）**：挂在一个席位上的活。\`open → delegated → submitted → done|abandoned\`
+
+## 顺序
+1. \`org open { seat_id, post_id, project_id }\`
+2. \`intent open { title, criteria }\` —— **criteria 写不出"怎样算完成"就别开**
+3. \`intent delegate { id, seat_id }\` —— 派活只有这一个入口
+4. 子代理交卷后：\`intent close { id, verdict: "done" }\`（没交卷不能说完成）
+5. 活干完了才 \`org archive\`；**还有未结任务时归档会被拒**，那是故意的
+
+## 派活纪律
+- **不许"每轮自动派活"**：不派只是慢，派错是错
+- 成员应比 lead 更专业：专业问题让成员自己判断，别把答案一起塞过去
+- 交卷必须写产物引用或结论；卡住了也要写明卡在哪
+- 子代理**不会回传会话 id**（宿主限制），所以交卷走注入的一次性凭据
+
+## 验收
+- \`done\` 只能从 \`submitted\` 来
+- \`abandoned\` 可以从任何非终态来（放弃不需要理由充分）
+- 验收**不覆盖**交卷正文——那是子代理的原话
+`.trim(),
+  },
+};
+
+/**
+ * 把技能登记进 `ctx.skills`。**只在 apply 里调一次**，异常一律吞掉但留日志：
+ * 技能注册失败不该让整个插件不加载（记忆是主功能，技能是补充）。
+ *
+ * 幂等：宿主对同名运行时技能是 first-wins，重复 register 只打警告并给空 disposer。
+ *
+ * @param {any} ctx
+ * @returns {{registered:number, reason?:string}}
+ */
+export function registerMindSkills(ctx) {
+  let skills;
+  try { skills = typeof ctx.get === 'function' ? ctx.get('skills') : undefined; } catch { skills = undefined; }
+  if (!skills || typeof skills.register !== 'function') {
+    // 没有技能服务（profile 没装 dsh-skill）：不假装注册成功，让目录层照旧
+    return { registered: 0, reason: '宿主无 skills 服务' };
+  }
+  let n = 0;
+  for (const [name, def] of Object.entries(SKILLS)) {
+    try {
+      skills.register({ name, description: def.description, whenToUse: def.whenToUse, content: def.content });
+      n += 1;
+    } catch (e) {
+      ctx.logger?.warn?.(`[mind] 技能注册失败 ${name}：${e?.message ?? e}`);
+    }
+  }
+  return { registered: n };
+}

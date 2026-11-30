@@ -1,13 +1,16 @@
 /**
- * 性能基准 —— 装配 / 召回 / 写入。
+ * 性能基准 —— 召回 / 写入。
  *
  * 纪律：每组预热 20 次再计时（第一次含 JIT 与建表），计时走 process.hrtime.bigint()，
  * 库一律 :memory:，不落盘、不引外部依赖。任一基准未达标 → 退出码 1。
  *
+ * ⚠ 本脚本**已失效**（2026-11-30 复核）：`recall` 的详细签名与 `remember({claim, domain…})`
+ * 都是 v1.10 的调用形状，v3 的 `write()` 要 `kind/title/sourceType/evidence/ifWrong/supports`。
+ * 修它属于另开的活；在修好之前，**不得把它的退出码当成门禁**（见 docs/DEFERRED.md）。
+ *
  * 跑法（node 不在 PATH，须给绝对路径）：node scripts/bench.mjs
  */
 import { openIndex, stats } from '../src/db.js';
-import { allocate } from '../src/assemble.js';
 import { recall } from '../src/recall.js';
 import { remember } from '../src/memory.js';
 
@@ -48,30 +51,6 @@ function once(fn) {
 function percentile(samples, p) {
   const a = [...samples].sort((x, y) => x - y);
   return a[Math.min(a.length - 1, Math.max(0, Math.ceil(p * a.length) - 1))];
-}
-
-/** ① 装配：50 段（2 段硬预留），跑 200 次。 */
-function benchAssemble() {
-  const sections = Array.from({ length: 50 }, (_, i) => ({
-    id: `s${i}`,
-    text: `${CJK[i % CJK.length]}${CJK[(i * 3) % CJK.length]}段正文`.repeat(10),
-    tokens: 40 + (i % 30),
-    score: (i * 37) % 100,
-    mandatory: i < 2,
-    order: i,
-  }));
-  const budget = { reserved: 300, total: 6000 };
-  const probe = allocate(sections, budget);
-  if (probe.reserved.length !== 2 || probe.picked.length === 0) {
-    throw new Error('装配基准的输入没被真正处理（硬预留或竞争池为空），基准无意义');
-  }
-  for (let i = 0; i < WARMUP; i++) allocate(sections, budget);
-  const samples = [];
-  for (let i = 0; i < RUNS; i++) samples.push(once(() => allocate(sections, budget)));
-  return {
-    name: '装配 allocate', goal: 5, samples,
-    extra: `50 段 / 2 段硬预留 · 装入 ${probe.picked.length} 段`,
-  };
 }
 
 /** ② 召回：灌 5000 条（中文 70%），跑 200 次。 */
@@ -125,7 +104,7 @@ function benchRemember() {
 const width = (s) => [...String(s)].reduce((n, ch) => n + (/[\u3000-\u9fff\uff00-\uffef]/.test(ch) ? 2 : 1), 0);
 const pad = (s, n) => String(s) + ' '.repeat(Math.max(0, n - width(s)));
 
-const rows = [benchAssemble(), benchRecall(), benchRemember()];
+const rows = [benchRecall(), benchRemember()];
 
 console.log('');
 console.log(pad('基准', 18) + pad('P50(ms)', 11) + pad('P99(ms)', 11) + pad('目标', 12) + '通过?');

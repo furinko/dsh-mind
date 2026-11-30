@@ -12,6 +12,8 @@ import { homedir } from 'node:os';
 import { zstdDecompressSync } from 'node:zlib';
 import { openIndex, stats, catalog, scopeKey } from './db.js';
 import { recall } from './recall.js';
+import { MATURITY_WEIGHT } from './maturity.js';
+import { registerMindSkills } from './skills.js';
 import { write, setState, supersede, KINDS, SOURCE_TYPES } from './memory.js';
 import { headlines, renderHeadlines } from './headlines.js';
 import { replaySession } from './replay.js';
@@ -209,11 +211,21 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
       },
       output: out({ type: 'object', properties: { items: { type: 'array' } }, required: ['items'] }),
       async execute(args) {
+        // **权重的另一维在 `kinds` 的名字里**：每一项必须带 `kind`，否则 `weightTable` 整批作废。
+        // 维度只有两维：(kind, stage)。`kind` 的全集是 `KINDS`。
+        const kinds = KINDS.flatMap((kind) => Object.entries(MATURITY_WEIGHT)
+          .map(([stage, weight]) => ({ kind, stage, weight })));
         return recall(db, {
           ids: args.ids,
           query: args.query,
           limit: args.limit,
           viewer: { member: args.member ?? 'lead', projects: args.projects ?? [] },
+          // **成熟度权重在这里接上**（生产入口：工具 → recall）。以前 `MATURITY_WEIGHT`
+          // 只在优先级测试里被读过，`why` 里那句「结论级 / 单次观察」也就只是个装饰——
+          // 「结论比观察更值得先看」这条规则从来没有作用于任何真实路径。
+          // 形状刻意做成 `[{kind, stage, weight}]`：SQLite 没有"按 JSON 常量表加权"的能力，
+          // 排序权重要么进 C 表达式、要么进 SQL 参数；后者是显式的、可测的。
+          kinds,
         });
       },
     },
@@ -835,6 +847,18 @@ export function apply(ctx) {
   const systemPrompt = typeof ctx.get === 'function' ? ctx.get('systemPrompt') : undefined;
   if (hasSkills) {
     try { noteSkillsSeen(db); } catch { /* 只是个标记，写失败不影响装配 */ }
+  }
+  // 自产技能（能力库）：登记进宿主 `ctx.skills`，不是自己建一套技能目录。
+  // 见 `src/skills.js` 顶部「为什么用运行时注册而不是 .dsh/skills/」。
+  // ⚠ **不挂在 `if (hasSkills)` 下面**：那是 `apply()` 那一拍的快照，而 `dsh-skill` 完全可能
+  //   晚于本插件加载。挂在快照下面 = 迟到的技能服务永远拿不到这两张卡，而且没有任何信号。
+  //   注册函数自己会现场软取服务，取不到就如实说一句。
+  try {
+    const r = registerMindSkills(ctx);
+    if (r.registered) ctx.logger?.info?.(`[mind] 自产技能 ${r.registered} 张`);
+    else if (r.reason) ctx.logger?.info?.(`[mind] 自产技能未注册：${r.reason}`);
+  } catch (e) {
+    ctx.logger?.warn?.(`[mind] 自产技能注册失败：${e?.message ?? e}`);
   }
   if (systemPrompt?.section) {
     systemPrompt.section({

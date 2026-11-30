@@ -114,6 +114,46 @@ test('导出 name / inject 供宿主识别', () => {
   assert.deepEqual(inject, ['tools']);
 });
 
+test('生产入口：recall 工具把 MATURITY_WEIGHT 传下去了（以前它只在优先级测试里被读，从未作用于任何真实路径）', async () => {
+  const h = boot();
+  const mk = (title, extra = {}) => h.tools.get('remember').execute(single(title, { scope: 'seat:lead', ...extra }), {});
+  const e1 = (await mk('观察一：降低回滚率的做法', { outcome: 'success' })).id;
+  const e2 = (await mk('观察二：告警提前的信号', { outcome: 'success' })).id;
+  // 一条结论级（两条 supports 边）+ 6 条观察级填充，全部落在本会话可见的 seat:lead
+  await mk('召回结论要先被看到', {
+    kind: 'lesson',
+    derivedFrom: [{ id: e1, polarity: 'supports' }, { id: e2, polarity: 'supports' }],
+  });
+  for (let i = 0; i < 6; i++) await mk(`召回填充条目${i}`);
+
+  const r = await h.tools.get('recall').execute({ query: '召回', limit: 2 }, {});
+  assert.equal(r.items.length, 2, 'limit 生效');
+  assert.equal(r.items[0].stage, 'concluded',
+    `工具入口必须按成熟度排序——第一页应是结论级，实际 ${r.items.map((x) => x.stage).join(',')}`);
+});
+
+// ── 能力库：自产技能登记进宿主的 ctx.skills（不是另建技能目录） ──
+
+test('生产入口：有 skills 服务时，apply 把两张自产技能登记进去（宿主注册表是唯一去处）', async () => {
+  const registered = [];
+  const h = boot({ services: { skills: { register: (def) => { registered.push(def); return () => {}; } } } });
+  assert.deepEqual(registered.map((d) => d.name).sort(), ['mind-memory', 'mind-org']);
+  for (const d of registered) {
+    // 宿主会校验：名字必须是 kebab-case、description 非空、正文是字符串
+    assert.match(d.name, /^[a-z0-9]+(?:-[a-z0-9]+)*$/, '技能名必须是 kebab-case');
+    assert.ok(d.description.length > 0, `${d.name} 缺 description（宿主会直接丢弃）`);
+    assert.equal(typeof d.content, 'string');
+    assert.ok(d.content.length > 100, `${d.name} 正文太短，等于没写`);
+  }
+  assert.ok(h.logs.some((m) => m.includes('自产技能 2 张')), '注册成功要留一行日志');
+});
+
+test('没有 skills 服务时不自作多情：一张都不注册，也不报错', async () => {
+  const h = boot();   // fakeHost 默认没有 skills
+  assert.equal(h.logs.some((m) => m.includes('自产技能 2 张')), false);
+  assert.ok(h.logs.some((m) => m.includes('自产技能未注册')), '没有能力就该说一句，而不是静默');
+});
+
 test('未 inject 的服务必须用 ctx.get() 软取 —— 硬访问会抛 cannot get property', () => {
   const h = boot();
   // 有 systemPrompt 服务时，两段应被挂上（数据段 + 指令段）

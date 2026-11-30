@@ -1,4 +1,4 @@
-/**
+﻿/**
  * 正文层 —— 模型主动取详情。
  *
  * 与标题层的分工：
@@ -12,7 +12,15 @@
  * @module mind/recall
  */
 import { maturity } from './maturity.js';
-import { scopeKey, viewerScopes } from './db.js';
+import { scopeKey, viewerScopes, queryTerms } from './db.js';
+
+/**
+ * `kinds` 一个名字最多对应多少条×多少阶段的权重项。
+ * `KINDS` 6 个 × `STAGES` 3 档 = 18，留一倍余量。
+ * SQLite 的 `(?…)` 变量上限是 999，而 `recall` 每条都要多带这些参数——
+ * 不设上限的话，将来加 kind 会以"参数太多"的形式在运行时才炸。
+ */
+const MAX_KIND_SLOTS = 2 * 6 * 3;
 
 /** maturity() 需要的字段。查询里少一列就会静默算错，所以单独列出来当契约（导出以备断言）。 */
 export const FULL_COLUMNS = `
@@ -37,13 +45,19 @@ export const FULL_COLUMNS = `
  * @param {string} [q.query]     重新检索
  * @param {Viewer} [q.viewer]
  * @param {number} [q.limit=8]
+ * @param {{kind:string, stage:string, weight:number}[]} [q.kinds]
+ *   **成熟度权重**。给了就按它排序；不给就保持 bm25 / id 原序（= 现状，一字不改）。
+ *   为什么不在这里直接 import `MATURITY_WEIGHT`：那是**策略常量**（`[拍板]` 0.9/1.0/1.05），
+ *   住的模块是 `maturity.js`；排序是 `recall.js` 的事。策略由调用方（工具层）给，
+ *   这一层只管"怎么排"。同一件事写在两层 = 两处漂移，这个仓库栽过四次。
  * @returns {{items:object[], missing?:string[]}}
  */
 export function recall(db, q) {
   const rows = q.ids?.length ? byIds(db, q.ids) : byQuery(db, q);
   // 命中词：与 byQuery **同一个分词口径**（前 6 个 bigram），每个条目最多显示 2 个
-  const qbis = q.query ? tokenize(q.query).slice(0, 6) : [];
+  const qbis = q.query ? queryTerms(q.query).slice(0, 6) : [];
   const lookup = (id) => db.prepare('SELECT state, outcome FROM b_items WHERE id = ?').get(id);
+  const weightOf = weightTable(q.kinds);
 
   const items = rows.map((r) => {
     const m = maturity(r, lookup);
@@ -66,12 +80,73 @@ export function recall(db, q) {
     };
   });
 
-  // 体检用：记一次命中。**不参与任何打分**——常用 ≠ 重要。
-  if (items.length) touch(db, items.map((x) => x.id));
+  // **成熟度权重只挪位置，不改内容：`why` 里那句已经说了它「单次观察 / 结论级 / 可执行」。**
+  // 没给 `kinds` 就完全不排序 —— 现状一字不改（同分也不重排，靠 sort 的稳定性）。
+  const ranked = weightOf ? rankByMaturity(items, weightOf) : items;   // 全量候选已排好
+  const ordered = q.kinds ? ranked.slice(0, limits(q).limit) : ranked;  // **排序之后才截断**
 
-  const found = new Set(items.map((x) => x.id));
+  // 体检用：记一次命中。**不参与任何打分**——常用 ≠ 重要。
+  // 只记**真正返回出去**的那几条：没交到模型手里的召回不算"被用上"。
+  if (ordered.length) touch(db, ordered.map((x) => x.id));
+
+  const found = new Set(ordered.map((x) => x.id));
   const missing = (q.ids ?? []).filter((id) => !found.has(id));
-  return missing.length ? { items, missing } : { items };
+  return missing.length ? { items: ordered, missing } : { items: ordered };
+}
+
+/**
+ * `limit` 的两个口径由这一处算出来：**返回多少条**（`limit`，天花板 32）
+ * 与**候选取多少条**（`fetch` = limit 的 4 倍，天花板也是 32）。
+ * 拆成两处算过一次，就变成"limit 改了 fetch 没改"，而后果是排序静默退化。
+ * @param {{limit?:number}} q
+ */
+function limits(q) {
+  const limit = Math.min(q.limit ?? 8, 32);
+  return { limit, fetch: Math.min(limit * 4, 32) };
+}
+
+/**
+ * `kinds` 参数 → 查表用的函数。非法项**整体作废**（返回 null = 按原序）：
+ * 只挑合法的用，等于让一次写错的调用变成"部分生效"，那是查不出来的半坏状态。
+ * @param {{kind:string, stage:string, weight:number}[]|undefined} kinds
+ * @returns {((x:{kind:string, stage:string}) => number|null)|null}
+ */
+function weightTable(kinds) {
+  if (!Array.isArray(kinds) || kinds.length === 0) return null;
+  if (kinds.length > MAX_KIND_SLOTS) return null;
+  const ok = kinds.every((k) => k
+    && typeof k.kind === 'string' && k.kind
+    && typeof k.stage === 'string' && k.stage
+    && Number.isFinite(k.weight) && k.weight > 0);
+  if (!ok) return null;
+  const map = new Map(kinds.map((k) => [JSON.stringify([k.kind, k.stage]), k.weight]));
+  // **查不到就是 null，不是 1.0**：把"没有这个策略"当成"中性"会让一个漏配的 kind
+  // 静默地和满分条目排在一起——那是把缺失当默认。
+  return (x) => {
+    const w = map.get(JSON.stringify([x.kind, x.stage]));
+    return w === undefined ? null : w;
+  };
+}
+
+/**
+ * 按成熟度权重**稳定**降序；权重查不到的条目排在最后（原序）。
+ *
+ * 为什么重排而不只是拼进 SQL：权重要先算 `maturity()`（要查证据边），
+ * 而 SQL 只取到 `limit` 条 —— 若在 SQL 里排，权重低的条目会把名额占掉后再被丢掉。
+ * 所以是"先在候选集里排，再截断"。`limit` 由 `byQuery` 限量，这里不截。
+ *
+ * @param {object[]} items
+ * @param {(x:object)=>number|null} weightOf
+ */
+function rankByMaturity(items, weightOf) {
+  const keyed = items.map((it, i) => ({ it, i, w: weightOf(it) }));
+  keyed.sort((a, b) => {
+    if (a.w === b.w) return a.i - b.i;          // 稳定：同分保持原序（bm25 序）
+    if (a.w === null) return 1;                 // 无权重 → 最后
+    if (b.w === null) return -1;
+    return b.w - a.w;
+  });
+  return keyed.map((x) => x.it);
 }
 
 /**
@@ -88,23 +163,32 @@ function byIds(db, ids) {
  * @param {{query:string, viewer?:Viewer, limit?:number}} q
  */
 function byQuery(db, q) {
-  const limit = Math.min(q.limit ?? 8, 32);
-  const bis = tokenize(q.query).slice(0, 6);
+  // **候选集取 limit 的 4 倍**（不超过已有的上限 32）：成熟度权重要在候选集里重排，
+  // 只取 `limit` 条会让重排变成"前 N 条里再挑前 N 条"——排序等于没做。
+  // 上限仍是 32：它原来就是"一次召回最多看多少条"的天花板，别借这次悄悄抬高。
+  const { fetch } = limits(q);
+  const bis = queryTerms(q.query).slice(0, 6);
   if (bis.length === 0) return [];
 
   const scopes = viewerScopes(db, q.viewer);
 
-  const expr = bis.map((b) => `"${b.replace(/"/g, '""')}"`).join(' OR ');
+  // `queryTerms` 返回的就是 **FTS5 片段**（bigram 已加引号，单字是 `x*`），这里只拼 OR
+  const expr = bis.join(' OR ');
   const cond = scopes.map(() => '(i.scope_kind = ? AND i.scope_id = ?)').join(' OR ');
+  // ⚠ **`state` 必须写 `i.state`**：`b_fts` 自己有一列 `search_text`，写裸的 `state` 会
+  //   直接抛 "no such column: state"——而这里被一个 `catch` 兜成空数组，于是**召回永远返回 0 条**，
+  //   不报错、不告警。这一处 2026-11-30 靠调试脚本才翻出来（`recall(ids)` 是好的，所以没人发现）。
+  //   `recall(ids)` 那条路读的正是 `state`（退役条目也要能按 id 取回），少了它会直接抛。
   const rows = db.prepare(`
     SELECT ${FULL_COLUMNS}, i.search_text AS search_text, bm25(b_fts) AS score
     FROM b_fts JOIN b_items i ON i.rowid = b_fts.rowid
-    WHERE b_fts MATCH ? AND state IN ('active','disputed') AND (${cond})
+    WHERE b_fts MATCH ? AND i.state IN ('active','disputed') AND (${cond})
     ORDER BY bm25(b_fts) LIMIT ?
-  `).all(expr, ...scopes.flatMap((s) => [s.kind, s.id]), limit);
+  `).all(expr, ...scopes.flatMap((s) => [s.kind, s.id]), fetch);
 
   // 保持 SQL 的 bm25 顺序：**相关度决定排前面，权威档决定信不信**——两件事，不能混。
   // 按 trust 重排会让 A 档的弱匹配压过 C 档的强匹配，用户会觉得"搜出来的东西不对题"。
+  // 成熟度权重若启用，由 `rankByMaturity` 在这批候选上做**稳定**重排；截断在它之后。
   return rows;
 }
 
@@ -166,36 +250,36 @@ function explain(r, stage, stale, because, hits = []) {
  * 模型读到的是三个它认不出的片段，**看起来像理由、实际不可用**（比不给更糟）。
  * 相邻 bigram 首尾相接就折回一段：`包管` + `理` + `器` → `包管理器`。
  *
+ * ⚠ **入参是原始查询词 `qterms`，不是拼好的 FTS 表达式**：表达式里带 `x*` 前缀和引号，
+ * 拿来比 `search_text` 里的裸 bigram 永远对不上（改前缀匹配那次就这样静默退化成"没有命中词"，而测试是绿的）。
+ *
  * @param {any} r
- * @param {string[]} qbis
+ * @param {string[]} qterms  `queryTerms()` 的原样输出
  * @returns {string[]} 最多 2 段，长的优先
  */
-function hitsOf(r, qbis) {
-  if (!qbis.length) return [];
+function hitsOf(r, qterms) {
+  if (!qterms.length) return [];
   const tokens = new Set(String(r.search_text ?? '').split(' '));
   const spans = [];
   let start = -1;
-  for (let i = 0; i <= qbis.length; i += 1) {
-    const hit = i < qbis.length && tokens.has(qbis[i]);
+  // 前缀项（`x*`）按"以 x 开头"判；bigram 项（`"xy"`）按"完全相等"判。
+  const hitOf = (term) => (term.endsWith('*')
+    ? [...tokens].some((t) => t.startsWith(term.slice(0, -1)))
+    : tokens.has(term.replace(/^"|"$/g, '')));
+  for (let i = 0; i <= qterms.length; i += 1) {
+    const hit = i < qterms.length && hitOf(qterms[i]);
     if (hit) { if (start < 0) start = i; continue; }
     if (start >= 0) {
-      let span = qbis[start];
-      for (let j = start + 1; j < i; j += 1) span += qbis[j].slice(-1);   // 只取新增的那个字
-      if (span.length >= 2) spans.push(span);                            // 单字片段宁可不显示
+      // 只把 bigram 折回文字；以 `x*` 结尾的那一段没有"最后一个字"可续，就停在它前面。
+      let span = qterms[start].endsWith('*') ? qterms[start].slice(0, -1) : qterms[start].replace(/^"|"$/g, '');
+      for (let j = start + 1; j < i; j += 1) {
+        const t = qterms[j];
+        if (t.endsWith('*')) break;                 // 前缀项不参与拼接（它代表一段，不是一个字）
+        span += t.replace(/^"|"$/g, '').slice(-1);  // 只取新增的那个字
+      }
+      if (span.length >= 2) spans.push(span);        // 单字片段宁可不显示
       start = -1;
     }
   }
   return spans.sort((a, b) => b.length - a.length).slice(0, 2);
-}
-
-/**
- * @param {string} text
- * @returns {string[]}
- */
-function tokenize(text) {
-  const s = String(text ?? '').replace(/\s+/g, '').toLowerCase();
-  if (s.length < 2) return s ? [s] : [];
-  const out = [];
-  for (let i = 0; i < s.length - 1; i++) out.push(s.slice(i, i + 2));
-  return out;
 }

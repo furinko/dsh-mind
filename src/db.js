@@ -242,6 +242,38 @@ export function bigrams(text) {
 }
 
 /**
+ * 查询切分（`recall` / `headlines` 共用这一份，**不许各写一遍**）。
+ *
+ * 两条口径叠在一起：
+ * 1. **每个空白/标点分隔的词各自切 bigram**——先删空白再整体切，会把相邻两个词的边界
+ *    也拼出一个 bigram（「包管理 器」→ `理器`），查询以它去 OR，召回的是**碰巧含那两个字**的条目。
+ * 2. **单字词造不出 bigram，改成前缀匹配 `x*`**——入库侧（`bigrams()`）只切两字以上的 bigram，
+ *    单字**根本不进索引**（实测：`"召"` 命中 0 条，`"召回"` 命中 1 条）。所以单字查询要用
+ *    `召*`：它匹配以「召」开头的 bigram（召回 / 召集…）。旧口径对单字返回空词表 ⇒
+ *    查询直接当"没命中"，表现为"文本框里打了字，却什么都没搜到"，且没有任何提示。
+ *
+ * 返回值是**FTS5 查询片段**（已加引号的 bigram，或 `字*` 前缀），调用方用 ` OR ` 拼起来。
+ * 入库口径（`bigrams()`）不变：它切的是整段文本，越过词边界是**正常的**。
+ *
+ * @param {string} text
+ * @returns {string[]} 去重后的片段，保持出现顺序
+ */
+export function queryTerms(text) {
+  const raw = String(text ?? '').toLowerCase().split(/[\s,，。;；、!！?？:：()（）\[\]{}"'“”‘’]+/);
+  const out = [];
+  for (const w of raw) {
+    const t = w.replace(/\s+/g, '');
+    if (!t) continue;
+    if (t.length === 1) { out.push(`${t.replace(/"/g, '""')}*`); continue; }
+    for (let i = 0; i < t.length - 1; i++) {
+      const bi = t.slice(i, i + 2);
+      out.push(`"${bi.replace(/"/g, '""')}"`);
+    }
+  }
+  return [...new Set(out)];
+}
+
+/**
  * 打开索引库。
  *
  * 版本不匹配时走**迁移阶梯**（2 → 3 → 4 → 5，逐级 ALTER/补表），
@@ -446,21 +478,32 @@ function migrateFrom6(db) {
  * 从 `b_items` 重算 `b_vocab`（派生投影，随时可重建）。
  * 口径提醒：`b_vocab` 的 cnt 是**全部条目**（含 retired/superseded），
  * `catalog()` 只数可读存量 —— 两者不是同一口径，不许互相替代。
+ *
+ * ⚠ **投影 scope 必须和写路径用同一份规则**：岗位级条目额外记进它所属项目
+ * （`vocabScopes`）。以前这里也只按 `scope_*` 分组，与增量路径同病——两条路一起漏，
+ * 所以"重算 vs 存储值"的比对测试也测不出来（两边一样错）。改的时候两处一起改。
  * @param {DatabaseSync} db
  */
 export function rebuildVocab(db) {
   db.exec('DELETE FROM b_vocab');
   const rows = db.prepare(`
-    SELECT scope_kind, scope_id, kind, tool_version, COUNT(*) AS n
-    FROM b_items GROUP BY scope_kind, scope_id, kind, tool_version
+    SELECT scope_kind, scope_id, owner, kind, tool_version, COUNT(*) AS n
+    FROM b_items GROUP BY scope_kind, scope_id, owner, kind, tool_version
   `).all();
   const ins = db.prepare(`
     INSERT INTO b_vocab(scope_kind, scope_id, dim, value, cnt) VALUES(?,?,?,?,?)
     ON CONFLICT(scope_kind, scope_id, dim, value) DO UPDATE SET cnt = cnt + excluded.cnt
   `);
   for (const r of rows) {
-    ins.run(r.scope_kind, r.scope_id, 'type', r.kind, Number(r.n));
-    if (r.kind === 'tool' && r.tool_version) ins.run(r.scope_kind, r.scope_id, 'tag', r.tool_version, Number(r.n));
+    const n = Number(r.n);
+    // 与 indexVocab 同一条投影规则：只多记一层（post → 所属项目），不跨方向
+    const proj = r.scope_kind === 'post' && String(r.owner ?? '').startsWith('project:')
+      ? [{ kind: 'post', id: r.scope_id }, { kind: 'project', id: String(r.owner).slice('project:'.length) }]
+      : [{ kind: r.scope_kind, id: r.scope_id }];
+    for (const s of proj) {
+      ins.run(s.kind, s.id, 'type', r.kind, n);
+      if (r.kind === 'tool' && r.tool_version) ins.run(s.kind, s.id, 'tag', r.tool_version, n);
+    }
   }
 }
 

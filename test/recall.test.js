@@ -1,6 +1,6 @@
-import { test } from 'node:test';
+﻿import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { openIndex } from '../src/db.js';
+import { openIndex, rebuildVocab } from '../src/db.js';
 import { write, setState } from '../src/memory.js';
 import { recall, FULL_COLUMNS } from '../src/recall.js';
 
@@ -216,5 +216,153 @@ test('ifWrong 能随召回读回；FULL_COLUMNS 必须含 if_wrong（防第四�
   // 老条目（v4 前导入）：读回 null，不是 undefined
   db.prepare('UPDATE b_items SET if_wrong = NULL WHERE id = ?').run(it.id);
   assert.equal(recall(db, { ids: [it.id] }).items[0].ifWrong, null);
+  db.close();
+});
+
+// ── 成熟度权重排序（`kinds`）──
+//
+// 背景：`MATURITY_WEIGHT`（0.9 / 1.0 / 1.05）一直存在，也一直只有"优先级测试"在读它。
+// 即"结论比观察更值得先看"这条规则从未作用于任何真实路径——函数对、路径断。
+// 修法是 recall 接受一张 `[{kind, stage, weight}]` 表，**工具层给表、这一层只管排**。
+// 解决的真问题不是"重排固定夹具"，而是**候选超过 limit 时别把结论挤出去**（见下面那条）。
+
+/** 6 个 kind × 3 档的完整权重表（形状与 `recall` 工具实际传下去的一致）。 */
+const KINDS = ['fact', 'preference', 'decision', 'lesson', 'method', 'tool'];
+const WEIGHT = { observed: 0.9, concluded: 1.0, actionable: 1.05 };
+const kindsTable = () => KINDS.flatMap((kind) => Object.entries(WEIGHT).map(([stage, weight]) => ({ kind, stage, weight })));
+
+/**
+ * 造 N 条同词命中的观察级 fact，再追加**一条**已到结论级的 lesson；返回两者的 id。
+ *
+ * 为什么要"N 条"而不是"一长一短两条"：`bm25()` 的权重按"查询词在该文档里的命中比例"算，
+ * 单条同长度文档之间谁先谁后是**实测出来才知道**的（第一版按"长标题会掉队"写的夹具，
+ * 被前提校准断言当场证伪）。换成"多条等长填充 + 一条排在最后"，结论级在原序里必然垫底，
+ * 于是"重排有没有发生"只取决于权重，不取决于 bm25 的脾气。
+ */
+function seedObservedCrowd(db, n) {
+  // 证据条目**不带**「灰度」二字：否则 bigram 2 字词会被 Jaccard 0.9 判成重复、合并掉。
+  const e1 = add(db, { title: '观察一：降低回滚率的做法', outcome: 'success' }).id;
+  const e2 = add(db, { title: '观察二：告警提前的信号', outcome: 'success' }).id;
+  for (let i = 0; i < n; i++) add(db, { kind: 'fact', scope: 'seat:lead', title: `灰度记录的填充条目${i}` });
+  // 作用域用 `seat:lead`：`viewerScopes` 只给 org + 本项目 + 本席位，org 作用域在带项目时不可见。
+  const concluded = add(db, {
+    kind: 'lesson',
+    scope: 'seat:lead',
+    title: '灰度发布是回滚风险的正解',
+    derivedFrom: [{ id: e1, polarity: 'supports' }, { id: e2, polarity: 'supports' }],
+  }).id;
+  return { concluded };
+}
+
+const VIEWER = { member: 'lead', projects: ['repos'] };
+
+test('不给 kinds → 排序一字不改（现状口径）', () => {
+  const db = fresh();
+  seedObservedCrowd(db, 2);
+  const noKinds = recall(db, { query: '灰度', viewer: VIEWER }).items.map((x) => x.id);
+  assert.equal(noKinds.length, 3, '「灰度」命中 2 条填充 + 1 条结论（证据条目故意不写这个词）');
+  assert.deepEqual(recall(db, { query: '灰度', viewer: VIEWER }).items.map((x) => x.id), noKinds);
+  db.close();
+});
+
+test('kinds 启用时也是「先排后截断」：结论级不会被同一批观察级挤出 limit', () => {
+  const db = fresh();
+  const { concluded } = seedObservedCrowd(db, 6);
+
+  // 前提校准：原序（bm25）里结论级排在最末 —— 否则"进得来"可能只是本来就排在前面
+  const before = recall(db, { query: '灰度', viewer: VIEWER }).items.map((x) => x.id);
+  assert.equal(before.length, 7, `应有 7 条命中，实际 ${before.length}`);
+  assert.equal(before[before.length - 1], concluded,
+    `前提：bm25 原序里结论级必须垫底，实际序 ${before.join(',')}`);
+
+  const withKinds = recall(db, { query: '灰度', viewer: VIEWER, kinds: kindsTable(), limit: 2 });
+  assert.equal(withKinds.items.length, 2, 'limit 必须仍然生效');
+  assert.equal(withKinds.items[0].id, concluded,
+    `结论级(1.0) 必须排第一——先截断再排序就会把它整个丢掉：${withKinds.items.map((x) => x.id).join(',')}`);
+  assert.match(withKinds.items[0].why, /结论级/, '排序只挪位置，why 仍是那句自解释的话');
+  assert.match(withKinds.items[1].why, /单次观察/);
+  db.close();
+});
+
+test('kinds 查不到的组合排最后（缺失不当默认要中性分）', () => {
+  const db = fresh();
+  const { concluded } = seedObservedCrowd(db, 2);
+  // 只给 fact 两档 → lesson(concluded) 查不到权重，必须落到最后：
+  // 填充条目（fact/observed）吃到 0.9 排在它前面，于是"最后"不是因为"它是唯一没分的那条"才碰巧成立。
+  const onlyFact = [
+    { kind: 'fact', stage: 'observed', weight: 0.9 },
+    { kind: 'fact', stage: 'concluded', weight: 0.9 },
+  ];
+  const ids = recall(db, { query: '灰度', viewer: VIEWER, kinds: onlyFact, limit: 4 }).items.map((x) => x.id);
+  assert.equal(ids.length, 3);
+  assert.equal(ids[ids.length - 1], concluded, '没有权重的条目不许被当成中性分混在中间');
+  db.close();
+});
+
+test('kinds 有一项非法 → 整批作废、按原序（不许"部分生效"）', () => {
+  const db = fresh();
+  seedObservedCrowd(db, 2);
+  const good = recall(db, { query: '灰度', viewer: VIEWER, limit: 4 }).items.map((x) => x.id);
+  for (const bad of [
+    [{ kind: 'fact', stage: 'observed', weight: 'x' }],
+    [{ kind: 'fact', stage: 'observed', weight: -1 }],
+    [{ stage: 'observed', weight: 0.9 }],                        // 缺 kind
+    [{ kind: 'fact', stage: 'observed', weight: 0.9 }, null],    // 混了一个空项
+  ]) {
+    const ids = recall(db, { query: '灰度', viewer: VIEWER, kinds: bad, limit: 4 }).items.map((x) => x.id);
+    assert.deepEqual(ids, good, `非法表必须整体忽略，实际按 ${JSON.stringify(bad)} 排了`);
+  }
+  db.close();
+});
+
+// ── 岗位级经验（`post:`）在项目视图里数得到、召回得到 ──
+//
+// 起因（2026-11-30 真库实测）：64 条里 27 条是 `post:plugin-eng`，而 `viewerScopes` 只给
+// 「org + 本项目 + 本席位 + 所属岗位」。栖息在某个项目、没绑席位的会话，**一条岗位级记忆都看不见**。
+// 修法是把 post 条目按 `owner` 额外投影进它所属项目（`vocabScopes`），**不动可见性规则**：
+// 「我的记忆分布」是经 viewer 过滤的视图，它必须数得到这些条目，否则会告诉模型"你没有这类记忆"。
+
+test('岗位级经验按 owner 投影进所属项目：分布数得到它（可见性规则本身不改）', () => {
+  const db = fresh();
+  const viewer = { member: 'lead', projects: ['repos'] };
+  // owner 默认 lead ⇒ 不属于任何项目，不投影；显式 `project:repos` 的才投影
+  const orgOwned = add(db, { kind: 'lesson', scope: 'post:plugin-eng', title: '部署走灰度发布' }).id;
+  const projOwned = add(db, {
+    kind: 'lesson', scope: 'post:plugin-eng', owner: 'project:repos', title: '部署前先跑回滚脚本',
+  }).id;
+
+  // ⚠ **召回这条路径没有变**：按 `viewerScopes` 过滤，没绑席位的会话取不到 `post:` 条目
+  //   （那条规则是"项目内不串味"的地基，本次不动）。变的是**计数视图**——它是经 viewer
+  //   过滤的"我的记忆分布"，漏掉这 27 条就等于告诉模型"你没有这类记忆"。
+  const viaQuery = recall(db, { query: '部署', viewer }).items.map((x) => x.id);
+  assert.ok(!viaQuery.includes(orgOwned), '没绑定席位的会话仍看不到岗位级条目（可见性规则未改）');
+
+  // 坐标系（分布）里必须数得到投影过的那一条
+  const vocab = db.prepare(
+    "SELECT value, cnt FROM b_vocab WHERE scope_kind = 'project' AND scope_id = 'repos' AND dim = 'type' AND value = 'lesson'",
+  ).all();
+  const n = vocab.reduce((a, x) => a + Number(x.cnt), 0);
+  assert.equal(n, 1, `project:repos 的 lesson 计数应含那条岗位级经验，实际 ${n}`);
+  assert.ok(projOwned && orgOwned, '两条都已写入');
+  db.close();
+});
+
+test('重算与增量同口径：rebuildVocab 之后 b_vocab 与逐条 indexVocab 一致', () => {
+  const db = fresh();
+  add(db, { kind: 'lesson', scope: 'post:plugin-eng', owner: 'project:repos', title: '岗位经验一条' });
+  add(db, { kind: 'fact', scope: 'project:repos', title: '项目内一条' });
+  const snap = () => db.prepare('SELECT scope_kind, scope_id, dim, value, cnt FROM b_vocab ORDER BY 1,2,3,4')
+    .all().map((r) => `${r.scope_kind}:${r.scope_id}:${r.dim}:${r.value}=${r.cnt}`);
+  const before = snap();
+  rebuildVocab(db);
+  assert.deepEqual(snap(), before, '两条路必须算出同一张表——只改一条，比对测试就会两边一样错');
+  db.close();
+});
+
+test('投影是单向的：项目内条目不会混进岗位计数', () => {
+  const db = fresh();
+  add(db, { kind: 'fact', scope: 'project:repos', title: '只属于项目的一条' });
+  const row = db.prepare("SELECT COUNT(*) AS n FROM b_vocab WHERE scope_kind = 'post'").get();
+  assert.equal(Number(row.n), 0, 'project → post 方向不许投影（会把项目内的事泄露给岗位）');
   db.close();
 });

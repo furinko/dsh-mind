@@ -4,6 +4,7 @@ import { openIndex } from '../src/db.js';
 import { write } from '../src/memory.js';
 import { headlines, renderHeadlines } from '../src/headlines.js';
 import { openSeat } from '../src/org.js';
+import { queryTerms } from '../src/db.js';
 
 const fresh = () => openIndex(':memory:');
 const viewer = { member: 'gameX/art', projects: ['gameX'] };
@@ -144,4 +145,27 @@ test('vocab 模式下 pinned 仍可见 —— 那正是最需要它的时刻', (
   // 绝不允许有按 updated_at 排进来的条目（那才是"按时间召回"）。
   assert.ok(r.items.every((x) => x.via === 'pinned'), 'vocab 模式不得塞入非 pinned 的时间序条目');
   db.close();
+});
+
+// ── 查询切分是**共享的一份**，且单字查询不许变成"什么都没搜到" ──
+
+test('单字查询：「召」必须能召回含「召回」的条目（旧口径对单字返回空词表 → 静默 0 命中）', () => {
+  const db = fresh();
+  // ⚠ 只查「召」：单字落在两字词中间时**不成 bigram、不入索引**（实测 `"召"`=0 条、`"召回"`=1 条）。
+  // 造 16 条含「召回」的条目：标题层低于阈值 8 会按设计切"坐标系模式"（不列标题），
+  // 那条降级路径有它自己的用例；这里要测的是**词面这条路本身通不通**。
+  const ids = [];
+  for (let i = 1; i <= 16; i++) ids.push(add(db, { title: `召回流程第${i}条 先看分布再取正文`, scope: 'project:gameX' }).id);
+  const r = headlines(db, { query: '召', viewer });
+  assert.equal(r.lexicalError, undefined, '合法查询不该进错误分支');
+  assert.equal(r.mode, 'titles', '命中 16 条应走标题模式（低于阈值 8 才切坐标系）');
+  assert.ok(r.items.some((x) => ids.includes(x.id)), `单字查询应命中，实际 ${r.items.map((x) => x.title).join(' / ')}`);
+  db.close();
+});
+
+test('跨词边界不许拼出伪 bigram：「包管理 器」只出 包管/管理/器*，不出 "理器"', () => {
+  // 单字词现在输出**前缀片段** `器*`（入库侧不存单字 bigram，只能按前缀匹配）
+  assert.deepEqual(queryTerms('包管理 器'), ['"包管"', '"管理"', '器*']);
+  assert.deepEqual(queryTerms('召'), ['召*']);
+  assert.deepEqual(queryTerms('  '), []);
 });
