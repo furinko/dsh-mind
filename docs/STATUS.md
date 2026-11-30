@@ -1,4 +1,4 @@
-# 当前状态（v3）
+﻿# 当前状态（v3）
 
 Updated: 2026-11-30。**本文件只写"现在是什么样"，历史见 git 与 `归档/`。**
 
@@ -62,9 +62,7 @@ b_seats 1（repos/art-p1 ← post:plugin-eng）· b_posts 1 · b_edges 1 · b_in
 | **知识库的形态没定义** | 蓝图只说"知识库"三个字，没定义它存什么（对应 `b_items` 的哪一类？还是另开表？）。在 64 条的真实规模上拆表只会多一套要维护的 schema——**等它和记忆的边界能写出一句判据再拆** |
 | `artifact` 原语 | 仍是占位（`not_implemented`）；见 `DEFERRED.md` |
 | 召回语义（只有词面 bigram） | `b_edges` 只 1 条；**先修好词面（已修），再攒真实查询** |
-| `maturity` 停在 observed | 真库 `derived_from` **0 条**：每次 remember 都是"有据的孤立条目"，没有"两条观察→一条结论"的积累动作。需要提炼指令先教这件事，见 `DEFERRED.md` |
-| 钉住（`pinned`）没有入口 | 真库 0 条 pinned；标题层的「你钉住的」永远不出现 |
-| `seat:` 孤儿计数 | `b_orphan_scope` 仍只管 `post:` |
+| `maturity` 停在 observed | 真库 `derived_from` 仍只有那 1 条手工结论：提炼指令已经教了「两条观察→一条结论」，但**模型还没在真实任务里自发用过**——机制通了，"自运转"还没验到 |
 | 项目群聊 / 三屏界面 | `ui/` 不存在 |
 
 ## 五、组织层：现状与下一条

@@ -419,11 +419,20 @@ function migrateFrom8(db) {
 /**
  * 从 `b_items` 重算 `b_orphan_scope`（派生投影，随时可重建）。
  * **只在迁移/诊断里调**；写路径用的是 O(1) 的 `bumpOrphan`，不做反连接。
+ *
+ * **两种无主，两种判据，写在一个 OR 里是错的**：
+ * - `post:<id>`：岗位卡不存在（`b_posts` 是扫目录出来的投影）⟺ 拼错 / 卡还没建 / 卡被删
+ * - `seat:<项目>/<席位>`：**用 `b_seats.seat_id` 比**，不是拿整串比——`scope_id` 是带项目的
+ *   （`repos/art-p1`），而 `b_seats` 里 seat_id 单列（`art-p1`）。
+ *   写进不存在的席位的记忆**永久不可见**（`viewerScopes` 按席位编号查，查不到就永远看不到），
+ *   这是比"挂在未登记岗位"更隐蔽的一种洞。
+ *
+ * `seat:` 还没扫描过（席位表空）时**不报**：空表 ≠ 位置不存在，假警报会训练人忽略整段。
  * @param {DatabaseSync} db
  */
 export function rebuildOrphans(db) {
   db.exec('DELETE FROM b_orphan_scope');
-  const r = db.prepare(`
+  const post = db.prepare(`
     INSERT INTO b_orphan_scope(scope_kind, scope_id, n, first_seen)
     SELECT i.scope_kind, i.scope_id, COUNT(*), MIN(i.created_at)
     FROM b_items i
@@ -431,23 +440,41 @@ export function rebuildOrphans(db) {
       AND NOT EXISTS (SELECT 1 FROM b_posts p WHERE p.post_id = i.scope_id)
     GROUP BY i.scope_kind, i.scope_id
   `).run();
-  return Number(r.changes);
+  // 席位身份层：只有**确实存在过席位**（哪怕已归档）才算"席位表可信"，
+  // 空表说明还没开过席位，那时一条 seat: 记忆也判不出对错。
+  const seatsKnown = Number(db.prepare('SELECT COUNT(*) AS n FROM b_seats').get().n) > 0;
+  const seat = seatsKnown ? db.prepare(`
+    INSERT INTO b_orphan_scope(scope_kind, scope_id, n, first_seen)
+    SELECT i.scope_kind, i.scope_id, COUNT(*), MIN(i.created_at)
+    FROM b_items i
+    WHERE i.scope_kind = 'seat'
+      AND NOT EXISTS (SELECT 1 FROM b_seats s WHERE s.seat_id = i.scope_id)
+    GROUP BY i.scope_kind, i.scope_id
+  `).run() : { changes: 0 };
+  return Number(post.changes) + Number(seat.changes);
 }
 
 /**
- * 写路径上的 O(1) 记账：该 scope 的岗位是否已登记（一次 PK 点查，不做反连接）。
+ * 写路径上的 O(1) 记账：这条记忆挂的宿主是不是真的在。
  * @param {DatabaseSync} db
  * @param {{kind:string, id:string}} scope
  * @param {number} now
  */
 export function bumpOrphanIfUnknown(db, scope, now) {
-  if (scope.kind !== 'post') return;
-  const known = db.prepare('SELECT 1 AS x FROM b_posts WHERE post_id = ?').get(scope.id);
-  if (known) return;
-  db.prepare(`
+  const rec = () => db.prepare(`
     INSERT INTO b_orphan_scope(scope_kind, scope_id, n, first_seen) VALUES(?,?,1,?)
     ON CONFLICT(scope_kind, scope_id) DO UPDATE SET n = n + 1
   `).run(scope.kind, scope.id, now);
+
+  if (scope.kind === 'post') {
+    if (!db.prepare('SELECT 1 AS x FROM b_posts WHERE post_id = ?').get(scope.id)) rec();
+    return;
+  }
+  if (scope.kind === 'seat') {
+    // 席位表还空 ⇒ 还没开过席位，判不出对错，不记（与 rebuildOrphans 同口径）
+    if (Number(db.prepare('SELECT COUNT(*) AS n FROM b_seats').get().n) === 0) return;
+    if (!db.prepare('SELECT 1 AS x FROM b_seats WHERE seat_id = ?').get(scope.id)) rec();
+  }
 }
 
 /**

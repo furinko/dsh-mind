@@ -1,10 +1,11 @@
-import { test } from 'node:test';
+﻿import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
-import { openIndex, viewerScopes } from '../src/db.js';
+import { openIndex, viewerScopes, orphans, rebuildOrphans } from '../src/db.js';
 import { openSeat } from '../src/org.js';
+import { write } from '../src/memory.js';
 
 /**
  * 「构造可见 scope 集合」这件事只能有一处。
@@ -58,5 +59,52 @@ test('viewerScopes 的行为：org + 各项目 + 本席位 + 本席位所属岗�
     { kind: 'org', id: '' },
     { kind: 'seat', id: 'ghost' },
   ]);
+  db.close();
+});
+
+// ── 无主 scope：两种各有各的判据，不许混成一个数 ──
+//
+// `seat:` 的洞比 `post:` 更隐蔽：`viewerScopes` 按席位编号查，
+// 写进不存在席位的记忆**永久不可见**，而且 catalog 数得出来（"我有 N 条"却谁也取不回）。
+
+test('seat: 指向不存在的席位 → 记为无主，且写路径与重算同口径', () => {
+  const db = openIndex(':memory:');
+  // 先开一个真席位：席位表非空 = "席位身份层可信"，此后才能判 seat: 的对错
+  openSeat(db, { seat_id: 'art-p1', post_id: 'plugin-eng', project_id: 'repos' });
+  const mk = (title, scope) => write(db, {
+    kind: 'fact', title, scope, sourceType: 'verified', evidence: '核对过',
+    supports: [], ifWrong: '行为会不同',
+  });
+
+  mk('挂在真席位上的记忆', 'seat:art-p1');
+  mk('挂在不存在席位上的记忆', 'seat:ghost');
+
+  assert.deepEqual(orphans(db), [{ kind: 'seat', id: 'ghost', n: 1 }], '只有 ghost 算无主');
+
+  rebuildOrphans(db);   // 派生字段不变量：重算必须给出同一个答案
+  assert.deepEqual(orphans(db), [{ kind: 'seat', id: 'ghost', n: 1 }], '重算与增量必须一致');
+  db.close();
+});
+
+test('席位表还空着时不报 seat 无主 —— 空表 ≠ 席位不存在（防假警报）', () => {
+  const db = openIndex(':memory:');
+  write(db, {
+    kind: 'fact', title: '还没开过任何席位时写的记忆', scope: 'seat:anybody',
+    sourceType: 'verified', evidence: '核对过', supports: [], ifWrong: '行为会不同',
+  });
+  assert.deepEqual(orphans(db), [], '一条席位都没开过，就判不出对错，不报');
+  rebuildOrphans(db);
+  assert.deepEqual(orphans(db), [], '重算口径相同');
+  db.close();
+});
+
+test('开过席位之后再出现野席位：只有野的那个被记', () => {
+  const db = openIndex(':memory:');
+  openSeat(db, { seat_id: 'lead', post_id: 'plugin-eng', project_id: 'repos' });
+  write(db, {
+    kind: 'fact', title: '野席位上的记忆', scope: 'seat:not-opened',
+    sourceType: 'verified', evidence: '核对过', supports: [], ifWrong: '行为会不同',
+  });
+  assert.deepEqual(orphans(db).map((x) => x.id), ['not-opened']);
   db.close();
 });

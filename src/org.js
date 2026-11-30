@@ -451,7 +451,9 @@ function renderMyTasks(db, seatIds) {
  *   **一一对应 `state = 'submitted'`**（这是一句提醒，不是状态枚举；状态词表只有 `b_intents.state` 一处）。
  *   **全组织口径**（不按会话过滤）：验收是 Lead 的事，而 Lead 会话通常不绑席位。
  *   与 `## 我的任务` 里同样出现的 submitted **不冲突**：那是"我手上的"，这是"需要有人处理的"。
- * - `⚠️ N 条经验挂在未登记的岗位上（…）`：无主 scope，写了、catalog 数得出、所有人取不回。
+ * - `⚠️ N 条经验挂在未登记的岗位上（…）`：`post:` 作用域指向不存在的岗位卡——写了、catalog 数得出、所有人取不回。
+ * - `⚠️ N 条记忆挂在未开的席位上（…）`：`seat:` 作用域指向不存在的席位——同样永久不可见，
+ *   而且比岗位那种更隐蔽（`viewerScopes` 按席位编号查，查不到就永远看不到）。
  *
  * 两行都**最多列 2 个 id + 总数，不列清单、不排序**（变化视图那条红线）。
  *
@@ -473,18 +475,32 @@ export function renderPending(db) {
     }
   } catch { /* 读不出来就不报——但别把别的行也吞掉 */ }
 
-  // ② 无主 scope。前提：「b_posts 本身可信」——它只是扫目录出来的投影，
-  //   还没扫过 / 目录不存在时，b_posts 空 ≠ 岗位不存在，那时报 orphan 全是假警报。
+  // ② 无主 scope —— **两种各判各的前提，混在一起报就是错**：
+  //   · `post:` 要看「b_posts 本身可信」：它只是扫目录出来的投影，还没扫过 / 目录不存在时，
+  //     b_posts 空 ≠ 岗位不存在，那时报 orphan 全是假警报。
+  //   · `seat:` 不看 b_posts，看 `b_seats` 里到底有没有席位：席位表空 = 还没开过席位，同样不报。
   //   假警报比不报更糟：它会训练人忽略整个「## 待处理」段。
   const posts = loadPosts(db);
-  if (posts.scanned && !posts.dirMissing) {
-    const list = orphans(db);
-    if (list.length) {
-      const total = list.reduce((a, x) => a + x.n, 0);
-      const names = list.slice(0, 2).map((x) => x.id);
-      const more = list.length > 2 ? ` 等 ${list.length} 个岗位` : '';
-      lines.push(`⚠️ ${total} 条经验挂在未登记的岗位上（${names.join('、')}${more}）`);
-    }
+  const postsUsable = posts.scanned && !posts.dirMissing;
+  let seatsKnown = false;
+  try { seatsKnown = Number(db.prepare('SELECT COUNT(*) AS n FROM b_seats').get().n) > 0; } catch { seatsKnown = false; }
+
+  const list = orphans(db).filter((x) => (x.kind === 'post' ? postsUsable : seatsKnown));
+  const byKind = {
+    post: list.filter((x) => x.kind === 'post'),
+    seat: list.filter((x) => x.kind === 'seat'),
+  };
+  // 两行两份文案：处置动作不同（去补岗位卡 / 去开席位或改 scope），合并成一个数就没法照着做
+  for (const [kind, text] of [
+    ['post', '条经验挂在未登记的岗位上'],
+    ['seat', '条记忆挂在未开的席位上'],
+  ]) {
+    const rows = byKind[kind];
+    if (!rows.length) continue;
+    const total = rows.reduce((a, x) => a + x.n, 0);
+    const names = rows.slice(0, 2).map((x) => x.id);
+    const more = rows.length > 2 ? ` 等 ${rows.length} 个` : '';
+    lines.push(`⚠️ ${total} ${text}（${names.join('、')}${more}）`);
   }
 
   if (!lines.length) return '';
