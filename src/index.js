@@ -19,7 +19,7 @@ import { headlines, renderHeadlines } from './headlines.js';
 import { replaySession } from './replay.js';
 import { sessionBlock, markAllSkillRefsStale, refreshSkillRefs, noteSkillsSeen,
   openSeat, archiveSeat, bindSeat, setSkillRefs, seatStatus } from './org.js';
-import { openIntent, submitIntent, closeIntent, listIntents, delegateIntent, INTENT_STATES } from './intents.js';
+import { openIntent, submitIntent, closeIntent, getIntent, listIntents, delegateIntent, INTENT_STATES } from './intents.js';
 import { indexPosts } from './posts.js';
 
 export const name = 'dsh-mind';
@@ -495,18 +495,34 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
       name: 'intent',
       description: '任务载体：open（开任务，criteria 必填）/ '
         + 'delegate（派给席位：建子代理并注入首条消息；会话 id 由插件读宿主）/ '
-        + 'submit（交卷：授权主路是派发给它的那次子会话，备路是一次性 token）/ '
+        + 'submit（交卷：授权主路是派发给它的那次子会话，备路是一次性 token；可带 artifacts 登记交付物）/ '
         + 'close（验收：submitted → done / abandoned，**这是 submitted 唯一的出口**）/ '
+        + 'show（看一条任务的全部内容：判据、交卷正文、交付物清单）/ '
         + 'list（摘要，不含交卷正文）。',
       parameters: {
         type: 'object',
         properties: {
-          action: { type: 'string', enum: ['open', 'delegate', 'submit', 'close', 'list'] },
+          action: { type: 'string', enum: ['open', 'delegate', 'submit', 'close', 'show', 'list'] },
           title: { type: 'string', description: 'open 用：一行说清要做什么' },
           criteria: { type: 'string', description: 'open 用，必填：怎样算完成（写不出就不许开）' },
           seat_id: { type: 'string', description: 'delegate 用：派给哪个席位（须已 open 且未归档）' },
-          id: { type: 'string', description: 'delegate / submit / close 用：任务 id' },
+          id: { type: 'string', description: 'delegate / submit / close / show 用：任务 id' },
           result: { type: 'string', description: 'submit 用：产物引用或结论；卡住了也要写明卡在哪' },
+          artifacts: {
+            type: 'array',
+            description: 'submit 用（可省）：交付物清单，一条交付物一行。'
+              + '**ref 必须能直接打开**（路径 / 命令 / URL）；note 用一句话说明它对应哪条判据。'
+              + '不登记 ≠ 没有产物，只等于"没登记"。',
+            items: {
+              type: 'object',
+              properties: {
+                ref: { type: 'string', description: '定位：文件路径 / 命令 / URL' },
+                kind: { type: 'string', description: 'file | commit | url | other（缺省 other）' },
+                note: { type: 'string', description: '一句话：这份产物怎么对应判据' },
+              },
+              required: ['ref'],
+            },
+          },
           token: { type: 'string', description: 'submit 备路：派发时注入的一次性凭据（仅 delegated 时有效）' },
           verdict: { type: 'string', enum: ['done', 'abandoned'], description: 'close 用：验收结论' },
           state: { type: 'string', enum: INTENT_STATES, description: 'list 用：只看某一状态' },
@@ -555,6 +571,7 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
               action: 'submit',
               ...submitIntent(db, {
                 id: a.id, result: a.result, token: a.token, callerSessionId: callerSessionId(args2),
+                artifacts: a.artifacts,
                 // 探针入参（**只传不判**）：交卷方会话的 header 形状，用来判"主路能不能当场恢复"
                 callerSessionHeader: (() => { try { return args2?.agent?.session?.header ?? null; } catch { return null; } })(),
                 probeHeader: (header) => env.probeSubmitHeader?.(header),
@@ -562,6 +579,13 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
             };
           } catch (e) {
             return { ok: false, action: 'submit', id: a.id, reason: e.message };
+          }
+        }
+        if (a.action === 'show') {
+          try {
+            return { action: 'show', ...getIntent(db, a.id) };
+          } catch (e) {
+            return { ok: false, action: 'show', id: a.id, reason: e.message };
           }
         }
         if (a.action === 'close') {
@@ -578,18 +602,26 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
             return { ok: false, action: 'list', reason: e.message };
           }
         }
-        return { ok: false, reason: `未知 action：${a.action}（只有 open / delegate / submit / close / list）` };
+        return { ok: false, reason: `未知 action：${a.action}（只有 open / delegate / submit / close / show / list）` };
       },
     },
 
-    // ── 本版唯一未实现的原语：不假装能做 ──
+    // 产物登记**已经做了**，但入口是 `intent { action: 'submit', artifacts: [...] }`。
+    // 不在这里开第二个入口（同一个动作两个入口 = 两套实现，谁生效又是靠读代码才知道的事）。
+    // 这个空壳只负责把调用者指对地方：**不许再说"未实现"**，那是假话。
     {
       name: 'artifact',
-      description: '（未实现）工件登记。',
+      description:
+        '产物登记已并入 intent：交卷时传 intent { action: "submit", id, result, artifacts: [{ ref, kind, note }] }；' +
+        '要回看某任务的产物与结论，用 intent { action: "show", id }。',
       parameters: { type: 'object', properties: {} },
       output: out({ type: 'object' }),
       async execute() {
-        return { ok: false, reason: 'not_implemented', hint: 'W3 交付' };
+        return {
+          ok: false,
+          reason: 'use_intent_artifacts',
+          hint: 'intent { action: "submit", id, result, artifacts: [{ ref, kind, note }] }；回看用 intent { action: "show", id }',
+        };
       },
     },
 

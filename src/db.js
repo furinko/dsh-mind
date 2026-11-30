@@ -8,7 +8,7 @@
  */
 import { DatabaseSync } from 'node:sqlite';
 
-export const SCHEMA_VERSION = 9;
+export const SCHEMA_VERSION = 10;
 
 /** scope 的种类。`org` 全局；`project` 项目内；`seat` 席位私有；`post` 岗位级（跨项目）。 */
 export const SCOPE_KINDS = ['org', 'project', 'seat', 'post'];
@@ -69,6 +69,7 @@ CREATE TABLE b_intents (
   seat_id          TEXT,                      -- NULL = 未派；指向 b_seats.seat_id
   state            TEXT NOT NULL,             -- open|delegated|submitted|done|abandoned
   result           TEXT,                      -- 交卷时写（产物引用/结论）
+  artifacts        TEXT NOT NULL DEFAULT '[]',-- 交付物清单：JSON [{ref, kind, note}]。**空数组 = 没登记，不是没有产物**
   child_session_id TEXT,                      -- 历史：会话死了仍为真
   last_error       TEXT,                      -- 最近一次投递失败原因（不是状态）
   submit_token     TEXT,                      -- 一次性凭据；寿命 = state === 'delegated'
@@ -326,6 +327,10 @@ function ensureSchema(db) {
     migrateFrom8(db);
     current = 9;
   }
+  if (current === 9) {
+    migrateFrom9(db);
+    current = 10;
+  }
   if (current === SCHEMA_VERSION) {
     // 版本号**只在梯子走完之后写一次**，各级迁移自己不写：
     // 否则中途抛错会留下"版本已涨、结构没迁"的库，下一次启动直接跳过那一级。
@@ -414,6 +419,25 @@ function migrateFrom8(db) {
   if (n !== 0) throw new Error(`b_intents 非空（${n} 行），拒绝 DROP——先人工确认`);
   db.exec('DROP TABLE IF EXISTS b_intents');
   db.exec(DDL_INTENTS);
+}
+
+/**
+ * v9 → v10：`b_intents` 加 `artifacts`（交付物清单）。
+ *
+ * 为什么**这次是 ALTER 而不是重建**：v9 那一级之所以 DROP + CREATE，是因为旧表里
+ * `goal` / `goal_ref` 与新设计稿的 `title` / `result` 是同一件事的两套名字。这次只是**加一列**，
+ * 没有改名、没有语义重编码——重建会把真库里正在用的任务（`t-1` / `t-2`）整张抹掉，
+ * 而"加一列"根本不需要付这个代价。
+ *
+ * 默认 `'[]'`：**空数组 = 没登记过产物，不等于"这个任务没有产物"**。
+ * 两者在 UI 上不能写成同一句话（同 `unknown` 与 `na` 的区别）。
+ * @param {DatabaseSync} db
+ */
+function migrateFrom9(db) {
+  const cols = db.prepare('PRAGMA table_info(b_intents)').all().map((r) => r.name);
+  if (!cols.includes('artifacts')) {
+    db.exec("ALTER TABLE b_intents ADD COLUMN artifacts TEXT NOT NULL DEFAULT '[]'");
+  }
 }
 
 /**

@@ -9,12 +9,12 @@ Updated: 2026-11-30。**本文件只写"现在是什么样"，历史见 git 与 
 ```
 分支 main（远端只有单提交 817eea1；完整 456 提交在 local-full-history/2026-11-30）
 版本 3.0.0-alpha.1 · 测试 250 全绿（node --test "test/*.test.js"）· 2.43s
-真库 ~/.dsh/mind-data/mind-index.db · schema v9（src/db.js SCHEMA_VERSION = 9）
+真库 ~/.dsh/mind-data/mind-index.db · schema v10（src/db.js SCHEMA_VERSION = 10；v9→v10 是 b_intents 加 artifacts 列，纯 ALTER）
 b_items 64（active 63 / retired 1）· 带 ifWrong 22 · 带 derived_from 的 0
 b_seats 1（repos/art-p1 ← post:plugin-eng）· b_posts 1 · b_edges 1 · b_intents 2（done 1 / abandoned 1）
-工具面 9 个名字，实际 7 个原语 + 2 个占位：
-  实装 remember / recall / forget / correct / status / org / intent
-  占位 artifact（not_implemented）、delegate（只把调用者指回 intent delegate）
+工具面 9 个名字，实际 8 个原语 + 1 个占位：
+  实装 remember / recall / forget / correct / status / org / intent（含 submit artifacts · show）
+  占位 artifact（只把调用者指回 intent submit / show）、delegate（只把调用者指回 intent delegate）
 装配：2 段固定文本（目录层 mind:catalog · 提炼指令 mind:extract）+ 2 张自产技能（mind-memory / mind-org）
 检查点：wal 现场 4.2 MB —— 重启时全量 checkpoint 会收回来
 ```
@@ -60,7 +60,7 @@ b_seats 1（repos/art-p1 ← post:plugin-eng）· b_posts 1 · b_edges 1 · b_in
 |---|---|
 | **工具库的「用法卡」这半边** | 技能是真的不自建了，但 `README.md` 明说要「自制脚本 + **用法卡**」——脚本在 `tools/`，用法卡（怎么调、先看什么）**还没有任何落点**。这不是"有意不做" |
 | **知识库的形态没定义** | 蓝图只说"知识库"三个字，没定义它存什么（对应 `b_items` 的哪一类？还是另开表？）。在 64 条的真实规模上拆表只会多一套要维护的 schema——**等它和记忆的边界能写出一句判据再拆** |
-| `artifact` 原语 | 仍是占位（`not_implemented`）；见 `DEFERRED.md` |
+| `artifact` 原语 | 已经是空壳指路（`use_intent_artifacts`）：产物登记走 `intent submit { artifacts }`，回看走 `intent show` |
 | 召回语义（只有词面 bigram） | `b_edges` 只 1 条；**先修好词面（已修），再攒真实查询** |
 | `maturity` 停在 observed | 真库 `derived_from` 仍只有那 1 条手工结论：提炼指令已经教了「两条观察→一条结论」，但**模型还没在真实任务里自发用过**——机制通了，"自运转"还没验到 |
 | 项目群聊 / 三屏界面 | `ui/` 不存在 |

@@ -222,11 +222,13 @@ test('render 产出宿主可读的内容块', async () => {
   assert.match(blocks[0].text, /items/);
 });
 
-test('未实现的一份如实说 not_implemented；delegate 空壳只许指路，不许再说未实现', async () => {
+test('两个空壳都只指路、不许再说"未实现"', async () => {
   const h = boot();
+  // 产物登记已并入 intent submit / intent show：空壳若还回 not_implemented，就是假话
   const art = await h.tools.get('artifact').execute({}, {});
-  assert.equal(art.ok, false, 'artifact 不应假装成功');
-  assert.equal(art.reason, 'not_implemented');
+  assert.equal(art.ok, false, 'artifact 空壳不应假装成功');
+  assert.equal(art.reason, 'use_intent_artifacts');
+  assert.match(art.hint, /intent/);
 
   // 派活已并入 intent：空壳若还回 not_implemented，就是"同一件事两个说法"里的假话那一半
   const del = await h.tools.get('delegate').execute({}, {});
@@ -241,6 +243,89 @@ test('未实现的一份如实说 not_implemented；delegate 空壳只许指路�
   assert.notEqual(i.reason, 'not_implemented');
   assert.match(i.reason, /未知 action/);
   assert.equal((await h.tools.get('org').execute({ action: 'nope' })).ok, false, 'org 不再走 not_implemented 分支');
+});
+
+// ── 交付可见：产物引用 + 按 id 回看 ──
+//
+// 脑图「工作流」要的是"看得见的交付"。`result` 是子代理原话（可能只是"做完了"），
+// 验收的人得先知道"产出了什么、在哪"才能判。所以产物单独存一行行的 {ref, kind, note}。
+
+/**
+ * 把任务推到 `delegated` 并返回它的一次性凭据。
+ * ⚠ 这是**手工填内部字段**（生产上只有 delegate 那一跳会写）——用例标题因此都带
+ * 「【生产入口】」指的是 remember/org/intent 这些**工具入口**，这一段只负责把状态摆到可测的位置。
+ */
+const setDelegated = (dbFile, id, seatId) => {
+  const side = new DatabaseSync(dbFile);
+  try {
+    side.prepare("UPDATE b_intents SET state = 'delegated', seat_id = ?, submit_token = ? WHERE id = ?")
+      .run(seatId, 'tok-test', id);
+    return 'tok-test';
+  } finally { side.close(); }
+};
+
+test('【生产入口】交卷带 artifacts → 落库；intent show 能回看判据 / 正文 / 产物清单', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'mind-art-'));
+  const h = boot({ db: join(dir, 'idx.db'), postsDir: join(dir, 'no-posts') });
+  const intent = h.tools.get('intent');
+  const asHost = { agent: { session: { id: 'session-art-1' } } };
+
+  await h.tools.get('org').execute({ action: 'open', seat_id: 'art-p1', post_id: 'plugin-eng', project_id: 'repos' });
+  const t = await intent.execute({ action: 'open', title: '写发布说明', criteria: '发布说明覆盖三条变化' }, asHost);
+  // 假宿主没有 tools.execute，delegate 会失败并**回滚到 open**（那是它的正确行为）。
+  // 这里手工把状态推到 delegated，只为验"交卷 → 落库 → 回看"这一段。
+  const cred = setDelegated(h.dbFile, t.id, 'art-p1');
+
+  const sub = await intent.execute({
+    action: 'submit',
+    id: t.id,
+    result: '三条变化都写进去了',
+    token: cred,
+    artifacts: [
+      { ref: 'docs/RELEASE.md', kind: 'file', note: '判据①：三条变化逐条对应' },
+      { ref: 'git show 6b761b3', kind: 'commit' },
+    ],
+  }, asHost);
+  assert.equal(sub.ok, true, `交卷失败：${sub.reason ?? ''}`);
+
+  const shown = await intent.execute({ action: 'show', id: t.id }, asHost);
+  assert.equal(shown.ok, true);
+  assert.equal(shown.state, 'submitted');
+  assert.equal(shown.result, '三条变化都写进去了');
+  assert.equal(shown.artifactsRegistered, true);
+  assert.deepEqual(shown.artifacts.map((a) => a.ref), ['docs/RELEASE.md', 'git show 6b761b3']);
+  assert.equal(shown.artifacts[0].kind, 'file');
+  assert.match(shown.artifacts[0].note, /判据/);
+  assert.equal(shown.artifacts[1].kind, 'commit');
+});
+
+test('【生产入口】不登记产物 ≠ 没有产物：artifactsRegistered 必须是 false，不是空清单被当成"零产物"', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'mind-art-'));
+  const h = boot({ db: join(dir, 'idx.db'), postsDir: join(dir, 'no-posts') });
+  const intent = h.tools.get('intent');
+  const asHost = { agent: { session: { id: 'session-art-2' } } };
+  await h.tools.get('org').execute({ action: 'open', seat_id: 'a2', post_id: 'plugin-eng', project_id: 'repos' });
+  const t = await intent.execute({ action: 'open', title: '无产物任务', criteria: '结论即可' }, asHost);
+  const cred = setDelegated(h.dbFile, t.id, 'a2');
+  await intent.execute({ action: 'submit', id: t.id, result: '结论：不需要产物', token: cred }, asHost);
+
+  const shown = await intent.execute({ action: 'show', id: t.id }, asHost);
+  assert.equal(shown.artifactsRegistered, false, '没登记就是没登记，不许冒充"零产物"');
+  assert.deepEqual(shown.artifacts, []);
+});
+
+test('产物引用必须有 ref：空 ref / 非对象一律当没登记（不许存一条空壳）', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'mind-art-'));
+  const h = boot({ db: join(dir, 'idx.db'), postsDir: join(dir, 'no-posts') });
+  const intent = h.tools.get('intent');
+  const asHost = { agent: { session: { id: 'session-art-3' } } };
+  await h.tools.get('org').execute({ action: 'open', seat_id: 'a3', post_id: 'plugin-eng', project_id: 'repos' });
+  const t = await intent.execute({ action: 'open', title: '坏产物', criteria: '任意' }, asHost);
+  const cred = setDelegated(h.dbFile, t.id, 'a3');
+  await intent.execute({ action: 'submit', id: t.id, result: '结论', token: cred, artifacts: [{ note: '没有 ref' }] }, asHost);
+
+  const shown = await intent.execute({ action: 'show', id: t.id }, asHost);
+  assert.equal(shown.artifactsRegistered, false, '没有 ref 的产物不落库');
 });
 
 test('session/event 能把 mind/* 事件折进索引（按 id 可回读）', async () => {

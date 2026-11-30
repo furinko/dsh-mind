@@ -65,6 +65,37 @@ export function openIntent(db, input = {}) {
 }
 
 /**
+ * 产物引用：**一条交付物一行**，不给整段自由文本。
+ *
+ * 为什么要有它（脑图「工作流 · 交付」那一支要的是"**看得见的交付**"）：
+ * `result` 是子代理的原话，可能很长、可能只是"做完了"；验收的人要靠它判断之前，
+ * 得先知道"到底产出了什么、在哪"。`ref` 是**能直接打开的定位**（路径 / 命令 / URL），
+ * 和 `result` 分开存——同 `memory.source_ref` 与 `evidence` 的分工：
+ * 一句原文负责"真的发生了"，一个定位负责"去看"。
+ *
+ * 形状 `{ ref, kind, note }`：`kind` 给分类（file / commit / url / other），便于以后按类汇总；
+ * `note` 一句话说明这份产物怎么对应判据。
+ *
+ * @param {unknown} list
+ * @returns {string|null} 规范化后的 JSON；不合法时返回 null（调用方据此拒绝）
+ */
+export function normalizeArtifacts(list) {
+  if (!Array.isArray(list) || list.length === 0) return null;
+  const out = [];
+  for (const a of list) {
+    if (!a || typeof a !== 'object') return null;
+    const ref = typeof a.ref === 'string' ? a.ref.trim() : '';
+    if (!ref) return null;                       // 没有定位就不是产物引用
+    out.push({
+      ref,
+      kind: typeof a.kind === 'string' && a.kind.trim() ? a.kind.trim() : 'other',
+      ...(typeof a.note === 'string' && a.note.trim() ? { note: a.note.trim() } : {}),
+    });
+  }
+  return JSON.stringify(out);
+}
+
+/**
  * 交卷。授权主 / 备两路，**返回必须带 `auth`**（降级必须可见），并写进 `submit_auth` 列。
  *
  * | | 授权 | 来源 | 失效表现 |
@@ -82,7 +113,7 @@ export function openIntent(db, input = {}) {
  * "全是 token 就删主路"会删掉一个**环境一改就能用**的能力。
  *
  * @param {import('node:sqlite').DatabaseSync} db
- * @param {{id?:string, result?:string, token?:string, callerSessionId?:string|null,
+ * @param {{id?:string, result?:string, token?:string, artifacts?:object[], callerSessionId?:string|null,
  *   callerSessionHeader?:object|null, probeHeader?:(header:object|null)=>void}} [input]
  * @returns {{ok:boolean, id:string, state?:string, auth?:'session'|'token', reason?:string}}
  */
@@ -120,10 +151,16 @@ export function submitIntent(db, input = {}) {
     };
   }
 
-  // 条件写：判据和写入是同一句 WHERE，避免"判完再写"之间被别的路径改掉
-  const r = db.prepare(
-    "UPDATE b_intents SET state = 'submitted', result = ?, submit_auth = ? WHERE id = ? AND state = 'delegated'",
-  ).run(result, auth, key);
+  // 条件写：判据和写入是同一句 WHERE，避免"判完再写"之间被别的路径改掉。
+  // `artifacts` 只在**明确给了**的时候覆盖：不给就保留原值（NULL 会把"没登记"变成"空清单"）。
+  const art = normalizeArtifacts(input.artifacts);
+  const r = art === null
+    ? db.prepare(
+      "UPDATE b_intents SET state = 'submitted', result = ?, submit_auth = ? WHERE id = ? AND state = 'delegated'",
+    ).run(result, auth, key)
+    : db.prepare(
+      "UPDATE b_intents SET state = 'submitted', result = ?, submit_auth = ?, artifacts = ? WHERE id = ? AND state = 'delegated'",
+    ).run(result, auth, art, key);
   if (!r.changes) {
     return { ok: false, id: key, reason: `任务 ${key} 的状态在判定与写入之间被改了（并发交卷？），本次未写入` };
   }
@@ -146,6 +183,42 @@ export function listIntents(db, input = {}) {
     ? db.prepare(`${cols} WHERE state = ? ORDER BY created_at, id`).all(state)
     : db.prepare(`${cols} ORDER BY created_at, id`).all();
   return rows.map((r) => ({ id: r.id, title: r.title, seat: r.seat_id ?? null, state: r.state }));
+}
+
+/**
+ * 取一条任务的全部内容（含交卷正文与交付物清单）。**列表不给正文，按 id 单独取**——
+ * 验收的人要先看到"到底产出了什么、在哪"，这是唯一入口。
+ *
+ * `artifacts` 与 `result` 分开返回：前者是**能直接打开**的定位清单，后者是子代理原话。
+ * 空清单**不等于没有产物**，它等于"没登记"——调用方要照这个口径渲染。
+ *
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {string} id
+ * @returns {{ok:boolean, id:string, title?:string, criteria?:string, state?:string, seat?:string|null,
+ *   result?:string|null, artifacts?:object[], artifactsRegistered?:boolean, submitAuth?:string|null,
+ *   createdAt?:number, closedAt?:number|null, reason?:string}}
+ */
+export function getIntent(db, id) {
+  const key = String(id ?? '').trim();
+  if (!key) throw new Error('intent show 需要 id');
+  const row = db.prepare('SELECT * FROM b_intents WHERE id = ?').get(key);
+  if (!row) return { ok: false, id: key, reason: `无此任务：${key}` };
+  let artifacts = [];
+  try { artifacts = JSON.parse(row.artifacts ?? '[]'); } catch { artifacts = []; }
+  return {
+    ok: true,
+    id: row.id,
+    title: row.title,
+    criteria: row.criteria,
+    state: row.state,
+    seat: row.seat_id ?? null,
+    result: row.result ?? null,
+    artifacts,
+    artifactsRegistered: artifacts.length > 0,
+    submitAuth: row.submit_auth ?? null,
+    createdAt: Number(row.created_at),
+    closedAt: row.closed_at == null ? null : Number(row.closed_at),
+  };
 }
 
 /** 一次性交卷凭据。**不是密码学安全**：只防"另一个会话顺手替别人交卷"，不防恶意。 */
