@@ -64,6 +64,7 @@ const EVIDENCE_MAX = 50;
  * @property {string} [owner]
  * @property {string[]} supports       服务哪些 intent，必须显式给（可空数组）
  * @property {string[]} [derivedFrom]  由哪些条目归纳而来
+ * @property {boolean} [pinned]        「用户说这条别忘」：只有 `=== true` 才钉住（不信任真值）
  * @property {string} [outcome]        success|failure|corrected|null
  * @property {string} [precondition]
  * @property {string} [exception]
@@ -138,11 +139,14 @@ export function write(db, input) {
       (id, kind, title, body, search_text, owner, scope_kind, scope_id, source_type, trust,
        evidence, source_ref, state, pinned, supports, derived_from, outcome, if_wrong,
        precondition, exception, steps, tool_version, tool_verify_at, created_at, updated_at)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'active',0,?,?,?,?,?,?,?,?,?,?,?)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'active',?,?,?,?,?,?,?,?,?,?,?,?)
   `).run(
     id, input.kind, title, body, searchTextOf(title, body),
     input.owner ?? 'lead', scope.kind, scope.id,
     input.sourceType, trust, input.evidence, input.sourceRef ?? null,
+    // 钉住：只有明确写入 true 才算钉住（**不信任真值**——"false" 字符串会变成钉住）。
+    // 它是「用户说这条别忘」的唯一载体，标题层据此渲染「你钉住的」。
+    input.pinned === true ? 1 : 0,
     JSON.stringify(input.supports ?? []),
     JSON.stringify(input.derivedFrom ?? []),
     input.outcome ?? null,

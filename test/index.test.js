@@ -1,4 +1,4 @@
-import { test } from 'node:test';
+﻿import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -7,6 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { apply, name, inject } from '../src/index.js';
 import { firstContactMessage, INTENT_STATES } from '../src/intents.js';
 import { bigrams } from '../src/db.js';
+import { headlines } from '../src/headlines.js';
 
 /*
  * 用例命名约定：
@@ -67,7 +68,8 @@ function boot(opts = {}) {
   else delete process.env.MIND_POSTS_DIR;
   const host = fakeHost(opts.services ?? {});
   apply(host.ctx);
-  return host;
+  // 壳：`dbFile` 是这次装配实际用的库文件（`:memory:` 时不可另开连接，用例按需换成文件库）
+  return { ...host, dbFile: opts.db ?? ':memory:' };
 }
 
 /** 等一次异步启动路径（岗位卡扫描是 apply 之后异步跑的）。 */
@@ -1002,6 +1004,66 @@ test('【生产入口】recall 不传 projects：已绑席位的会话自动补�
   }
 });
 
+// ── 钉住（pinned）：从"列上有、入口没有"到"真的钉得住" ──
+//
+// 之前真库 pinned 恒为 0：`b_items.pinned` 有列、`headlines` 有渲染分支，
+// 但 `remember` 收不到这个参数，INSERT 里也写死 0 ⇒ 标题层「你钉住的」永远不出现。
+//
+// ⚠ 标题层走的是 `headlines(db, …)`（装配期同步函数），这里用 `h.dbFile` 另开一条只读连接
+//    去调它：不去改 `boot()` 的形状，也不假装那条路径是工具入口。
+//    真正被这条用例守住的是 **remember 的 pinned 是否落库**，渲染只是它的下游。
+
+test('【生产入口】remember 能钉住：用户说"别忘"的条目会出现在「你钉住的」里', async () => {
+  const h = boot({ db: join(mkdtempSync(join(tmpdir(), 'mind-pin-')), 'idx.db') });
+  const hit = await h.tools.get('remember').execute(single('这条是用户要求永远记住的', {
+    scope: 'seat:lead', pinned: true,
+  }), {});
+  assert.equal(hit.ok, true);
+  const plain = await h.tools.get('remember').execute(single('这条是普通记录', { scope: 'seat:lead' }), {});
+
+  const side = new DatabaseSync(h.dbFile);
+  try {
+    // 低命中切坐标系模式（vocab），那正是「你钉住的」该出现的地方
+    const r = headlines(side, { query: '', viewer: { member: 'lead', projects: [] } });
+    assert.equal(r.mode, 'vocab', '空查询必然切坐标系模式');
+    const ids = r.items.map((x) => x.id);
+    assert.ok(ids.includes(hit.id), '钉住的条目必须在「你钉住的」里');
+    assert.ok(!ids.includes(plain.id), '没钉住的不许混进来（那会变成按时间注入）');
+    assert.ok(r.items.every((x) => x.via === 'pinned'));
+  } finally { side.close(); }
+});
+
+test('【生产入口】pinned 只认严格 true：字符串 "false" / "true" / 0 / 1 / 省略 都不钉住', async () => {
+  const h = boot({ db: join(mkdtempSync(join(tmpdir(), 'mind-pin-')), 'idx.db') });
+  const cases = [undefined, false, 'false', 'true', 1, 0];
+  for (const v of cases) {
+    const r = await h.tools.get('remember').execute(single(`钉住取值测试-${String(v)}`, {
+      scope: 'seat:lead', ...(v === undefined ? {} : { pinned: v }),
+    }), {});
+    assert.equal(r.ok, true, `写不进去：${String(v)}`);
+  }
+  const side = new DatabaseSync(h.dbFile);
+  try {
+    const r = headlines(side, { query: '', viewer: { member: 'lead', projects: [] } });
+    assert.deepEqual(r.items, [], '非布尔 true 一律不钉住——"false" 被当真值是最典型的静默错');
+  } finally { side.close(); }
+});
+
+test('【生产入口】批量写入也认 pinned：一条批量里钉住的那条单独生效', async () => {
+  const h = boot({ db: join(mkdtempSync(join(tmpdir(), 'mind-pin-')), 'idx.db') });
+  const r = await h.tools.get('remember').execute({
+    items: [
+      { kind: 'fact', title: '批量里的普通条', sourceType: 'verified', evidence: '核对过', ifWrong: '行为会不同', supports: [], scope: 'seat:lead' },
+      { kind: 'fact', title: '批量里的钉住条', sourceType: 'verified', evidence: '核对过', ifWrong: '行为会不同', supports: [], scope: 'seat:lead', pinned: true },
+    ],
+  }, {});
+  assert.equal(r.summary.added, 2);
+  const side = new DatabaseSync(h.dbFile);
+  try {
+    const hl = headlines(side, { query: '', viewer: { member: 'lead', projects: [] } });
+    assert.deepEqual(hl.items.map((x) => x.title), ['批量里的钉住条']);
+  } finally { side.close(); }
+});
 test('【生产入口】org bind / intent submit / intent delegate（共用一次装配）', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'mind-oi-'));
   const dbFile = join(dir, 'idx.db');
