@@ -1,4 +1,4 @@
-/**
+﻿/**
  * dsh-mind 自产技能。
  *
  * 为什么注册成**运行时技能**而不是建 `.dsh/skills/` 目录：
@@ -116,6 +116,18 @@ remember { kind: "lesson", scope: "seat:<项目>/<席位>", title: "…", derive
 - \`done\` 只能从 \`submitted\` 来
 - \`abandoned\` 可以从任何非终态来（放弃不需要理由充分）
 - 验收**不覆盖**交卷正文——那是子代理的原话
+
+## 交付要让别人看得见
+交卷时除了 \`result\`（一句结论），**再登记 \`artifacts\`**：一条交付物一行，
+\`ref\` 是能直接打开的定位（文件路径 / 命令 / URL），\`note\` 一句话说明它对应哪条判据。
+
+\`\`\`
+intent { action: "submit", id: "t-3", result: "…", artifacts: [{ ref: "docs/RELEASE.md", kind: "file", note: "判据①：三条变化逐条对应" }] }
+\`\`\`
+
+- \`result\` 是"话说完了"，\`artifacts\` 是"东西在哪"——验收的人两样都要
+- **不登记 ≠ 没有产物**：没登记就是没登记，别用空清单冒充"零产物"
+- 回看用 \`intent { action: "show", id }\`，它同时给判据、正文、产物清单
 `.trim(),
   },
 };

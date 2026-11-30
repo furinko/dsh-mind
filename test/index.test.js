@@ -152,6 +152,25 @@ test('生产入口：有 skills 服务时，apply 把两张自产技能登记进
     assert.ok(d.source.length > 0, `${d.name} 的 source 是空串`);
   }
   assert.ok(h.logs.some((m) => m.includes('自产技能 2 张')), '注册成功要留一行日志');
+
+  // 卡上写的操作必须真的能调：正文里出现的 `intent { action: "x" }` 与 `remember {…}` 的字段名，
+  // 都得在对应工具的 schema 里。模型是**照着卡做**的，卡写错了没人会回来查。
+  const intentActions = new Set(h.tools.get('intent').parameters.properties.action.enum);
+  const intentProps = new Set(Object.keys(h.tools.get('intent').parameters.properties));
+  const rememberProps = new Set(Object.keys(h.tools.get('remember').parameters.properties));
+  const mindOrg = registered.find((d) => d.name === 'mind-org').content;
+  for (const m of mindOrg.matchAll(/intent \{\s*action:\s*"([a-z]+)"/g)) {
+    assert.ok(intentActions.has(m[1]), `mind-org 教的 intent action "${m[1]}" 不在枚举里（${[...intentActions].join('/')}）`);
+  }
+  assert.match(mindOrg, /artifacts/, '交付物登记是 intent 的参数，卡上必须提到');
+  assert.ok(intentProps.has('artifacts'), 'intent 必须真的有 artifacts 参数');
+  assert.match(mindOrg, /ref/, '产物必须说明要给 ref（能直接打开的定位）');
+
+  const mindMem = registered.find((d) => d.name === 'mind-memory').content;
+  for (const f of ['derivedFrom', 'outcome', 'pinned']) {
+    assert.match(mindMem, new RegExp(f), `mind-memory 应提到 ${f}`);
+    assert.ok(rememberProps.has(f), `remember 必须真的有 ${f} 参数`);
+  }
 });
 
 test('宿主注册期的校验真能咬人：把 source 删掉，这条断言必须变红（负对照）', async () => {
