@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 插件入口 —— 把 mind 接到宿主上。
  *
  * 这一层是**薄壳**：只做参数校验、调下层、转成宿主认识的形状。
@@ -983,7 +983,7 @@ export function apply(ctx) {
   try {
     const r = registerBoardRoute(ctx, db);
     if (r.registered) ctx.logger?.info?.(`[mind] 看板路由 ${BOARD_PATH}`);
-    else if (r.reason) ctx.logger?.info?.(`[mind] 看板未启用：${r.reason}`);
+    else if (r.reason) ctx.logger?.warn?.(`[mind] 看板未启用：${r.reason}`);
   } catch (e) {
     ctx.logger?.warn?.(`[mind] 看板路由注册失败：${e?.message ?? e}`);
   }

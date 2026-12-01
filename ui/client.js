@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 心智看板 · 浏览器半（`dsh.client` 入口，见 package.json 的 `./client` 导出）。
  *
  * 格式照宿主的客户端模块加载器：
@@ -92,53 +92,204 @@ window.__ModuleLoader__.load({
       return h('p', { style: { margin: 0, fontSize: 12, opacity: 0.6 } }, text);
     }
 
-    /** 主面板：打开读一次，之后定时刷新。 */
-    function BoardView(props) {
-      const [state, setState] = React.useState({ status: 'idle', data: null, error: null });
-      const [loading, setLoading] = React.useState(false);
-      const alive = React.useRef(true);
-      const inflight = React.useRef(null);
+  /** 页签定义。 */
+  const TABS = [
+    ['now', '现在'],
+    ['memory', '记得'],
+    ['people', '谁'],
+  ];
 
-      const load = React.useCallback(async () => {
-        if (inflight.current) inflight.current.abort();
-        const ctl = new AbortController();
-        inflight.current = ctl;
-        setLoading(true);
-        try {
-          const r = await readSnapshot(undefined, ctl.signal);
-          if (!alive.current || ctl.signal.aborted) return;
-          setState(r.ok
-            ? { status: 'ready', data: r.value, error: null }
-            : { status: 'error', data: null, error: r.error });
-        } finally {
-          if (alive.current && !ctl.signal.aborted) setLoading(false);
-        }
-      }, []);
+  /**
+   * 三个屏共用的一小节：标题 + 内容，空内容给一句空态。
+   * @param {string} title
+   * @param {any} children
+   * @param {string} emptyText
+   * @param {boolean} has
+   */
+  function section(title, children, emptyText, has) {
+    return block(title, has ? children : empty(emptyText));
+  }
 
-      React.useEffect(() => {
-        alive.current = true;
-        load();
-        const timer = setInterval(load, POLL_MS);
-        return () => {
-          alive.current = false;
-          clearInterval(timer);
-          if (inflight.current) inflight.current.abort();
-        };
-      }, [load]);
+  /** 列表容器（一次写好样式，别在每个屏里重复）。 */
+  function ul() {
+    return h('ul', { style: { margin: 0, padding: 0, listStyle: 'none', display: 'flex', flexDirection: 'column', gap: 5 } }, ...arguments);
+  }
 
-      const data = state.data;
-      const now = data && data.now;
-      const mem = data && data.memory;
-
-      return h('div', {
-        'data-mind-board': 'root',
-        style: { display: 'flex', flexDirection: 'column', gap: 10, padding: 14, fontSize: 13, height: '100%', overflowY: 'auto' },
+  /** 一行：左侧主文，右侧次要信息。 */
+  function row(key, left, right, tone) {
+    return h('li', {
+      key,
+      style: {
+        display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: 8, fontSize: 12,
+        // tone 只用于"要你注意"的行（超时、失败），不改颜色值本身，只用不透明度区分
+        opacity: tone === 'dim' ? 0.55 : 1,
       },
-      h('header', { style: { display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: 8 } },
-        h('div', null,
-          h('div', { style: { fontSize: 15, fontWeight: 600 } }, '心智看板'),
-          h('div', { style: { fontSize: 11, opacity: 0.6, marginTop: 2 } },
-            data ? `schema v${data.schemaVersion} · ${ago(data.at)}` : '还没有读到数据')),
+    },
+    h('span', { style: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, left),
+    h('span', { style: { flex: '0 0 auto', opacity: 0.65 } }, right));
+  }
+
+  /** ① 现在 */
+  function NowTab({ data }) {
+    const now = data && data.now;
+    if (!now) return empty('没有读到任务与席位数据');
+    return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 10 } },
+      h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 8 } },
+        stat('活跃席位', now.totals.activeSeats),
+        stat('已交卷待验收', now.totals.submitted, now.totals.submitted > 0 ? '等你点验收' : null),
+        stat('派出去没回', now.totals.delegated,
+          now.totals.staleDelegated > 0 ? `其中 ${now.totals.staleDelegated} 条超 ${Math.round(now.staleMs / 3600000)} 小时` : null),
+        stat('未结任务', now.totals.liveTasks)),
+
+      section('席位在做什么',
+        ul(...now.seats.map((s) => row(
+          `${s.project}/${s.seatId}`,
+          `${s.project}/${s.seatId}`,
+          `${s.post} · ${s.state}${s.bound ? ' · 已绑会话' : ''}`,
+        ))),
+        '本机没有活跃席位', now.seats.length > 0),
+
+      section('等你验收',
+        ul(...now.submitted.map((t) => row(
+          t.id,
+          `${t.id} · ${t.title}`,
+          `${t.artifactCount > 0 ? `${t.artifactCount} 个产物` : '未登记产物'} · ${t.seat ?? '—'}`,
+        ))),
+        '没有待验收的任务', now.submitted.length > 0),
+
+      section('派出去还没回',
+        ul(...now.delegated.map((t) => row(
+          t.id,
+          `${t.id} · ${t.title}${t.lastError ? `（${t.lastError}）` : ''}`,
+          `${t.hours} 小时前派给 ${t.seat ?? '—'}`,
+          t.stale ? null : 'dim',
+        ))),
+        '没有在途任务', now.delegated.length > 0),
+    );
+  }
+
+  /** ② 记得 */
+  function MemoryTab({ data }) {
+    const mem = data && data.memory;
+    if (!mem) return empty('没有读到记忆数据');
+    return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 10 } },
+      h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 8 } },
+        stat('可读存量', mem.totals.live, 'active + disputed'),
+        stat('全部条目', mem.totals.all, '含已退役 / 已取代'),
+        stat('证据边', mem.totals.edges, 'concluded 的依据')),
+
+      section('按作用域',
+        h('div', { style: { fontSize: 12, opacity: 0.78, lineHeight: 1.7 } },
+          mem.scopes.map((s) => `${s.scope}(${s.n})`).join(' · ')),
+        '还没有记忆', mem.scopes.length > 0),
+
+      section('按类型',
+        h('div', { style: { fontSize: 12, opacity: 0.78, lineHeight: 1.7 } },
+          (mem.kinds || []).map((k) => `${k.kind}(${k.n})`).join(' · ')),
+        '还没有记忆', (mem.kinds || []).length > 0),
+
+      section('最近更新',
+        ul(...mem.recent.slice(0, 12).map((r) => row(
+          r.id,
+          `${r.kind} · ${r.title}`,
+          `${r.scope} · ${ago(r.updatedAt)}`,
+        ))),
+        '还没有记忆', mem.recent.length > 0),
+    );
+  }
+
+  /** ③ 谁 */
+  function PeopleTab({ data }) {
+    const people = data && data.people;
+    if (!people) return empty('没有读到组织数据');
+    return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 10 } },
+      section('席位与岗位',
+        ul(...people.seats.map((s) => row(
+          `${s.project}/${s.seatId}`,
+          `${s.project}/${s.seatId}`,
+          // 技能：缺哪条、还是根本没校验
+          (s.skills || []).length
+            ? s.skills.map((k) => `${k.name}${k.resolved ? '' : '(缺)'}`).join(' ')
+            : `${s.post} · ${s.state}`,
+        ))),
+        '本机没有活跃席位', people.seats.length > 0),
+
+      section('岗位卡',
+        ul(...people.posts.map((p) => row(
+          p.postId,
+          p.postId,
+          p.status === 'ok' ? '解析通过' : `解析失败：${p.reason ?? '未知'}`,
+          p.status === 'ok' ? 'dim' : null,
+        ))),
+        '没有扫到岗位卡', people.posts.length > 0),
+
+      section('无主记忆',
+        ul(...people.orphans.map((o) => row(
+          `${o.kind}:${o.id}`,
+          `${o.kind}:${o.id}`,
+          `${o.n} 条 · 写了但取不回`,
+        ))),
+        '没有挂在不存在宿主上的记忆', people.orphans.length > 0),
+    );
+  }
+
+  /** 主面板：打开读一次，之后定时刷新。 */
+  function BoardView(props) {
+    const [state, setState] = React.useState({ status: 'idle', data: null, error: null });
+    const [loading, setLoading] = React.useState(false);
+    const [tab, setTab] = React.useState('now');
+    const alive = React.useRef(true);
+    const inflight = React.useRef(null);
+
+    const load = React.useCallback(async () => {
+      if (inflight.current) inflight.current.abort();
+      const ctl = new AbortController();
+      inflight.current = ctl;
+      setLoading(true);
+      try {
+        const r = await readSnapshot(undefined, ctl.signal);
+        if (!alive.current || ctl.signal.aborted) return;
+        setState(r.ok
+          ? { status: 'ready', data: r.value, error: null }
+          : { status: 'error', data: null, error: r.error });
+      } finally {
+        if (alive.current && !ctl.signal.aborted) setLoading(false);
+      }
+    }, []);
+
+    React.useEffect(() => {
+      alive.current = true;
+      load();
+      const timer = setInterval(load, POLL_MS);
+      return () => {
+        alive.current = false;
+        clearInterval(timer);
+        if (inflight.current) inflight.current.abort();
+      };
+    }, [load]);
+
+    const data = state.data;
+    const close = typeof props?.close === 'function' ? props.close : null;
+
+    /** 页签上的计数：有就显示，没有就不占位。 */
+    const countOf = (key) => {
+      if (!data) return null;
+      if (key === 'now') return data.now ? data.now.totals.submitted + data.now.totals.delegated : null;
+      if (key === 'memory') return data.memory ? data.memory.totals.live : null;
+      if (key === 'people') return data.people ? data.people.seats.length : null;
+      return null;
+    };
+
+    return h('div', {
+      'data-mind-board': 'root',
+      style: { display: 'flex', flexDirection: 'column', gap: 10, padding: 14, fontSize: 13, height: '100%', overflowY: 'auto' },
+    },
+    h('header', { style: { display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: 8 } },
+      h('div', { style: { minWidth: 0 } },
+        h('div', { style: { fontSize: 15, fontWeight: 600 } }, '心智看板'),
+        h('div', { style: { fontSize: 11, opacity: 0.6, marginTop: 2 } },
+          data ? `schema v${data.schemaVersion} · ${ago(data.at)}` : '还没有读到数据')),
+      h('div', { style: { display: 'flex', gap: 6, flex: '0 0 auto' } },
         h('button', {
           type: 'button',
           onClick: load,
@@ -148,57 +299,53 @@ window.__ModuleLoader__.load({
             border: '1px solid var(--dsw-alias-border-primary, rgba(127,127,127,0.3))',
             background: 'transparent', color: 'inherit', opacity: loading ? 0.6 : 1,
           },
-        }, loading ? '读取中…' : '刷新')),
+        }, loading ? '读取中…' : '刷新'),
+        close ? h('button', {
+          type: 'button',
+          onClick: close,
+          style: {
+            fontSize: 12, padding: '4px 10px', borderRadius: 6, cursor: 'pointer',
+            border: '1px solid var(--dsw-alias-border-primary, rgba(127,127,127,0.3))',
+            background: 'transparent', color: 'inherit',
+          },
+        }, '回到对话') : null)),
 
-      state.status === 'error' ? h('div', {
-        style: { fontSize: 12, padding: '8px 10px', borderRadius: 6, background: 'var(--dsw-alias-bg-secondary, rgba(200,60,60,0.08))' },
-      }, `读取失败：${state.error}`) : null,
+    state.status === 'error' ? h('div', {
+      style: { fontSize: 12, padding: '8px 10px', borderRadius: 6, background: 'var(--dsw-alias-bg-secondary, rgba(200,60,60,0.08))' },
+    }, `读取失败：${state.error}`) : null,
 
-      ((data && data.notices) || []).map((n, i) => h('div', {
-        key: `notice-${i}`, style: { fontSize: 12, padding: '6px 10px', borderRadius: 6, opacity: 0.85 },
-      }, n)),
+    ((data && data.notices) || []).map((n, i) => h('div', {
+      key: `notice-${i}`, style: { fontSize: 12, padding: '6px 10px', borderRadius: 6, opacity: 0.85 },
+    }, n)),
 
-      !data && state.status !== 'error' ? empty('打开后正在读取本机 mind-data…') : null,
+    !data && state.status !== 'error' ? empty('打开后正在读取本机 mind-data…') : null,
 
-      now ? h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 8 } },
-        stat('活跃席位', now.totals.activeSeats),
-        stat('已交卷待验收', now.totals.submitted, now.totals.submitted > 0 ? '等你点验收' : null),
-        stat('派出去没回', now.totals.delegated, now.totals.staleDelegated > 0 ? `其中 ${now.totals.staleDelegated} 条超 24h` : null),
-        stat('未结任务', now.totals.liveTasks)) : null,
+    // 三个屏：现在 / 记得 / 谁
+    h('nav', { role: 'tablist', style: { display: 'flex', gap: 4, borderBottom: '1px solid var(--dsw-alias-border-primary, rgba(127,127,127,0.2))' } },
+      TABS.map(([key, label]) => {
+        const on = tab === key;
+        const n = countOf(key);
+        return h('button', {
+          key,
+          type: 'button',
+          role: 'tab',
+          'aria-selected': on,
+          onClick: () => setTab(key),
+          style: {
+            fontSize: 12, padding: '6px 10px', cursor: 'pointer', background: 'transparent',
+            color: 'inherit', border: 'none', borderBottom: `2px solid ${on ? 'currentColor' : 'transparent'}`,
+            opacity: on ? 1 : 0.6, fontWeight: on ? 600 : 400,
+          },
+        }, label, typeof n === 'number' ? h('span', { style: { opacity: 0.6, marginLeft: 4 } }, String(n)) : null);
+      })),
 
-      now ? block('席位在做什么',
-        !now.seats.length
-          ? empty('本机没有活跃席位')
-          : h('ul', { style: { margin: 0, padding: 0, listStyle: 'none', display: 'flex', flexDirection: 'column', gap: 6 } },
-            now.seats.map((s) => h('li', {
-              key: `${s.project}/${s.seatId}`,
-              style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, fontSize: 12 },
-            },
-            h('span', null, `${s.project}/${s.seatId}`),
-            h('span', { style: { opacity: 0.7 } }, `${s.post} · ${s.state}`))))) : null,
+    tab === 'now' ? h(NowTab, { data })
+      : tab === 'memory' ? h(MemoryTab, { data })
+        : h(PeopleTab, { data }),
 
-      now && now.submitted.length ? block('等你验收',
-        h('ul', { style: { margin: 0, padding: 0, listStyle: 'none', display: 'flex', flexDirection: 'column', gap: 4 } },
-          now.submitted.map((t) => h('li', { key: t.id, style: { fontSize: 12 } },
-            `${t.id} · ${t.title}`)))) : null,
-
-      mem ? block('我记得什么',
-        h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6 } },
-          h('div', { style: { fontSize: 12, opacity: 0.8 } },
-            `可读 ${mem.totals.live} 条 · 总计 ${mem.totals.all} 条 · 证据边 ${mem.totals.edges} 条`),
-          mem.scopes.length
-            ? h('div', { style: { fontSize: 12, opacity: 0.7, lineHeight: 1.6 } },
-              mem.scopes.map((s) => `${s.scope}(${s.n})`).join(' · '))
-            : empty('还没有记忆'),
-          mem.recent.length
-            ? h('ul', { style: { margin: '4px 0 0', padding: 0, listStyle: 'none', display: 'flex', flexDirection: 'column', gap: 3 } },
-              mem.recent.slice(0, 8).map((r) => h('li', { key: r.id, style: { fontSize: 12, opacity: 0.85 } },
-                `${r.kind} · ${r.title}`)))
-            : null)) : null,
-
-      h('div', { style: { fontSize: 11, opacity: 0.45, marginTop: 'auto', paddingTop: 10 } },
-        '数据只读：来自本机 mind-data，不做任何写入。'));
-    }
+    h('div', { style: { fontSize: 11, opacity: 0.45, marginTop: 'auto', paddingTop: 10 } },
+      '数据只读：来自本机 mind-data，不做任何写入。'));
+  }
 
     /** 侧栏那个小图标：方块里三根横条。 */
     function BoardIcon(props) {

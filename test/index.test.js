@@ -1,4 +1,4 @@
-﻿import { test } from 'node:test';
+import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -120,6 +120,23 @@ test('导出 name / inject 供宿主识别', () => {
   assert.deepEqual(inject, ['tools', 'webServer']);
   // `skills` 仍**不许**进 inject：没装 dsh-skill 的 profile 会整个插件不加载
   assert.ok(!inject.includes('skills'), 'skills 必须软取，不许硬依赖');
+});
+
+test('生产入口：apply 同步执行看板注册，并把 disposer 交给 effect', () => {
+  const routes = [];
+  const disposeBoardRoute = () => {};
+  const h = boot({
+    services: {
+      webServer: {
+        register(route) { routes.push(route); return disposeBoardRoute; },
+      },
+    },
+  });
+  assert.equal(routes.length, 1, 'apply 返回前就必须注册，不能藏在未等待的异步分支里');
+  assert.equal(routes[0].kind, 'exact');
+  assert.equal(routes[0].path, '/mind-board/snapshot');
+  assert.equal(typeof routes[0].handler, 'function');
+  assert.ok(h.effects.includes(disposeBoardRoute), '必须是路由自己的 disposer，不是拿数据库清理冒充');
 });
 
 test('生产入口：recall 工具把 MATURITY_WEIGHT 传下去了（以前它只在优先级测试里被读，从未作用于任何真实路径）', async () => {

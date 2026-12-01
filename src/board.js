@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 心智看板 · 宿主半 —— 快照与页面路由（**只读**）。
  *
  * 数据源只有一处：dsh-mind 自己的索引库（本插件打开的那一个，`db`）。
@@ -14,7 +14,7 @@
  *
  * @module mind/board
  */
-import { catalog, stats } from './db.js';
+import { catalog, stats, orphans } from './db.js';
 import { seatStatus } from './org.js';
 
 /** 路由前缀。一条 exact 路由 + 一个路径，够用就不开第二种。 */
@@ -56,8 +56,29 @@ export function boardSnapshot(db, opts = {}) {
   `).all(...(query ? [`%${query}%`, TITLE_LIMIT] : [TITLE_LIMIT]));
   const activeTotal = counts.active;
 
+  // 频次 / 最近条目上的 kind 分布：坐标系的粗版（不扫全表，只数可读存量）
+  const kindRows = db.prepare(`
+    SELECT kind, COUNT(*) AS n FROM b_items
+    WHERE state IN ('active','disputed') GROUP BY kind ORDER BY n DESC
+  `).all();
+  // 成熟度分布：只有带证据边或负证据的才会离开 observed，这里如实数出来
+  const edgeCount = counts.edges;
+
   // ③ 谁：席位 × 岗位；岗位卡是否就绪由 seatStatus 给（与目录层同一处来源）
   const posts = db.prepare('SELECT post_id, status, reason FROM b_posts').all();
+  // 技能引用表：席位"能不能装配"的另一半（岗位卡里引用的技能在不在）
+  let skillRefs = [];
+  try {
+    skillRefs = db.prepare('SELECT seat_id, name, resolved FROM b_skill_refs').all();
+  } catch { /* 老库没有这张表：当成"没有引用"，不报错 */ }
+  // 无主 scope：写了、数得出、谁也取不回
+  let orphanRows = [];
+  try { orphanRows = orphans(db); } catch { /* 同上 */ }
+  // 最近交卷的几条（含产物条数）：验收的人先看这个
+  const submittedFull = db.prepare(`
+    SELECT id, title, seat_id, result, artifacts, closed_at
+    FROM b_intents WHERE state = 'submitted' ORDER BY created_at ASC
+  `).all();
 
   return {
     ok: true,
@@ -77,18 +98,28 @@ export function boardSnapshot(db, opts = {}) {
         seatId: s.seatId, project: s.project, post: s.post, state: s.state,
         bound: Boolean(s.bound), reasons: s.reasons,
       })),
-      submitted: submitted.slice(0, 10).map((t) => ({ id: t.id, title: t.title, seat: t.seat_id })),
+      submitted: submittedFull.map((t) => {
+        let count = 0;
+        try { count = JSON.parse(t.artifacts ?? '[]').length; } catch { count = 0; }
+        return {
+          id: t.id, title: t.title, seat: t.seat_id,
+          // `result` 只给**首行**：验收的人先看结论，正文进对话里读（看板不整段回吐）
+          resultHead: String(t.result ?? '').split('\n')[0].slice(0, 120),
+          artifactCount: count,
+        };
+      }),
       delegated: delegated.slice(0, 10).map((t) => ({
         id: t.id, title: t.title, seat: t.seat_id,
-        hours: Math.round(((now - Number(t.created_at)) / 3600000) * 10) / 10,
+        hours: Math.round((now - Number(t.created_at)) / 3600000 * 10) / 10,
         stale: now - Number(t.created_at) > STALE_DELEGATED_MS,
         lastError: t.last_error ?? null,
       })),
     },
     memory: {
-      totals: { all: counts.items, live: activeTotal, edges: counts.edges },
+      totals: { all: counts.items, live: activeTotal, edges: edgeCount },
       // 存量口径就是 `catalog()`：它只数可读存量（active / disputed），与目录层同一个来源
       scopes: scopes.map((s) => ({ scope: s.scope, n: s.n })),
+      kinds: kindRows.map((r) => ({ kind: r.kind, n: Number(r.n) })),
       recent: recent.map((r) => ({
         id: r.id, kind: r.kind, title: r.title,
         scope: r.scope_kind === 'org' ? 'org' : `${r.scope_kind}:${r.scope_id}`,
@@ -99,9 +130,14 @@ export function boardSnapshot(db, opts = {}) {
     },
     people: {
       seats: seats.map((s) => ({
-        seatId: s.seatId, project: s.project, post: s.post, state: s.state, reasons: s.reasons,
+        seatId: s.seatId, project: s.project, post: s.post, state: s.state,
+        reasons: s.reasons, bound: Boolean(s.bound),
+        // 这个席位引用了哪些技能、解析成功没有：装配前就能看出"缺哪一条"
+        skills: skillRefs.filter((k) => k.seat_id === s.seatId)
+          .map((k) => ({ name: k.name, resolved: Boolean(k.resolved) })),
       })),
       posts: posts.map((p) => ({ postId: p.post_id, status: p.status, reason: p.reason })),
+      orphans: orphanRows.map((o) => ({ kind: o.kind, id: o.id, n: o.n })),
     },
   };
 }
@@ -116,12 +152,17 @@ export function boardSnapshot(db, opts = {}) {
  */
 export function registerBoardRoute(ctx, db) {
   let webServer;
-  try { webServer = typeof ctx.get === 'function' ? ctx.get('webServer') : undefined; } catch { webServer = undefined; }
+  try {
+    webServer = typeof ctx.get === 'function' ? ctx.get('webServer') : undefined;
+  } catch (e) {
+    // 软取本身也可能抛（例如服务正处于重载）：保留真实原因，不许伪装成"宿主没装"。
+    return { registered: false, reason: `读取 webServer 失败：${e?.message ?? e}` };
+  }
   if (!webServer || typeof webServer.register !== 'function') {
     return { registered: false, reason: '宿主无 webServer 服务' };
   }
   try {
-    webServer.register({
+    const route = {
       kind: 'exact',
       path: BOARD_PATH,
       handler: async (req, res) => {
@@ -144,10 +185,15 @@ export function registerBoardRoute(ctx, db) {
         res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
         res.end(req.method === 'HEAD' ? undefined : body);
       },
-    });
+    };
+    // register() 的返回值是卸载路由的 disposer；交给 cordis 管理，插件卸载后不留死路由。
+    const register = () => webServer.register(route);
+    if (typeof ctx.effect === 'function') ctx.effect(register, 'mind-board-route');
+    else register();
     return { registered: true };
   } catch (e) {
     // 路由撞车会抛（宿主对重复 (kind, path) 直接抛）：报出来，别假装成功
     return { registered: false, reason: `注册失败：${e?.message ?? e}` };
   }
 }
+

@@ -1,4 +1,4 @@
-﻿// ── 心智看板：宿主半（只读路由 + 快照）+ 浏览器半的形状 ──
+// ── 心智看板：宿主半（只读路由 + 快照）+ 浏览器半的形状 ──
 //
 // 两条边界必须先钉死，否则又是"测得很绿、真机一装就空白"：
 // 1. 路由走 `webServer.register()`，**绝不碰 `/api`**（那条通道被 dsh-api-* 占着，挤不进去）；
@@ -59,6 +59,65 @@ test('路由：挂到 webServer 上的是 /mind-board/snapshot，且不经过 /a
   assert.equal(registered[0].path, BOARD_PATH);
   assert.equal(registered[0].kind, 'exact');
   assert.ok(!BOARD_PATH.startsWith('/api'), '不许占用 /api —— 那条通道已被 dsh-api-* 占满');
+  db.close();
+});
+
+test('路由：GET 由插件 handler 返回 200 + JSON，POST 命中自己的 405 标记', async () => {
+  const routes = [];
+  const ctx = { get: () => ({ register: (route) => { routes.push(route); return () => {}; } }) };
+  const db = openIndex(':memory:');
+  assert.equal(registerBoardRoute(ctx, db).registered, true);
+  const respond = async (method) => {
+    const out = { status: null, headers: null, body: null };
+    const res = {
+      writeHead(status, headers) { out.status = status; out.headers = headers; },
+      end(body) { out.body = body ?? null; },
+    };
+    await routes[0].handler({ method, url: BOARD_PATH }, res);
+    return out;
+  };
+  const get = await respond('GET');
+  assert.equal(get.status, 200);
+  assert.match(get.headers['content-type'], /^application\/json/);
+  assert.equal(JSON.parse(get.body).ok, true);
+  const post = await respond('POST');
+  assert.equal(post.status, 405);
+  assert.match(post.body, /^mind-board-route-alive/);
+  db.close();
+});
+
+test('路由：disposer 交给 ctx.effect，卸载时不留死路由', () => {
+  const routes = new Map();
+  let dispose;
+  const ctx = {
+    get: () => ({
+      register(route) {
+        routes.set(route.path, route);
+        return () => routes.delete(route.path);
+      },
+    }),
+    effect(fn, label) {
+      assert.equal(label, 'mind-board-route');
+      dispose = fn();
+      return fn;
+    },
+  };
+  const db = openIndex(':memory:');
+  assert.equal(registerBoardRoute(ctx, db).registered, true);
+  assert.equal(routes.has(BOARD_PATH), true);
+  dispose();
+  assert.equal(routes.has(BOARD_PATH), false);
+  db.close();
+});
+
+test('路由：读取 webServer 抛错时保留真实原因，且不影响插件继续装配', () => {
+  const db = openIndex(':memory:');
+  const r = registerBoardRoute({
+    get() { throw new Error('cannot get required service "webServer" in inactive context'); },
+  }, db);
+  assert.equal(r.registered, false);
+  assert.match(r.reason, /读取 webServer 失败/);
+  assert.match(r.reason, /inactive context/);
   db.close();
 });
 
