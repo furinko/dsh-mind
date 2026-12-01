@@ -125,10 +125,13 @@ export function registerBoardRoute(ctx, db) {
       kind: 'exact',
       path: BOARD_PATH,
       handler: async (req, res) => {
-        // 只读 GET；其他方法明确拒（不在 handler 里假装支持）
+        // 只读 GET；其他方法明确拒（不在 handler 里假装支持）。
+        // **405 的 body 写一个独特标记**：宿主 `serveResource` 对非 GET/HEAD 也回 405、
+        // `allow` 头同样是 "GET, HEAD"，光看状态码分不清是谁在应答。带上这行字，
+        // 一次 POST 就能判定"我的路由到底注册上没有"。2026-12-01 排查用。
         if (req.method !== 'GET' && req.method !== 'HEAD') {
-          res.writeHead(405, { allow: 'GET, HEAD' });
-          res.end();
+          res.writeHead(405, { allow: 'GET, HEAD', 'content-type': 'text/plain; charset=utf-8' });
+          res.end(`mind-board-route-alive (${req.method} not allowed)`);
           return;
         }
         let body;
