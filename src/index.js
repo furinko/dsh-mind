@@ -1,4 +1,4 @@
-/**
+﻿/**
  * 插件入口 —— 把 mind 接到宿主上。
  *
  * 这一层是**薄壳**：只做参数校验、调下层、转成宿主认识的形状。
@@ -14,6 +14,7 @@ import { openIndex, stats, catalog, scopeKey } from './db.js';
 import { recall } from './recall.js';
 import { MATURITY_WEIGHT } from './maturity.js';
 import { registerMindSkills } from './skills.js';
+import { registerBoardRoute, BOARD_PATH } from './board.js';
 import { write, setState, supersede, KINDS, SOURCE_TYPES } from './memory.js';
 import { headlines, renderHeadlines } from './headlines.js';
 import { replaySession } from './replay.js';
@@ -963,6 +964,17 @@ export function apply(ctx) {
     else if (r.reason) ctx.logger?.info?.(`[mind] 自产技能未注册：${r.reason}`);
   } catch (e) {
     ctx.logger?.warn?.(`[mind] 自产技能注册失败：${e?.message ?? e}`);
+  }
+
+  // 心智看板：一条只读路由 `/mind-board/snapshot`（`ui/client.js` 去 fetch 它）。
+  // **不碰 `/api`**——那条通道被 `dsh-api-*` 官方插件占着，一个通道只容一个拦截器。
+  // 失败不许让插件不加载：看板是补充，记忆才是主功能。
+  try {
+    const r = registerBoardRoute(ctx, db);
+    if (r.registered) ctx.logger?.info?.(`[mind] 看板路由 ${BOARD_PATH}`);
+    else if (r.reason) ctx.logger?.info?.(`[mind] 看板未启用：${r.reason}`);
+  } catch (e) {
+    ctx.logger?.warn?.(`[mind] 看板路由注册失败：${e?.message ?? e}`);
   }
   if (systemPrompt?.section) {
     systemPrompt.section({

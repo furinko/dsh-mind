@@ -1,4 +1,4 @@
-{
+﻿{
   "name": "dsh-mind",
   "version": "3.0.0-alpha.1",
   "description": "心智 v3 —— 记忆、组织、行为",
@@ -6,7 +6,7 @@
   "main": "src/index.js",
   "exports": {
     ".": "./src/index.js",
-    "./ui": "./ui/index.html",
+    "./client": "./ui/client.js",
     "./package.json": "./package.json"
   },
   "engines": {
@@ -15,6 +15,11 @@
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": ["@deepseek-ai/dsh-client-ui-sidebar"]
     }
   },
   "scripts": {

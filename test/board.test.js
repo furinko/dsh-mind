@@ -1,0 +1,92 @@
+﻿// ── 心智看板：宿主半（只读路由 + 快照）+ 浏览器半的形状 ──
+//
+// 两条边界必须先钉死，否则又是"测得很绿、真机一装就空白"：
+// 1. 路由走 `webServer.register()`，**绝不碰 `/api`**（那条通道被 dsh-api-* 占着，挤不进去）；
+// 2. 快照**只读**：库文件的 size+mtime 读前读后必须一模一样。
+
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, statSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { openIndex } from '../src/db.js';
+import { write } from '../src/memory.js';
+import { openSeat } from '../src/org.js';
+import { boardSnapshot, registerBoardRoute, BOARD_PATH } from '../src/board.js';
+
+test('快照：席位 / 任务 / 记忆三块都在，且不吐正文', () => {
+  const db = openIndex(':memory:');
+  openSeat(db, { seat_id: 'art-p1', post_id: 'plugin-eng', project_id: 'repos' });
+  write(db, {
+    kind: 'fact', title: '看板能看到这条标题', scope: 'project:repos', sourceType: 'verified',
+    evidence: '核对过', supports: [], ifWrong: '行为会不同', body: '这段正文不该出现在看板里',
+  });
+  const snap = boardSnapshot(db);
+  assert.equal(snap.ok, true);
+  assert.equal(snap.now.totals.activeSeats, 1);
+  assert.equal(snap.memory.recent.length, 1);
+  assert.match(snap.memory.recent[0].title, /看板能看到这条标题/);
+  // **正文不外泄**：快照里不许出现 body 字段
+  assert.doesNotMatch(JSON.stringify(snap), /正文不该出现在看板里/);
+  db.close();
+});
+
+test('只读：快照跑完，库文件 size 与 mtime 都不变', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'mind-board-'));
+  const file = join(dir, 'idx.db');
+  const db = openIndex(file);
+  openSeat(db, { seat_id: 's1', post_id: 'p1', project_id: 'proj' });
+  write(db, {
+    kind: 'fact', title: '只读测试用条目', scope: 'project:proj', sourceType: 'verified',
+    evidence: '核对过', supports: [], ifWrong: '行为会不同',
+  });
+  const before = statSync(file);
+  boardSnapshot(db);
+  const after = statSync(file);
+  assert.equal(after.size, before.size, '快照不许改库的大小');
+  assert.equal(after.mtimeMs, before.mtimeMs, '快照不许触发写入');
+  db.close();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('路由：挂到 webServer 上的是 /mind-board/snapshot，且不经过 /api', () => {
+  const registered = [];
+  const ctx = { get: (name) => (name === 'webServer' ? { register: (r) => { registered.push(r); return () => {}; } } : undefined) };
+  const db = openIndex(':memory:');
+  const r = registerBoardRoute(ctx, db);
+  assert.equal(r.registered, true);
+  assert.equal(registered.length, 1);
+  assert.equal(registered[0].path, BOARD_PATH);
+  assert.equal(registered[0].kind, 'exact');
+  assert.ok(!BOARD_PATH.startsWith('/api'), '不许占用 /api —— 那条通道已被 dsh-api-* 占满');
+  db.close();
+});
+
+test('路由：宿主没有 webServer 时如实说没挂上，不假装成功', () => {
+  const db = openIndex(':memory:');
+  const r = registerBoardRoute({ get: () => undefined }, db);
+  assert.equal(r.registered, false);
+  assert.match(r.reason, /webServer/);
+  db.close();
+});
+
+test('路由：撞车（宿主抛）时如实报错，不静默', () => {
+  const ctx = { get: () => ({ register: () => { throw new Error('duplicate exact route "/mind-board/snapshot"'); } }) };
+  const db = openIndex(':memory:');
+  const r = registerBoardRoute(ctx, db);
+  assert.equal(r.registered, false);
+  assert.match(r.reason, /duplicate/);
+  db.close();
+});
+
+test('浏览器半：文件是宿主认的 ModuleLoader 形状，id 与包名一致', () => {
+  const src = readFileSync(new URL('../ui/client.js', import.meta.url), 'utf8');
+  // 只看**代码**：注释里出现 `document.body` 不算违规（那里正是在写"不许这么做"）
+  const code = src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '').replace(/^\s*\*.*$/gm, '');
+  assert.match(code, /window\.__ModuleLoader__\.load\(\{/, '必须是宿主客户端模块格式');
+  assert.match(code, /id:\s*'dsh-mind'/, 'id 必须等于包名');
+  assert.match(code, /require\('react'\)/, 'React 从宿主模块表拿');
+  assert.doesNotMatch(code, /require\('@deepseek-ai\/dsh-client-ui-/, '不许 require 任何宿主 UI 包');
+  assert.match(code, /\$\{SNAPSHOT_PATH\}/, '数据走自己那条只读路由');
+  assert.doesNotMatch(code, /createElement\('iframe'|document\.body/, '不许 iframe、不许碰 body');
+});
