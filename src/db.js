@@ -441,13 +441,29 @@ function migrateFrom9(db) {
 }
 
 /**
+ * `seat:` 作用域里的 `scope_id` 是**带项目前缀**的席位编号（`repos/art-p1`），
+ * 而 `b_seats.seat_id` 是不带项目前缀的单字段（`art-p1`）。两者比对必须先把前缀剥掉，
+ * 否则一条真席位上的记忆会被判成"挂在未开的席位上"。
+ *
+ * 这条错误犯过两次：写这段时注释里已经写了"不能拿整串比"，SQL 里还是拿整串比了
+ * （2026-12-01 看板里 4 条真记忆被报成无主）。
+ *
+ * @param {string} scopeId
+ * @returns {string} 去掉首个 `/` 之前的部分（没有 `/` 就原样返回）
+ */
+export function seatIdOf(scopeId) {
+  const s = String(scopeId ?? '');
+  const i = s.indexOf('/');
+  return i > 0 ? s.slice(i + 1) : s;
+}
+
+/**
  * 从 `b_items` 重算 `b_orphan_scope`（派生投影，随时可重建）。
  * **只在迁移/诊断里调**；写路径用的是 O(1) 的 `bumpOrphan`，不做反连接。
  *
  * **两种无主，两种判据，写在一个 OR 里是错的**：
  * - `post:<id>`：岗位卡不存在（`b_posts` 是扫目录出来的投影）⟺ 拼错 / 卡还没建 / 卡被删
- * - `seat:<项目>/<席位>`：**用 `b_seats.seat_id` 比**，不是拿整串比——`scope_id` 是带项目的
- *   （`repos/art-p1`），而 `b_seats` 里 seat_id 单列（`art-p1`）。
+ * - `seat:<项目>/<席位>`：拿 **剥掉项目前缀后的席位编号** 比 `b_seats.seat_id`，见 `seatIdOf`。
  *   写进不存在的席位的记忆**永久不可见**（`viewerScopes` 按席位编号查，查不到就永远看不到），
  *   这是比"挂在未登记岗位"更隐蔽的一种洞。
  *
@@ -467,15 +483,24 @@ export function rebuildOrphans(db) {
   // 席位身份层：只有**确实存在过席位**（哪怕已归档）才算"席位表可信"，
   // 空表说明还没开过席位，那时一条 seat: 记忆也判不出对错。
   const seatsKnown = Number(db.prepare('SELECT COUNT(*) AS n FROM b_seats').get().n) > 0;
-  const seat = seatsKnown ? db.prepare(`
-    INSERT INTO b_orphan_scope(scope_kind, scope_id, n, first_seen)
-    SELECT i.scope_kind, i.scope_id, COUNT(*), MIN(i.created_at)
-    FROM b_items i
-    WHERE i.scope_kind = 'seat'
-      AND NOT EXISTS (SELECT 1 FROM b_seats s WHERE s.seat_id = i.scope_id)
-    GROUP BY i.scope_kind, i.scope_id
-  `).run() : { changes: 0 };
-  return Number(post.changes) + Number(seat.changes);
+  const seatIds = new Set(seatsKnown
+    ? db.prepare('SELECT seat_id FROM b_seats').all().map((r) => r.seat_id)
+    : []);
+  const seatRows = seatsKnown
+    ? db.prepare(`
+      SELECT scope_id, COUNT(*) AS n, MIN(created_at) AS first
+      FROM b_items WHERE scope_kind = 'seat' GROUP BY scope_id
+    `).all()
+    : [];
+  const ins = db.prepare('INSERT INTO b_orphan_scope(scope_kind, scope_id, n, first_seen) VALUES(?,?,?,?)');
+  let seatChanges = 0;
+  for (const r of seatRows) {
+    // **剥前缀再比**：`repos/art-p1` 要拿 `art-p1` 去对 `b_seats.seat_id`
+    if (seatIds.has(seatIdOf(r.scope_id))) continue;
+    ins.run('seat', r.scope_id, Number(r.n), Number(r.first));
+    seatChanges += 1;
+  }
+  return Number(post.changes) + seatChanges;
 }
 
 /**
@@ -497,7 +522,8 @@ export function bumpOrphanIfUnknown(db, scope, now) {
   if (scope.kind === 'seat') {
     // 席位表还空 ⇒ 还没开过席位，判不出对错，不记（与 rebuildOrphans 同口径）
     if (Number(db.prepare('SELECT COUNT(*) AS n FROM b_seats').get().n) === 0) return;
-    if (!db.prepare('SELECT 1 AS x FROM b_seats WHERE seat_id = ?').get(scope.id)) rec();
+    // **剥前缀再比**：`scope.id` 是 `repos/art-p1`，`b_seats.seat_id` 是 `art-p1`
+    if (!db.prepare('SELECT 1 AS x FROM b_seats WHERE seat_id = ?').get(seatIdOf(scope.id))) rec();
   }
 }
 

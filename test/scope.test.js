@@ -1,9 +1,9 @@
-﻿import { test } from 'node:test';
+import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
-import { openIndex, viewerScopes, orphans, rebuildOrphans } from '../src/db.js';
+import { openIndex, viewerScopes, orphans, rebuildOrphans, seatIdOf } from '../src/db.js';
 import { openSeat } from '../src/org.js';
 import { write } from '../src/memory.js';
 
@@ -107,4 +107,34 @@ test('开过席位之后再出现野席位：只有野的那个被记', () => {
   });
   assert.deepEqual(orphans(db).map((x) => x.id), ['not-opened']);
   db.close();
+});
+
+test('seat: 的 scope_id 带项目前缀时也要能对上 —— 拿整串比会把真席位报成无主', () => {
+  const db = openIndex(':memory:');
+  // 真库里就是这样：b_seats.seat_id = 'art-p1'，而记忆的 scope_id = 'repos/art-p1'
+  openSeat(db, { seat_id: 'art-p1', post_id: 'plugin-eng', project_id: 'repos' });
+  const mk = (title, scope) => write(db, {
+    kind: 'fact', title, scope, sourceType: 'verified', evidence: '核对过',
+    supports: [], ifWrong: '行为会不同',
+  });
+
+  mk('挂在真席位上的记忆', 'seat:repos/art-p1');
+  mk('挂在真席位上的另一条', 'seat:repos/art-p1');
+  mk('挂在野席位上的记忆', 'seat:repos/ghost');
+
+  // 写路径：带前缀的真席位不许被当成无主
+  assert.deepEqual(orphans(db).map((x) => x.id), ['repos/ghost'],
+    '真席位 repos/art-p1 被判成无主了 —— 这是 2026-12-01 看板里报出来的那个假警报');
+
+  // 重算路径：同一答案
+  rebuildOrphans(db);
+  assert.deepEqual(orphans(db).map((x) => x.id), ['repos/ghost'], '重算与增量必须一致');
+  db.close();
+});
+
+test('seatIdOf：剥掉项目前缀，没有前缀就原样', () => {
+  assert.equal(seatIdOf('repos/art-p1'), 'art-p1');
+  assert.equal(seatIdOf('art-p1'), 'art-p1');
+  assert.equal(seatIdOf(''), '');
+  assert.equal(seatIdOf('a/b/c'), 'b/c');
 });
