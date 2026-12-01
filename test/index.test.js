@@ -115,7 +115,11 @@ test('apply 注册 9 个原语，且都带 output {schema, render}', () => {
 
 test('导出 name / inject 供宿主识别', () => {
   assert.equal(name, 'dsh-mind');
-  assert.deepEqual(inject, ['tools']);
+  // `webServer` 必进 inject：看板路由要经过它，未 inject 的服务 ctx.get() 拿不到，
+  // 而且不报错——看板会静默地"没挂上"（2026-12-01 真机 404 就是这么来的）。
+  assert.deepEqual(inject, ['tools', 'webServer']);
+  // `skills` 仍**不许**进 inject：没装 dsh-skill 的 profile 会整个插件不加载
+  assert.ok(!inject.includes('skills'), 'skills 必须软取，不许硬依赖');
 });
 
 test('生产入口：recall 工具把 MATURITY_WEIGHT 传下去了（以前它只在优先级测试里被读，从未作用于任何真实路径）', async () => {
@@ -630,7 +634,7 @@ test('skills/change：靠 ctx.on 订阅（不进 inject），触发后技能引�
     });
     await settle();
 
-    assert.deepEqual(inject, ['tools'], '不许把 skills 放进 inject（没装的 profile 会整个不加载）');
+    assert.ok(!inject.includes('skills'), '不许把 skills 放进 inject（没装的 profile 会整个不加载）');
     const handler = h.handlers.get('skills/change');
     assert.ok(handler, '应订阅 skills/change');
 
