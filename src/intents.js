@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 任务载体（`b_intents`）—— 开任务 / 派活 / 交卷 / 列任务。
  *
  * **唯一的派发入口是 `intent delegate`（工具调用触发），没有任何"每轮自动派活"**：
@@ -10,9 +10,9 @@
  *    读出来再传进来。**不许写 `ctx.session` / `ctx.sessionId` / `ctx.agent`**——真机上
  *    一律抛 `cannot get property … without inject`。
  * 2. **`submit_token` 的寿命 = 状态**：接受 ⟺ `state === 'delegated'` 且 token 匹配。
- *    离开 `delegated`（submitted / done / abandoned / 回 open）即自动失效，
+ *    离开 `delegated`（submitted / rejected / done / cancelled / 回 open）即自动失效，
  *    **不加"置 NULL"的清理动作**——状态已经表达过这件事，再写一次就是第二个写入点。
- *    回 `open` 后重派天然换新 token。
+ *    rejected 重开为 open 后，重派天然换新 token。
  * 3. **先写库再叫醒**：叫醒成功而库没写，子代理交卷时会找不到任务；
  *    反过来（库写了、叫醒失败）可以靠状态回滚补救，所以顺序只有一个方向。
  *
@@ -20,9 +20,39 @@
  */
 import { randomBytes, randomUUID } from 'node:crypto';
 import { loadPostBody } from './posts.js';
+import { seatStatus } from './org.js';
 
-/** 任务 5 态。`abandoned` 任何状态可达；`done` 只能由 `submitted` 验收而来。 */
-export const INTENT_STATES = ['open', 'delegated', 'submitted', 'done', 'abandoned'];
+/**
+ * 任务六态。`abandoned` 只存在于迁移前历史数据，不是新出口。
+ * open → delegated → submitted → done；submitted → rejected → open 构成返工环；
+ * open / delegated / rejected 可 cancelled，done / cancelled 是唯一两个终态。
+ */
+export const INTENT_STATES = ['open', 'delegated', 'submitted', 'rejected', 'done', 'cancelled'];
+export const INTENT_TERMINAL_STATES = ['done', 'cancelled'];
+
+/** 事务失败时保留原始异常；回滚失败不能遮住真正导致失败的那一步。 */
+function transact(db, fn) {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const value = fn();
+    db.exec('COMMIT');
+    return value;
+  } catch (e) {
+    try { db.exec('ROLLBACK'); } catch { /* 保留原异常 */ }
+    throw e;
+  }
+}
+
+/** 条件写未命中：调用方转成可见失败，同时事务负责撤销本阶段已写的 attempt。 */
+class IntentWriteConflict extends Error {}
+
+const numberOrNull = (value) => value == null ? null : Number(value);
+const parseArtifacts = (raw) => {
+  try {
+    const value = JSON.parse(raw ?? '[]');
+    return Array.isArray(value) ? value : [];
+  } catch { return []; }
+};
 
 /**
  * 下一个任务 id：`t-<n>`，n = 现有 `t-*` 里最大数字 + 1。
@@ -49,20 +79,30 @@ function nextIntentId(db) {
  * 那种任务最后一定靠"我觉得差不多了"收尾。
  *
  * @param {import('node:sqlite').DatabaseSync} db
- * @param {{title?:string, criteria?:string, now?:number}} [input]
- * @returns {{ok:true, id:string, state:'open'}}
- * @throws title / criteria 缺失或为空时抛（由工具层转成 ok:false + reason）
+ * @param {{title?:string, criteria?:string, projectId?:string, now?:number}} [input]
+ * @returns {{ok:true, id:string, state:'open', project:string|null}}
+ * @throws title / criteria 缺失或为空、项目不存在或不是 active 时抛
  */
 export function openIntent(db, input = {}) {
   const title = String(input.title ?? '').trim();
   const criteria = String(input.criteria ?? '').trim();
   if (!title) throw new Error('intent open 需要 title');
   if (!criteria) throw new Error('intent open 需要 criteria（怎样算完成）——写不出就不许开');
+  const projectId = String(input.projectId ?? '').trim() || null;
+  if (projectId) {
+    const project = db.prepare('SELECT state FROM b_projects WHERE project_id = ?').get(projectId);
+    if (!project) throw new Error(`项目 ${projectId} 不存在`);
+    if (project.state !== 'active') {
+      throw new Error(`项目 ${projectId} 当前状态是 ${project.state}，只有 active 项目能挂新任务`);
+    }
+  }
   const now = input.now ?? Date.now();
   const id = nextIntentId(db);
-  db.prepare("INSERT INTO b_intents(id, title, criteria, state, created_at) VALUES(?,?,?,'open',?)")
-    .run(id, title, criteria, now);
-  return { ok: true, id, state: 'open' };
+  db.prepare(`
+    INSERT INTO b_intents(id, title, criteria, state, project_id, created_at, last_activity_at)
+    VALUES(?,?,?,'open',?,?,?)
+  `).run(id, title, criteria, projectId, now, now);
+  return { ok: true, id, state: 'open', project: projectId };
 }
 
 /**
@@ -77,10 +117,14 @@ export function openIntent(db, input = {}) {
  * 形状 `{ ref, kind, note }`：`kind` 给分类（file / commit / url / other），便于以后按类汇总；
  * `note` 一句话说明这份产物怎么对应判据。
  *
+ * 三态返回值必须把「没给」与「给了但非法」分开：只有 undefined 表示不更新；
+ * null 表示调用方明确提供了非法值（含 null、空数组、非数组、缺 ref 或非法成员）。
+ *
  * @param {unknown} list
- * @returns {string|null} 规范化后的 JSON；不合法时返回 null（调用方据此拒绝）
+ * @returns {string|null|undefined} 规范化后的 JSON；非法返回 null；未提供返回 undefined
  */
 export function normalizeArtifacts(list) {
+  if (list === undefined) return undefined;
   if (!Array.isArray(list) || list.length === 0) return null;
   const out = [];
   for (const a of list) {
@@ -97,38 +141,37 @@ export function normalizeArtifacts(list) {
 }
 
 /**
- * 交卷。授权主 / 备两路，**返回必须带 `auth`**（降级必须可见），并写进 `submit_auth` 列。
+ * 交卷。授权主路、项目负责人、责任席位与凭据备路，**返回必须带 `auth`**（路径必须可见）。
+ * 四条路径都会写入 submit_auth；owner 只能汇总交卷，不能因此获得 Lead 验收权。
  *
  * | | 授权 | 来源 | 失效表现 |
  * |---|---|---|---|
- * | 主 | `callerSessionId === child_session_id` | `execute` 第二参 `args2.agent.session.id` | 不等 → 拒，理由点名 |
+ * | 主 | `callerSessionId === child_session_id` | `execute` 第二参 `args2.agent.session.id` | 不等 → 继续判其他合法路径 |
+ * | 负责人 | intent 项目的 owner_seat 当前绑定调用方会话 | `b_projects.owner_seat_id` + 活跃 `b_seats.session_id` | 未绑定/不是 owner → 不命中 |
+ * | 席位 | 调用方会话当前绑定本任务的活跃责任席位 | `org bind` 写入的 `b_seats.session_id` | 未绑定/绑错席位 → 不命中 |
  * | 备 | `submit_token` 匹配 **且** `state === 'delegated'` | 注入文本里那串一次性凭据 | 缺/不匹配 → 拒，理由点名 |
  *
  * `submit_auth` 必须落库：只放返回值就"事后分不清"，正是 `checked_at` 只写不读那条路。
  *
- * ⚠ **判读 `submit_auth` 的 SQL 时，不许只看"是不是全是 token"**：真机实测宿主 `subagent` 工具
- * **不回传会话 id**，所以派发成功后 `child_session_id` 常为 NULL，交卷必然落 `token` 备路——
- * **那是环境事实，不是实现缺陷**。判据要带第二个条件：
- * - 全部 `auth='token'` **且** `child_session_id` 全为 NULL ⇒ 宿主不给素材，**主路保留**（别删第一套）；
- * - 出现 `child_session_id` 非 NULL 却仍记 `token` ⇒ 那才说明主路实现有问题。
- * "全是 token 就删主路"会删掉一个**环境一改就能用**的能力。
+ * ⚠ 判读 `submit_auth` 时必须区分四条路径：`session` 是旧主路；`owner` 是项目负责人汇总；
+ * `seat` 是责任席位跨 root 交卷；`token` 是兼容备路。宿主 canonical value 只有 `{kind,name}`，不能指望回执直接给子会话 id。
+ * 若历史数据全是 token 且 child_session_id 为 NULL，只能说明旧环境事实，不能据此删除其他合法路径。
  *
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {{id?:string, result?:string, token?:string, artifacts?:object[], callerSessionId?:string|null,
- *   callerSessionHeader?:object|null, probeHeader?:(header:object|null)=>void}} [input]
- * @returns {{ok:boolean, id:string, state?:string, auth?:'session'|'token', reason?:string}}
+ *   now?:number, callerSessionHeader?:object|null, probeHeader?:(header:object|null)=>void}} [input]
+ * @returns {{ok:boolean, id:string, state?:string, auth?:'session'|'owner'|'seat'|'token', reason?:string}}
  */
 export function submitIntent(db, input = {}) {
   // **只记一次探针**（不参与任何判断）：交卷方会话的 `header` 长什么样。
-  // 用途：若活体 `args2.agent.session.header` 也带 `parentSession`，交卷就能**当场**判断
-  // "我是不是这任务派出去的孩子"——不需要事件时序、不需要 `child_session_id`、不需要新表；
-  // 代价只是 `b_intents` 将来加一列 `parent_session_id`。**本单只读不判，授权逻辑一字不动。**
+  // 只用于诊断宿主 header 形状；交卷授权只认下方四种显式路径，不让探针字段参与判定。
   try { input.probeHeader?.(input.callerSessionHeader ?? null); } catch { /* 探针不许影响主路径 */ }
   const key = String(input.id ?? '').trim();
   if (!key) throw new Error('intent submit 需要 id');
   const result = String(input.result ?? '').trim();
   // 空 result 不是"交了个空卷"，是"没有交"——静默收卷比拒收更糟，所以这里拒
   if (!result) throw new Error(`任务 ${key} 的 result 是空的——交卷必须写产物引用或结论（卡住了也要写明卡在哪）`);
+  const now = input.now ?? Date.now();
 
   const row = db.prepare('SELECT * FROM b_intents WHERE id = ?').get(key);
   if (!row) return { ok: false, id: key, reason: `无此任务：${key}` };
@@ -141,49 +184,111 @@ export function submitIntent(db, input = {}) {
   if (input.callerSessionId && row.child_session_id
       && String(input.callerSessionId) === String(row.child_session_id)) {
     auth = 'session';
-  } else if (input.token && row.submit_token
+  }
+  if (!auth && input.callerSessionId && row.project_id) {
+    // 项目负责人可以汇总跨专业工作包；身份由项目 owner_seat 的活跃会话绑定推导。
+    const owner = db.prepare(`
+      SELECT 1 AS ok FROM b_projects p
+      JOIN b_seats s ON s.seat_id = p.owner_seat_id
+      WHERE p.project_id = ? AND s.session_id = ? AND s.state = 'active'
+    `).get(row.project_id, input.callerSessionId);
+    if (owner) auth = 'owner';
+  }
+  if (!auth && input.callerSessionId && row.seat_id) {
+    // 责任席位路径支持跨 root：身份来自当前会话的活跃绑定，不接受调用方自报 seat_id。
+    const bound = db.prepare(
+      "SELECT 1 AS ok FROM b_seats WHERE seat_id = ? AND session_id = ? AND state = 'active'",
+    ).get(row.seat_id, input.callerSessionId);
+    if (bound) auth = 'seat';
+  }
+  if (!auth && input.token && row.submit_token
       && String(input.token) === String(row.submit_token)) {
     auth = 'token';
   }
   if (!auth) {
     return {
       ok: false, id: key, state: row.state,
-      reason: `授权失败：任务 ${key} 只接受派发给它的那次子会话交卷（主路），或匹配的 submit_token（备路）`,
+      reason: `授权失败：任务 ${key} 只接受派发生成会话、项目负责人、当前绑定的责任席位，或匹配的 submit_token 交卷`,
     };
   }
 
-  // 条件写：判据和写入是同一句 WHERE，避免"判完再写"之间被别的路径改掉。
-  // `artifacts` 只在**明确给了**的时候覆盖：不给就保留原值（NULL 会把"没登记"变成"空清单"）。
+  // 只有 undefined 表示「这次不更新 artifacts」。任何已提供的非法值都要拒收，
+  // 不能按「没登记」继续交卷，否则调用方会以为登记成功，旧产物却原样留着。
   const art = normalizeArtifacts(input.artifacts);
-  const r = art === null
-    ? db.prepare(
-      "UPDATE b_intents SET state = 'submitted', result = ?, submit_auth = ? WHERE id = ? AND state = 'delegated'",
-    ).run(result, auth, key)
-    : db.prepare(
-      "UPDATE b_intents SET state = 'submitted', result = ?, submit_auth = ?, artifacts = ? WHERE id = ? AND state = 'delegated'",
-    ).run(result, auth, art, key);
-  if (!r.changes) {
-    return { ok: false, id: key, reason: `任务 ${key} 的状态在判定与写入之间被改了（并发交卷？），本次未写入` };
+  if (art === null) {
+    return {
+      ok: false, id: key, state: row.state,
+      reason: `任务 ${key} 的 artifacts 非法：必须是非空数组，每项都是带非空 ref 的对象`,
+    };
   }
-  return { ok: true, id: key, state: 'submitted', auth };
+
+  try {
+    return transact(db, () => {
+      const max = Number(db.prepare(
+        'SELECT COALESCE(MAX(attempt), 0) AS n FROM b_attempts WHERE intent_id = ?',
+      ).get(key).n);
+      const attempt = max + 1;
+      // 返工后的每次提交都是独立尝试：未给 artifacts 就是本轮未登记，不能继承上一轮。
+      // 仅对没有任何 attempt 历史的旧库保留 P0 行为，避免第一次迁移后交卷丢掉旧登记。
+      const attemptArtifacts = art !== undefined
+        ? art
+        : (max > 0 ? '[]' : String(row.artifacts ?? '[]'));
+
+      db.prepare(`
+        INSERT INTO b_attempts(intent_id, attempt, result, artifacts, submit_auth, submitted_at)
+        VALUES(?,?,?,?,?,?)
+      `).run(key, attempt, result, attemptArtifacts, auth, now);
+
+      // 判据和写入同一句 WHERE；任何一步失败都由事务同时撤销 attempt 与当前任务更新。
+      const r = db.prepare(`
+        UPDATE b_intents
+        SET state = 'submitted', result = ?, artifacts = ?, submit_auth = ?, last_activity_at = ?
+        WHERE id = ? AND state = 'delegated'
+      `).run(result, attemptArtifacts, auth, now, key);
+      if (!r.changes) throw new IntentWriteConflict(
+        `任务 ${key} 的状态在判定与写入之间被改了（并发交卷？），本次未写入`,
+      );
+      return { ok: true, id: key, state: 'submitted', auth, attempt };
+    });
+  } catch (e) {
+    if (e instanceof IntentWriteConflict) return { ok: false, id: key, reason: e.message };
+    throw e;
+  }
 }
 
 /**
  * 列任务摘要。**不含 `result` 正文**——列表是给人挑任务看的，交卷正文按 id 单独取。
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {{state?:string}} [input]
- * @returns {{id:string, title:string, seat:string|null, state:string}[]}
+ * @returns {{id:string, title:string, seat:string|null, state:string, project:string|null,
+ *   delegatedAt:number|null, lastActivityAt:number|null, blocked:boolean,
+ *   blockedReason:string|null, blockedAt:number|null}[]}
  */
 export function listIntents(db, input = {}) {
   const state = input.state;
   if (state !== undefined && !INTENT_STATES.includes(state)) {
     throw new Error(`未知任务状态：${state}（只有 ${INTENT_STATES.join(' / ')}）`);
   }
-  const cols = 'SELECT id, title, seat_id, state FROM b_intents';
+  const cols = `
+    SELECT id, title, seat_id, state, project_id, delegated_at, last_activity_at,
+           blocked_reason, blocked_at
+    FROM b_intents
+  `;
   const rows = state
     ? db.prepare(`${cols} WHERE state = ? ORDER BY created_at, id`).all(state)
     : db.prepare(`${cols} ORDER BY created_at, id`).all();
-  return rows.map((r) => ({ id: r.id, title: r.title, seat: r.seat_id ?? null, state: r.state }));
+  return rows.map((r) => ({
+    id: r.id,
+    title: r.title,
+    seat: r.seat_id ?? null,
+    state: r.state,
+    project: r.project_id ?? null,
+    delegatedAt: numberOrNull(r.delegated_at),
+    lastActivityAt: numberOrNull(r.last_activity_at),
+    blocked: r.blocked_reason != null,
+    blockedReason: r.blocked_reason ?? null,
+    blockedAt: numberOrNull(r.blocked_at),
+  }));
 }
 
 /**
@@ -196,16 +301,34 @@ export function listIntents(db, input = {}) {
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {string} id
  * @returns {{ok:boolean, id:string, title?:string, criteria?:string, state?:string, seat?:string|null,
- *   result?:string|null, artifacts?:object[], artifactsRegistered?:boolean, submitAuth?:string|null,
- *   createdAt?:number, closedAt?:number|null, reason?:string}}
+ *   project?:string|null, result?:string|null, artifacts?:object[], artifactsRegistered?:boolean,
+ *   submitAuth?:string|null, createdAt?:number, delegatedAt?:number|null, lastActivityAt?:number|null,
+ *   closedAt?:number|null, blocked?:boolean, blockedReason?:string|null, blockedAt?:number|null,
+ *   attempts?:object[], reason?:string}}
  */
 export function getIntent(db, id) {
   const key = String(id ?? '').trim();
   if (!key) throw new Error('intent show 需要 id');
   const row = db.prepare('SELECT * FROM b_intents WHERE id = ?').get(key);
   if (!row) return { ok: false, id: key, reason: `无此任务：${key}` };
-  let artifacts = [];
-  try { artifacts = JSON.parse(row.artifacts ?? '[]'); } catch { artifacts = []; }
+  const artifacts = parseArtifacts(row.artifacts);
+  const attempts = db.prepare(`
+    SELECT attempt, result, artifacts, submit_auth, verdict, note, submitted_at, decided_at,
+           decided_by_role, decided_by_seat_id, decided_by_session_id
+    FROM b_attempts WHERE intent_id = ? ORDER BY attempt ASC
+  `).all(key).map((a) => ({
+    attempt: Number(a.attempt),
+    result: a.result,
+    artifacts: parseArtifacts(a.artifacts),
+    submitAuth: a.submit_auth ?? null,
+    verdict: a.verdict ?? null,
+    note: a.note ?? null,
+    submittedAt: numberOrNull(a.submitted_at),
+    decidedAt: numberOrNull(a.decided_at),
+    decidedByRole: a.decided_by_role ?? null,
+    decidedBySeatId: a.decided_by_seat_id ?? null,
+    decidedBySessionTail: a.decided_by_session_id == null ? null : String(a.decided_by_session_id).slice(-8),
+  }));
   return {
     ok: true,
     id: row.id,
@@ -213,12 +336,19 @@ export function getIntent(db, id) {
     criteria: row.criteria,
     state: row.state,
     seat: row.seat_id ?? null,
+    project: row.project_id ?? null,
     result: row.result ?? null,
     artifacts,
     artifactsRegistered: artifacts.length > 0,
     submitAuth: row.submit_auth ?? null,
     createdAt: Number(row.created_at),
-    closedAt: row.closed_at == null ? null : Number(row.closed_at),
+    delegatedAt: numberOrNull(row.delegated_at),
+    lastActivityAt: numberOrNull(row.last_activity_at),
+    closedAt: numberOrNull(row.closed_at),
+    blocked: row.blocked_reason != null,
+    blockedReason: row.blocked_reason ?? null,
+    blockedAt: numberOrNull(row.blocked_at),
+    attempts,
   };
 }
 
@@ -249,6 +379,8 @@ export function firstContactMessage(v) {
     '',
     `你被派了一件事：任务 id ${v.id}；要做：${v.title}；判据：${v.criteria}`,
     `交卷凭据：${v.token}（下面调用若被拒，把它原样带上）`,
+    '开工前必须先绑定席位，否则没有该席位的记忆视角，也不能使用 seat 授权交卷：',
+    `调 org bind，参数：\`seat_id\` = ${v.seatId}，\`id\` = ${v.id}，\`token\` = ${v.token}。绑定失败先向我报告，不要开始实质修改。`,
     '完成后必须做两件事，缺一不算交付：',
     // 字段名**各自用反引号包住**：测试按「反引号里的名字」逐个查 intent 的 schema
     // （把 `token` 改名成 `secret` 必须红）——所以这里不许写成整段 JSON 再包一个大反引号。
@@ -301,8 +433,8 @@ function pickChildSessionId(value) {
  * 仍然走宿主工具，是因为它一并包了 descriptor / catalog 投影 / preset / 模型 / 权限 /
  * 完成后自动投递回执；`cwd` 只是它承担的其中一项。**别为了补 cwd 又回去手搓那个 create。**
  *
- * ⚠ **宿主 `subagent` 工具不回传会话 id（真机实测）**。因此**交卷主路（会话 id 比对）在生产上
- * 通常不可用**，口令备路是实际生效的那条——`submit_auth` 会记录是哪一条（`'session'` / `'token'`）。
+ * ⚠ **宿主 `subagent` 工具不回传会话 id（真机实测）**。因此旧交卷主路通常不可用；
+ * 子代理先绑定席位，之后走 seat；项目负责人可走 owner；token 仍是兼容备路。
  * 派发成功后 `child_session_id` 很可能是 NULL，`last_error` 会写明这件事；**不许编 id**。
  * 走官方工具，descriptor / catalog / preset / 模型 / 权限 / 完成后回执都由宿主包办。
  *
@@ -314,7 +446,7 @@ function pickChildSessionId(value) {
  * | 子代理跑失败 / 不回 | **停在 `delegated`** | 无（我们知道派出去了，只是不知结果） |
  *
  * @param {import('node:sqlite').DatabaseSync} db
- * @param {{id?:string, seatId?:string, callerSession?:string|null,
+ * @param {{id?:string, seatId?:string, callerSession?:string|null, hasSkills?:boolean, now?:number,
  *   tools?:any, exec?:any, makeToken?:()=>string,
  *   onFail?:(stage:'dispatch', message:string)=>void, log?:(m:string)=>void,
  *   probeApi?:(handles:Record<string, any>)=>void,
@@ -327,19 +459,39 @@ export async function delegateIntent(db, input = {}) {
   if (!key) throw new Error('intent delegate 需要 id');
   const seatId = String(input.seatId ?? '').trim();
   if (!seatId) throw new Error('intent delegate 需要 seat_id');
+  const now = input.now ?? Date.now();
 
   // 1 任务存在且 open
-  const task = db.prepare('SELECT id, title, criteria, state FROM b_intents WHERE id = ?').get(key);
+  const task = db.prepare(`
+    SELECT id, title, criteria, state, project_id, blocked_reason, blocked_at FROM b_intents WHERE id = ?
+  `).get(key);
   if (!task) return { ok: false, id: key, reason: `无此任务：${key}` };
   if (task.state !== 'open') {
     return { ok: false, id: key, state: task.state, reason: `任务 ${key} 当前状态是 ${task.state}，只有 open 能派` };
   }
 
   // 2 席位存在且 active
-  const seat = db.prepare('SELECT seat_id, post_id, state FROM b_seats WHERE seat_id = ?').get(seatId);
+  const seat = db.prepare('SELECT seat_id, post_id, project_id, state FROM b_seats WHERE seat_id = ?').get(seatId);
   if (!seat) return { ok: false, id: key, state: 'open', woken: false, reason: `席位 ${seatId} 不存在` };
   if (seat.state !== 'active') {
     return { ok: false, id: key, state: 'open', woken: false, reason: `席位 ${seatId} 已归档，不能派` };
+  }
+  if (task.project_id && seat.project_id && task.project_id !== seat.project_id) {
+    return {
+      ok: false, id: key, state: 'open', woken: false,
+      reason: `任务属于项目 ${task.project_id}，席位 ${seatId} 属于 ${seat.project_id}，不能跨项目派发`,
+    };
+  }
+  // 未显式挂项目的任务采用责任席位项目；已有项目归属时绝不随改派漂移。
+  const projectId = task.project_id ?? seat.project_id ?? null;
+
+  // 席位状态必须作用于真实动作：确定的 blocked 才拦；pending/unverified 是校验能力或时效问题，不误伤派活。
+  const readiness = seatStatus(db, { hasSkills: input.hasSkills }).find((s) => s.seatId === seatId);
+  if (readiness?.state === 'blocked') {
+    return {
+      ok: false, id: key, state: 'open', woken: false,
+      reason: `席位 ${seatId} 不可用：${readiness.reasons.join('；') || '未通过装配校验'}`,
+    };
   }
 
   /*
@@ -365,10 +517,11 @@ export async function delegateIntent(db, input = {}) {
 
   // 5 **先写库再派发**：派发成功而库没写，子代理交卷时会找不到任务。
   db.prepare(`
-    UPDATE b_intents SET state = 'delegated', seat_id = ?, child_session_id = NULL, submit_token = ?,
-      submit_auth = NULL, last_error = NULL
+    UPDATE b_intents SET state = 'delegated', seat_id = ?, project_id = ?, child_session_id = NULL,
+      submit_token = ?, submit_auth = NULL, last_error = NULL, delegated_at = ?, last_activity_at = ?,
+      blocked_reason = NULL, blocked_at = NULL
     WHERE id = ? AND state = 'open'
-  `).run(seatId, token, key);
+  `).run(seatId, projectId, token, now, now, key);
 
   /**
    * 失败收口：回 `open` + `last_error`。这一跳**没有真派出去**，所以把痕迹清掉
@@ -379,9 +532,10 @@ export async function delegateIntent(db, input = {}) {
     try { input.probeApi?.({}); } catch { /* 探针不许影响主路径 */ }
     try {
       db.prepare(`
-        UPDATE b_intents SET state = 'open', child_session_id = NULL, submit_token = NULL, last_error = ?
+        UPDATE b_intents SET state = 'open', child_session_id = NULL, submit_token = NULL,
+          delegated_at = NULL, last_error = ?, last_activity_at = ?, blocked_reason = ?, blocked_at = ?
         WHERE id = ? AND state = 'delegated'
-      `).run(message, key);
+      `).run(message, now, task.blocked_reason ?? null, task.blocked_at ?? null, key);
     } catch { /* 写不进去也照原样返回，不吞掉真实原因 */ }
     return { ok: false, id: key, state: 'open', woken: false, stage, reason: message };
   };
@@ -475,10 +629,11 @@ export async function delegateIntent(db, input = {}) {
    */
   const childId = picked.id;
   if (childId) {
-    db.prepare('UPDATE b_intents SET child_session_id = ? WHERE id = ?').run(childId, key);
+    db.prepare('UPDATE b_intents SET child_session_id = ?, last_activity_at = ? WHERE id = ?')
+      .run(childId, now, key);
   } else {
-    db.prepare('UPDATE b_intents SET last_error = ? WHERE id = ?')
-      .run('已派发；宿主未回传会话 id（已确认按 token 备路交卷）', key);
+    db.prepare('UPDATE b_intents SET last_error = ?, last_activity_at = ? WHERE id = ?')
+      .run('已派发；宿主未回传会话 id（子代理先绑定席位，之后按 seat 或 token 交卷）', now, key);
   }
 
   return {
@@ -488,61 +643,186 @@ export async function delegateIntent(db, input = {}) {
 }
 
 /**
- * 验收（关任务）。**这是 `submitted` 唯一的出口**。
+ * Lead 验收 / 打回 / 取消。
  *
- * 没有它，三件事会互相锁死：`## 待处理` 的「⏳ 已交卷待验收」永远亮着没人能清、
- * `archiveSeat` 的闸（未结任务不许归档）会把这个席位**永久锁死**、任务走到 `submitted` 就没有下一跳。
- * **"让它可见"和"让它可处置"是同一件事的两半**——只做前半，得到的是一个关不掉的灯。
- *
- * 只接受 `state === 'submitted'`：其余状态要么还没交卷（`open`/`delegated`，该走 submit），
- * 要么已经结过（`done`/`abandoned`，重复验收会把结论覆盖掉）。
- *
- * **出口按状态给，不是一刀切**（状态机里最贵的是"某个状态没有出边"）：
- * | from | 允许的 verdict | 含义 |
+ * | from | verdict | 含义 |
  * |---|---|---|
- * | `submitted` | `done` / `abandoned` | 验收通过 / 打回 |
- * | `open` / `delegated` | 仅 `abandoned` | 放弃：没派出去 / 派出去没回（#397 明确接受的失败形态） |
- * | `done` / `abandoned` | 无（终态） | 拒，理由点名当前状态 |
+ * | `submitted` | `done` / `rejected` | 通过 / 打回返工；rejected 必须有 note |
+ * | `open` / `delegated` / `rejected` | `cancelled` | 取消，和验收不通过是两种事实 |
+ * | `done` / `cancelled` | 无 | 终态 |
  *
- * 判据一句话：**`done` 只能从 `submitted` 来**（没交卷不能说完成），
- * **`abandoned` 从任何非终态都能来**（放弃不需要理由充分）。
- * ⚠ 所以 `delegated`（派出去没人回）不会再把席位锁死——那是本设计里**最常见的**停滞态。
+ * done / rejected 与当前 attempt 的 verdict、note、decided_at 及验收人审计同事务写入；
+ * rejected 不是终态，closed_at 必须为 NULL。所有任务写都推进 last_activity_at。
  *
- * ⚠ **现在任何会话都能关**：`b_intents` 里没有存"派发方会话"，所以没有"只有 Lead 能验收"的判据。
- * 这是一个**待收窄的口子**（要收窄得先加列），先记在这里，不假装已经收窄。
- *
- * **没有 `note` 参数**：收了不存就是假参数（`open` 的 `scope` 上已经定过这条）。
- * 交卷正文（`result`）是子代理的原话，验收不许覆盖它。
+ * 同一 Lead 的任意根会话窗口都使用 Lead 处置语义，不为每个 root 另造 lead_id。
+ * 非 Lead 只允许当前绑定活跃 owner 席位的项目负责人审本项目其他席位的提交；
+ * owner 自己交卷或责任席位就是 owner 时禁止自审，只能 Lead 验收。cancelled 始终 Lead-only。
  *
  * @param {import('node:sqlite').DatabaseSync} db
- * @param {{id?:string, verdict?:string, now?:number}} [input]
- * @returns {{ok:boolean, id:string, state?:string, closed_at?:number, reason?:string}}
+ * @param {{id?:string, verdict?:string, note?:string, now?:number,
+ *   callerIsLead?:boolean, callerSessionId?:string|null}} [input]
+ * @returns {{ok:boolean, id:string, state?:string, closed_at?:number|null, attempt?:number, reason?:string}}
  */
 export function closeIntent(db, input = {}) {
   const key = String(input.id ?? '').trim();
   if (!key) throw new Error('intent close 需要 id');
   const verdict = String(input.verdict ?? '').trim();
-  if (verdict !== 'done' && verdict !== 'abandoned') {
-    throw new Error(`intent close 的 verdict 只能是 done / abandoned（收到 ${verdict || '空'}）`);
+  if (!['done', 'rejected', 'cancelled'].includes(verdict)) {
+    throw new Error(`intent close 的 verdict 只能是 done / rejected / cancelled（收到 ${verdict || '空'}）`);
   }
+  const note = String(input.note ?? '').trim();
+  if (verdict === 'rejected' && !note) throw new Error('rejected 必须给非空 note（怎样才算改好）');
   const now = input.now ?? Date.now();
-  const row = db.prepare('SELECT state FROM b_intents WHERE id = ?').get(key);
+  const callerSessionId = typeof input.callerSessionId === 'string' && input.callerSessionId.trim()
+    ? input.callerSessionId.trim()
+    : null;
+  const row = db.prepare('SELECT state, project_id, seat_id FROM b_intents WHERE id = ?').get(key);
   if (!row) return { ok: false, id: key, reason: `无此任务：${key}` };
-  // **`done` 只能从 submitted 来**；**`abandoned` 从任何非终态都能来**。
-  // 终态用补集写，不枚举——加新状态时不会静默把它当成"可以再关一次"。
-  const terminal = row.state === 'done' || row.state === 'abandoned';
-  if (terminal) {
+  if (INTENT_TERMINAL_STATES.includes(row.state) || row.state === 'abandoned') {
+    // abandoned 只允许出现在迁移前/手工旧数据中；即便跳过迁移也仍然是历史终态，不能复活。
     return { ok: false, id: key, state: row.state, reason: `任务 ${key} 当前状态是 ${row.state}（终态，不能再关）` };
   }
-  if (verdict === 'done' && row.state !== 'submitted') {
-    return { ok: false, id: key, state: row.state, reason: `任务 ${key} 当前状态是 ${row.state}，done 只能从 submitted 来（没交卷不能说完成）` };
+  if ((verdict === 'done' || verdict === 'rejected') && row.state !== 'submitted') {
+    return {
+      ok: false, id: key, state: row.state,
+      reason: `任务 ${key} 当前状态是 ${row.state}，${verdict} 只能从 submitted 来`,
+    };
   }
-  // 交卷正文（`result`）是子代理的原话：验收只改状态与 `closed_at`，**不碰 result**。
-  // 判据与写入同一句 WHERE：**非终态**都能走（不是只 submitted）——枚举法会和上面那条判据漂移。
+  if (verdict === 'cancelled') {
+    // 取消是 Lead 的控制面决定；项目 owner 没有旁路，即使它本来就是本项目的 owner。
+    if (input.callerIsLead !== true) {
+      return { ok: false, id: key, state: row.state, reason: `授权失败：任务 ${key} 只有 Lead 能取消` };
+    }
+    if (!['open', 'delegated', 'rejected'].includes(row.state)) {
+      return {
+        ok: false, id: key, state: row.state,
+        reason: `任务 ${key} 当前状态是 ${row.state}，cancelled 只适用于 open / delegated / rejected`,
+      };
+    }
+    const r = db.prepare(`
+      UPDATE b_intents SET state = 'cancelled', closed_at = ?, last_activity_at = ?
+      WHERE id = ? AND state IN ('open','delegated','rejected')
+    `).run(now, now, key);
+    if (!r.changes) return { ok: false, id: key, state: row.state, reason: `任务 ${key} 的状态在验收前被改了，本次未写入` };
+    return { ok: true, id: key, state: 'cancelled', closed_at: now };
+  }
+
+  let decidedByRole = 'lead';
+  let decidedBySeatId = null;
+  if (input.callerIsLead !== true) {
+    if (!callerSessionId || !row.project_id) {
+      return {
+        ok: false, id: key, state: row.state,
+        reason: `授权失败：任务 ${key} 的非 Lead 验收必须由已绑定的项目负责人会话发起`,
+      };
+    }
+    const owner = db.prepare(`
+      SELECT p.owner_seat_id FROM b_projects p
+      JOIN b_seats s ON s.seat_id = p.owner_seat_id
+      WHERE p.project_id = ? AND s.session_id = ? AND s.state = 'active'
+    `).get(row.project_id, callerSessionId);
+    if (!owner) {
+      return {
+        ok: false, id: key, state: row.state,
+        reason: `授权失败：调用方不是项目 ${row.project_id} 当前绑定的活跃负责人，不能验收或跨项目验收`,
+      };
+    }
+    decidedByRole = 'owner';
+    decidedBySeatId = owner.owner_seat_id;
+  }
+
+  try {
+    return transact(db, () => {
+      const current = db.prepare(`
+        SELECT attempt, submit_auth FROM b_attempts WHERE intent_id = ? ORDER BY attempt DESC LIMIT 1
+      `).get(key);
+      if (!current) throw new IntentWriteConflict(`任务 ${key} 没有可验收的 attempt，不能凭当前摘要伪造验收历史`);
+      if (decidedByRole === 'owner'
+          && (current.submit_auth === 'owner' || row.seat_id === decidedBySeatId)) {
+        throw new IntentWriteConflict(
+          `项目负责人不能自审：任务 ${key} 是负责人本人交卷或本人责任席位，只能由 Lead 验收`,
+        );
+      }
+      const a = db.prepare(`
+        UPDATE b_attempts
+        SET verdict = ?, note = ?, decided_at = ?, decided_by_role = ?,
+            decided_by_seat_id = ?, decided_by_session_id = ?
+        WHERE intent_id = ? AND attempt = ? AND verdict IS NULL
+      `).run(
+        verdict, note || null, now, decidedByRole, decidedBySeatId, callerSessionId,
+        key, current.attempt,
+      );
+      if (!a.changes) throw new IntentWriteConflict(`任务 ${key} 的 attempt ${current.attempt} 已有验收结论或不存在`);
+
+      const closedAt = verdict === 'done' ? now : null;
+      const r = db.prepare(`
+        UPDATE b_intents SET state = ?, closed_at = ?, last_activity_at = ?
+        WHERE id = ? AND state = 'submitted'
+      `).run(verdict, closedAt, now, key);
+      if (!r.changes) throw new IntentWriteConflict(`任务 ${key} 的状态在判定与写入之间被改了（并发验收？），本次未写入`);
+      return { ok: true, id: key, state: verdict, closed_at: closedAt, attempt: Number(current.attempt) };
+    });
+  } catch (e) {
+    if (e instanceof IntentWriteConflict) return { ok: false, id: key, state: row.state, reason: e.message };
+    throw e;
+  }
+}
+
+/** Lead 将 rejected 重开为 open；历史 attempts 不动，重派由 delegate 生成新凭据。 */
+export function reopenIntent(db, input = {}) {
+  const key = String(input.id ?? '').trim();
+  if (!key) throw new Error('intent reopen 需要 id');
+  const row = db.prepare('SELECT state FROM b_intents WHERE id = ?').get(key);
+  if (!row) return { ok: false, id: key, reason: `无此任务：${key}` };
+  if (input.callerIsLead !== true) {
+    return { ok: false, id: key, state: row.state, reason: `授权失败：任务 ${key} 只能由 Lead 重开` };
+  }
+  if (row.state !== 'rejected') {
+    return { ok: false, id: key, state: row.state, reason: `任务 ${key} 当前状态是 ${row.state}，只有 rejected 能重开` };
+  }
+  const now = input.now ?? Date.now();
   const r = db.prepare(`
-    UPDATE b_intents SET state = ?, closed_at = ?
-    WHERE id = ? AND state NOT IN ('done','abandoned')
-  `).run(verdict, now, key);
-  if (!r.changes) return { ok: false, id: key, reason: `任务 ${key} 的状态在判定与写入之间被改了（并发验收？），本次未写入` };
-  return { ok: true, id: key, state: verdict, closed_at: now };
+    UPDATE b_intents SET state = 'open', closed_at = NULL, blocked_reason = NULL, blocked_at = NULL,
+      last_activity_at = ?
+    WHERE id = ? AND state = 'rejected'
+  `).run(now, key);
+  if (!r.changes) return { ok: false, id: key, state: row.state, reason: `任务 ${key} 的状态在重开前被改了，本次未写入` };
+  return { ok: true, id: key, state: 'open', closed_at: null };
+}
+
+/**
+ * 设置正交阻塞：只记录控制面为什么等待，不把 Team 的 ready/in_progress 复制进来。
+ * block 仅适用于 open/delegated/rejected；unblock 只清字段，不改变任务状态。
+ */
+export function setIntentBlocked(db, input = {}) {
+  const key = String(input.id ?? '').trim();
+  if (!key) throw new Error('intent blocked 需要 id');
+  if (typeof input.blocked !== 'boolean') throw new Error('blocked 必须是 boolean');
+  const row = db.prepare('SELECT state FROM b_intents WHERE id = ?').get(key);
+  if (!row) return { ok: false, id: key, reason: `无此任务：${key}` };
+  if (input.callerIsLead !== true) {
+    return { ok: false, id: key, state: row.state, reason: `授权失败：任务 ${key} 只能由 Lead 设置或解除阻塞` };
+  }
+  const now = input.now ?? Date.now();
+  if (!input.blocked) {
+    db.prepare(`
+      UPDATE b_intents SET blocked_reason = NULL, blocked_at = NULL, last_activity_at = ? WHERE id = ?
+    `).run(now, key);
+    return { ok: true, id: key, state: row.state, blocked: false, blockedReason: null, blockedAt: null };
+  }
+
+  const reason = String(input.reason ?? '').trim();
+  if (!reason) throw new Error('设置阻塞必须给非空 reason');
+  if (!['open', 'delegated', 'rejected'].includes(row.state)) {
+    return {
+      ok: false, id: key, state: row.state,
+      reason: `任务 ${key} 当前状态是 ${row.state}，只有 open / delegated / rejected 能设置阻塞`,
+    };
+  }
+  const r = db.prepare(`
+    UPDATE b_intents SET blocked_reason = ?, blocked_at = ?, last_activity_at = ?
+    WHERE id = ? AND state IN ('open','delegated','rejected')
+  `).run(reason, now, now, key);
+  if (!r.changes) return { ok: false, id: key, state: row.state, reason: `任务 ${key} 的状态在设置阻塞前被改了，本次未写入` };
+  return { ok: true, id: key, state: row.state, blocked: true, blockedReason: reason, blockedAt: now };
 }

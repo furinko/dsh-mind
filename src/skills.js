@@ -1,4 +1,4 @@
-﻿/**
+/**
  * dsh-mind 自产技能。
  *
  * 为什么注册成**运行时技能**而不是建 `.dsh/skills/` 目录：
@@ -97,24 +97,28 @@ remember { kind: "lesson", scope: "seat:<项目>/<席位>", title: "…", derive
 ## 三个对象，别混
 - **岗位（post）**：持久的专业身份，跨项目。文件在 \`members/<id>.md\`，库里投影成 \`b_posts\`
 - **席位（seat）**：一个岗位在某一个项目里的存在。\`org open\` 建，\`org archive\` 归档（不删行）
-- **任务（intent）**：挂在一个席位上的活。\`open → delegated → submitted → done|abandoned\`
+- **任务（intent）**：挂在项目与席位上的工作单。\`open → delegated → submitted → done|rejected\`；rejected 可 reopen 重派；取消用 cancelled
 
 ## 顺序
 1. \`org open { seat_id, post_id, project_id }\`
 2. \`intent open { title, criteria }\` —— **criteria 写不出"怎样算完成"就别开**
 3. \`intent delegate { id, seat_id }\` —— 派活只有这一个入口
-4. 子代理交卷后：\`intent close { id, verdict: "done" }\`（没交卷不能说完成）
-5. 活干完了才 \`org archive\`；**还有未结任务时归档会被拒**，那是故意的
+4. 子代理先按首条消息调 \`org bind\`，带 \`seat_id / id / token\`；绑定后才有该席位的记忆视角与 seat 交卷路径
+5. 成员提交可由项目 owner 或 Lead 验收；owner 的综合提交只能由 Lead 验收，子代理不能自审
+6. 活干完了才 \`org archive\`；**还有未结任务时归档会被拒**，那是故意的
 
 ## 派活纪律
 - **不许"每轮自动派活"**：不派只是慢，派错是错
 - 成员应比 lead 更专业：专业问题让成员自己判断，别把答案一起塞过去
 - 交卷必须写产物引用或结论；卡住了也要写明卡在哪
-- 子代理**不会回传会话 id**（宿主限制），所以交卷走注入的一次性凭据
+- 宿主派活回执不含子会话 id；子代理先用任务 \`id + token\` 绑定席位，之后可走 seat 交卷，token 仍作备路
 
 ## 验收
+- Lead 是组织级单一身份，所有根会话都是同一 Lead 的工作窗口；最终验收、取消与 Project 关闭可由任意 Lead 窗口执行
+- 项目 owner 可验收/拒收本项目内成员提交，但不能自审、跨项目、取消或关闭 Project
 - \`done\` 只能从 \`submitted\` 来
-- \`abandoned\` 可以从任何非终态来（放弃不需要理由充分）
+- \`rejected\` 只从 submitted 来且必须留验收意见；可 reopen 返工，历次 attempt 不覆盖
+- \`cancelled\` 是取消，不是拒收；只从 open/delegated/rejected 来
 - 验收**不覆盖**交卷正文——那是子代理的原话
 
 ## 交付要让别人看得见
@@ -139,6 +143,7 @@ intent { action: "submit", id: "t-3", result: "…", artifacts: [{ ref: "docs/RE
 
 ## 一句话
 **先判一件事归谁做，再动工具；判完就记账，别靠记忆。**
+Lead 是组织级单一身份，多根会话窗口通过 mind 共享长期信息；Team 执行现场仍按窗口隔离。
 
 ## 一级判断：自己做 / 派给席位 / 立项
 - **自己做**：需求小、你手上信息够、不需要别人的专业判断时不派（**每轮自动派活是禁止的**）
@@ -152,8 +157,14 @@ intent { action: "submit", id: "t-3", result: "…", artifacts: [{ ref: "docs/RE
 4. 子代理交卷后 \`intent show { id }\` 看产物，再 \`intent close { id, verdict }\`
 5. 活干完才 \`org archive\`（还有未结任务时会被拒，那是故意的）
 
+## 大型项目的最小控制面
+- 先准备同项目的 active 负责人席位，再 \`org project_open { project_id, goal, owner_seat_id }\`
+- \`intent open\` 带 \`project_id\`；Team 只通过 \`team_link\` 保存 root/task 引用，不复制执行状态
+- 验收打回用 \`close rejected + note\`，再 \`reopen\`；取消用 \`cancelled\`，两者不许混
+
 ## 交出去的时候要带上什么
-派活的首条消息由插件自动拼：**岗位卡的身份核心 + 规则 + 判据 + 交卷契约**。
+派活的首条消息由插件自动拼：**岗位卡的身份核心 + 规则 + 判据 + 席位绑定与交卷契约**。
+子代理开工前必须按首条消息完成 \`org bind\`；根会话负责最终验收，执行者不能自行 close。
 你不需要在 prompt 里重复这些；但**判据必须你自己写清楚**，它不会被自动生成。
 
 ## 成员卡住了怎么办

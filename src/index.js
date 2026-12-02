@@ -20,7 +20,10 @@ import { headlines, renderHeadlines } from './headlines.js';
 import { replaySession } from './replay.js';
 import { sessionBlock, markAllSkillRefsStale, refreshSkillRefs, noteSkillsSeen,
   openSeat, archiveSeat, bindSeat, setSkillRefs, seatStatus } from './org.js';
-import { openIntent, submitIntent, closeIntent, getIntent, listIntents, delegateIntent, INTENT_STATES } from './intents.js';
+import { openIntent, submitIntent, closeIntent, reopenIntent, setIntentBlocked,
+  getIntent, listIntents, delegateIntent, INTENT_STATES } from './intents.js';
+import { openProject, listProjects, closeProject } from './projects.js';
+import { linkIntentTeam, listIntentTeamLinks } from './team-links.js';
 import { indexPosts } from './posts.js';
 
 export const name = 'dsh-mind';
@@ -65,6 +68,25 @@ function text(v) {
 
 /** @param {object} schema */
 const out = (schema) => ({ schema, render: (_a, v) => text(v) });
+
+/**
+ * 证据边的唯一工具 schema：字符串沿用旧格式，对象显式携带证据方向。
+ * 单条与批量入口共用同一份，避免模型按提示词写出边对象时被其中一道入口拒绝。
+ */
+const DERIVED_FROM_ITEM_SCHEMA = {
+  oneOf: [
+    { type: 'string' },
+    {
+      type: 'object',
+      properties: {
+        id: { type: 'string' },
+        polarity: { type: 'string', enum: ['supports', 'refutes'] },
+      },
+      required: ['id'],
+      additionalProperties: false,
+    },
+  ],
+};
 
 /**
  * **何时写记忆** —— 固定指令，静态文本。
@@ -208,6 +230,19 @@ function callerSessionId(args2) {
 }
 
 /**
+ * 当前调用方是不是根会话 Lead。宿主会给子代理 header 写 origin:'subagent'；
+ * 根会话没有该值。会话 id 与 origin 都只从 execute 第二参读取，调用方无法在工具参数里伪造。
+ */
+function callerIsRoot(args2) {
+  if (!callerSessionId(args2)) return false;
+  try {
+    return args2?.agent?.session?.header?.origin !== 'subagent';
+  } catch {
+    return false;
+  }
+}
+
+/**
  * 本会话的**默认视角**——「我现在在哪个项目、戴的是哪个席位」。
  *
  * 为什么需要它：`recall` 的 `projects` 一旦缺省成 `[]`，可见集就只剩 `org` + `seat:lead`；
@@ -335,7 +370,7 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
               + '钉住的条目会在标题层「你钉住的」里一直出现，不按时间淘汰。',
           },
           supports: { type: 'array', items: { type: 'string' } },
-          derivedFrom: { type: 'array', items: { type: 'string' } },
+          derivedFrom: { type: 'array', items: DERIVED_FROM_ITEM_SCHEMA },
           outcome: { type: 'string', enum: ['success', 'failure', 'corrected'] },
           precondition: { type: 'string' },
           exception: { type: 'string' },
@@ -361,7 +396,7 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
                 scopeId: { type: 'string' },
                 pinned: { type: 'boolean', description: '同单条：用户明确说"别忘"时才给 true' },
                 supports: { type: 'array', items: { type: 'string' } },
-                derivedFrom: { type: 'array', items: { type: 'string' } },
+                derivedFrom: { type: 'array', items: DERIVED_FROM_ITEM_SCHEMA },
                 outcome: { type: 'string', enum: ['success', 'failure', 'corrected'] },
               },
             },
@@ -441,14 +476,25 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
     // 写入只走 openSeat / archiveSeat / setSkillRefs——和事件路径同一批函数，不另写 SQL。
     {
       name: 'org',
-      description: '岗位与席位：open（开席位）/ archive（归档席位，不删行）/ '
-        + 'bind（把席位绑到**本会话**：会话 id 由插件从宿主读，不接受调用方传参）/ '
-        + 'list（列出现有席位与绑定）。',
+      description: '组织与项目：open/archive/bind/list 管理席位；'
+        + 'project_open/project_list/project_close 管理最小项目对象（目标、负责人、状态；变更仅 Lead）。',
       parameters: {
         type: 'object',
         properties: {
-          action: { type: 'string', enum: ['open', 'archive', 'bind', 'list'] },
+          action: {
+            type: 'string',
+            enum: ['open', 'archive', 'bind', 'list', 'project_open', 'project_list', 'project_close'],
+          },
           seat_id: { type: 'string' },
+          owner_seat_id: { type: 'string', description: 'project_open 用：同项目 active 负责人席位' },
+          goal: { type: 'string', description: 'project_open 用：项目要达成的结果' },
+          verdict: { type: 'string', enum: ['done', 'cancelled'], description: 'project_close 用' },
+          state: {
+            type: 'string', enum: ['active', 'done', 'cancelled', 'all'],
+            description: 'project_list 用：默认 active；all 包含历史项目',
+          },
+          id: { type: 'string', description: '子代理绑定用：被派 intent 的 id' },
+          token: { type: 'string', description: '子代理绑定用：首条消息注入的一次性任务凭据' },
           post_id: { type: 'string' },
           project_id: { type: 'string' },
           roles: { type: 'array', items: { type: 'string' } },
@@ -466,10 +512,56 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
           if (!sessionId) {
             return { ok: false, action: 'bind', seat_id: a.seat_id, reason: '宿主未提供调用方会话 id' };
           }
+          const lead = callerIsRoot(args2);
+          if (!lead) {
+            // 子代理不能凭 seat_id 冒领岗位：必须证明这就是自己收到的那份派活。
+            if (!a.id || !a.token) {
+              return {
+                ok: false, action: 'bind', seat_id: a.seat_id,
+                reason: '子代理绑定必须同时提供被派任务的 id 与 token；根会话可直接绑定',
+              };
+            }
+            const grant = db.prepare(
+              "SELECT submit_token FROM b_intents WHERE id = ? AND seat_id = ? AND state = 'delegated'",
+            ).get(a.id, a.seat_id);
+            if (!grant || !grant.submit_token || String(a.token) !== String(grant.submit_token)) {
+              return {
+                ok: false, action: 'bind', seat_id: a.seat_id,
+                reason: `绑定授权失败：任务 ${a.id}、席位 ${a.seat_id} 与 token 不匹配，或任务不在 delegated 状态`,
+              };
+            }
+          }
           try {
-            return { ok: true, action: 'bind', ...bindSeat(db, { seat_id: a.seat_id, sessionId }) };
+            return {
+              ok: true, action: 'bind', bindAuth: lead ? 'lead' : 'token',
+              ...bindSeat(db, { seat_id: a.seat_id, sessionId }),
+            };
           } catch (e) {
             return { ok: false, action: 'bind', seat_id: a.seat_id, reason: e.message };
+          }
+        }
+        if (a.action === 'project_list') {
+          return { ok: true, action: a.action, projects: listProjects(db, { state: a.state }) };
+        }
+        if (a.action === 'project_open' || a.action === 'project_close') {
+          if (!callerIsRoot(args2)) {
+            return { ok: false, action: a.action, reason: '项目开立与关闭只允许当前根会话 Lead' };
+          }
+          try {
+            if (a.action === 'project_open') {
+              return {
+                ok: true, action: a.action,
+                ...openProject(db, {
+                  project_id: a.project_id, goal: a.goal, owner_seat_id: a.owner_seat_id,
+                }),
+              };
+            }
+            return {
+              ok: true, action: a.action,
+              ...closeProject(db, { project_id: a.project_id, verdict: a.verdict }),
+            };
+          } catch (e) {
+            return { ok: false, action: a.action, projectId: a.project_id ?? null, reason: e.message };
           }
         }
         if (a.action === 'open') {
@@ -496,7 +588,10 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
         if (a.action === 'list') {
           return { ok: true, action: 'list', seats: seatStatus(db, { hasSkills: Boolean(hasSkills) }) };
         }
-        return { ok: false, reason: `未知 action：${a.action}（只有 open / archive / bind / list）` };
+        return {
+          ok: false,
+          reason: `未知 action：${a.action}（席位 open/archive/bind/list；项目 project_open/project_list/project_close）`,
+        };
       },
     },
 
@@ -505,19 +600,25 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
     // 顺序是「先写库再叫醒」——叫醒成功而库没写，子代理交卷时会找不到任务。
     {
       name: 'intent',
-      description: '任务载体：open（开任务，criteria 必填）/ '
-        + 'delegate（派给席位：建子代理并注入首条消息；会话 id 由插件读宿主）/ '
-        + 'submit（交卷：授权主路是派发给它的那次子会话，备路是一次性 token；可带 artifacts 登记交付物）/ '
-        + 'close（验收：submitted → done / abandoned，**这是 submitted 唯一的出口**）/ '
-        + 'show（看一条任务的全部内容：判据、交卷正文、交付物清单）/ '
-        + 'list（摘要，不含交卷正文）。',
+      description: '项目工作单：open/delegate/submit；Lead 可 close 全部合法状态，项目 owner 可验收/拒收本项目成员提交；'
+        + 'rejected 后由 Lead reopen；block/unblock 记控制面阻塞；team_link/team_links 只登记一对多 Team 引用；'
+        + 'show 返回判据、当前交卷与全部 attempts。提交授权为派生会话、责任席位、项目负责人或 token。',
       parameters: {
         type: 'object',
         properties: {
-          action: { type: 'string', enum: ['open', 'delegate', 'submit', 'close', 'show', 'list'] },
+          action: {
+            type: 'string',
+            enum: ['open', 'delegate', 'submit', 'close', 'reopen', 'block', 'unblock',
+              'team_link', 'team_links', 'show', 'list'],
+          },
           title: { type: 'string', description: 'open 用：一行说清要做什么' },
           criteria: { type: 'string', description: 'open 用，必填：怎样算完成（写不出就不许开）' },
+          project_id: { type: 'string', description: 'open 用：可选，所属 active Project；delegate 时校验/继承席位项目' },
           seat_id: { type: 'string', description: 'delegate 用：派给哪个席位（须已 open 且未归档）' },
+          note: { type: 'string', description: 'close rejected 用：验收打回意见，必填并写入当前 attempt' },
+          reason: { type: 'string', description: 'block 用：控制面阻塞原因；unblock 不需要' },
+          team_root_id: { type: 'string', description: 'team_link 用：Team 所在根 Session id' },
+          team_task_id: { type: 'string', description: 'team_link 用：该 root 内的 Team task id' },
           id: { type: 'string', description: 'delegate / submit / close / show 用：任务 id' },
           result: { type: 'string', description: 'submit 用：产物引用或结论；卡住了也要写明卡在哪' },
           artifacts: {
@@ -536,7 +637,10 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
             },
           },
           token: { type: 'string', description: 'submit 备路：派发时注入的一次性凭据（仅 delegated 时有效）' },
-          verdict: { type: 'string', enum: ['done', 'abandoned'], description: 'close 用：验收结论' },
+          verdict: {
+            type: 'string', enum: ['done', 'rejected', 'cancelled'],
+            description: 'close 用：done/rejected 仅 submitted；cancelled 仅 open/delegated/rejected',
+          },
           state: { type: 'string', enum: INTENT_STATES, description: 'list 用：只看某一状态' },
         },
         required: ['action'],
@@ -546,7 +650,10 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
         const a = args ?? {};
         if (a.action === 'open') {
           try {
-            return { action: 'open', ...openIntent(db, { title: a.title, criteria: a.criteria }) };
+            return {
+              action: 'open',
+              ...openIntent(db, { title: a.title, criteria: a.criteria, projectId: a.project_id }),
+            };
           } catch (e) {
             return { ok: false, action: 'open', reason: e.message };
           }
@@ -560,6 +667,8 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
                 seatId: a.seat_id,
                 // 父会话只从第二参读：args 里传的不采信
                 callerSession: callerSessionId(args2),
+                // 技能服务可能晚于插件加载，派活这一刻现场探测；blocked 判定不使用启动时旧快照。
+                hasSkills: Boolean(env.get?.('skills')),
                 // **走官方 `subagent` 工具**，不再自己 `agents.create`（手搓的必然缺 cwd）
                 tools: env.get?.('tools'),
                 exec: args2 ?? {},
@@ -593,6 +702,51 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
             return { ok: false, action: 'submit', id: a.id, reason: e.message };
           }
         }
+        if (a.action === 'reopen') {
+          try {
+            return {
+              ok: true, action: 'reopen',
+              ...reopenIntent(db, { id: a.id, callerIsLead: callerIsRoot(args2) }),
+            };
+          } catch (e) {
+            return { ok: false, action: 'reopen', id: a.id, reason: e.message };
+          }
+        }
+        if (a.action === 'block' || a.action === 'unblock') {
+          try {
+            return {
+              ok: true, action: a.action,
+              ...setIntentBlocked(db, {
+                id: a.id, blocked: a.action === 'block', reason: a.reason,
+                callerIsLead: callerIsRoot(args2),
+              }),
+            };
+          } catch (e) {
+            return { ok: false, action: a.action, id: a.id, reason: e.message };
+          }
+        }
+        if (a.action === 'team_links') {
+          try {
+            return { ok: true, action: a.action, id: a.id, links: listIntentTeamLinks(db, a.id) };
+          } catch (e) {
+            return { ok: false, action: a.action, id: a.id, reason: e.message };
+          }
+        }
+        if (a.action === 'team_link') {
+          if (!callerIsRoot(args2)) {
+            return { ok: false, action: a.action, id: a.id, reason: 'Team 引用关联只允许当前根会话 Lead' };
+          }
+          try {
+            return {
+              ok: true, action: a.action,
+              ...linkIntentTeam(db, {
+                intent_id: a.id, team_root_id: a.team_root_id, team_task_id: a.team_task_id,
+              }),
+            };
+          } catch (e) {
+            return { ok: false, action: a.action, id: a.id, reason: e.message };
+          }
+        }
         if (a.action === 'show') {
           try {
             return { action: 'show', ...getIntent(db, a.id) };
@@ -602,7 +756,13 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
         }
         if (a.action === 'close') {
           try {
-            return { action: 'close', ...closeIntent(db, { id: a.id, verdict: a.verdict }) };
+            return {
+              action: 'close',
+              ...closeIntent(db, {
+                id: a.id, verdict: a.verdict, note: a.note,
+                callerSessionId: callerSessionId(args2), callerIsLead: callerIsRoot(args2),
+              }),
+            };
           } catch (e) {
             return { ok: false, action: 'close', id: a.id, reason: e.message };
           }
@@ -614,7 +774,10 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
             return { ok: false, action: 'list', reason: e.message };
           }
         }
-        return { ok: false, reason: `未知 action：${a.action}（只有 open / delegate / submit / close / show / list）` };
+        return {
+          ok: false,
+          reason: `未知 action：${a.action}（open/delegate/submit/close/reopen/block/unblock/team_link/team_links/show/list）`,
+        };
       },
     },
 

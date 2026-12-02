@@ -16,6 +16,7 @@
  */
 import { catalog, stats, orphans } from './db.js';
 import { seatStatus } from './org.js';
+import { listProjects } from './projects.js';
 
 /** 路由前缀。一条 exact 路由 + 一个路径，够用就不开第二种。 */
 export const BOARD_PATH = '/mind-board/snapshot';
@@ -38,14 +39,20 @@ export function boardSnapshot(db, opts = {}) {
   // ① 现在：席位在做什么、哪些等验收、哪些派出去没回
   let seats = [];
   try { seats = seatStatus(db); } catch (e) { notices.push(`读不到席位状态：${e?.message ?? e}`); }
+  const projects = listProjects(db, { state: 'all' });
   const tasks = db.prepare(`
-    SELECT id, title, seat_id, state, created_at, closed_at, last_error, submit_auth
+    SELECT id, title, seat_id, project_id, state, created_at, delegated_at, last_activity_at,
+      closed_at, blocked_reason, blocked_at, last_error, submit_auth
     FROM b_intents ORDER BY created_at DESC
   `).all();
+  const activityOf = (t) => Number(t.last_activity_at ?? t.delegated_at ?? t.created_at);
   const submitted = tasks.filter((t) => t.state === 'submitted');
+  const rejected = tasks.filter((t) => t.state === 'rejected');
+  const blocked = tasks.filter((t) => t.blocked_reason);
   const delegated = tasks.filter((t) => t.state === 'delegated');
-  const stale = delegated.filter((t) => now - Number(t.created_at) > STALE_DELEGATED_MS);
-  const liveTasks = tasks.filter((t) => t.state !== 'done' && t.state !== 'abandoned');
+  // 长任务不能用创建时刻判停滞；成员进展、交卷、阻塞与重派都会刷新 last_activity_at。
+  const stale = delegated.filter((t) => now - activityOf(t) > STALE_DELEGATED_MS);
+  const liveTasks = tasks.filter((t) => !['done', 'cancelled', 'abandoned'].includes(t.state));
 
   // ② 记得：按作用域的可读存量 + 最近条目（只给标题，不给正文）
   const recent = db.prepare(`
@@ -90,10 +97,13 @@ export function boardSnapshot(db, opts = {}) {
         activeSeats: seats.length,
         submitted: submitted.length,
         delegated: delegated.length,
+        rejected: rejected.length,
+        blocked: blocked.length,
         staleDelegated: stale.length,
         liveTasks: liveTasks.length,
       },
       staleMs: STALE_DELEGATED_MS,
+      projects,
       seats: seats.map((s) => ({
         seatId: s.seatId, project: s.project, post: s.post, state: s.state,
         bound: Boolean(s.bound), reasons: s.reasons,
@@ -109,9 +119,11 @@ export function boardSnapshot(db, opts = {}) {
         };
       }),
       delegated: delegated.slice(0, 10).map((t) => ({
-        id: t.id, title: t.title, seat: t.seat_id,
-        hours: Math.round((now - Number(t.created_at)) / 3600000 * 10) / 10,
-        stale: now - Number(t.created_at) > STALE_DELEGATED_MS,
+        id: t.id, title: t.title, seat: t.seat_id, project: t.project_id ?? null,
+        hours: Math.round((now - activityOf(t)) / 3600000 * 10) / 10,
+        lastActivityAt: activityOf(t),
+        stale: now - activityOf(t) > STALE_DELEGATED_MS,
+        blockedReason: t.blocked_reason ?? null,
         lastError: t.last_error ?? null,
       })),
     },

@@ -12,6 +12,8 @@ import { join } from 'node:path';
 import { openIndex } from '../src/db.js';
 import { write } from '../src/memory.js';
 import { openSeat } from '../src/org.js';
+import { openProject } from '../src/projects.js';
+import { openIntent, setIntentBlocked } from '../src/intents.js';
 import { boardSnapshot, registerBoardRoute, BOARD_PATH } from '../src/board.js';
 
 test('快照：席位 / 任务 / 记忆三块都在，且不吐正文', () => {
@@ -28,6 +30,23 @@ test('快照：席位 / 任务 / 记忆三块都在，且不吐正文', () => {
   assert.match(snap.memory.recent[0].title, /看板能看到这条标题/);
   // **正文不外泄**：快照里不许出现 body 字段
   assert.doesNotMatch(JSON.stringify(snap), /正文不该出现在看板里/);
+  db.close();
+});
+
+test('快照：Project、控制面阻塞与活动摘要在，正文仍不外泄', () => {
+  const db = openIndex(':memory:');
+  openSeat(db, { seat_id: 'owner', post_id: 'plugin-eng', project_id: 'gameX' });
+  openProject(db, { project_id: 'gameX', goal: '完成垂直切片', owner_seat_id: 'owner', now: 1 });
+  const opened = openIntent(db, { title: '角色工作包', criteria: '通过验收', projectId: 'gameX', now: 2 });
+  setIntentBlocked(db, {
+    id: opened.id, blocked: true, reason: '等待用户方向', callerIsLead: true, now: 3,
+  });
+  const snap = boardSnapshot(db);
+  assert.equal(snap.now.projects.length, 1);
+  assert.equal(snap.now.projects[0].goal, '完成垂直切片');
+  assert.equal(snap.now.projects[0].openTasks, 1);
+  assert.equal(snap.now.totals.blocked, 1);
+  assert.equal(snap.now.totals.rejected, 0);
   db.close();
 });
 

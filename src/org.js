@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 组织层 —— 席位与技能引用的可查面（v3 第一刀：只做「这个席位能不能装配」）。
  *
  * 两条由 lead 拍定的硬口径：
@@ -11,7 +11,7 @@
  *
  * @module mind/org
  */
-import { catalog, orphans } from './db.js';
+import { catalog, orphans, scopeKey, viewerScopes } from './db.js';
 /** 席位状态枚举。 */
 export const SEAT_STATES = ['active', 'archived'];
 
@@ -66,10 +66,10 @@ export function openSeat(db, seat) {
  *
  * ⚠ **活不许挂在不活跃的宿主上**：席位名下的未结任务一归档就会从"我的任务"里消失
  * （哪怕库里还是 `delegated`），从此**既没人交卷也没人看见**。所以归档前必须把它们转派或
- * 标 `abandoned`——**在这里拦**，因为归档是"一个决定发生的时刻"，此刻人手上还有上下文；
+ * 标 `cancelled`——**在这里拦**，因为归档是"一个决定发生的时刻"，此刻人手上还有上下文；
  * 等任务从目录层消失之后再发现，只能靠翻库。
  *
- * **「未结」= `state NOT IN ('done','abandoned')`**，含 `submitted`（已交卷待验收）：
+ * **「未结」= `state NOT IN ('done','cancelled','abandoned')`**，含 `submitted/rejected`；`abandoned` 仅兼容迁移前历史：
  * 活还没结束，验收还没发生——那时候归档等于把"有人交了卷"一起埋掉。
  *
  * ⚠ **将来任何批量归档 / 删项目连带归档，也必须过这道闸**：绕过 `archiveSeat` 直接
@@ -84,10 +84,10 @@ export function archiveSeat(db, seatId, now = Date.now()) {
   // **活还没结束就算未结**：`open` / `delegated` / **`submitted`**（已交卷待验收）都拦。
   // 只数 open+delegated 会把"有人交了卷"这件事一起埋掉——而且没人会知道。
   const live = Number(db.prepare(
-    "SELECT COUNT(*) AS n FROM b_intents WHERE seat_id = ? AND state NOT IN ('done','abandoned')",
+    "SELECT COUNT(*) AS n FROM b_intents WHERE seat_id = ? AND state NOT IN ('done','cancelled','abandoned')",
   ).get(seatId)?.n ?? 0);
   if (live > 0) {
-    throw new Error(`席位 ${seatId} 还有 ${live} 条未结任务——先重派或标 abandoned，再归档`);
+    throw new Error(`席位 ${seatId} 还有 ${live} 条未结任务——先重派或由 Lead 标 cancelled，再归档`);
   }
   const r = db.prepare("UPDATE b_seats SET state = 'archived', updated_at = ? WHERE seat_id = ?")
     .run(now, seatId);
@@ -427,12 +427,12 @@ function renderMyTasks(db, seatIds) {
   const rows = db.prepare(`
     SELECT i.id, i.title, i.state, i.seat_id, s.project_id
     FROM b_intents i LEFT JOIN b_seats s ON s.seat_id = i.seat_id
-    WHERE i.seat_id IN (${marks}) AND i.state NOT IN ('done','abandoned')
+    WHERE i.seat_id IN (${marks}) AND i.state NOT IN ('done','cancelled','abandoned')
     ORDER BY i.created_at DESC, i.id DESC
   `).all(...ids);
   if (!rows.length) return '';
   const multi = ids.length > 1;
-  // **"未结"用补集写**（`NOT IN ('done','abandoned')`）：枚举写法在加 `submitted` 那一刻就漏过一次；
+  // **"未结"用补集写**（`NOT IN ('done','cancelled','abandoned')`）：枚举写法在加 `submitted` 那一刻就漏过一次；
   // 加第 6 态时补集不会静默漏掉。**状态照原样打**（open / delegated / submitted），
   // 不另造"待派/待验收"这套中文词——模型读得懂原值，两套词表只会漂移。
   const lines = ['## 我的任务', ...rows.slice(0, MY_TASKS_LIMIT).map((r) => {
@@ -519,7 +519,7 @@ export function renderPending(db) {
  * - 没绑定 → `## 我的席位`（一句"未绑定"）+ `## 组织席位（全部活跃席位）`
  * 两种分支下"我的"都名副其实，不会出现"把别人的算成我的"。
  *
- * 同步、零 await、零文件 IO：最多两句 SQL（席位一次、任务一次），都走现有列。
+ * 同步、零 await、零文件 IO：按绑定席位做有限次索引/主键点查，不扫描记忆正文。
  *
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {{knownPosts?:Set<string>, hasSkills?:boolean, sessionId?:string|null}} [opts]
@@ -547,8 +547,10 @@ export function sessionBlock(db, opts = {}) {
   // （`viewerScopes` 不给别人的项目和岗位），而它下一句就是"用 recall 取详情"——
   // 看得见、取不回，比只给本地存量更糟。没绑席位时退回全量，并**明写它可能取不回**。
   // 口径与 `recall` 的缺省视角一致：项目取本会话绑定的席位所属项目。
-  const visible = myProjects.length
-    ? new Set(['org', ...myProjects.map((p) => `project:${p}`), ...mySeatIds.map((s) => `seat:${s}`)])
+  // 可见集直接复用 recall 的唯一构造点：项目、规范/旧席位 scope 与岗位不能再各拼一份。
+  const visible = mySeatIds.length
+    ? new Set(mySeatIds.flatMap((member) => viewerScopes(db, { member, projects: myProjects }))
+      .map((s) => scopeKey(s.kind, s.id)))
     : null;
   const shown = visible ? rows.filter((r) => visible.has(r.scope)) : rows;
   const memory = shown.length

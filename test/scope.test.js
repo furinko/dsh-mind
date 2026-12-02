@@ -45,9 +45,10 @@ test('viewerScopes 的行为：org + 各项目 + 本席位 + 本席位所属岗�
     { kind: 'org', id: '' },
     { kind: 'project', id: 'p1' },
     { kind: 'project', id: 'p2' },
+    { kind: 'seat', id: 'p1/art-p1' },
     { kind: 'seat', id: 'art-p1' },
     { kind: 'post', id: 'art-lead' },
-  ], '岗位维度必须由 b_seats 反查出来，不让调用方多传参数');
+  ], '规范席位、旧短席位与岗位维度都必须由 b_seats 反查出来');
 
   // 没有席位时只有 org + 项目；不猜岗位
   assert.deepEqual(viewerScopes(db, { projects: ['p1'] }), [

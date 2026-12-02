@@ -138,8 +138,18 @@ window.__ModuleLoader__.load({
         stat('活跃席位', now.totals.activeSeats),
         stat('已交卷待验收', now.totals.submitted, now.totals.submitted > 0 ? '等你点验收' : null),
         stat('派出去没回', now.totals.delegated,
-          now.totals.staleDelegated > 0 ? `其中 ${now.totals.staleDelegated} 条超 ${Math.round(now.staleMs / 3600000)} 小时` : null),
+          now.totals.staleDelegated > 0 ? `其中 ${now.totals.staleDelegated} 条超 ${Math.round(now.staleMs / 3600000)} 小时无活动` : null),
+        stat('验收打回', now.totals.rejected ?? 0),
+        stat('控制面阻塞', now.totals.blocked ?? 0),
         stat('未结任务', now.totals.liveTasks)),
+
+      section('项目',
+        ul(...(now.projects || []).map((p) => row(
+          p.projectId,
+          `${p.projectId} · ${p.goal}`,
+          `${p.owner} · ${p.state} · ${p.openTasks} 条未结`,
+        ))),
+        '尚未立项', (now.projects || []).length > 0),
 
       section('席位在做什么',
         ul(...now.seats.map((s) => row(
@@ -161,7 +171,7 @@ window.__ModuleLoader__.load({
         ul(...now.delegated.map((t) => row(
           t.id,
           `${t.id} · ${t.title}${t.lastError ? `（${t.lastError}）` : ''}`,
-          `${t.hours} 小时前派给 ${t.seat ?? '—'}`,
+          `${t.hours} 小时前活动 · ${t.seat ?? '—'}${t.blockedReason ? ` · 阻塞：${t.blockedReason}` : ''}`,
           t.stale ? null : 'dim',
         ))),
         '没有在途任务', now.delegated.length > 0),

@@ -369,18 +369,78 @@ test('【生产入口】不登记产物 ≠ 没有产物：artifactsRegistered �
   assert.deepEqual(shown.artifacts, []);
 });
 
-test('产物引用必须有 ref：空 ref / 非对象一律当没登记（不许存一条空壳）', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'mind-art-'));
+test('【生产入口】artifacts 已提供但非法 → 拒收，state/result/artifacts/submit_auth 均无部分写入', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'mind-art-invalid-'));
   const h = boot({ db: join(dir, 'idx.db'), postsDir: join(dir, 'no-posts') });
   const intent = h.tools.get('intent');
-  const asHost = { agent: { session: { id: 'session-art-3' } } };
+  const asHost = { agent: { session: { id: 'session-art-invalid' } } };
   await h.tools.get('org').execute({ action: 'open', seat_id: 'a3', post_id: 'plugin-eng', project_id: 'repos' });
   const t = await intent.execute({ action: 'open', title: '坏产物', criteria: '任意' }, asHost);
   const cred = setDelegated(h.dbFile, t.id, 'a3');
-  await intent.execute({ action: 'submit', id: t.id, result: '结论', token: cred, artifacts: [{ note: '没有 ref' }] }, asHost);
 
+  const readRow = () => {
+    const side = new DatabaseSync(h.dbFile);
+    try {
+      return side.prepare('SELECT state, result, artifacts, submit_auth FROM b_intents WHERE id = ?').get(t.id);
+    } finally { side.close(); }
+  };
+  const oldArtifacts = JSON.stringify([{ ref: 'docs/old.md', kind: 'file', note: '旧登记' }]);
+  {
+    const side = new DatabaseSync(h.dbFile);
+    try {
+      side.prepare("UPDATE b_intents SET result = '旧交卷', artifacts = ?, submit_auth = 'session' WHERE id = ?")
+        .run(oldArtifacts, t.id);
+    } finally { side.close(); }
+  }
+  const before = { ...readRow() };
+  const invalidValues = [
+    null,
+    [],
+    'not-an-array',
+    { ref: 'docs/not-an-array.md' },
+    [null],
+    ['docs/not-an-object.md'],
+    [{ note: '没有 ref' }],
+    [{ ref: '   ' }],
+    [{ ref: 42 }],
+  ];
+
+  for (const artifacts of invalidValues) {
+    const sub = await intent.execute({
+      action: 'submit', id: t.id, result: '试图覆盖的新交卷', token: cred, artifacts,
+    }, asHost);
+    assert.equal(sub.ok, false, `非法值应拒收：${JSON.stringify(artifacts)}`);
+    assert.equal(sub.state, 'delegated');
+    assert.match(sub.reason, /artifacts 非法/);
+    assert.deepEqual({ ...readRow() }, before, `非法值造成部分写入：${JSON.stringify(artifacts)}`);
+  }
+});
+
+test('【生产入口】submit 未提供 artifacts → 正常交卷且不覆盖已有产物登记', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'mind-art-omit-'));
+  const h = boot({ db: join(dir, 'idx.db'), postsDir: join(dir, 'no-posts') });
+  const intent = h.tools.get('intent');
+  const asHost = { agent: { session: { id: 'session-art-omit' } } };
+  await h.tools.get('org').execute({ action: 'open', seat_id: 'a4', post_id: 'plugin-eng', project_id: 'repos' });
+  const t = await intent.execute({ action: 'open', title: '保留旧产物', criteria: '任意' }, asHost);
+  const cred = setDelegated(h.dbFile, t.id, 'a4');
+  {
+    const side = new DatabaseSync(h.dbFile);
+    try {
+      side.prepare("UPDATE b_intents SET artifacts = ? WHERE id = ?")
+        .run(JSON.stringify([{ ref: 'docs/keep.md', kind: 'file', note: '既有登记' }]), t.id);
+    } finally { side.close(); }
+  }
+
+  const sub = await intent.execute({
+    action: 'submit', id: t.id, result: '新交卷', token: cred,
+  }, asHost);
+  assert.equal(sub.ok, true, `交卷失败：${sub.reason ?? ''}`);
   const shown = await intent.execute({ action: 'show', id: t.id }, asHost);
-  assert.equal(shown.artifactsRegistered, false, '没有 ref 的产物不落库');
+  assert.equal(shown.state, 'submitted');
+  assert.equal(shown.result, '新交卷');
+  assert.equal(shown.artifactsRegistered, true);
+  assert.deepEqual(shown.artifacts, [{ ref: 'docs/keep.md', kind: 'file', note: '既有登记' }]);
 });
 
 test('session/event 能把 mind/* 事件折进索引（按 id 可回读）', async () => {
@@ -478,6 +538,42 @@ test('提示词里的字段名必须和 remember 的 schema 一字不差（防�
       `提示词里的字段名 \`${n}\` 不在 remember schema 里——模型会照着提示词写，写错就被拒（schema: ${[...schemaKeys].join(',')}）`);
   }
   assert.doesNotMatch(hint, /claim/, 'claim 不是 remember 的参数（它只是批量 items 里的旧别名）');
+});
+
+test('【生产入口】remember 单条与批量 derivedFrom schema 都接受字符串或严格边对象', async () => {
+  const h = boot();
+  const remember = h.tools.get('remember');
+  const props = remember.parameters.properties;
+  const schemas = [
+    ['单条', props.derivedFrom],
+    ['批量 items', props.items.items.properties.derivedFrom],
+  ];
+
+  for (const [label, schema] of schemas) {
+    assert.equal(schema.type, 'array', `${label} derivedFrom 必须是数组`);
+    const variants = schema.items.oneOf;
+    assert.ok(Array.isArray(variants), `${label} derivedFrom.items 必须声明 oneOf 联合`);
+    assert.equal(variants.length, 2);
+    assert.ok(variants.some((v) => v.type === 'string'), `${label} 必须接受旧字符串 id`);
+    const object = variants.find((v) => v.type === 'object');
+    assert.ok(object, `${label} 必须接受边对象`);
+    assert.deepEqual(Object.keys(object.properties).sort(), ['id', 'polarity'], '不许放宽到其它字段');
+    assert.equal(object.properties.id.type, 'string');
+    assert.deepEqual(object.properties.polarity.enum, ['supports', 'refutes']);
+    assert.deepEqual(object.required, ['id']);
+    assert.equal(object.additionalProperties, false);
+  }
+  assert.deepEqual(schemas[0][1], schemas[1][1], '单条与批量必须共用同一边契约');
+
+  const mixed = ['i_old', { id: 'i_new', polarity: 'supports' }];
+  const one = await remember.execute(single('单条混合证据边', {
+    kind: 'lesson', scope: 'seat:lead', derivedFrom: mixed,
+  }), {});
+  assert.equal(one.ok, true, `单条混合边被拒：${one.reason ?? ''}`);
+  const batch = await remember.execute({
+    items: [single('批量混合证据边', { kind: 'lesson', scope: 'seat:lead', derivedFrom: mixed })],
+  }, {});
+  assert.equal(batch.summary.added, 1, `批量混合边被拒：${JSON.stringify(batch.summary)}`);
 });
 
 test('【生产入口】提示词教了"把两条观察收成一条结论"，且字段名/枚举与工具一致', async () => {
@@ -1091,7 +1187,13 @@ test('【生产入口】intent open：缺 criteria 拒（写不出"怎样算完�
 
   // 列表摘要：id / title / seat / state，**不含 result 正文**
   const list = await intent.execute({ action: 'list' }, {});
-  assert.deepEqual(list.intents, [{ id: ok.id, title: '整理 docs 过期步骤', seat: null, state: 'open' }]);
+  assert.equal(list.intents.length, 1);
+  const summary = list.intents[0];
+  assert.deepEqual({
+    id: summary.id, title: summary.title, seat: summary.seat, state: summary.state, project: summary.project,
+  }, { id: ok.id, title: '整理 docs 过期步骤', seat: null, state: 'open', project: null });
+  assert.equal(summary.blocked, false);
+  assert.ok(summary.lastActivityAt > 0, '摘要应暴露长期活动时刻');
   assert.ok(!('result' in list.intents[0]), '列表只给摘要，正文按 id 单独取');
   assert.equal((await intent.execute({ action: 'list', state: 'nope' }, {})).ok, false, '未知状态要响亮失败');
 });
@@ -1362,6 +1464,53 @@ test('【生产入口】org bind / intent submit / intent delegate（共用一�
       assert.ok(!JSON.stringify(list).includes(hostSess), '列表里不许出现完整会话 id');
     });
 
+    await t.test('子代理凭任务绑定席位，随后可跨 root 以 seat 授权交卷', async () => {
+      const opened = await intent.execute({ action: 'open', title: '责任席位交卷', criteria: '判据' }, asHost);
+      // 走真实 delegate 工具路径生成 delegated 状态和 token；宿主 canonical value 只含 kind/name。
+      h.services.tools = {
+        execute: async () => ({ isError: false, value: { kind: 'activation', name: 'child-seat-auth' } }),
+      };
+      const delegated = await intent.execute(
+        { action: 'delegate', id: opened.id, seat_id: 'art-p2' }, asHost,
+      );
+      assert.equal(delegated.ok, true, delegated.reason);
+      const token = one('SELECT submit_token AS token FROM b_intents WHERE id = ?', opened.id).token;
+      assert.ok(token);
+
+      const child = {
+        agent: {
+          session: {
+            id: 'session-child-after-new-root', header: { origin: 'subagent', parentSession: 'session-another-root' },
+          },
+        },
+      };
+      const noGrant = await org.execute({ action: 'bind', seat_id: 'art-p2' }, child);
+      assert.equal(noGrant.ok, false, '子代理只报 seat_id 不能冒领席位');
+      assert.match(noGrant.reason, /id 与 token/);
+      const wrong = await org.execute(
+        { action: 'bind', seat_id: 'art-p2', id: opened.id, token: 'wrong-token' }, child,
+      );
+      assert.equal(wrong.ok, false);
+      assert.equal(one('SELECT session_id FROM b_seats WHERE seat_id = ?', 'art-p2').session_id, null,
+        '错误凭据不能写半个绑定');
+
+      const bound = await org.execute({ action: 'bind', seat_id: 'art-p2', id: opened.id, token }, child);
+      assert.equal(bound.ok, true, bound.reason);
+      assert.equal(bound.bindAuth, 'token');
+      assert.equal(bound.sessionId, 'session-child-after-new-root');
+
+      // 不再带 token：当前绑定责任席位本身就是授权；与原派发 root 无关。
+      const submitted = await intent.execute(
+        { action: 'submit', id: opened.id, result: '新 root 中的责任席位交卷' }, child,
+      );
+      assert.equal(submitted.ok, true, submitted.reason);
+      assert.equal(submitted.auth, 'seat');
+      assert.equal(one('SELECT submit_auth FROM b_intents WHERE id = ?', opened.id).submit_auth, 'seat');
+
+      const reuse = await org.execute({ action: 'bind', seat_id: 'art-p2', id: opened.id, token }, child);
+      assert.equal(reuse.ok, false, '离开 delegated 后，绑定凭据也随任务状态失效');
+    });
+
     await t.test('intent submit：状态与授权两道闸、auth 必须落库、token 寿命 = 状态', async () => {
       const a = await intent.execute({ action: 'open', title: '整理 docs', criteria: '过期步骤删掉' }, {});
 
@@ -1508,7 +1657,7 @@ test('【生产入口】org bind / intent submit / intent delegate（共用一�
       assert.equal(rd.child, null);
       const rowD = one('SELECT child_session_id, last_error, submit_token FROM b_intents WHERE id = ?', dId.id);
       assert.equal(rowD.child_session_id, null, '不许再自己生成会话 id');
-      assert.match(rowD.last_error, /已派发；宿主未回传会话 id（已确认按 token 备路交卷）/);
+      assert.match(rowD.last_error, /已派发；宿主未回传会话 id（子代理先绑定席位，之后按 seat 或 token 交卷）/);
       const byToken = await intent.execute(
         { action: 'submit', id: dId.id, result: '按口令交卷', token: rowD.submit_token }, {},
       );
@@ -1619,6 +1768,11 @@ test('【生产入口】org bind / intent submit / intent delegate（共用一�
       // ⑦ 防漂移：首条消息里反引号包住的字段名，每个都必须是 intent 的参数
       const props = new Set(Object.keys(intent.parameters.properties));
       const msg = firstContactMessage({ seatId: 'dg-p1', postId: 'art-lead', id: 't-9', title: 'x', criteria: 'y', token: 'tk' });
+      assert.match(msg.content[0].text, /org bind/, '首条消息必须要求先绑定席位');
+      assert.match(msg.content[0].text, /开工前必须先绑定席位/);
+      for (const field of ['seat_id', 'id', 'token']) {
+        assert.ok(org.parameters.properties[field], `org bind 缺少契约字段 ${field}`);
+      }
       const names = [...msg.content[0].text.matchAll(/`([a-z][A-Za-z0-9_]*)`/g)].map((m) => m[1]);
       assert.ok(names.length >= 3, `模板里应至少抽出 3 个字段名，实际：${names.join(',') || '(无)'}`);
       for (const n of names) {
@@ -1626,11 +1780,177 @@ test('【生产入口】org bind / intent submit / intent delegate（共用一�
       }
       // 校准：把 token 改名成 secret，上面那条必须红
       const broken = msg.content[0].text.replaceAll('`token`', '`secret`');
-      const bad = [...broken.matchAll(/`([a-z][A-Za-z0-9_]*)`/g)].map((m) => m[1]).filter((n) => !props.has(n));
-      assert.deepEqual(bad, ['secret'], '改名必须被抓到——抓不到说明这条断言没咬人');
+      const bad = [...new Set([...broken.matchAll(/`([a-z][A-Za-z0-9_]*)`/g)]
+        .map((m) => m[1]).filter((n) => !props.has(n)))];
+      assert.deepEqual(bad, ['secret'], '改名必须被抓到——同一字段出现两次也只报一个未知字段');
     });
   } finally {
     try { rmSync(dir, { recursive: true, force: true }); } catch { /* 插件还开着库 */ }
+  }
+});
+
+test('生产入口：Project、控制面阻塞与一对多 Team 引用走通工具层', async () => {
+  const h = boot({ db: ':memory:', postsDir: join(tmpdir(), 'mind-project-no-posts') });
+  const org = h.tools.get('org');
+  const intent = h.tools.get('intent');
+  const asRoot = { agent: { session: { id: 'session-project-lead', header: {} } } };
+  const asChild = { agent: { session: { id: 'session-project-child', header: { origin: 'subagent' } } } };
+
+  await org.execute({ action: 'open', seat_id: 'owner', post_id: 'plugin-eng', project_id: 'gameX' });
+  const openedProject = await org.execute({
+    action: 'project_open', project_id: 'gameX', goal: '完成可验收的游戏垂直切片', owner_seat_id: 'owner',
+  }, asRoot);
+  assert.equal(openedProject.ok, true, openedProject.reason);
+  assert.equal(openedProject.state, 'active');
+
+  const opened = await intent.execute({
+    action: 'open', title: '角色冲刺工作包', criteria: '实现、资源与验证齐备', project_id: 'gameX',
+  }, asRoot);
+  assert.equal(opened.ok, true, opened.reason);
+  assert.equal(opened.project, 'gameX');
+
+  const blocked = await intent.execute({ action: 'block', id: opened.id, reason: '等待美术方向' }, asRoot);
+  assert.equal(blocked.ok, true, blocked.reason);
+  assert.equal(blocked.blockedReason, '等待美术方向');
+  const unblocked = await intent.execute({ action: 'unblock', id: opened.id }, asRoot);
+  assert.equal(unblocked.ok, true, unblocked.reason);
+  assert.equal(unblocked.blocked, false);
+
+  for (const taskId of ['task-move', 'task-art']) {
+    const linked = await intent.execute({
+      action: 'team_link', id: opened.id, team_root_id: 'root-current', team_task_id: taskId,
+    }, asRoot);
+    assert.equal(linked.ok, true, linked.reason);
+    assert.equal(linked.created, true);
+  }
+  const duplicate = await intent.execute({
+    action: 'team_link', id: opened.id, team_root_id: 'root-current', team_task_id: 'task-art',
+  }, asRoot);
+  assert.equal(duplicate.created, false);
+  const links = await intent.execute({ action: 'team_links', id: opened.id }, asRoot);
+  assert.deepEqual(links.links.map((x) => x.teamTaskId).sort(), ['task-art', 'task-move']);
+  assert.ok(!JSON.stringify(links).includes('revision'), '引用里不许复制 Team CAS/执行状态');
+
+  const childDenied = await intent.execute({
+    action: 'team_link', id: opened.id, team_root_id: 'root-x', team_task_id: 'task-x',
+  }, asChild);
+  assert.equal(childDenied.ok, false);
+  const projectDenied = await org.execute({ action: 'project_close', project_id: 'gameX', verdict: 'done' }, asChild);
+  assert.equal(projectDenied.ok, false);
+
+  const premature = await org.execute({ action: 'project_close', project_id: 'gameX', verdict: 'done' }, asRoot);
+  assert.equal(premature.ok, false, '有未结任务时不能关项目');
+  assert.match(premature.reason, /未结任务/);
+  const cancelled = await intent.execute({ action: 'close', id: opened.id, verdict: 'cancelled' }, asRoot);
+  assert.equal(cancelled.ok, true, cancelled.reason);
+  const closed = await org.execute({ action: 'project_close', project_id: 'gameX', verdict: 'done' }, asRoot);
+  assert.equal(closed.ok, true, closed.reason);
+  assert.equal(closed.state, 'done');
+});
+
+test('生产入口：owner 审成员提交，Lead 审 owner 综合交卷并分别留审计', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'mind-owner-review-'));
+  const dbFile = join(dir, 'idx.db');
+  const h = boot({ db: dbFile, postsDir: join(dir, 'no-posts') });
+  const org = h.tools.get('org');
+  const intent = h.tools.get('intent');
+  const asRoot = { agent: { session: { id: 'session-review-lead', header: {} } } };
+  const asOwner = { agent: { session: { id: 'session-owner-window', header: { origin: 'subagent' } } } };
+  const side = new DatabaseSync(dbFile);
+  h.services.tools = {
+    execute: async () => ({ isError: false, value: { kind: 'activation', name: 'review-child' } }),
+  };
+  try {
+    await org.execute({ action: 'open', seat_id: 'owner', post_id: 'plugin-eng', project_id: 'gameX' });
+    await org.execute({ action: 'open', seat_id: 'dev', post_id: 'plugin-eng', project_id: 'gameX' });
+    assert.equal((await org.execute({
+      action: 'project_open', project_id: 'gameX', goal: '完成垂直切片', owner_seat_id: 'owner',
+    }, asRoot)).ok, true);
+    // owner 的持久席位绑定由夹具准备；验收动作仍走真实 intent 工具入口。
+    side.prepare("UPDATE b_seats SET session_id='session-owner-window' WHERE seat_id='owner'").run();
+
+    const openMember = await intent.execute({
+      action: 'open', title: '成员工作', criteria: '通过验收', project_id: 'gameX',
+    }, asRoot);
+    assert.equal((await intent.execute({ action: 'delegate', id: openMember.id, seat_id: 'dev' }, asRoot)).ok, true);
+    const memberToken = side.prepare('SELECT submit_token FROM b_intents WHERE id=?').get(openMember.id).submit_token;
+    assert.equal((await intent.execute({
+      action: 'submit', id: openMember.id, result: '成员已交卷', token: memberToken,
+    }, {})).ok, true);
+    const ownerDone = await intent.execute({
+      action: 'close', id: openMember.id, verdict: 'done', note: 'owner 验收成员成果',
+    }, asOwner);
+    assert.equal(ownerDone.ok, true, ownerDone.reason);
+    let shown = (await intent.execute({ action: 'show', id: openMember.id }, asRoot));
+    assert.equal(shown.attempts[0].decidedByRole, 'owner');
+    assert.equal(shown.attempts[0].decidedBySeatId, 'owner');
+    assert.equal(shown.attempts[0].decidedBySessionTail, 'session-owner-window'.slice(-8));
+
+    const openIntegrated = await intent.execute({
+      action: 'open', title: 'owner 综合工作', criteria: 'Lead 最终验收', project_id: 'gameX',
+    }, asRoot);
+    assert.equal((await intent.execute({ action: 'delegate', id: openIntegrated.id, seat_id: 'dev' }, asRoot)).ok, true);
+    const integratedSubmit = await intent.execute({
+      action: 'submit', id: openIntegrated.id, result: 'owner 汇总后的综合成果',
+    }, asOwner);
+    assert.equal(integratedSubmit.ok, true, integratedSubmit.reason);
+    assert.equal(integratedSubmit.auth, 'owner');
+    const selfReview = await intent.execute({ action: 'close', id: openIntegrated.id, verdict: 'done' }, asOwner);
+    assert.equal(selfReview.ok, false, 'owner 不能验收自己的综合交卷');
+    const leadDone = await intent.execute({
+      action: 'close', id: openIntegrated.id, verdict: 'done', note: 'Lead 最终验收',
+    }, asRoot);
+    assert.equal(leadDone.ok, true, leadDone.reason);
+    shown = (await intent.execute({ action: 'show', id: openIntegrated.id }, asRoot));
+    assert.equal(shown.attempts[0].decidedByRole, 'lead');
+    assert.equal(shown.attempts[0].decidedBySeatId, null);
+  } finally {
+    try { side.close(); } catch { /* 忽略 */ }
+    try { rmSync(dir, { recursive: true, force: true }); } catch { /* 插件仍占库 */ }
+  }
+});
+
+test('生产入口：delegate 拦 blocked 席位，但不误伤 unverified 席位', async () => {
+  const postsDir = mkPostsDir([{ id: 'known-post', skills: [] }]);
+  const h = boot({ db: ':memory:', postsDir });
+  await settle();
+  const asRoot = { agent: { session: { id: 'session-gate-root', header: {} } } };
+  let hostCalls = 0;
+  h.services.tools = {
+    execute: async () => {
+      hostCalls += 1;
+      return { isError: false, value: { kind: 'activation', name: 'gate-child' } };
+    },
+  };
+  try {
+    await h.tools.get('org').execute({
+      action: 'open', seat_id: 'broken-seat', post_id: 'missing-post', project_id: 'gameX',
+    });
+    const blockedTask = await h.tools.get('intent').execute({
+      action: 'open', title: '坏席位的活', criteria: '判据',
+    }, asRoot);
+    const blocked = await h.tools.get('intent').execute({
+      action: 'delegate', id: blockedTask.id, seat_id: 'broken-seat',
+    }, asRoot);
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.state, 'open');
+    assert.match(blocked.reason, /missing-post|不可用/);
+    assert.equal(hostCalls, 0, 'blocked 必须在创建子代理之前拦截');
+
+    // 同一个已扫卡目录里，岗位存在但宿主无 skills 服务 → unverified，不应冒充 blocked。
+    await h.tools.get('org').execute({
+      action: 'open', seat_id: 'unverified-seat', post_id: 'known-post', project_id: 'gameX',
+    });
+    const allowedTask = await h.tools.get('intent').execute({
+      action: 'open', title: '未校验席位的活', criteria: '判据',
+    }, asRoot);
+    const allowed = await h.tools.get('intent').execute({
+      action: 'delegate', id: allowedTask.id, seat_id: 'unverified-seat',
+    }, asRoot);
+    assert.equal(allowed.ok, true, allowed.reason);
+    assert.equal(hostCalls, 1);
+  } finally {
+    rmSync(postsDir, { recursive: true, force: true });
   }
 });
 
@@ -1779,6 +2099,8 @@ test('【生产入口】多席位绑定：第二个席位的任务不许静默�
   const sql = (q, ...p) => conn().prepare(q).run(...p);
   const one = (q, ...p) => conn().prepare(q).get(...p);
   const sess = 'session-multi-7777';
+  // 当前根会话是 Lead；没有宿主会话身份的空 exec 不再能验收任务。
+  const asLead = { agent: { session: { id: 'session-lead-0000', header: {} } } };
 
   try {
     await org.execute({ action: 'open', seat_id: 'sa', post_id: 'art-lead', project_id: 'gameX' });
@@ -1872,7 +2194,11 @@ test('【生产入口】多席位绑定：第二个席位的任务不许静默�
     await t.test('主判据：可见 → intent close → 那行消失 → 席位可归档（三件串起来）', async () => {
       await org.execute({ action: 'open', seat_id: 'se', post_id: 'art-lead', project_id: 'gameX' });
       const r = await intent.execute({ action: 'open', title: '要被验收的活', criteria: '判据' }, {});
-      sql("UPDATE b_intents SET seat_id='se', state='submitted' WHERE id=?", r.id);
+      sql("UPDATE b_intents SET seat_id='se', state='delegated', submit_token='tk-review' WHERE id=?", r.id);
+      const submitted = await intent.execute({
+        action: 'submit', id: r.id, result: '产物已交付', token: 'tk-review',
+      }, {});
+      assert.equal(submitted.ok, true, submitted.reason);
 
       // ① 可见
       const lead = 'session-lead-0000';
@@ -1880,7 +2206,7 @@ test('【生产入口】多席位绑定：第二个席位的任务不许静默�
       // ② 归档闸此刻拦着
       assert.equal((await org.execute({ action: 'archive', seat_id: 'se' })).ok, false, '有 submitted 就不许归档');
       // ③ 验收：submitted 唯一出口
-      const closed = await intent.execute({ action: 'close', id: r.id, verdict: 'done' }, {});
+      const closed = await intent.execute({ action: 'close', id: r.id, verdict: 'done' }, asLead);
       assert.equal(closed.ok, true, closed.reason);
       assert.equal(closed.state, 'done');
       const rowC = one('SELECT state, closed_at FROM b_intents WHERE id = ?', r.id);
@@ -1892,41 +2218,53 @@ test('【生产入口】多席位绑定：第二个席位的任务不许静默�
       assert.equal((await org.execute({ action: 'archive', seat_id: 'se' })).ok, true, '验收完就能归档');
     });
 
-    await t.test('close 的出口按状态给：done 只从 submitted 来，abandoned 从任何非终态都能来', async () => {
+    await t.test('close 的出口按状态给：done/rejected 只从 submitted，cancelled 与取消语义一致', async () => {
       const mk = async (st) => {
         const r = await intent.execute({ action: 'open', title: `状态 ${st}`, criteria: '判据' }, {});
         sql('UPDATE b_intents SET state=? WHERE id=?', st, r.id);
         return r.id;
       };
 
-      // delegated + abandoned → **成功**（派出去没人回是这个设计里最常见的停滞态，必须能放弃）
+      // delegated + cancelled → 成功（派出去没人回时可取消，但不能冒充验收拒收）
       const d = await mk('delegated');
-      const dAb = await intent.execute({ action: 'close', id: d, verdict: 'abandoned' }, {});
+      const dAb = await intent.execute({ action: 'close', id: d, verdict: 'cancelled' }, asLead);
       assert.equal(dAb.ok, true, dAb.reason);
-      assert.equal(dAb.state, 'abandoned');
+      assert.equal(dAb.state, 'cancelled');
       assert.ok(Number(one('SELECT closed_at FROM b_intents WHERE id = ?', d).closed_at) > 0, 'closed_at 要落时刻');
 
       // delegated + done → 拒（没交卷不能说完成）
       const d2 = await mk('delegated');
-      const dDone = await intent.execute({ action: 'close', id: d2, verdict: 'done' }, {});
+      const dDone = await intent.execute({ action: 'close', id: d2, verdict: 'done' }, asLead);
       assert.equal(dDone.ok, false);
       assert.equal(dDone.state, 'delegated');
-      assert.match(dDone.reason, /没交卷不能说完成/);
+      assert.match(dDone.reason, /done 只能从 submitted 来/);
       assert.equal(one('SELECT state FROM b_intents WHERE id = ?', d2).state, 'delegated', '被拒后状态不变');
 
-      // open + abandoned → 成功（没派出去的活也能放弃）
+      // open + cancelled → 成功（没派出去的活也能取消）
       const o = await mk('open');
-      assert.equal((await intent.execute({ action: 'close', id: o, verdict: 'abandoned' }, {})).ok, true);
+      assert.equal((await intent.execute({ action: 'close', id: o, verdict: 'cancelled' }, asLead)).ok, true);
 
-      // submitted + done → 成功（验收）
-      const s = await mk('submitted');
-      assert.equal((await intent.execute({ action: 'close', id: s, verdict: 'done' }, {})).ok, true);
+      // submitted：先走真实交卷产生 attempt；子代理和无会话身份调用都不能验收。
+      const s = await mk('delegated');
+      sql("UPDATE b_intents SET submit_token='tk-close' WHERE id=?", s);
+      const submittedForClose = await intent.execute({
+        action: 'submit', id: s, result: '真实交卷后才允许验收', token: 'tk-close',
+      }, {});
+      assert.equal(submittedForClose.ok, true, submittedForClose.reason);
+      const asChild = { agent: { session: { id: 'session-child-close', header: { origin: 'subagent' } } } };
+      for (const deniedExec of [asChild, {}]) {
+        const denied = await intent.execute({ action: 'close', id: s, verdict: 'done' }, deniedExec);
+        assert.equal(denied.ok, false);
+        assert.equal(denied.state, 'submitted');
+        assert.match(denied.reason, /授权失败/);
+      }
+      assert.equal((await intent.execute({ action: 'close', id: s, verdict: 'done' }, asLead)).ok, true);
 
-      // 终态 → 两种 verdict 都拒，理由点名状态
-      for (const st of ['done', 'abandoned']) {
+      // 新终态 + 迁移前 abandoned 都不能再关；两种当前 verdict 都拒。
+      for (const st of ['done', 'cancelled', 'abandoned']) {
         const t0 = await mk(st);
-        for (const v of ['done', 'abandoned']) {
-          const bad = await intent.execute({ action: 'close', id: t0, verdict: v }, {});
+        for (const v of ['done', 'cancelled']) {
+          const bad = await intent.execute({ action: 'close', id: t0, verdict: v }, asLead);
           assert.equal(bad.ok, false, `${st} 是终态，不能再关`);
           assert.equal(bad.state, st);
           assert.match(bad.reason, new RegExp(st), '理由要点名当前状态');
@@ -1935,7 +2273,7 @@ test('【生产入口】多席位绑定：第二个席位的任务不许静默�
 
       // verdict 非法 → 拒
       const x = await mk('submitted');
-      assert.match((await intent.execute({ action: 'close', id: x, verdict: 'open' }, {})).reason, /verdict/);
+      assert.match((await intent.execute({ action: 'close', id: x, verdict: 'open' }, asLead)).reason, /verdict/);
     });
 
     /*
@@ -1944,15 +2282,23 @@ test('【生产入口】多席位绑定：第二个席位的任务不许静默�
      * 枚举 `INTENT_STATES`：加新状态时它会自动被覆盖——要么它有出边（过），要么这条红。
      */
     await t.test('出边枚举：每个非终态都能被某个 intent 动作推走（终态没有出边是预期的）', async () => {
-      const TERMINAL = new Set(['done', 'abandoned']);
-      assert.ok(INTENT_STATES.length >= 5, '状态表至少要含设计稿那 5 个');
+      const TERMINAL = new Set(['done', 'cancelled']);
+      assert.equal(INTENT_STATES.length, 6, 'open/delegated/submitted/rejected/done/cancelled 都要机检');
       const noExit = [];
       for (const st of INTENT_STATES) {
         const r = await intent.execute({ action: 'open', title: `出边 ${st}`, criteria: '判据' }, {});
-        sql('UPDATE b_intents SET state=? WHERE id=?', st, r.id);
+        if (st === 'submitted') {
+          sql("UPDATE b_intents SET state='delegated', submit_token='tk-exit' WHERE id=?", r.id);
+          const submitted = await intent.execute({
+            action: 'submit', id: r.id, result: '真实 attempt', token: 'tk-exit',
+          }, {});
+          assert.equal(submitted.ok, true, submitted.reason);
+        } else {
+          sql('UPDATE b_intents SET state=? WHERE id=?', st, r.id);
+        }
         const probes = [
-          await intent.execute({ action: 'close', id: r.id, verdict: 'done' }, {}),
-          await intent.execute({ action: 'close', id: r.id, verdict: 'abandoned' }, {}),
+          await intent.execute({ action: 'close', id: r.id, verdict: 'done' }, asLead),
+          await intent.execute({ action: 'close', id: r.id, verdict: 'cancelled' }, asLead),
         ];
         const moved = probes.some((p) => p.ok === true);
         if (TERMINAL.has(st)) {

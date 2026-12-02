@@ -133,11 +133,39 @@ export function replaySession(db, session) {
 /**
  * 整库重建。用于 schema 变更，以及一致性自检。
  *
+ * ⚠ **P0 fail-closed：任务还没有事件重放，所以这一路不能碰 `b_intents`。**
+ *
+ * `MIND_EVENTS`（本文件顶部）里只有 `mind/item-*` 与 `mind/seat-*`：
+ * **没有任何 intent 事件**。而任务全部是 `src/intents.js` 里直接写的 SQL
+ * （`openIntent` / `delegateIntent` / `submitIntent` / `closeIntent`）。
+ * 所以一旦下面那句 `DELETE FROM b_intents` 跑下去，**那些任务就再也回不来了**——
+ * 不是"丢一些历史"，是"丢全部在办的任务"。
+ *
+ * 为什么在 BEGIN 之前判：要的是**什么都没发生**。若判在事务里，虽然能 ROLLBACK，
+ * 但"先删后回滚"会把一次正常调用变成一次靠回滚兜底的惊险操作，而且期间
+ * 其它读者看到的中间态取决于 SQLite 的隔离行为 —— 不值得赌。
+ *
+ * 判据刻意写成"任何一行都算"：连 `done` / `abandoned` 也算。
+ * 理由是重建会把**整张表**清空，而终态任务是审计与产物引用的唯一载体
+ * （`result` / `artifacts` 不在别处）；"反正已经做完了"恰恰是它最不能丢的时候。
+ *
+ * 重开条件：有了 `mind/intent-*` 事件并且能重放出同一份 `b_intents`，
+ * 那时把 `b_intents` 从下面那张清空表里拿出来、交给事件路径重建。
+ *
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {Array<{id:string, events:ReadonlyArray<any>}>} sessions
  * @returns {{sessions:number, consumed:number}}
+ * @throws `b_intents` 有任何行时抛（拒绝破坏性重建）
  */
 export function rebuild(db, sessions) {
+  const taskRows = Number(db.prepare('SELECT COUNT(*) AS n FROM b_intents').get()?.n ?? 0);
+  if (taskRows > 0) {
+    throw new Error(
+      `[mind] 任务尚无事件重放，拒绝破坏性重建：b_intents 有 ${taskRows} 行，`
+      + `而 MIND_EVENTS 里没有任何 intent 事件，重建会把它们永久清掉。`
+      + `（重建不会改动任何表；终态任务同样受保护。需要重建请先导出任务账并人工处理。）`,
+    );
+  }
   db.exec('BEGIN');
   try {
     for (const t of ['b_items', 'b_edges', 'b_vocab', 'b_intents', 'b_watermark']) {

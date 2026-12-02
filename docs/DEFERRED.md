@@ -5,7 +5,8 @@
 
 ## 一、主路授权（`child_session_id`）——**已接受现状**
 
-- **事实**：宿主 `subagent` 工具**不回传会话 id**（真机 `t-2`：`child_session_id=NULL`、`submit_auth='token'`）。
+- **2026-12-01 P0 更新**：子代理可用派活首条消息的 `seat_id + intent id + token` 完成 `org bind`；绑定后由当前责任席位以 `auth='seat'` 跨 root 交卷。`close` 已收窄为当前根会话 Lead，新的根会话自然接管处置权；不再需要用旧 root id 永久限制验收。
+- **历史事实**：宿主 `subagent` 工具**不回传会话 id**（真机 `t-2`：`child_session_id=NULL`、`submit_auth='token'`）。
 - **后果**：交卷主路（`callerSessionId === child_session_id`）在生产上不可用；**口令备路 `submit_token` 是实际生效的那条**，`submit_auth` 记录是哪条。
 - **`submit_auth` 的正确读法**（覆盖旧口径）：全是 `token` **且** `child_session_id` 全为 NULL ⇒ **环境事实，不是实现缺陷**，不要据此删掉主路。
   ⚠ **本条权威在代码里**：`src/intents.js` 的 `submitIntent` JSDoc（读这条 SQL 的人就在那儿看列）。**本文只做索引**——两处措辞若不一致，以代码注释为准，并回来改这里。
@@ -14,10 +15,10 @@
   ⇒ 恢复主路**不需要事件认领、不需要并发判据**：交卷时读调用方会话的 `header.parentSession`，与"该任务的派发方会话"比一次即可。**代价是 `b_intents` 加一列 `parent_session_id`（schema v10）。**
   ⚠ **不许**用"探针 `sessionsSeen` 前后 diff"这种办法：那是诊断字段，把它变成依赖就是 `checked_at` 的第二次。
   ⚠ `parentSession` 只出现在**有父的会话**上（根会话没有这个键），所以判据必须写成"**存在且相等**"，不能写成反向的 `!==`。
-- **现在为什么不做的现实理由**：token 备路已在真机跑完整一次闭环（`t-2`），而"只有 Lead 能验收"目前没有用户。
+- **原延期理由已结束**：token 备路曾跑通 `t-2`；P0 已补 seat 交卷与根会话验收，不再等待“出现用户”才收权限。
 - **而且"会话 id 主路"并不比 token 更强**（2026-11-30 追加）：同一 Lead 连续派两条任务时，两个子会话的 `header.parentSession` **都是这个 Lead**，所以"按父归属"分不清 t-3 与 t-4 —— 跨任务仍会串。
   而 `submit_token` **是每任务一串**，天然不串。**所以在"谁的活谁交"这件事上，token 实际比会话 id 更准。**
-  ⇒ 将来若要做"只有派发方能验收"，正确方向是**给任务记 `parent_session_id` 并在 `close` 里比对**（验收是 Lead 的动作），不是把交卷授权换成会话 id。
+  ⇒ **该旧方向已被 P0 替换**：`close` 直接校验当前调用方是根会话，避免旧 root 失效后无法验收；交卷仍保留逐任务 token，并新增绑定责任席位路径。
 
 ## 二、「已派发、目标会话尚无事件」告警——**未实现（有意）**
 

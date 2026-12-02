@@ -1,6 +1,8 @@
-﻿# 派活形状 · 实现者照此写
+# 派活形状 · 实现者照此写
 
 > **设计稿，不是实现契约**。以真机事实为准（第七节是实测，`t-2` 已跑完一次完整闭环）。
+>
+> **P1b 现行口径（2026-12-02）**：可执行真源是 `src/db.js` schema v12 与 `src/intents.js`。状态为 open/delegated/submitted/rejected/done/cancelled；attempts 保存每轮交卷、验收与验收主体，rejected 可 reopen，cancelled 与拒收分离。项目 owner 可审本项目成员提交但不能自审；owner 综合交卷只能由 Lead 最终验收。Lead 是组织级单一身份，根会话是其工作窗口。Team 只存一对多身份引用。下文保留 abandoned 的段落是迁移前历史。
 ## 一、状态机 5 态
 
 | 状态 | 入口 → 出口 | 谁有权写 |
@@ -28,16 +30,17 @@ CREATE TABLE b_intents (
 ```
 **命名纪律**：`b_seats.session_id` 是**活指针**（要判死）；`child_session_id` 是**历史**（永不判死）。`submit_auth` 必须落库——只放返回值就"事后分不清"，正是 `checked_at` 只写不读那条路。
 **"未结"只有一处定义**：`state NOT IN ('done','abandoned')`（归档闸、我的任务两处同写）。枚举写法在加 `submitted` 那一刻就漏过一次。
-## 三、授权：主路 + 备路（**生产上只有备路真的在跑**）
+## 三、授权：主路 + 责任席位 + 备路（P0 后）
 
 | | 授权 | 来源 | 失效表现 |
 |---|---|---|---|
-| **主** | `callerSessionId === child_session_id` | `execute` 第二参 **`args2.agent.session.id`**（唯一正路） | 不等 → 拒，理由点名 |
+| **主** | `callerSessionId === child_session_id` | `execute` 第二参 **`args2.agent.session.id`**（唯一正路） | 不等 → 继续判其他路径 |
+| **席位** | 当前会话已绑定本任务的活跃责任席位 | 子代理先以任务 `id + token` 调 `org bind`，写入 `b_seats.session_id` | 未绑定/绑错 → 不命中 |
 | **备** | 注入文本带一次性 `submit_token`，submit 必须带且匹配 | 仅当拿不到 `callerSessionId` 或它不等于 `child_session_id` | 缺/不匹配 → 拒，理由点名 |
 
 ⚠ **主路在生产上通常不可用**：宿主 `subagent` 工具**不回传会话 id**（实测 `t-2`），`child_session_id` 恒为 NULL ⇒ 比对永不成立。**`submit_auth` 全是 `token` 不等于主路实现有问题**，不要据此删掉主路。
 ⚠ **不许写 `ctx.session` / `ctx.sessionId` / `ctx.agent`**：真机上抛 `cannot get property … without inject`。会话身份只有一个来源：`args2.agent.session.id`。
-`submit_token` **不是密码学安全**——只防"另一个会话顺手替别人交卷"，不防恶意。**它现在是唯一实际生效的授权，这个边界要按"唯一防线"对待。**
+`submit_token` **不是密码学安全**——只防"另一个会话顺手替别人交卷"，不防恶意。P0 前它曾是唯一实际生效的授权；现在也是子代理首次绑定的凭据与兼容备路，不再是唯一路径。
 **token 的寿命 = 状态**：`submit 接受 token ⟺ state === 'delegated' AND token 匹配`。离开 `delegated` 即自动失效，**不要加"放弃时置 NULL"**——状态已表达这件事，再用一个 NULL 说一遍就是第二处写入点。
 ## 四、三种失败（**走 `tools.execute({name:'subagent'})`，不再自己 `agents.create`**）
 
@@ -47,13 +50,14 @@ CREATE TABLE b_intents (
 | 回执 `isError !== false` / 形状不可靠 | 回 `open` | `宿主 subagent 工具未返回可靠成功` | 无（无本地资源） |
 | 子代理跑失败 / 不回 | **停在 `delegated`** | 不写 | 无；靠 `close abandoned` 收 |
 
-第三条不许回 `open`——那会抹掉"有人试过"，重派会第二次投进同一个死会话。**它的出口是 `close abandoned`**（`done` 只从 `submitted` 来）。
+第三条不许回 `open`——那会抹掉"有人试过"，重派会第二次投进同一个死会话。**它的出口是 `close abandoned`**（`done` 只从 `submitted` 来）。所有 `close` 都只接受当前根会话 Lead；子代理与无会话身份的调用一律拒绝。
 ## 五、注入首条消息（照抄）
 
 ```
 你是席位 <seat_id>（岗位 <post_id>）。
 你被派了一件事：任务 id <intent_id>；要做：<title>；判据：<criteria>
 交卷凭据：<submit_token>（下面调用若被拒，把它原样带上）
+开工前先调 org bind：{ "action": "bind", "seat_id": "<seat_id>", "id": "<intent_id>", "token": "<submit_token>" }；绑定失败先向 Lead 报告。
 完成后必须做两件事，缺一不算交付：
 1. 调 intent submit：{ "id": "<intent_id>", "result": "<产物引用或结论>", "token": "<submit_token>" }
 2. 回复末尾写一行：交付：<逐条说明判据是否满足>

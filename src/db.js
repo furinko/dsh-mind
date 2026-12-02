@@ -8,7 +8,7 @@
  */
 import { DatabaseSync } from 'node:sqlite';
 
-export const SCHEMA_VERSION = 10;
+export const SCHEMA_VERSION = 12;
 
 /** scope 的种类。`org` 全局；`project` 项目内；`seat` 席位私有；`post` 岗位级（跨项目）。 */
 export const SCOPE_KINDS = ['org', 'project', 'seat', 'post'];
@@ -67,17 +67,103 @@ CREATE TABLE b_intents (
   title            TEXT NOT NULL,
   criteria         TEXT NOT NULL,             -- 怎样算完成；写不出就不许开（同 ifWrong）
   seat_id          TEXT,                      -- NULL = 未派；指向 b_seats.seat_id
-  state            TEXT NOT NULL,             -- open|delegated|submitted|done|abandoned
+  state            TEXT NOT NULL,             -- open|delegated|submitted|done|rejected|cancelled
   result           TEXT,                      -- 交卷时写（产物引用/结论）
   artifacts        TEXT NOT NULL DEFAULT '[]',-- 交付物清单：JSON [{ref, kind, note}]。**空数组 = 没登记，不是没有产物**
   child_session_id TEXT,                      -- 历史：会话死了仍为真
   last_error       TEXT,                      -- 最近一次投递失败原因（不是状态）
   submit_token     TEXT,                      -- 一次性凭据；寿命 = state === 'delegated'
-  submit_auth      TEXT,                      -- 'session'|'token'：哪种授权写进来的
+  submit_auth      TEXT,                      -- 'session'|'token'|'seat'|'owner'：哪种授权写进来的
+  project_id       TEXT,                      -- v11：NULL = 不属于任何项目（存量全为 NULL）
+  delegated_at     INTEGER,                   -- v11：真实派发时刻；旧数据无法得知 → NULL，不回填估算值
+  last_activity_at INTEGER,                   -- v11：最后一次动作；旧数据 = COALESCE(closed_at, created_at)
+  blocked_reason   TEXT,                      -- v11：为什么停（与 last_error 分开：那是"投递失败"，这是"任务被挡住"）
+  blocked_at       INTEGER,                   -- v11
   created_at       INTEGER NOT NULL,
   closed_at        INTEGER
 );
 CREATE INDEX b_intents_state ON b_intents(state);
+CREATE INDEX b_intents_project ON b_intents(project_id, state);
+`;
+
+/**
+ * 任务 × Team 执行面的**身份引用**（v11）。
+ *
+ * 一个 intent 可以挂多个 Team task（工作包拆子任务），所以主键在 **Team 这一侧**：
+ * `(team_root_id, team_task_id)`。一个 Team task 只能挂一个 intent——那是业务约束，
+ * 由 `team-links.js` 校验，不在 DDL 里用一个额外的唯一索引表达第二遍。
+ *
+ * ⚠ **这里不许出现 status / owner / ready / blockedBy / writeScopes / revision**：
+ * 那是 Team 的执行态，存进来就是第二份真相。这张表只回答"哪个 intent 派到了哪个 Team task"。
+ */
+const DDL_TEAM_LINKS = `
+CREATE TABLE IF NOT EXISTS b_intent_team_links (
+  intent_id    TEXT NOT NULL,
+  team_root_id TEXT NOT NULL,                 -- 那棵子代理树的根会话 id
+  team_task_id TEXT NOT NULL,                 -- Team 的任务号（task-N）
+  created_at   INTEGER NOT NULL,
+  PRIMARY KEY (team_root_id, team_task_id)
+);
+CREATE INDEX IF NOT EXISTS b_intent_team_links_intent ON b_intent_team_links(intent_id);
+`;
+
+/**
+ * 每一次交卷 = 一行（v11；v12 补"谁验收的"）。
+ *
+ * 为什么独立成表而不是在 `b_intents` 上加列：**拒收之后要重派**，一次任务会有第 2、3 次交卷，
+ * 而"上一次交了什么、为什么被打回"必须留在世上。单行表存不下历史，`parent_intent_id`
+ * 也存不下（它只能表达"这条是那条的后代"，留不住 result/artifacts/note）。
+ *
+ * `submitted_at` **允许 NULL 是故意的**：v10 迁过来的旧任务没有可信的提交时刻，
+ * 编一个上去就成了"看似精确的假数据"。
+ *
+ * ## 验收主体三列（v12）
+ *
+ * 「谁判的这一次」必须能被追溯到**两个维度**，缺一个都答不全：
+ * - `decided_by_role`：这次验收是 **Lead** 判的还是**项目负责人（owner）**判的
+ * - `decided_by_seat_id`：owner 判的时候，是**哪个席位**（Lead 判时为 NULL——他没有席位）
+ * - `decided_by_session_id`：**哪一次窗口**执行的（同一个席位可以换窗口，同一个窗口可以换人）
+ *
+ * 三者都允许 NULL，因为 v12 之前的行**没人记过这件事**：
+ * 猜一个 `'lead'` 上去就是伪造审计记录——**而审计记录恰恰是唯一不能猜的东西**。
+ */
+const DDL_ATTEMPTS = `
+CREATE TABLE IF NOT EXISTS b_attempts (
+  intent_id    TEXT NOT NULL,
+  attempt      INTEGER NOT NULL,              -- 1,2,3… 单调递增
+  result       TEXT NOT NULL,                 -- 子代理原话（拒收后仍保留）
+  artifacts    TEXT NOT NULL DEFAULT '[]',    -- 同 b_intents.artifacts 的口径
+  submit_auth  TEXT,                          -- 'session'|'token'|'seat'|'owner'|NULL（迁移来的旧行可能没有）
+  verdict      TEXT,                          -- 'done'|'rejected'|NULL(进行中)
+  note         TEXT,                          -- 验收意见（拒收理由住这里）
+  submitted_at INTEGER,                       -- 历史未知可为 NULL，不许编时刻
+  decided_at   INTEGER,
+  decided_by_role       TEXT,                 -- v12：'lead'|'owner'|NULL(历史未知)
+  decided_by_seat_id    TEXT,                 -- v12：owner 的持久席位；Lead 为 NULL
+  decided_by_session_id TEXT,                 -- v12：实际执行验收的窗口；历史未知可为 NULL
+  PRIMARY KEY (intent_id, attempt)
+);
+`;
+
+/**
+ * 项目（v11）。
+ *
+ * ⚠ **故意只有这六列**：没有 phase、没有人员申请、没有群聊。
+ * 那些都要先有"多席位跑过真实项目"的证据才谈——现在建就是给不存在的对象写审计。
+ *
+ * `owner_seat_id` 存的是**席位号**（`b_seats.seat_id`），不是会话 id：
+ * 会话是活指针、席位是持久的，项目负责的是"这个岗位在这个项目里的那个存在"。
+ */
+const DDL_PROJECTS = `
+CREATE TABLE IF NOT EXISTS b_projects (
+  project_id    TEXT PRIMARY KEY,
+  goal          TEXT NOT NULL,
+  owner_seat_id TEXT NOT NULL,
+  state         TEXT NOT NULL DEFAULT 'active',   -- active | done | cancelled
+  created_at    INTEGER NOT NULL,
+  closed_at     INTEGER                           -- 只有 done / cancelled 才有
+);
+CREATE INDEX IF NOT EXISTS b_projects_state ON b_projects(state);
 `;
 
 const DDL = `
@@ -89,7 +175,7 @@ CREATE TABLE b_items (
   search_text  TEXT NOT NULL,
 
   owner        TEXT NOT NULL,
-  scope_kind   TEXT NOT NULL,               -- org | project | seat
+  scope_kind   TEXT NOT NULL,               -- org | project | seat | post
   scope_id     TEXT NOT NULL DEFAULT '',    -- 空串仅 org 用
 
   source_type  TEXT NOT NULL,
@@ -226,6 +312,8 @@ const ALL_TABLES = [
   'b_items', 'b_fts', 'b_vocab', 'b_edges',
   'b_intents', 'b_watermark', 'b_evolve',
   'b_seats', 'b_skill_refs', 'b_posts', 'b_orphan_scope',
+  // v11
+  'b_projects', 'b_attempts', 'b_intent_team_links',
 ];
 
 /**
@@ -331,15 +419,54 @@ function ensureSchema(db) {
     migrateFrom9(db);
     current = 10;
   }
+  if (current === 10) {
+    migrateFrom10(db);
+    current = 11;
+  }
+  if (current === 11) {
+    migrateFrom11(db);
+    current = 12;
+  }
   if (current === SCHEMA_VERSION) {
     // 版本号**只在梯子走完之后写一次**，各级迁移自己不写：
     // 否则中途抛错会留下"版本已涨、结构没迁"的库，下一次启动直接跳过那一级。
     db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
     return;
   }
-  if (current !== 0) reset(db);
+
+  // ── 走到这里 = 梯子走完仍到不了 SCHEMA_VERSION ──
+  //
+  // ⚠ **这里以前是 `if (current !== 0) reset(db)`：任何"梯子走不到的版本"都会被
+  //   静默 DROP 掉全部 b_* 表再当新库重建，而且版本号还写回当前值。**
+  //   三条真实路径都能撞上它：
+  //     ① 降级安装：v11 的库 + v10 的插件 → current=11 不在梯子上 → 清空
+  //     ② 孤立的旧版本号（`user_version=1` 这种梯子起点之前的残留）→ 同样清空
+  //     ③ 迁移做了一半的库 → 版本没涨、结构已变 → 下一次启动同一位置再失败
+  //   **没有证据证明这些库是空的**，所以默认必须是"停下来"，不是"重建"。
+  if (current !== 0) {
+    throw new Error(
+      `[mind] 索引库版本 ${current} 无法迁移到 ${SCHEMA_VERSION}`
+      + `（高于本插件支持的版本，或不在迁移梯子上）——拒绝改动现有库。`
+      + `请用与库版本匹配的插件打开，或先备份后人工处理。`,
+    );
+  }
+
+  // `current === 0` 也只允许在**确实是一张空库**时建表：
+  // 版本号是 0 并不代表没数据（文件被外部工具改过 / 半途初始化）。
+  const existing = db.prepare(
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'b!_%' ESCAPE '!' ORDER BY name",
+  ).all().map((r) => r.name);
+  if (existing.length) {
+    throw new Error(
+      `[mind] 索引库版本是 0，但已存在表（${existing.slice(0, 6).join(', ')}${existing.length > 6 ? ' …' : ''}）`
+      + `——状态不一致，拒绝按空库重建。`,
+    );
+  }
   db.exec(DDL);
   db.exec(DDL_ORG);
+  db.exec(DDL_PROJECTS);
+  db.exec(DDL_ATTEMPTS);
+  db.exec(DDL_TEAM_LINKS);
   db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
 }
 
@@ -437,6 +564,198 @@ function migrateFrom9(db) {
   const cols = db.prepare('PRAGMA table_info(b_intents)').all().map((r) => r.name);
   if (!cols.includes('artifacts')) {
     db.exec("ALTER TABLE b_intents ADD COLUMN artifacts TEXT NOT NULL DEFAULT '[]'");
+  }
+}
+
+/**
+ * v10 → v11：项目 / 交卷尝试 / Team 引用三张表 + `b_intents` 五列 + **一次状态语义拆分**。
+ *
+ * 这一级是**本项目第一次真正改动既有数据**（前面十级要么加表、要么加列、要么在有闸的前提下重建），
+ * 所以它整体包在事务里：任何一步失败就回到 v10，不留"结构已变、版本没涨"的半迁移库。
+ *
+ * ## 为什么要拆 `abandoned`
+ *
+ * v10 的 `abandoned` 同时装着两件不同的事：
+ * - **从没交过卷就放弃了**（`open` / `delegated` 阶段取消）——这是"取消"
+ * - **交过卷但验收打回了**（`submitted` 阶段拒收）——这是"拒收"
+ *
+ * 两者唯一的机器可读区别就是**有没有 `result`**：`submitIntent` 要求 result 非空，
+ * 所以"有 result 的 abandoned"一定是曾经交过卷的。判据写下：
+ *
+ * ```
+ * state='abandoned' AND result 非空  → 'rejected'  （拒收；closed_at 置 NULL，因为它重新活过来了）
+ * state='abandoned' AND result 为空  → 'cancelled' （取消；closed_at 保留）
+ * ```
+ *
+ * `rejected` 的 `closed_at` 必须清成 NULL：`closed_at` 的语义是"这条任务终结了"，
+ * 而拒收之后它还能重派——留着那一刻会让"未结"的定义（`NOT IN ('done','cancelled')`）自相矛盾。
+ *
+ * ## 为什么要补 `b_attempts`
+ *
+ * 拆分状态会**丢掉**"那次交的卷长什么样"——`abandoned → rejected` 之后，`b_intents.result`
+ * 还是那一份，但**下一次交卷会覆盖它**。所以在拆分之前先把既有 result 落成 `attempt=1`：
+ * 历史从这里开始有地方住。
+ *
+ * ## 不编数据，但也不删历史
+ *
+ * - `submitted_at` 留 NULL：旧库里没有可信的**提交**时刻，编一个就是假精确
+ * - `delegated_at` 留 NULL：同上
+ * - `attempt.decided_at` = 旧 `closed_at`：那是**真实发生过**的拒收/验收时刻，必须搬过去。
+ *   曾经写成"反正 closed_at 要清空，这里就不补"——那是错的。清 `closed_at` 的理由是
+ *   **它表达"任务终结"，而拒收之后任务没有终结**；"某时刻它被拒了一次"这件事不会因此不存在。
+ * - `last_activity_at` = `COALESCE(closed_at, created_at)`，且**回填发生在清 `closed_at` 之前**：
+ *   顺序反了，rejected 那些行会退化成 `created_at`，"最后一次真实活动"就被降级了。
+ *
+ * ## 幂等
+ *
+ * 每一列都先查 `table_info` 再 ALTER，每一张表都是 `IF NOT EXISTS`，
+ * 状态转换只看 `state='abandoned'`（转完就没有了）——所以半途失败后重跑是安全的。
+ *
+ * @param {DatabaseSync} db
+ */
+function migrateFrom10(db) {
+  db.exec('BEGIN');
+  try {
+    // ── 1. b_intents 加五列（全部可空，存量兼容） ──
+    // 存量任务的 project_id 只能是 NULL：「它属于哪个项目」v10 里根本没记过，
+    // 从 b_seats.project_id 反推是**猜测**（一个席位可以在多个项目里存在，而任务是按次派的）。
+    const cols = db.prepare('PRAGMA table_info(b_intents)').all().map((r) => r.name);
+    const addCol = (name, type) => {
+      if (!cols.includes(name)) db.exec(`ALTER TABLE b_intents ADD COLUMN ${name} ${type}`);
+    };
+    addCol('project_id', 'TEXT');
+    addCol('delegated_at', 'INTEGER');
+    addCol('last_activity_at', 'INTEGER');
+    addCol('blocked_reason', 'TEXT');
+    addCol('blocked_at', 'INTEGER');
+    db.exec('CREATE INDEX IF NOT EXISTS b_intents_project ON b_intents(project_id, state)');
+
+    // ── 2. 三张新表 ──
+    db.exec(DDL_PROJECTS);
+    db.exec(DDL_ATTEMPTS);
+    db.exec(DDL_TEAM_LINKS);
+
+    // ── 3. 先从**拆分前**的存量给 attempt=1 播种 ──
+    //    必须在改 state 之前做：改完之后 'rejected' 与 native 的 rejected 混在一起，
+    //    就分不清"哪一条是迁移来的"。这里只认 state='abandoned'。
+    //
+    // ⚠ **两件事各自存两个地方，别混成一件事**：
+    //   · `decided_at` = 那次交卷被**判定**的时刻 = 旧 `closed_at`（真实发生过）
+    //   · `submitted_at` = 那次交卷**提交**的时刻 = 旧库没记过 → NULL
+    //   曾经写成"closed_at 反正要清空，所以这里不补 decided_at"——那是错的：
+    //   `closed_at` 之所以要清，是因为它表达"任务终结了"，而拒收之后任务**没有终结**；
+    //   **但"某年某月某日它被拒了一次"这件事真的发生过**，抹掉它等于删历史。
+    db.exec(`
+      INSERT OR IGNORE INTO b_attempts(intent_id, attempt, result, artifacts, submit_auth, verdict, decided_at)
+      SELECT i.id, 1, i.result, COALESCE(i.artifacts, '[]'), i.submit_auth, NULL, i.closed_at
+      FROM b_intents i
+      WHERE i.state = 'abandoned'
+        AND i.result IS NOT NULL AND TRIM(i.result) <> ''
+    `);
+
+    // ── 3'. last_activity_at：在**状态拆分之前**回填 ──
+    //    必须在第 4 步把 rejected 的 closed_at 清成 NULL **之前**做，
+    //    否则那些行会退化成 created_at，"最后一次真实活动"就被降级了。
+    db.exec(`
+      UPDATE b_intents
+         SET last_activity_at = COALESCE(closed_at, created_at)
+       WHERE last_activity_at IS NULL
+    `);
+
+    // ── 4. 拆状态：abandoned → rejected / cancelled ──
+    //    拒收：曾经交过卷。closed_at 清 NULL——它重新进入了"未结"。
+    //    （它被拒的那个时刻已经在 3 里进了 `b_attempts.decided_at`，
+    //      也在 3' 里进了 `last_activity_at`，所以这里清掉不丢信息。）
+    db.exec(`
+      UPDATE b_intents
+         SET state = 'rejected', closed_at = NULL
+       WHERE state = 'abandoned'
+         AND result IS NOT NULL AND TRIM(result) <> ''
+    `);
+    //    取消：从没交过卷。closed_at 保留（它确实终结了，且不会再活）。
+    db.exec(`
+      UPDATE b_intents
+         SET state = 'cancelled'
+       WHERE state = 'abandoned'
+    `);
+
+    // ── 5. 终态任务补 verdict：done 的那一次交卷 = verdict 'done' ──
+    //    只给"有 result 的 done"补——没 result 的 done 是历史脏数据，编一个 verdict 就是伪造。
+    db.exec(`
+      INSERT OR IGNORE INTO b_attempts(intent_id, attempt, result, artifacts, submit_auth, verdict, decided_at)
+      SELECT i.id, 1, i.result, COALESCE(i.artifacts, '[]'), i.submit_auth, 'done', i.closed_at
+      FROM b_intents i
+      WHERE i.state = 'done'
+        AND i.result IS NOT NULL AND TRIM(i.result) <> ''
+    `);
+    db.exec(`
+      UPDATE b_attempts SET verdict = 'done'
+       WHERE verdict IS NULL
+         AND intent_id IN (SELECT id FROM b_intents WHERE state = 'done')
+         AND attempt = 1
+    `);
+    //    迁移出来的 rejected：verdict = 'rejected'。
+    //    `decided_at` 已在第 3 步随 INSERT 一起写入（= 旧 closed_at），这里不再补。
+    db.exec(`
+      UPDATE b_attempts SET verdict = 'rejected'
+       WHERE verdict IS NULL
+         AND intent_id IN (SELECT id FROM b_intents WHERE state = 'rejected')
+         AND attempt = 1
+    `);
+
+    // ── 6. 兜底：仍未回填 last_activity_at 的行（例如上面新增的 done 分支） ──
+    //    幂等：第 3' 步已经填过的不会被动，因为条件是 IS NULL。
+    db.exec(`
+      UPDATE b_intents
+         SET last_activity_at = COALESCE(closed_at, created_at)
+       WHERE last_activity_at IS NULL
+    `);
+
+    db.exec('COMMIT');
+  } catch (e) {
+    try { db.exec('ROLLBACK'); } catch { /* 回滚失败也要把原来的异常抛出去 */ }
+    throw e;
+  }
+}
+
+/**
+ * v11 → v12：`b_attempts` 加**验收主体**三列。
+ *
+ * `decided_by_role` / `decided_by_seat_id` / `decided_by_session_id` 回答的是
+ * 「这一次验收是谁判的」——role 是 Lead 还是项目负责人，席位是谁，窗口是哪一次。
+ *
+ * ## 只加列，一个旧值都不动
+ *
+ * 这一级**不碰** `verdict` / `note` / `submitted_at` / `decided_at`：
+ * 它们记的是"判了什么、什么时候判的"，与"谁判的"是两回事。改前者就是篡改历史。
+ *
+ * ## 三列全部留 NULL，禁止猜 lead
+ *
+ * v11 及以前**从来没记过是谁点的验收**。回填 `'lead'` 看着合理（大多数确是 Lead），
+ * 但那是在**审计记录上编数据**——而审计记录恰恰是唯一不能猜的地方。
+ * 要它变成 `'lead'`，得有一次**真实的**验收动作写进去。
+ *
+ * ## 幂等
+ *
+ * 先查 `table_info` 再 ALTER，三列独立判断：半途失败的库重跑是安全的，
+ * 已经加过的列不会重复加（SQLite 对重复 ALTER 会直接报 duplicate column）。
+ *
+ * @param {DatabaseSync} db
+ */
+function migrateFrom11(db) {
+  db.exec('BEGIN');
+  try {
+    const cols = db.prepare('PRAGMA table_info(b_attempts)').all().map((r) => r.name);
+    const addCol = (name) => {
+      if (!cols.includes(name)) db.exec(`ALTER TABLE b_attempts ADD COLUMN ${name} TEXT`);
+    };
+    addCol('decided_by_role');         // 'lead' | 'owner' | NULL(历史未知)
+    addCol('decided_by_seat_id');      // owner 的持久席位；Lead 为 NULL
+    addCol('decided_by_session_id');   // 实际执行验收的窗口；历史未知可为 NULL
+    db.exec('COMMIT');
+  } catch (e) {
+    try { db.exec('ROLLBACK'); } catch { /* 回滚失败也要把原来的异常抛出去 */ }
+    throw e;
   }
 }
 
@@ -692,9 +1011,24 @@ export function viewerScopes(db, viewer) {
 
   const member = viewer?.member;
   if (member) {
-    scopes.push({ kind: 'seat', id: member });
-    const seat = db.prepare("SELECT post_id FROM b_seats WHERE seat_id = ? AND state = 'active'").get(member);
-    if (seat?.post_id) scopes.push({ kind: 'post', id: seat.post_id });
+    // b_seats 保存短 seat_id；记忆的规范 seat scope 是 <project>/<seat>。
+    // 规范形式与旧短形式都进入可见集：前者是当前真库编码，后者保证旧条目仍可召回。
+    const rawSeatId = seatIdOf(member);
+    // 先认精确的存量 seat_id，再试短形式：旧测试/事件里存在过全编码席位，真库则以短 id 为主。
+    const findSeat = db.prepare(
+      "SELECT seat_id, post_id, project_id FROM b_seats WHERE seat_id = ? AND state = 'active'",
+    );
+    const seat = findSeat.get(member) ?? findSeat.get(rawSeatId);
+    if (seat) {
+      const canonical = seat.seat_id.includes('/') ? seat.seat_id : `${seat.project_id}/${seat.seat_id}`;
+      const legacy = seatIdOf(seat.seat_id);
+      scopes.push({ kind: 'seat', id: canonical });
+      if (legacy !== canonical) scopes.push({ kind: 'seat', id: legacy });
+      if (seat.post_id) scopes.push({ kind: 'post', id: seat.post_id });
+    } else {
+      // 未知席位保留调用方给出的范围，让查询如实查不到，而不是猜一个项目前缀。
+      scopes.push({ kind: 'seat', id: member });
+    }
   }
   return scopes;
 }
