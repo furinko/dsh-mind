@@ -10,7 +10,7 @@ Updated: 2026-12-03。**本文件只写"现在是什么样"，历史见 git 与�
 分支 main（远端只有单提交 817eea1；完整 456 提交在 local-full-history/2026-11-30）
 版本 3.0.0-alpha.1 · 测试 385 全绿（node --test "test/*.test.js"，2026-12-03 P2.1 后）
 真库 ~/.dsh/mind-data/mind-index.db · 当前运行 schema v13；P2 / P2.1 均已重载
-b_items 120（active / disputed 94；其余保留历史，不物理删除）· 清理 20 条重复或过期 active 记录，另用 supersede 更新 1 条 owner 决策
+b_items 121（active / disputed 95；其余保留历史，不物理删除）· 清理 20 条重复或过期 active 记录，另用 supersede 更新 1 条 owner 决策
 b_seats 3 · b_intents 6 · b_projects 1（done）· b_attempts 5
 工具面 9 个名字：7 个原语 + 2 个指路空壳
   实装 remember / recall / forget / correct / status / org / intent（含 submit artifacts · show）
@@ -118,7 +118,7 @@ b_seats 3 · b_intents 6 · b_projects 1（done）· b_attempts 5
 | 缺口 | 现在为什么不做 |
 |---|---|
 | **工具库的「用法卡」这半边** | `tools/` 下的脚本还没有一张把它们写成可复用做法的卡；三张技能卡管的是记忆 / 组织 / 流程的**规矩**，不是脚本用法 |
-| **知识库的形态没定义** | 蓝图只说"知识库"三个字，没定义它存什么（对应 `b_items` 的哪一类？还是另开表？）。当前 120 条也不证明需要另拆 schema |
+| **知识库的形态没定义** | 蓝图只说"知识库"三个字，没定义它存什么（对应 `b_items` 的哪一类？还是另开表？）。当前 121 条也不证明需要另拆 schema |
 | 召回语义（只有词面 bigram） | 自动标题接线已有，向量/语义召回仍没有；先攒真实查询与误召回样本，不为空图加融合 |
 | 自动提炼、对齐与体检 | 对话内提炼和证据边已有，仍依赖模型主动执行；没有后台对齐、冲突归因、定期体检和可信的效果指标 |
 | 组织权限与席位活性 | scope 仍是检索过滤而非完整授权；部分 open/delegate/archive 未统一强制 Lead；席位缺解绑与可靠失效清理 |
