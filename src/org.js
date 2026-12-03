@@ -522,7 +522,7 @@ export function renderPending(db) {
  * 同步、零 await、零文件 IO：按绑定席位做有限次索引/主键点查，不扫描记忆正文。
  *
  * @param {import('node:sqlite').DatabaseSync} db
- * @param {{knownPosts?:Set<string>, hasSkills?:boolean, sessionId?:string|null}} [opts]
+ * @param {{knownPosts?:Set<string>, hasSkills?:boolean, sessionId?:string|null, isRoot?:boolean}} [opts]
  * @returns {string}
  */
 export function sessionBlock(db, opts = {}) {
@@ -543,20 +543,22 @@ export function sessionBlock(db, opts = {}) {
     } catch { mySeatIds = []; myProjects = []; }
   }
 
-  // **记忆存量只有"我"在的时候才说得清**：全量目录（上一版）带的 scope 我根本取不回
-  // （`viewerScopes` 不给别人的项目和岗位），而它下一句就是"用 recall 取详情"——
-  // 看得见、取不回，比只给本地存量更糟。没绑席位时退回全量，并**明写它可能取不回**。
-  // 口径与 `recall` 的缺省视角一致：项目取本会话绑定的席位所属项目。
-  // 可见集直接复用 recall 的唯一构造点：项目、规范/旧席位 scope 与岗位不能再各拼一份。
+  // 绑定席位时按席位与所属项目收窄。未绑定的根会话 Lead 用组织级全视角；
+  // 未绑定的子会话仍退回全量目录并明写默认不可取，不继承 Lead 权限。
+  // 可见集统一复用 viewerScopes，项目、规范/旧席位 scope 与岗位不再各拼一份。
   const visible = mySeatIds.length
     ? new Set(mySeatIds.flatMap((member) => viewerScopes(db, { member, projects: myProjects }))
       .map((s) => scopeKey(s.kind, s.id)))
-    : null;
+    : opts.isRoot === true
+      ? new Set(viewerScopes(db, { member: 'lead', lead: true }).map((s) => scopeKey(s.kind, s.id)))
+      : null;
   const shown = visible ? rows.filter((r) => visible.has(r.scope)) : rows;
   const memory = shown.length
-    ? (visible
+    ? (mySeatIds.length
       ? `## 记忆存量（我能取回的）\n${shown.map((r) => `${r.scope}(${r.n})`).join(' · ')}`
-      : `## 记忆存量（全部 scope）\n${shown.map((r) => `${r.scope}(${r.n})`).join(' · ')}\n（本会话未绑席位：这些默认不可见，要取先 \`org bind\`）`)
+      : opts.isRoot === true
+        ? `## 记忆存量（Lead 全组织视角）\n${shown.map((r) => `${r.scope}(${r.n})`).join(' · ')}`
+        : `## 记忆存量（全部 scope）\n${shown.map((r) => `${r.scope}(${r.n})`).join(' · ')}\n（本会话未绑席位：这些默认不可见，要取先 \`org bind\`）`)
     : '';
 
   const seatsAll = seatStatus(db, opts);

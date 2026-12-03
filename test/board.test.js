@@ -28,8 +28,27 @@ test('快照：席位 / 任务 / 记忆三块都在，且不吐正文', () => {
   assert.equal(snap.now.totals.activeSeats, 1);
   assert.equal(snap.memory.recent.length, 1);
   assert.match(snap.memory.recent[0].title, /看板能看到这条标题/);
+  assert.equal(snap.memory.totals.edges, 0, '席位关系边不能冒充结论证据边');
+  assert.equal(snap.memory.totals.graphEdges, 1, '席位关系边应单独报图关系数量');
   // **正文不外泄**：快照里不许出现 body 字段
   assert.doesNotMatch(JSON.stringify(snap), /正文不该出现在看板里/);
+  db.close();
+});
+
+test('快照：derived_from 才是证据边，图关系另算', () => {
+  const db = openIndex(':memory:');
+  openSeat(db, { seat_id: 's1', post_id: 'p1', project_id: 'proj' });
+  const base = { kind: 'fact', sourceType: 'verified', evidence: '核对过', supports: [], ifWrong: '行为会不同', scope: 'project:proj' };
+  const a = write(db, { ...base, title: '观察甲' });
+  const b = write(db, { ...base, title: '观察乙' });
+  const conclusion = write(db, {
+    ...base, kind: 'lesson', title: '两条观察形成结论',
+    derivedFrom: [{ id: a.id, polarity: 'supports' }, { id: b.id, polarity: 'supports' }],
+  });
+  assert.equal(conclusion.ok, true, conclusion.reason);
+  const snap = boardSnapshot(db);
+  assert.equal(snap.memory.totals.edges, 2);
+  assert.equal(snap.memory.totals.graphEdges, 1);
   db.close();
 });
 

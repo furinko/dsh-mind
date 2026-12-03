@@ -17,6 +17,7 @@ import { registerMindSkills } from './skills.js';
 import { registerBoardRoute, BOARD_PATH } from './board.js';
 import { write, setState, supersede, KINDS, SOURCE_TYPES } from './memory.js';
 import { headlines, renderHeadlines } from './headlines.js';
+import { userQuery, recallContext, createRecallMessage } from './recall-context.js';
 import { replaySession } from './replay.js';
 import { sessionBlock, markAllSkillRefsStale, refreshSkillRefs, noteSkillsSeen,
   openSeat, archiveSeat, bindSeat, setSkillRefs, seatStatus } from './org.js';
@@ -134,7 +135,7 @@ const EXTRACT_HINT = [
   '· `derivedFrom`：证据方向写 supports（支持）或 refutes（推翻）——没有方向就不算证据',
   '· 结论的 `evidence` 仍是**逐字原文**：写你翻转的那条观察，或用户的原话',
   '· 一次失败就是负证据：观察上记 `outcome: "failure"`，指向它的结论会**自动降回**单次观察',
-  '· 升级是一次**替换**：结论写好之后，把被取代的那几条观察标成 superseded（用 correct 工具），别让同一件事在库里出现三次',
+  '· 升级不是删除证据：支持结论的观察保持 active；只有同义重复才合并，事实被推翻时才 correct / forget。',
   '',
   '任务收尾时输出一行：`记忆：N 条（一句话原因）`——N 为 0 也要写。',
 ].join('\n');
@@ -253,14 +254,16 @@ function callerIsRoot(args2) {
  * 取值顺序（**会话 id 只认宿主**，不从 args 读）：
  * 1. `member`：本会话在 `b_seats` 里绑定的活跃席位（没有就 `lead`）
  * 2. `projects`：该席位的 `project_id` + 会话 header 里的 `cwd` 末段（git 根之前的目录名）
+ * 3. 未绑席位且未显式指定视角的根会话：`lead:true`，由 viewerScopes 扩为全组织项目与岗位；
+ *    未绑子会话没有这一项，显式 member/projects 也不会被自动扩宽。
  *
- * 两个来源都取不到时**返回空数组而不是猜一个**：猜错的项目名 = 静默查错范围，
+ * 子会话缺线索时**返回空数组而不是猜一个**：猜错的项目名 = 静默查错范围，
  * 比"只看到 org"更难发现。`status.callerSession` 能让人看出这一路是不是真拿到了会话。
  *
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {any} args2 - 宿主传给 execute 的第二个参数
  * @param {{member?:string, projects?:string[]}} args - 调用方显式给的就**不覆盖**
- * @returns {{member:string, projects:string[], auto:boolean}}
+ * @returns {{member:string, projects:string[], auto:boolean, lead:boolean}}
  */
 function viewerOf(db, args2, args = {}) {
   const sessionId = callerSessionId(args2);
@@ -288,7 +291,12 @@ function viewerOf(db, args2, args = {}) {
       if (leaf && !projects.includes(leaf)) { projects.push(leaf); auto = true; }
     }
   }
-  return { member, projects, auto };
+  const lead = !seatMember
+    && args.member === undefined
+    && !Array.isArray(args.projects)
+    && callerIsRoot(args2);
+  if (lead) auto = true;
+  return { member, projects, auto, lead };
 }
 
 /**
@@ -1205,7 +1213,9 @@ export function apply(ctx) {
         try { sessionId = context?.agent?.session?.id ?? null; } catch { sessionId = null; }
         try {
           const live = Boolean(typeof ctx.get === 'function' ? ctx.get('skills') : undefined);
-          return sessionBlock(db, { hasSkills: live, sessionId });
+          const header = context?.agent?.session?.header;
+          const isRoot = Boolean(sessionId && header && header.origin !== 'subagent');
+          return sessionBlock(db, { hasSkills: live, sessionId, isRoot });
         } catch (e) {
           return `⚠️ 目录层暂不可用：${e?.message ?? e}`;
         }
@@ -1222,6 +1232,26 @@ export function apply(ctx) {
       text: () => EXTRACT_HINT,
     });
   }
+
+  // 自动召回走 durable inbox，不走 systemPrompt：当前安装的宿主在 prompt 装配后才提交
+  // 本轮用户消息，section 拿不到当前查询。inbox/inserted 则在 wake 前同步发生；
+  // 这里用 agent.inject() 写入下一条可持久化上下文，恢复与重放仍能还原模型所见。
+  ctx.on('agent/inbox/inserted', (payload) => {
+    try {
+      const { agent, message } = payload ?? {};
+      const query = userQuery(message);
+      if (!query || !agent?.session || typeof agent.inject !== 'function') return;
+      const viewer = viewerOf(db, { agent: { session: agent.session } });
+      const result = recallContext(db, { query, viewer });
+      if (result.lexicalError) ctx.logger?.warn?.(`[mind] 自动召回检索失败：${result.lexicalError}`);
+      if (!result.text) return;
+      // createRecallMessage 的 source.kind='dsh-mind'，userQuery 会跳过它，不会递归注入。
+      agent.inject(createRecallMessage(result.text));
+    } catch (e) {
+      // 召回是补充能力；一次索引错误不能阻断用户输入进入正常对话。
+      ctx.logger?.warn?.(`[mind] 自动召回注入失败：${e?.message ?? e}`);
+    }
+  });
 
   // 订阅会话事件流，增量折叠进索引。只认 mind/* 类型。
   ctx.on('session/event', (session, event) => {
@@ -1380,12 +1410,15 @@ function writeBatch(db, items, rejectMemory) {
     const keyRaw = x.title ?? x.claim ?? '';
     // 写成之后清掉该候选的拒绝计数：下一次失败要从 attempt 1 重新数
     if (r.ok) rejectMemory.delete(claimKey(keyRaw));
+    // 不构造值为 undefined 的可选字段。宿主会递归校验工具值；成功项的 reason、
+    // 失败项的 id 若显式写成 undefined，即使 JSON.stringify 会省略，也仍不是 lossless JSON。
+    // 这里的嵌套 summary.dropped 同样只使用字符串/有限数，成功与部分失败共用这一形状约束。
     results.push({
       claim: claimText,
       ok: Boolean(r.ok),
       action: r.action ?? 'rejected',
-      reason: r.reason,
-      id: r.id,
+      ...(r.reason === undefined ? {} : { reason: String(r.reason) }),
+      ...(r.id === undefined ? {} : { id: String(r.id) }),
       attempt: r.ok ? 0 : bumpReject(rejectMemory, keyRaw),
     });
   }

@@ -1,8 +1,9 @@
 /**
- * 索引层 —— 可丢弃的读模型。
+ * 权威存储 —— 记忆、组织、任务与项目都持久化在 mind-index.db。
  *
- * v2 表结构：从「四库分表」改为「一张 b_items + kind 视图」，从「遗忘」改为「状态 + 体检」。
- * 权威数据在宿主 session 里；这里只有从 `mind/*` 事件重放出来的派生结构。
+ * 生产工具直接写库；权威数据不只存在于宿主 session，当前也不能由 `mind/*` 事件完整重放。
+ * 本库不是可丢弃读模型：主护栏是在线一致性备份、可验证恢复和只动副本的迁移预检。
+ * 禁止用 reset / rebuild 代替备份或恢复。
  *
  * @module mind/db
  */
@@ -1123,12 +1124,32 @@ export function advanceWatermark(db, sessionId, seq) {
  * `post` 由 `b_seats` 反查（一次点查），不让调用方多传参数——多一个参数就是多一处真相。
  *
  * @param {DatabaseSync} db
- * @param {{member?:string, projects?:string[]}} [viewer]
+ * @param {{member?:string, projects?:string[], lead?:boolean}} [viewer]
  * @returns {{kind:string, id:string}[]}
  */
 export function viewerScopes(db, viewer) {
-  const scopes = [{ kind: 'org', id: '' }];
-  for (const p of viewer?.projects ?? []) scopes.push({ kind: 'project', id: p });
+  const scopes = [];
+  const seen = new Set();
+  const add = (kind, id) => {
+    const key = JSON.stringify([kind, id]);
+    if (seen.has(key)) return;
+    seen.add(key);
+    scopes.push({ kind, id });
+  };
+  add('org', '');
+  for (const p of viewer?.projects ?? []) add('project', p);
+
+  // 根会话 Lead 是组织级身份：默认能看见全部已知项目与已登记岗位。
+  // 这个宽度只在调用方明确传 lead:true 时开启；未绑定的子代理绝不能继承。
+  if (viewer?.lead === true) {
+    const projects = db.prepare(`
+      SELECT scope_id AS id FROM b_items WHERE scope_kind = 'project'
+      UNION SELECT project_id AS id FROM b_seats
+      UNION SELECT project_id AS id FROM b_projects
+      ORDER BY id
+    `).all();
+    for (const row of projects) if (row.id) add('project', String(row.id));
+  }
 
   const member = viewer?.member;
   if (member) {
@@ -1143,13 +1164,21 @@ export function viewerScopes(db, viewer) {
     if (seat) {
       const canonical = seat.seat_id.includes('/') ? seat.seat_id : `${seat.project_id}/${seat.seat_id}`;
       const legacy = seatIdOf(seat.seat_id);
-      scopes.push({ kind: 'seat', id: canonical });
-      if (legacy !== canonical) scopes.push({ kind: 'seat', id: legacy });
-      if (seat.post_id) scopes.push({ kind: 'post', id: seat.post_id });
+      add('seat', canonical);
+      add('seat', legacy);
+      if (seat.post_id) add('post', seat.post_id);
     } else {
       // 未知席位保留调用方给出的范围，让查询如实查不到，而不是猜一个项目前缀。
-      scopes.push({ kind: 'seat', id: member });
+      add('seat', member);
     }
+  }
+  if (viewer?.lead === true) {
+    const posts = db.prepare(`
+      SELECT post_id AS id FROM b_seats
+      UNION SELECT post_id AS id FROM b_posts WHERE status = 'ok'
+      ORDER BY id
+    `).all();
+    for (const row of posts) if (row.id) add('post', String(row.id));
   }
   return scopes;
 }

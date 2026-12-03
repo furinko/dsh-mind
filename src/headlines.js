@@ -1,17 +1,14 @@
-﻿/**
+/**
  * 标题层 —— 每轮自动装配的「我可能记得什么」。
  *
  * 三条设计要点：
  * 1. **只给标题，不给正文** —— 正文走工具按需取，这样预算问题消失
  * 2. **标题旁附命中词** —— 标题是写入视角，查询是使用视角，模型靠命中词判断该不该打开
- * 3. **词面命中不足时切坐标系模式** —— 否则会话开场「继续」会退化成按更新时间注入 20 条
+ * 3. **只有零词面命中才切坐标系模式** —— 少量精准命中照常展示，空查询不给按时间排列的标题
  *
  * @module mind/headlines
  */
 import { scopeKey, viewerScopes, queryTerms } from './db.js';
-
-/** 命中不足这个数就切坐标系。低于它说明词面基本没起作用。 */
-const VOCAB_THRESHOLD = 8;
 
 /** 图扩展最多占几个名额。高 degree 节点不限槽会把词面命中全挤掉。 */
 const GRAPH_SLOTS = 5;
@@ -41,10 +38,9 @@ export function headlines(db, q) {
   const lexical = lexicalHits(db, q.query, scopes, limit);
   const lexicalError = Array.isArray(lexical) ? undefined : lexical.error;
 
-  // 词面几乎没命中（或查询坏了）→ 词面这条路当前无效，改给坐标系
-  // ⚠ pinned 必须保留：vocab 模式恰是「几乎什么都没找到」的时刻，
-  //   也正是最需要把「用户钉住的那几条」摆出来的时刻。开场「继续」就会走到这里。
-  if (!Array.isArray(lexical) || lexical.length < VOCAB_THRESHOLD) {
+  // 只有“完全没有词面命中”才退回坐标系。少量精准命中本身就是最该展示的内容，
+  // 不能因为不到 8 条就把它们全部藏起来；坐标系只是零命中时的地图，不是低命中的替代品。
+  if (!Array.isArray(lexical) || lexical.length === 0) {
     return {
       mode: 'vocab',
       items: pinnedHits(db, scopes).map((r) => toHeadline(r, 'pinned', q.query)),
@@ -218,7 +214,7 @@ export function renderHeadlines(r) {
     // 钉住的先列：这是「几乎什么都没找到」时唯一还该出现的东西
     if (r.items?.length) {
       lines.push('## 你钉住的');
-      for (const it of r.items) lines.push(`- ${it.title}    ${it.scope}`);
+      for (const it of r.items) lines.push(`- [${it.id}] ${it.title}    ${it.scope}`);
       lines.push('');
     }
     lines.push('## 我的记忆分布');
@@ -235,7 +231,7 @@ export function renderHeadlines(r) {
   const lines = ['## 可能相关（要详情请 recall）'];
   for (const it of r.items ?? []) {
     const hits = it.hits?.length ? `[${it.hits.join('·')}] ` : '';
-    lines.push(`- ${hits}${it.title}    ${it.scope}`);
+    lines.push(`- ${hits}${it.title}    [${it.id}] ${it.scope}`);
   }
   return lines.join('\n');
 }

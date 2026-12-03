@@ -100,6 +100,22 @@ const single = (title, extra = {}) => ({
   ifWrong: '这条若是错的，行为会不同', supports: [], ...extra,
 });
 
+/** 递归咬住宿主拒绝的 undefined/function/symbol/bigint/非有限数，并核对 JSON 往返不丢值。 */
+function assertLosslessJson(value, path = '$') {
+  if (value === null || typeof value === 'string' || typeof value === 'boolean') return;
+  if (typeof value === 'number') {
+    assert.ok(Number.isFinite(value), `${path} 含非有限数 ${value}`);
+    return;
+  }
+  assert.ok(typeof value === 'object', `${path} 含非 lossless JSON 类型 ${typeof value}`);
+  if (Array.isArray(value)) {
+    value.forEach((entry, i) => assertLosslessJson(entry, `${path}[${i}]`));
+  } else {
+    for (const [key, entry] of Object.entries(value)) assertLosslessJson(entry, `${path}.${key}`);
+  }
+  assert.deepEqual(JSON.parse(JSON.stringify(value)), value, `${path} JSON 往返后发生值丢失或篡改`);
+}
+
 test('apply 注册 9 个原语，且都带 output {schema, render}', () => {
   const h = boot();
   assert.equal(h.tools.size, 9);
@@ -591,6 +607,8 @@ test('【生产入口】提示词教了"把两条观察收成一条结论"，且
   assert.match(t, /supports/, '要给出支持极性');
   assert.match(t, /refutes/, '要给出推翻极性');
   assert.doesNotMatch(t, /neutral/, '不许把 neutral 写进"怎么填"——那是没表态，不是证据方向');
+  assert.match(t, /观察保持 active/, '证据失效会让成熟度自动降级，升级结论时不能退役证据');
+  assert.doesNotMatch(t, /把被取代的那几条观察标成 superseded/, '旧提示词会直接破坏新结论的证据活性');
 
   // ③ 提示词说的形状，maturity 必须认：照它写一遍，stage 得是 concluded。
   //    这条把"提示词"和"算成熟度的那段代码"绑在一起——任何一边改口径，这里都会红。
@@ -928,7 +946,7 @@ test('记忆工具的批量：逐条报，部分失败不回滚整批', async ()
   const out = await remember.execute({
     items: [
       { kind: 'fact', title: '部署走灰度发布', sourceType: 'verified', evidence: '核对过', ifWrong: '我就会直接全量', supports: [] },
-      { kind: 'fact', title: '项目 gameX 用 pnpm 管理依赖', sourceType: 'verified', evidence: '再次看到', ifWrong: '我就会用 npm', supports: [] },
+      { kind: 'fact', title: '项目 gameX 用 pnpm 管理依赖', sourceType: 'verified', evidence: '核对过', ifWrong: '这条若是错的，行为会不同', supports: [] },
       { kind: 'fact', title: '缺反事实的条目', sourceType: 'verified', evidence: '核对过', supports: [] },  // ← 缺 ifWrong
     ],
   }, {});
@@ -944,6 +962,128 @@ test('记忆工具的批量：逐条报，部分失败不回滚整批', async ()
   assert.equal(dropped.length, 1, '被拒的要留下丢了什么');
   assert.equal(dropped[0].claim, '缺反事实的条目');
   assert.match(dropped[0].reason, /ifWrong/);
+});
+
+test('【生产入口】批量全成功回执递归都是 lossless JSON', async () => {
+  const h = boot();
+  const out = await h.tools.get('remember').execute({
+    items: [
+      single('批量成功回执甲', { scope: 'project:alpha' }),
+      single('批量成功回执乙', {
+        scope: 'project:alpha', pinned: true,
+        derivedFrom: [{ id: 'i_evidence', polarity: 'supports' }],
+      }),
+    ],
+  }, {});
+
+  assert.equal(out.summary.added, 2);
+  assert.equal(out.results.length, 2);
+  assertLosslessJson(out);
+  for (const result of out.results) {
+    assert.equal(result.ok, true);
+    assert.equal(typeof result.id, 'string');
+    assert.equal(Object.hasOwn(result, 'reason'), false, '成功项不应携带值为 undefined 的 reason');
+  }
+});
+
+test('【生产入口】批量部分失败与 conflict 回执仍是 lossless JSON，且不回滚成功项', async () => {
+  const h = boot();
+  const remember = h.tools.get('remember');
+  const existing = await remember.execute(single('批量冲突回执目标', {
+    scope: 'project:alpha', evidence: '原始证据', sourceRef: 'docs/original.md',
+  }), {});
+  const good = single('批量部分失败仍落库', { scope: 'project:alpha' });
+  const bad = single('批量缺反事实候选', { scope: 'project:alpha' });
+  delete bad.ifWrong;
+  const conflict = single('批量冲突回执目标', {
+    scope: 'project:alpha', evidence: '不同证据', sourceRef: 'docs/conflict.md',
+  });
+
+  const out = await remember.execute({ items: [good, bad, conflict] }, {});
+  assertLosslessJson(out);
+  assert.deepEqual(out.results.map((r) => [r.ok, r.action]), [
+    [true, 'added'], [false, 'rejected'], [false, 'conflict'],
+  ]);
+  assert.deepEqual(out.summary, {
+    total: 3, added: 1, merged: 0, rejected: 2,
+    dropped: [
+      { claim: '批量缺反事实候选', reason: '缺 ifWrong（填不出说明这条不重要）', attempt: 1 },
+      { claim: '批量冲突回执目标', reason: out.results[2].reason, attempt: 1 },
+    ],
+  });
+  assert.equal(Object.hasOwn(out.results[0], 'reason'), false);
+  assert.equal(Object.hasOwn(out.results[1], 'id'), false, '失败项不应携带值为 undefined 的 id');
+  assert.match(out.results[2].reason, /evidence/);
+
+  const goodRead = await h.tools.get('recall').execute({ ids: [out.results[0].id] }, {});
+  assert.equal(goodRead.items.length, 1, '后续冲突不能回滚已成功的条目');
+  const original = await h.tools.get('recall').execute({ ids: [existing.id] }, {});
+  assert.equal(original.items[0].evidence, '原始证据', 'conflict 不得覆盖原证据');
+  assert.equal(original.items[0].sourceRef, 'docs/original.md');
+});
+
+test('【生产入口】同标题按 project 与 kind 隔离，第二次写入不丢 scope/evidence', async () => {
+  const h = boot();
+  const remember = h.tools.get('remember');
+  const title = '生产入口跨项目同标题隔离';
+  const out = await remember.execute({
+    items: [
+      single(title, { scope: 'project:alpha', evidence: '甲项目证据', sourceRef: 'alpha.md', pinned: true }),
+      single(title, { scope: 'project:beta', evidence: '乙项目证据', sourceRef: 'beta.md', pinned: false }),
+      single(title, { scope: 'project:alpha', kind: 'decision' }),
+    ],
+  }, {});
+  assertLosslessJson(out);
+  assert.deepEqual(out.results.map((r) => r.action), ['added', 'added', 'added']);
+  assert.equal(new Set(out.results.map((r) => r.id)).size, 3);
+
+  const recalled = await h.tools.get('recall').execute({ ids: out.results.map((r) => r.id) }, {});
+  const byId = new Map(recalled.items.map((item) => [item.id, item]));
+  const ordered = out.results.map((result) => byId.get(result.id));
+  assert.deepEqual(ordered.map((r) => [r.scope, r.kind, r.evidence, r.sourceRef]), [
+    ['project:alpha', 'fact', '甲项目证据', 'alpha.md'],
+    ['project:beta', 'fact', '乙项目证据', 'beta.md'],
+    ['project:alpha', 'decision', '核对过', null],
+  ]);
+});
+
+test('【生产入口】同标题结论合并新证据边且重复提交幂等', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'mind-derived-merge-'));
+  const h = boot({ db: join(dir, 'idx.db') });
+  const remember = h.tools.get('remember');
+  const input = single('同标题结论的证据边合并', {
+    scope: 'project:alpha', kind: 'lesson', sourceRef: 'cmd:verify', outcome: 'success',
+    supports: ['task-alpha'], derivedFrom: [{ id: 'i_a', polarity: 'supports' }],
+  });
+  try {
+    const first = await remember.execute(input, {});
+    const enriched = {
+      ...input, pinned: true, supports: ['task-alpha', 'task-beta'],
+      derivedFrom: [...input.derivedFrom, { id: 'i_b', polarity: 'supports' }],
+    };
+    const second = await remember.execute(enriched, {});
+    const replay = await remember.execute(enriched, {});
+    assert.equal(first.action, 'added');
+    assert.equal(second.action, 'merged', '带 derivedFrom 不能跳过查重');
+    assert.equal(replay.action, 'merged');
+    assert.equal(second.id, first.id);
+    assert.equal(replay.id, first.id);
+
+    const side = new DatabaseSync(h.dbFile);
+    const rows = side.prepare('SELECT * FROM b_items').all();
+    side.close();
+    assert.equal(rows.length, 1, '重复提交同标题结论不能产生无意重复');
+    assert.equal(rows[0].pinned, 1);
+    assert.equal(rows[0].evidence, input.evidence);
+    assert.equal(rows[0].source_ref, input.sourceRef);
+    assert.equal(rows[0].if_wrong, input.ifWrong);
+    assert.equal(rows[0].outcome, 'success');
+    assert.deepEqual(JSON.parse(rows[0].supports), ['task-alpha', 'task-beta']);
+    assert.deepEqual(JSON.parse(rows[0].derived_from), enriched.derivedFrom);
+  } finally {
+    h.effects.at(-1)?.();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('批量里单条抛错也不炸整批（局部失败不连坐）', async () => {
@@ -1238,9 +1378,11 @@ test('【生产入口】recall 不传 projects：已绑席位的会话自动补�
     const other = await h.tools.get('recall').execute({ query: '回滚脚本', projects: ['gameY'] }, asHost);
     assert.deepEqual(other.items.map((x) => x.id), [], '显式给了 projects 就只用它，不许偷偷并入自动推断');
 
-    // ⑤ 没有任何项目线索时**不猜**：只剩 org + seat:lead 的可见集，搜不到是诚实的
-    const bare = await h.tools.get('recall').execute({ query: '回滚脚本' }, { agent: { session: { id: 'session-no-seat', header: {} } } });
-    assert.deepEqual(bare.items.map((x) => x.id), [], '拿不到会话/项目线索时不许猜一个项目名');
+    // ⑤ 未绑根会话是组织级 Lead，可查全组织；未绑子会话则不继承这个宽度
+    const lead = await h.tools.get('recall').execute({ query: '回滚脚本' }, { agent: { session: { id: 'session-root-lead', header: {} } } });
+    assert.deepEqual(lead.items.map((x) => x.id), [id], '根会话 Lead 应能查全组织项目');
+    const bare = await h.tools.get('recall').execute({ query: '回滚脚本' }, { agent: { session: { id: 'session-no-seat', header: { origin: 'subagent' } } } });
+    assert.deepEqual(bare.items.map((x) => x.id), [], '未绑子会话不得继承 Lead 的全组织视角');
   } finally {
     try { rmSync(dir, { recursive: true, force: true }); } catch { /* 清不掉也不影响结论 */ }
   }

@@ -68,8 +68,19 @@ export function boardSnapshot(db, opts = {}) {
     SELECT kind, COUNT(*) AS n FROM b_items
     WHERE state IN ('active','disputed') GROUP BY kind ORDER BY n DESC
   `).all();
-  // 成熟度分布：只有带证据边或负证据的才会离开 observed，这里如实数出来
-  const edgeCount = counts.edges;
+  // 成熟度证据存在 b_items.derived_from，不是 b_edges。后者当前是席位/handoff 等图关系，
+  // 两种边必须分别报，否则三个活跃席位就会被看板误报成“三条结论证据”。
+  let evidenceEdges = 0;
+  for (const row of db.prepare(
+    "SELECT derived_from FROM b_items WHERE state IN ('active','disputed')",
+  ).all()) {
+    try {
+      const edges = JSON.parse(row.derived_from ?? '[]');
+      if (Array.isArray(edges)) evidenceEdges += edges.filter((e) =>
+        typeof e === 'string' || (e && typeof e.id === 'string')).length;
+    } catch { /* 坏 JSON 没有可证明的证据边，不能拿图边顶替 */ }
+  }
+  const graphEdges = counts.edges;
 
   // ③ 谁：席位 × 岗位；岗位卡是否就绪由 seatStatus 给（与目录层同一处来源）
   const posts = db.prepare('SELECT post_id, status, reason FROM b_posts').all();
@@ -128,7 +139,7 @@ export function boardSnapshot(db, opts = {}) {
       })),
     },
     memory: {
-      totals: { all: counts.items, live: activeTotal, edges: edgeCount },
+      totals: { all: counts.items, live: activeTotal, edges: evidenceEdges, graphEdges },
       // 存量口径就是 `catalog()`：它只数可读存量（active / disputed），与目录层同一个来源
       scopes: scopes.map((s) => ({ scope: s.scope, n: s.n })),
       kinds: kindRows.map((r) => ({ kind: r.kind, n: Number(r.n) })),

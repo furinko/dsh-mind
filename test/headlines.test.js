@@ -40,18 +40,26 @@ test('词面命中充足（≥8）→ mode=titles，且 hits 非空', () => {
   db.close();
 });
 
-test('词面命中不足（<8）→ 切 vocab 模式，dist.type 有数据', () => {
+test('少量精准命中照常给标题，不因不足 8 条而隐藏', () => {
   const db = fresh();
   // 岗位级经验只对「本席位所属岗位」可见：先给席位挂上 post
   openSeat(db, { seat_id: 'gameX/art', post_id: 'art-lead', project_id: 'gameX' });
   add(db, { kind: 'lesson', title: '验收流程第一条 走查要点' });
   add(db, { kind: 'method', title: '验收流程第二条 走查要点' });
   const r = headlines(db, { query: '验收', viewer });
-  assert.equal(r.mode, 'vocab', '命中不足应切坐标系，而不是按时间注入');
+  assert.equal(r.mode, 'titles');
+  assert.equal(r.items.length, 2, '两条精准命中必须都露出来');
+  assert.ok(r.items.every((x) => x.hits.length > 0));
+  db.close();
+});
+
+test('查询有词但零命中时才切坐标系', () => {
+  const db = fresh();
+  add(db, { title: '部署流程走灰度', scope: 'project:gameX' });
+  const r = headlines(db, { query: '验收', viewer });
+  assert.equal(r.mode, 'vocab');
   assert.deepEqual(r.items, []);
-  assert.ok(r.vocab.dist.type.length > 0, 'dist.type 要有分布数据');
-  const values = r.vocab.dist.type.map((x) => x.value).sort();
-  assert.deepEqual(values, ['lesson', 'method']);
+  assert.ok(r.vocab.dist.type.length > 0);
   db.close();
 });
 
@@ -110,10 +118,11 @@ test('scope 闸门：别人的席位私有条目不进我的标题层', () => {
 
 test('renderHeadlines：titles 模式渲染出可读文本', () => {
   const db = fresh();
-  seedTen(db);
+  const ids = seedTen(db);
   const titles = renderHeadlines(headlines(db, { query: '验收', viewer }));
   assert.match(titles, /## 可能相关/);
   assert.match(titles, /验收流程第1条/, '标题要出现在渲染结果里');
+  assert.match(titles, new RegExp(ids[0]), '必须给出 recall ids 能直接使用的条目 id');
   assert.match(titles, /\[验收\]/, '命中词要出现在渲染结果里');
   db.close();
 });

@@ -113,13 +113,121 @@ test('trust 由 sourceType 推导：verified→A / user-stated→B / external·i
 test('几乎逐字重复走 merged，不新增行', () => {
   const db = fresh();
   const first = write(db, base());
-  const again = write(db, base({ evidence: '第二次看到的同样事实' }));
+  const again = write(db, base());
   assert.equal(first.action, 'added');
   assert.equal(again.action, 'merged');
   assert.equal(again.id, first.id, 'merged 应指回原条目');
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM b_items').get().n, 1);
   db.close();
 });
+
+test('查重按 scope 与 kind 隔离：跨项目同标题各自保留完整字段', () => {
+  const db = fresh();
+  const title = '跨项目同标题的发布纪律';
+  const alpha = write(db, base({
+    title, scope: 'project:alpha', evidence: '项目甲的原始证据',
+    sourceRef: 'alpha/release.md', pinned: true, supports: ['task-alpha'],
+  }));
+  const beta = write(db, base({
+    title, scope: 'project:beta', evidence: '项目乙的原始证据',
+    sourceRef: 'beta/release.md', pinned: false, supports: ['task-beta'],
+  }));
+  const otherKind = write(db, base({ title, scope: 'project:alpha', kind: 'decision' }));
+
+  assert.equal(alpha.action, 'added');
+  assert.equal(beta.action, 'added', '另一个 project 不能 merged 到项目甲');
+  assert.equal(otherKind.action, 'added', '同 scope 但不同 kind 也是不同内容类别');
+  assert.notEqual(alpha.id, beta.id);
+  assert.notEqual(alpha.id, otherKind.id);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM b_items').get().n, 3);
+
+  const alphaRow = db.prepare('SELECT * FROM b_items WHERE id = ?').get(alpha.id);
+  const betaRow = db.prepare('SELECT * FROM b_items WHERE id = ?').get(beta.id);
+  assert.deepEqual(
+    { scope: scopeOf(alphaRow), evidence: alphaRow.evidence, sourceRef: alphaRow.source_ref, pinned: alphaRow.pinned, supports: JSON.parse(alphaRow.supports) },
+    { scope: 'project:alpha', evidence: '项目甲的原始证据', sourceRef: 'alpha/release.md', pinned: 1, supports: ['task-alpha'] },
+  );
+  assert.deepEqual(
+    { scope: scopeOf(betaRow), evidence: betaRow.evidence, sourceRef: betaRow.source_ref, pinned: betaRow.pinned, supports: JSON.parse(betaRow.supports) },
+    { scope: 'project:beta', evidence: '项目乙的原始证据', sourceRef: 'beta/release.md', pinned: 0, supports: ['task-beta'] },
+  );
+  db.close();
+});
+
+test('同 scope 安全重复合并：supports/derivedFrom 取并集，pinned 置位，重放不增重', () => {
+  const db = fresh();
+  const scope = 'project:alpha';
+  const first = write(db, base({
+    scope, sourceRef: 'cmd:verify', pinned: false, outcome: 'success',
+    supports: ['task-alpha'], derivedFrom: [{ id: 'i_a', polarity: 'supports' }],
+  }));
+  const enriched = base({
+    scope, sourceRef: 'cmd:verify', pinned: true, outcome: 'success',
+    supports: ['task-alpha', 'task-beta'],
+    derivedFrom: [
+      { id: 'i_a', polarity: 'supports' },
+      { id: 'i_b', polarity: 'supports' },
+    ],
+  });
+  const second = write(db, enriched);
+  const replay = write(db, enriched);
+
+  assert.equal(second.action, 'merged');
+  assert.equal(second.id, first.id);
+  assert.equal(replay.action, 'merged', '带新证据边也要查重，不能每次新增');
+  assert.equal(replay.id, first.id);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM b_items').get().n, 1);
+
+  const row = db.prepare('SELECT * FROM b_items WHERE id = ?').get(first.id);
+  assert.equal(row.evidence, base().evidence);
+  assert.equal(row.source_ref, 'cmd:verify');
+  assert.equal(row.if_wrong, base().ifWrong);
+  assert.equal(row.outcome, 'success');
+  assert.equal(row.pinned, 1);
+  assert.deepEqual(JSON.parse(row.supports), ['task-alpha', 'task-beta']);
+  assert.deepEqual(JSON.parse(row.derived_from), [
+    { id: 'i_a', polarity: 'supports' },
+    { id: 'i_b', polarity: 'supports' },
+  ], '重复提交不得重复添加同一条证据边');
+
+  // 缺省可选字段与空数组都不是“清除”指令；合并不得抹掉已有内容。
+  const withoutOptionals = write(db, base({ scope, supports: [], derivedFrom: [] }));
+  assert.equal(withoutOptionals.action, 'merged');
+  const preserved = db.prepare('SELECT * FROM b_items WHERE id = ?').get(first.id);
+  assert.equal(preserved.source_ref, 'cmd:verify');
+  assert.equal(preserved.outcome, 'success');
+  assert.equal(preserved.pinned, 1);
+  assert.deepEqual(JSON.parse(preserved.supports), ['task-alpha', 'task-beta']);
+  assert.deepEqual(JSON.parse(preserved.derived_from), JSON.parse(row.derived_from));
+  db.close();
+});
+
+test('同 scope 重复项的标量值冲突时明确 conflict，原行逐字段不变', () => {
+  const cases = [
+    ['evidence', '第一份原始证据', '第二份不同证据'],
+    ['sourceRef', 'docs/first.md', 'docs/second.md'],
+    ['ifWrong', '错误时会先跑旧命令', '错误时会先跑新命令'],
+    ['outcome', 'success', 'failure'],
+  ];
+  for (const [field, beforeValue, afterValue] of cases) {
+    const db = fresh();
+    const first = write(db, base({ scope: 'project:alpha', [field]: beforeValue }));
+    const before = { ...db.prepare('SELECT * FROM b_items WHERE id = ?').get(first.id) };
+    const result = write(db, base({ scope: 'project:alpha', [field]: afterValue }));
+    assert.equal(result.ok, false, `${field} 双方都有不同值时不许假装 merged`);
+    assert.equal(result.action, 'conflict');
+    assert.equal(result.id, first.id);
+    assert.match(result.reason, new RegExp(field));
+    const after = { ...db.prepare('SELECT * FROM b_items WHERE id = ?').get(first.id) };
+    assert.deepEqual(after, before, `${field} 冲突不能留下部分更新`);
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM b_items').get().n, 1);
+    db.close();
+  }
+});
+
+function scopeOf(row) {
+  return row.scope_kind === 'org' ? 'org' : `${row.scope_kind}:${row.scope_id}`;
+}
 
 test('supersede：旧条转 superseded，新条 derived_from 含旧 id', () => {
   const db = fresh();
@@ -140,6 +248,25 @@ test('supersede：旧条转 superseded，新条 derived_from 含旧 id', () => {
   const newRow = db.prepare('SELECT derived_from, supports FROM b_items WHERE id = ?').get(res.id);
   assert.deepEqual(JSON.parse(newRow.derived_from), [old.id]);
   assert.deepEqual(JSON.parse(newRow.supports), [], 'supports 应从旧条继承');
+  db.close();
+});
+
+test('supersede 同标题也必须新建活跃行，不能 merged 回旧行再一起退役', () => {
+  const db = fresh();
+  const old = write(db, base({ scope: 'project:alpha' }));
+  const res = supersede(db, old.id, {
+    kind: 'fact',
+    title: base().title,
+    sourceType: 'verified',
+    evidence: base().evidence,
+  });
+  assert.equal(res.ok, true);
+  assert.notEqual(res.id, old.id);
+  const rows = db.prepare('SELECT id, state, derived_from FROM b_items ORDER BY created_at, rowid').all();
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].state, 'superseded');
+  assert.equal(rows[1].state, 'active');
+  assert.deepEqual(JSON.parse(rows[1].derived_from), [old.id]);
   db.close();
 });
 

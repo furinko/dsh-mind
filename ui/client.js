@@ -136,7 +136,7 @@ window.__ModuleLoader__.load({
     return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 10 } },
       h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 8 } },
         stat('活跃席位', now.totals.activeSeats),
-        stat('已交卷待验收', now.totals.submitted, now.totals.submitted > 0 ? '等你点验收' : null),
+        stat('已交卷待验收', now.totals.submitted, now.totals.submitted > 0 ? '在对话中用 intent show / close 处理' : null),
         stat('派出去没回', now.totals.delegated,
           now.totals.staleDelegated > 0 ? `其中 ${now.totals.staleDelegated} 条超 ${Math.round(now.staleMs / 3600000)} 小时无活动` : null),
         stat('验收打回', now.totals.rejected ?? 0),

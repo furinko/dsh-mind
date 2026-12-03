@@ -108,32 +108,19 @@ export function write(db, input) {
   const now = input.now ?? Date.now();
   const title = input.title.trim();
   const trust = TRUST_OF[input.sourceType];
+  const scope = parseScope(input.scope);          // 外部仍是字符串，落库只有两列
 
-  // 正常写入才做 Jaccard 合并。重放不能合并——事件说新增两条就是两条。
-  //
-  // ⚠ **带证据的条目不合并**（2026-11-30）：合并只更新 body/updated_at，会把
-  // `derived_from` 静默丢掉。现场实证：先写一条同标题的 lesson（无证据）、再写一条带
-  // 两条 supports 边的同名 lesson → 返回 `action:'merged'`，库里 `derived_from` 仍是 `[]`。
-  // 成熟度是**算的**，丢证据边 = 那条结论永远停在「单次观察」，而且没有任何报错。
-  // Jaccard 0.9 只拦得住"几乎逐字相同"，挡不住"同一个标题、不同证据"——
-  // 而后者恰恰是「观察补强成结论」的正常写法。宁可多一条，不许把证据吃掉。
-  const hasEdges = Array.isArray(input.derivedFrom) && input.derivedFrom.length > 0;
-  if (!input.skipDedup && !hasEdges) {
-    const dup = findDuplicate(db, title);
-    if (dup) {
-      db.prepare(`
-        UPDATE b_items
-           SET body = CASE WHEN length(body) < length(?) THEN ? ELSE body END,
-               updated_at = ?
-         WHERE id = ?
-      `).run(input.body ?? '', input.body ?? '', now, dup.id);
-      return { ok: true, id: dup.id, action: 'merged', trust: dup.trust };
-    }
+  // 正常写入才做 Jaccard 合并。重放与取代不能合并——它们都要求保留事件/新条目的身份。
+  // 查重限定在同一 scope + kind；合并采用保守契约：集合取并集、可选标量只补空，
+  // 双方都有不同标量值则明确 conflict。带 derivedFrom 不再绕过查重，否则每次补强证据
+  // 都会新增一条同名结论；真正的新证据边由 mergeDuplicate 稳定并入，重复提交保持幂等。
+  if (!input.skipDedup) {
+    const dup = findDuplicate(db, title, input.kind, scope);
+    if (dup) return mergeDuplicate(db, dup, input, now);
   }
 
   const id = input.id ?? `i_${randomUUID().slice(0, 8)}`;
   const body = input.body ?? title;
-  const scope = parseScope(input.scope);          // 外部仍是字符串，落库只有两列
   db.prepare(`
     INSERT INTO b_items
       (id, kind, title, body, search_text, owner, scope_kind, scope_id, source_type, trust,
@@ -209,28 +196,146 @@ function validate(input) {
 
 /**
  * 几乎逐字相同才合并。文字相似不等于同义，所以这里只判 ≥0.9。
+ * 只有同一 scope + kind 的活跃条目可能重复；跨项目/席位/岗位与同项目不同内容类别都独立。
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {string} title
+ * @param {string} kind
+ * @param {{kind:string, id:string}} scope
  */
-function findDuplicate(db, title) {
+function findDuplicate(db, title, kind, scope) {
   const target = new Set(bigrams(title).split(' ').filter(Boolean));
   if (target.size === 0) return null;
   const probe = [...target].slice(0, 4).map((b) => `"${b}"`).join(' OR ');
   let rows;
   try {
     rows = db.prepare(`
-      SELECT i.id, i.search_text, i.trust
+      SELECT i.*
       FROM b_fts JOIN b_items i ON i.rowid = b_fts.rowid
-      WHERE b_fts MATCH ? AND i.state = 'active' LIMIT 20
-    `).all(probe);
+      WHERE b_fts MATCH ? AND i.state = 'active'
+        AND i.scope_kind = ? AND i.scope_id = ? AND i.kind = ?
+      LIMIT 20
+    `).all(probe, scope.kind, scope.id, kind);
   } catch {
     return null;
   }
   for (const r of rows) {
-    const other = new Set(String(r.search_text).split(' ').filter(Boolean));
+    // 查重比较的是标题；search_text 还含正文，把正文长短混进标题相似度会漏掉同标题结论。
+    const other = new Set(bigrams(r.title).split(' ').filter(Boolean));
     if (jaccard(target, other) >= 0.9) return r;
   }
   return null;
+}
+
+/**
+ * 保守合并一条重复记忆。**先算完并确认无冲突，再执行唯一一次 UPDATE**。
+ *
+ * - evidence/sourceRef/ifWrong/outcome 等标量：相同可合并；旧值为空可补齐；双方不同则 conflict。
+ * - supports/derivedFrom/steps：稳定并集；缺省或 [] 都表示“没有新增”，不是清除。
+ * - pinned：remember 只能钉住，不能借合并取消已有钉住。
+ * - body：相同或一方完整包含另一方才保留较完整文本；分叉正文明确 conflict。
+ *
+ * @returns {{ok:boolean, id:string, action:string, trust?:string, reason?:string}}
+ */
+function mergeDuplicate(db, old, input, now) {
+  const conflict = (field) => ({
+    ok: false, action: 'conflict', id: old.id,
+    reason: `同 scope/kind 重复条目 ${old.id} 的 ${field} 冲突；未修改原条目`,
+  });
+
+  const merged = {};
+  const scalars = [
+    ['owner', 'owner', input.owner ?? 'lead'],
+    ['sourceType', 'source_type', input.sourceType],
+    ['evidence', 'evidence', input.evidence],
+    ['sourceRef', 'source_ref', input.sourceRef],
+    ['ifWrong', 'if_wrong', input.ifWrong],
+    ['outcome', 'outcome', input.outcome],
+    ['precondition', 'precondition', input.precondition],
+    ['exception', 'exception', input.exception],
+    ['toolVersion', 'tool_version', input.toolVersion],
+    ['toolVerifyAt', 'tool_verify_at', input.toolVerifyAt],
+  ];
+  for (const [label, column, incoming] of scalars) {
+    const existing = old[column];
+    if (incoming === undefined || incoming === null || incoming === existing) {
+      merged[column] = existing;
+    } else if (existing === undefined || existing === null) {
+      merged[column] = incoming;
+    } else {
+      return conflict(label);
+    }
+  }
+
+  let body = old.body;
+  if (input.body !== undefined && input.body !== null && input.body !== old.body) {
+    if (old.body.includes(input.body)) {
+      // 新正文已完整包含在旧正文里，保留旧值不丢任何文字。
+    } else if (input.body.includes(old.body)) {
+      body = input.body;
+    } else {
+      return conflict('body');
+    }
+  }
+
+  const oldSupports = storedArray(old, 'supports');
+  const oldEdges = storedArray(old, 'derived_from');
+  const oldSteps = storedArray(old, 'steps');
+  if (!oldSupports) return conflict('supports（旧值不是合法数组）');
+  if (!oldEdges) return conflict('derivedFrom（旧值不是合法数组）');
+  if (!oldSteps) return conflict('steps（旧值不是合法数组）');
+  if (input.steps !== undefined && input.steps !== null && !Array.isArray(input.steps)) {
+    return conflict('steps');
+  }
+
+  const supports = stableUnion(oldSupports, input.supports ?? []);
+  const derivedFrom = stableUnion(oldEdges, input.derivedFrom ?? [], edgeKey);
+  const steps = stableUnion(oldSteps, input.steps ?? []);
+  const pinned = input.pinned === true ? 1 : old.pinned;
+
+  db.prepare(`
+    UPDATE b_items
+       SET body = ?, search_text = ?, source_ref = ?, pinned = ?, supports = ?, derived_from = ?,
+           outcome = ?, if_wrong = ?, precondition = ?, exception = ?, steps = ?,
+           tool_version = ?, tool_verify_at = ?, updated_at = ?
+     WHERE id = ?
+  `).run(
+    body, searchTextOf(old.title, body), merged.source_ref, pinned,
+    JSON.stringify(supports), JSON.stringify(derivedFrom), merged.outcome, merged.if_wrong,
+    merged.precondition, merged.exception, JSON.stringify(steps),
+    merged.tool_version, merged.tool_verify_at, now, old.id,
+  );
+  return { ok: true, id: old.id, action: 'merged', trust: old.trust };
+}
+
+/** 读取旧行的 JSON 数组；损坏/非数组返回 null，让合并响亮冲突而不是覆盖旧值。 */
+function storedArray(row, column) {
+  try {
+    const value = JSON.parse(row[column] ?? '[]');
+    return Array.isArray(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+/** 保留旧数组原顺序与原元素，只追加从未出现过的新值。 */
+function stableUnion(existing, incoming, keyOf = (value) => JSON.stringify(value)) {
+  const result = [...existing];
+  const seen = new Set(existing.map(keyOf));
+  for (const value of incoming) {
+    const key = keyOf(value);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(value);
+  }
+  return result;
+}
+
+/** 字符串边与 {id} 都表示继承极性；显式 neutral/supports/refutes 则各自保留。 */
+function edgeKey(edge) {
+  return JSON.stringify([
+    typeof edge === 'string' ? edge : edge.id,
+    typeof edge === 'string' ? null : edge.polarity ?? null,
+  ]);
 }
 
 /**
@@ -367,6 +472,8 @@ export function supersede(db, oldId, patch) {
 
   const res = write(db, {
     ...patch,
+    // 取代必须生成新 id；否则同标题更正可能 merged 回旧行，再把唯一一行标成 superseded。
+    skipDedup: true,
     scope: patch.scope ?? scopeKey(old.scope_kind, old.scope_id),
     owner: patch.owner ?? old.owner,
     // 更正通常不改变"错了会怎样"：patch 没给就继承旧条；旧条也没有（v4 前导入的）则要求调用方补

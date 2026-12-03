@@ -5,6 +5,7 @@
 | 主题 | 文档 |
 |---|---|
 | 当前实现状态、工程纪律 | [STATUS.md](STATUS.md) |
+| 备份、迁移预检、部署与恢复判据 | [DEPLOY-PRECHECK.md](DEPLOY-PRECHECK.md) |
 | 已延期 / 已接受事项与重开条件 | [DEFERRED.md](DEFERRED.md) |
 | 派活形状：状态机、表列、授权主备路 | [delegate-shape.md](delegate-shape.md) |
 | 记忆模块定稿 | [memory-spec.md](memory-spec.md) |

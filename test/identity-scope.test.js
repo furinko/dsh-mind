@@ -29,6 +29,27 @@ test('席位视角同时使用规范 seat:<project>/<seat> 与旧短形式', () 
   } finally { db.close(); }
 });
 
+test('未绑根会话 Lead 与绑定席位使用各自一致的目录视角', () => {
+  const db = openIndex(':memory:');
+  try {
+    openSeat(db, { seat_id: 'art-p1', post_id: 'plugin-eng', project_id: 'repos' });
+    remember(db, '本项目约束', 'project:repos');
+    remember(db, '跨项目约束', 'project:other');
+    remember(db, '岗位通用经验', 'post:plugin-eng');
+
+    const lead = sessionBlock(db, { hasSkills: false, sessionId: 'root-lead', isRoot: true });
+    assert.match(lead, /Lead 全组织视角/);
+    assert.match(lead, /project:other\(1\)/);
+    assert.match(lead, /post:plugin-eng\(1\)/);
+    assert.doesNotMatch(lead, /这些默认不可见/);
+
+    bindSeat(db, { seat_id: 'art-p1', sessionId: 'root-lead' });
+    const bound = sessionBlock(db, { hasSkills: false, sessionId: 'root-lead', isRoot: true });
+    assert.match(bound, /记忆存量（我能取回的）/);
+    assert.doesNotMatch(bound, /project:other/);
+  } finally { db.close(); }
+});
+
 test('目录层的“我能取回”与 recall 使用相同的项目、岗位和席位范围', () => {
   const db = openIndex(':memory:');
   try {

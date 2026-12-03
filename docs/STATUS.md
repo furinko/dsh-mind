@@ -1,6 +1,6 @@
 # 当前状态（v3）
 
-Updated: 2026-12-02。**本文件只写"现在是什么样"，历史见 git 与 `归档/`。**
+Updated: 2026-12-03。**本文件只写"现在是什么样"，历史见 git 与本地完整历史标签。**
 
 ---
 
@@ -8,15 +8,17 @@ Updated: 2026-12-02。**本文件只写"现在是什么样"，历史见 git 与 
 
 ```
 分支 main（远端只有单提交 817eea1；完整 456 提交在 local-full-history/2026-11-30）
-版本 3.0.0-alpha.1 · 测试 356 全绿（node --test "test/*.test.js"，2026-12-03 P1c 后）
-真库 ~/.dsh/mind-data/mind-index.db · 当前运行 schema v12；源码迁移目标 v13，P1c 尚未提交/部署
-b_items 86（部署前在线备份总量；未重新拆分 active / retired）
-b_seats 1（repos/art-p1 ← post:plugin-eng）· b_intents 2（done 1 / cancelled 1）
+版本 3.0.0-alpha.1 · 测试 381 全绿（node --test "test/*.test.js"，2026-12-03 P2 后）
+真库 ~/.dsh/mind-data/mind-index.db · 当前运行 schema v13；本轮新源码尚未重载
+b_items 116（active / disputed 96；其余保留历史，不物理删除）· 已清理 16 条重复或过期 active 记录
+b_seats 3 · b_intents 6 · b_projects 1（done）· b_attempts 5
 工具面 9 个名字：7 个原语 + 2 个指路空壳
   实装 remember / recall / forget / correct / status / org / intent（含 submit artifacts · show）
   空壳 artifact → intent submit / show、delegate → intent delegate（同一动作不开第二个入口）
 装配：2 段固定文本（目录层 mind:catalog · 提炼指令 mind:extract）+ **3 张自产技能**
   mind-memory（记忆怎么用）· mind-org（席位与派活）· mind-workflow（接需求走的标准流程）
+  自动召回走 agent/inbox/inserted → agent.inject() 的 durable inbox，不塞进 systemPrompt
+运行边界：P0–P1c 已装载；P2 的写入、自动召回、备份和看板修正要等另行授权重载后才算生效
 ```
 
 ## 一·五、P0 可信底座（2026-12-01）
@@ -51,7 +53,20 @@ b_seats 1（repos/art-p1 ← post:plugin-eng）· b_intents 2（done 1 / cancell
 - schema v13 新增 `b_project_events`；Project 支持 Lead 带理由重开 done/cancelled，原关闭事件不改，状态与历史同事务。
 - 派单首条消息自动携带 `seat.roles` 与 owner 边界；返工自动附最近 rejected attempt 的 note、编号和有限产物 refs，不再依赖 Lead 手抄。
 - 可运行 UI/服务/插件的验收规则明确包含真实启动与最小用户操作，mock 不冒充真实试玩。
-- 通用 `plugin-eng` 卡去掉固定机器测试命令与过宽宿主重启规则；新增独立 `game-designer` / `game-dev` 卡。卡文件尚未由当前运行实例装载。
+- 通用 `plugin-eng` 卡去掉固定机器测试命令与过宽宿主重启规则；新增独立 `game-designer` / `game-dev` 卡。三张卡已由当前运行实例索引。
+
+## 一·九、P2 写入正确性与召回接线（2026-12-03，源码已改，未重载）
+
+- 批量 `remember` 回执递归保持 lossless JSON，不再出现“已落库但宿主报 invalid output”；成功、部分失败和 conflict 都有生产入口测试。
+- 查重收窄到同 scope + kind；跨项目同标题不再误合并。数组型证据/支持关系统一并集，pinned 可置位；标量或正文分叉时明确 conflict，不静默丢新证据。`supersede` 强制新建，不会 merged 回旧行后一起退役。
+- `mind-index.db` 明确为权威存储；`scripts/backup-mind.mjs` 提供只读源库 + `VACUUM INTO` 在线一致性备份，核对完整性和七张权威表。部署唯一出处恢复为 `docs/DEPLOY-PRECHECK.md`。
+- 自动召回通过 `agent/inbox/inserted → agent.inject()` 写入 durable 上下文；只处理真实用户输入，零命中且无 pinned 时不打扰，召回消息带条目 id，自己的注入不递归。
+- 标题层只在零词面命中时切坐标系，少量精准命中不再被 8 条阈值隐藏；未绑根会话 Lead 可查全组织项目与岗位，未绑子会话不继承。
+- 看板把 `derived_from` 证据边与席位/handoff 图边分开；只读页不再写“等你点验收”。
+- `smoke.mjs` 实跑 `SMOKE OK`；v3 安装自检 13 个正反例通过；真实 desktop profile 只读安装检查通过；CI 改为 Node 24 × Ubuntu/Windows。
+- 真库清理前后各留一份在线一致性备份；16 条记录仅转 superseded/retired，active 重复组归零，integrity_check=ok。
+- 全量 381/381 通过，约 3.6s；仍超过 README 的 2.5s 减耗线，后续不能靠再抬高阈值解决。
+
 
 ## 二、端到端链路（每一环都有真机证据或生产入口用例）
 
@@ -59,8 +74,9 @@ b_seats 1（repos/art-p1 ← post:plugin-eng）· b_intents 2（done 1 / cancell
 岗位卡 mind-data/posts/<id>.md → 扫描 → b_posts（技能引用校验）
    └ 身份核心 + 规则 同时投影进 b_evolve → **派活时带进首条消息**（子代理读不到卡）
 席位  org open / bind / archive → b_seats（图边 b_edges 是派生投影）
-视角  recall 与目录层用**同一套身份来源**：本会话绑定的席位 + 它所属的项目
-   └ 没绑席位时目录层退回全量，并明写"这些默认不可见，要取先 org bind"
+视角  recall 与目录层用同一套 viewerScopes：绑定席位看本项目/岗位/席位；未绑根 Lead 看全组织
+   └ 未绑子会话不继承 Lead；显式 member/projects 优先，不被自动扩宽
+自动召回  用户输入 → 候选标题 + id → durable inbox；零命中且无 pinned 不注入
 任务  intent open（判据必填）→ delegate（带身份卡 + 一次性凭据）→ submit（artifacts）→ show → close
 交付  artifacts 一条交付物一行，ref 要能直接打开；**不登记 ≠ 没有产物**（artifactsRegistered 分开报）
 记忆  remember（ifWrong 必填 · 证据边 · pinned）→ recall（by id / by query，先排后截断）→ correct / forget
@@ -92,9 +108,10 @@ b_seats 1（repos/art-p1 ← post:plugin-eng）· b_intents 2（done 1 / cancell
 | 缺口 | 现在为什么不做 |
 |---|---|
 | **工具库的「用法卡」这半边** | `tools/` 下的脚本还没有一张把它们写成可复用做法的卡；三张技能卡管的是记忆 / 组织 / 流程的**规矩**，不是脚本用法 |
-| **知识库的形态没定义** | 蓝图只说"知识库"三个字，没定义它存什么（对应 `b_items` 的哪一类？还是另开表？）。在 73 条的规模上拆表只会多一套要维护的 schema |
-| 召回语义（只有词面 bigram） | `b_edges` 只 1 条；先攒真实查询 |
-| `maturity` 自运转 | 提炼指令已经教了「两条观察→一条结论」，真库只有 1 条手工结论——**模型还没在真实任务里自发用过** |
+| **知识库的形态没定义** | 蓝图只说"知识库"三个字，没定义它存什么（对应 `b_items` 的哪一类？还是另开表？）。当前 116 条也不证明需要另拆 schema |
+| 召回语义（只有词面 bigram） | 自动标题接线已有，向量/语义召回仍没有；先攒真实查询与误召回样本，不为空图加融合 |
+| 自动提炼、对齐与体检 | 对话内提炼和证据边已有，仍依赖模型主动执行；没有后台对齐、冲突归因、定期体检和可信的效果指标 |
+| 组织权限与席位活性 | scope 仍是检索过滤而非完整授权；部分 open/delegate/archive 未统一强制 Lead；席位缺解绑与可靠失效清理 |
 | 项目群聊 | 三屏**只读看板**已存在于 `ui/client.js` + `src/board.js`；项目群聊未实现 |
 
 ## 五、组织层：现状与下一条
@@ -129,7 +146,7 @@ b_seats 1（repos/art-p1 ← post:plugin-eng）· b_intents 2（done 1 / cancell
 
 | 要找什么 | 去哪 |
 |---|---|
-| 部署 / 迁移 / 重启预检 / 真库对账 / 判读表 | `docs/DEPLOY-PRECHECK.md` 当前**缺失**，需先恢复；不要按旧引用假装存在 |
+| 部署 / 迁移 / 重启预检 / 真库对账 / 判读表 | `docs/DEPLOY-PRECHECK.md`（已恢复，唯一出处） |
 | 设计定稿与偏差 | `docs/memory-spec.md`（顶部有偏差表，**可执行真源是 `src/db.js`**） |
 | 组织模块骨架 | `docs/org-skeleton.md` |
 | 已考虑并否掉的方案（含重开条件） | `docs/REJECTED-IDEAS.md` |

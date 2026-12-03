@@ -63,6 +63,29 @@ test('viewerScopes 的行为：org + 各项目 + 本席位 + 本席位所属岗�
   db.close();
 });
 
+test('根会话 Lead 视角覆盖全组织项目与已登记岗位，普通视角不继承', () => {
+  const db = openIndex(':memory:');
+  openSeat(db, { seat_id: 'art-p1', post_id: 'plugin-eng', project_id: 'repos' });
+  openSeat(db, { seat_id: 'game-dev', post_id: 'game-dev', project_id: 'starport-dash' });
+  write(db, {
+    kind: 'fact', title: '独立项目记忆', scope: 'project:no-seat-project',
+    sourceType: 'verified', evidence: '核对过', supports: [], ifWrong: '召回范围会不同',
+  });
+  const lead = viewerScopes(db, { member: 'lead', lead: true });
+  for (const scope of [
+    { kind: 'project', id: 'repos' },
+    { kind: 'project', id: 'starport-dash' },
+    { kind: 'project', id: 'no-seat-project' },
+    { kind: 'post', id: 'plugin-eng' },
+    { kind: 'post', id: 'game-dev' },
+  ]) assert.ok(lead.some((x) => x.kind === scope.kind && x.id === scope.id), `Lead 缺 ${scope.kind}:${scope.id}`);
+
+  const ordinary = viewerScopes(db, { member: 'lead', projects: ['repos'] });
+  assert.ok(!ordinary.some((x) => x.kind === 'project' && x.id === 'starport-dash'));
+  assert.ok(!ordinary.some((x) => x.kind === 'post' && x.id === 'plugin-eng'));
+  db.close();
+});
+
 // ── 无主 scope：两种各有各的判据，不许混成一个数 ──
 //
 // `seat:` 的洞比 `post:` 更隐蔽：`viewerScopes` 按席位编号查，
