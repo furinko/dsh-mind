@@ -70,7 +70,7 @@ async function submitted(db, {
 test('owner 可通过或拒收其他席位提交，审计角色/席位/窗口正确', async () => {
   const db = fresh();
   try {
-    assert.equal(SCHEMA_VERSION, 12);
+    assert.ok(SCHEMA_VERSION >= 12, '该用例需要验收审计字段，不钉死后续 schema 升版');
     const accepted = await submitted(db, { projectId: 'gameA' });
     bindSeat(db, { seat_id: 'owner', sessionId: accepted.ownerSession, now: 130 });
     const done = closeIntent(db, {

@@ -8,8 +8,8 @@ Updated: 2026-12-02。**本文件只写"现在是什么样"，历史见 git 与 
 
 ```
 分支 main（远端只有单提交 817eea1；完整 456 提交在 local-full-history/2026-11-30）
-版本 3.0.0-alpha.1 · 测试 339 全绿（node --test "test/*.test.js"，2026-12-02 P1b 后）
-真库 ~/.dsh/mind-data/mind-index.db · 部署前实测 schema v11；源码迁移目标 v12，隔离副本演练已通过
+版本 3.0.0-alpha.1 · 测试 356 全绿（node --test "test/*.test.js"，2026-12-03 P1c 后）
+真库 ~/.dsh/mind-data/mind-index.db · 当前运行 schema v12；源码迁移目标 v13，P1c 尚未提交/部署
 b_items 86（部署前在线备份总量；未重新拆分 active / retired）
 b_seats 1（repos/art-p1 ← post:plugin-eng）· b_intents 2（done 1 / cancelled 1）
 工具面 9 个名字：7 个原语 + 2 个指路空壳
@@ -44,6 +44,14 @@ b_seats 1（repos/art-p1 ← post:plugin-eng）· b_intents 2（done 1 / cancell
 - 项目 owner 可验收/拒收本项目内成员提交；不能自审、跨项目、取消或关闭 Project。owner 综合交卷只能由 Lead 最终验收。
 - schema v12 为 attempts 增加 decided_by_role/seat/session；历史主体未知保持 NULL，不猜 Lead。
 - Team 仍为可选执行面，不创建 Team task 不影响 Project、intent、交卷或验收。
+
+## 一·八、P1c 真实试点反馈优化（2026-12-03）
+
+- `org reindex`：Lead 可随时重扫岗位卡，新增/修改卡无需重启即可用于派活；复用 `indexPosts`，不另写扫描路径。
+- schema v13 新增 `b_project_events`；Project 支持 Lead 带理由重开 done/cancelled，原关闭事件不改，状态与历史同事务。
+- 派单首条消息自动携带 `seat.roles` 与 owner 边界；返工自动附最近 rejected attempt 的 note、编号和有限产物 refs，不再依赖 Lead 手抄。
+- 可运行 UI/服务/插件的验收规则明确包含真实启动与最小用户操作，mock 不冒充真实试玩。
+- 通用 `plugin-eng` 卡去掉固定机器测试命令与过宽宿主重启规则；新增独立 `game-designer` / `game-dev` 卡。卡文件尚未由当前运行实例装载。
 
 ## 二、端到端链路（每一环都有真机证据或生产入口用例）
 

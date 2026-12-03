@@ -36,7 +36,7 @@ const attemptCols = (db) => db.prepare('PRAGMA table_info(b_attempts)').all();
 
 test('新库：b_attempts 有验收主体三列，全部可空', () => {
   const db = openIndex(':memory:');
-  assert.equal(SCHEMA_VERSION, 12);
+  assert.ok(SCHEMA_VERSION >= 12, `v12 起才有验收主体三列（当前 ${SCHEMA_VERSION}）`);
 
   const byName = Object.fromEntries(attemptCols(db).map((c) => [c.name, c]));
   for (const name of ['decided_by_role', 'decided_by_seat_id', 'decided_by_session_id']) {
@@ -104,7 +104,7 @@ test('v11 带 attempts 升级到 v12：三列加上了，旧值一个都没被�
     craftV11(path);
 
     const db = openIndex(path);
-    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 12);
+    assert.equal(db.prepare('PRAGMA user_version').get().user_version, SCHEMA_VERSION);
 
     // 三列存在
     const names = attemptCols(db).map((c) => c.name);
@@ -188,7 +188,7 @@ test('重复升级是幂等的：v11 → v12 走两遍不会重复加列', async
     openIndex(path).close();
     // 再开一次：此时已是 v12，ensureSchema 第一句就 return，不会进 migrateFrom11
     const db = openIndex(path);
-    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 12);
+    assert.equal(db.prepare('PRAGMA user_version').get().user_version, SCHEMA_VERSION);
     const names = attemptCols(db).map((c) => c.name);
     assert.equal(names.filter((n) => n === 'decided_by_role').length, 1, '不许出现重复列');
     db.close();
@@ -237,7 +237,7 @@ test('v10 沿梯级升到 v12：P1a 的迁移产物全部保留，且三列已�
     craftV10(path);
 
     const db = openIndex(path);
-    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 12, 'v10 必须能一路走到 v12');
+    assert.equal(db.prepare('PRAGMA user_version').get().user_version, SCHEMA_VERSION, 'v10 必须能一路走到当前版本');
 
     // ── 既有数据 ──
     assert.equal(db.prepare('SELECT title FROM b_items WHERE id=?').get('i_old').title, 'v10 写下的记忆');

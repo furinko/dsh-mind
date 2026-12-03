@@ -1,7 +1,7 @@
 /**
  * 项目 —— 超长周期工作的**顶层容器**。
  *
- * 三件事，而且只有三件：开项目、列项目、关项目。
+ * 四件事，而且只有四件：开项目、列项目、关项目、带理由重开已关闭项目。
  * **不做**：阶段（phase）、人员申请、项目群聊。
  * 那些都要先有"多席位跑过真实项目"的证据才谈——现在建就是给不存在的对象写审计。
  *
@@ -19,7 +19,7 @@
  * @module mind/projects
  */
 
-/** 项目状态。`active` 能走，两个终态表示这个项目不再推进。 */
+/** 项目状态。done/cancelled 可由 Lead 带理由重开，历史通过事件表保留。 */
 export const PROJECT_STATES = ['active', 'done', 'cancelled'];
 
 /** 关闭项目的两种合法结论。 */
@@ -73,11 +73,21 @@ export function openProject(db, input = {}) {
     return { ok: true, project_id: projectId, state: existing.state, created: false };
   }
 
-  db.prepare(`
-    INSERT INTO b_projects(project_id, goal, owner_seat_id, state, created_at, closed_at)
-    VALUES(?, ?, ?, 'active', ?, NULL)
-  `).run(projectId, goal, ownerSeatId, now);
-  return { ok: true, project_id: projectId, state: 'active', created: true };
+  // 新建项目：状态行与 `opened` 事件**必须一起成立**（v13）。
+  // 只写其一就是半个事实：有项目没账，或有账没项目。所以同事务。
+  // 已存在（上面的幂等分支）**不追加事件**——那一次打开早就记过了，再记一条就是重复。
+  const created = withTx(db, () => {
+    db.prepare(`
+      INSERT INTO b_projects(project_id, goal, owner_seat_id, state, created_at, closed_at)
+      VALUES(?, ?, ?, 'active', ?, NULL)
+    `).run(projectId, goal, ownerSeatId, now);
+    appendEvent(db, {
+      projectId, action: 'opened', verdict: null, note: null,
+      actorSessionId: input.actor_session_id ?? null, now,
+    });
+    return true;
+  });
+  return { ok: true, project_id: projectId, state: 'active', created: created };
 }
 
 /**
@@ -130,6 +140,63 @@ function OPEN_TASK_COUNT(projectExpr) {
 }
 
 /**
+ * 项目生命周期事件的动作枚举。
+ *
+ * 只有三件：开了、关了、又开了。**没有 `edited` / `reassigned`**——
+ * 改目标或换负责人现在会被 `openProject` 拒绝，还没有"改"这个动作，
+ * 提前给枚举留位置，就是给一个不存在的路径写代码。
+ */
+export const PROJECT_ACTIONS = ['opened', 'closed', 'reopened'];
+
+/**
+ * 在一个事务里跑一段。**已经是事务里就别再 BEGIN**（SQLite 不支持嵌套）。
+ *
+ * 为什么需要：状态行与事件行必须同时成立。写了一半就退出，留下的是
+ * "项目显示已关闭、但事件史里没有那条 closed"——这种库没有任何自愈机会，
+ * 因为没人知道该补哪一条。
+ *
+ * @template T
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {() => T} fn
+ * @returns {T}
+ */
+function withTx(db, fn) {
+  // node:sqlite 的 DatabaseSync 没有官方 isTransaction getter，用 getAutoCommit 判断：
+  // 它返回 false 表示已在事务中。取不到就当"不在事务"，行为退化为自己开一个。
+  let inTx = false;
+  try { inTx = db.isTransaction === true; } catch { inTx = false; }
+  if (inTx) return fn();
+  db.exec('BEGIN');
+  try {
+    const out = fn();
+    db.exec('COMMIT');
+    return out;
+  } catch (e) {
+    try { db.exec('ROLLBACK'); } catch { /* 回滚失败也要把原来的异常抛出去 */ }
+    throw e;
+  }
+}
+
+/**
+ * 追加一条项目事件。**只 INSERT**——append-only，没有更新也没有删除。
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {{projectId:string, action:string, verdict?:string|null, note?:string|null,
+ *   actorSessionId?:string|null, now:number}} e
+ */
+function appendEvent(db, e) {
+  db.prepare(`
+    INSERT INTO b_project_events(project_id, action, verdict, note, actor_session_id, created_at)
+    VALUES(?, ?, ?, ?, ?, ?)
+  `).run(
+    e.projectId, e.action,
+    e.verdict ?? null,
+    e.note ?? null,
+    e.actorSessionId ?? null,
+    e.now,
+  );
+}
+
+/**
  * 关一个项目。只允许 `active → done | cancelled`，且**名下不能还有没结论的任务**。
  *
  * 为什么要有这道闸：项目一关，它的任务就从"项目视角"里消失了。那时还挂着的任务
@@ -139,8 +206,12 @@ function OPEN_TASK_COUNT(projectExpr) {
  * 所以拦在**关闭这个决定发生的时刻**：此刻人手上还有上下文，能当场决定那些任务是
  * 转项目、还是标 cancelled。等关完再发现，只能靠人记得。
  *
+ * v13 起：状态写入与 `closed` 事件**同事务**。**任何失败都不追加事件**——
+ * 一次被拒的关闭不该在史书上留下一行"关过"。
+ *
  * @param {import('node:sqlite').DatabaseSync} db
- * @param {{project_id?:string, verdict?:string, now?:number}} input
+ * @param {{project_id?:string, verdict?:string, note?:string,
+ *   actor_session_id?:string|null, now?:number}} input
  * @returns {{ok:true, project_id:string, state:string, closed_at:number}}
  * @throws 缺参 / 结论非法 / 项目不存在 / 项目已终结 / 还有未结任务
  */
@@ -156,7 +227,7 @@ export function closeProject(db, input = {}) {
   const row = db.prepare('SELECT state FROM b_projects WHERE project_id = ?').get(projectId);
   if (!row) throw new Error(`项目 ${projectId} 不存在`);
   if (row.state !== 'active') {
-    throw new Error(`项目 ${projectId} 当前是 ${row.state}（终态，不能再关一次）`);
+    throw new Error(`项目 ${projectId} 当前是 ${row.state}（终态，不能再关一次；要重新开工请用 reopen）`);
   }
 
   const open = Number(db.prepare(`SELECT ${OPEN_TASK_COUNT('?')} AS n`).get(projectId)?.n ?? 0);
@@ -166,15 +237,120 @@ export function closeProject(db, input = {}) {
     );
   }
 
-  // 判据与写入同一句 WHERE：避免"判完再写"之间被别的路径改掉（同 submitIntent 的形状）。
-  const r = db.prepare(`
-    UPDATE b_projects SET state = ?, closed_at = ?
-     WHERE project_id = ? AND state = 'active'
-  `).run(verdict, now, projectId);
-  if (!r.changes) {
-    return { ok: false, project_id: projectId, reason: `项目 ${projectId} 的状态在判定与写入之间被改了（并发关闭？），本次未写入` };
+  const note = typeof input.note === 'string' && input.note.trim() ? input.note.trim() : null;
+  const actor = input.actor_session_id == null ? null : String(input.actor_session_id);
+
+  return withTx(db, () => {
+    // 判据与写入同一句 WHERE：避免"判完再写"之间被别的路径改掉（同 submitIntent 的形状）。
+    const r = db.prepare(`
+      UPDATE b_projects SET state = ?, closed_at = ?
+       WHERE project_id = ? AND state = 'active'
+    `).run(verdict, now, projectId);
+    if (!r.changes) {
+      // 并发关闭：**不追加事件**，因为这一次没生效
+      throw new Error(`项目 ${projectId} 的状态在判定与写入之间被改了（并发关闭？），本次未写入`);
+    }
+    appendEvent(db, {
+      projectId, action: 'closed', verdict, note, actorSessionId: actor, now,
+    });
+    return { ok: true, project_id: projectId, state: verdict, closed_at: now };
+  });
+}
+
+/**
+ * **重开**一个已关闭的项目（v13）。
+ *
+ * ## 为什么必须有它
+ *
+ * 长周期项目的真实形态是"关掉了又得捡回来"：验收时那批活做完了，三个月后需求又长出来了。
+ * 没有重开，唯一的出路是**再开一个同名项目**——那会把同一个项目的两段历史劈成两个 id，
+ * 从此"这个项目一共做过多少事"再也答不上来。
+ *
+ * ## 它是"追加"，不是"撤销"
+ *
+ * 状态回到 `active`、`closed_at` 清 NULL——那是**当前状态**的事。
+ * 事件史里那条 `closed` **一个字不动**：它真的发生过。
+ * 我们要记的新事实是"它又被打开了"，所以追加 `reopened`。
+ *
+ * ## reason 必填
+ *
+ * 关闭可以没有理由（做完了）；**重开必须有**。把已经宣判结案的东西重新打开，
+ * 是唯一一个"必须交代为什么"的转换——否则半年后没人知道它为什么还活着。
+ *
+ * ## 权限
+ *
+ * "只有 Lead 能重开"由**工具层**判（它拿得到调用方会话）。这一层只管数据契约，
+ * 不猜测调用者是谁；`actor_session_id` 只知道就记，不知道就 NULL。
+ *
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {{project_id?:string, reason?:string, actor_session_id?:string|null, now?:number}} input
+ * @returns {{ok:true, project_id:string, state:'active'}}
+ * @throws 缺参 / reason 为空 / 项目不存在 / 项目仍是 active
+ */
+export function reopenProject(db, input = {}) {
+  const projectId = String(input.project_id ?? '').trim();
+  const reason = String(input.reason ?? '').trim();
+  const now = input.now ?? Date.now();
+  if (!projectId) throw new Error('reopenProject 需要 project_id');
+  if (!reason) {
+    throw new Error(`项目 ${projectId} 的重开必须给 reason——重开一个已结案的项目，是唯一必须交代理由的转换`);
   }
-  return { ok: true, project_id: projectId, state: verdict, closed_at: now };
+
+  const row = db.prepare('SELECT state FROM b_projects WHERE project_id = ?').get(projectId);
+  if (!row) throw new Error(`项目 ${projectId} 不存在`);
+  if (row.state === 'active') {
+    throw new Error(`项目 ${projectId} 本来就是 active，不需要重开`);
+  }
+  if (!CLOSE_VERDICTS.includes(row.state)) {
+    throw new Error(`项目 ${projectId} 的状态是 ${row.state}，不是可重开的终态`);
+  }
+
+  const actor = input.actor_session_id == null ? null : String(input.actor_session_id);
+
+  return withTx(db, () => {
+    // 同样把判据写进 WHERE：只有"仍是终态"才允许改，避免并发重开互相覆盖。
+    const r = db.prepare(`
+      UPDATE b_projects SET state = 'active', closed_at = NULL
+       WHERE project_id = ? AND state IN ('done','cancelled')
+    `).run(projectId);
+    if (!r.changes) {
+      throw new Error(`项目 ${projectId} 的状态在判定与写入之间被改了（并发重开？），本次未写入`);
+    }
+    appendEvent(db, {
+      projectId, action: 'reopened', verdict: null, note: reason, actorSessionId: actor, now,
+    });
+    return { ok: true, project_id: projectId, state: 'active' };
+  });
+}
+
+/**
+ * 一个项目的完整事件史，按 `id` 升序（= 追加顺序 = 真实发生顺序）。
+ *
+ * **不合并、不折叠、不去重**：史书就是把发生过的事原样列出来。
+ * 想要"现在是什么"请用 `getProject`；这里回答的是"它怎么走到现在的"。
+ *
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {string} projectId
+ * @returns {{id:number, projectId:string, action:string, verdict:string|null,
+ *   note:string|null, actorSessionId:string|null, createdAt:number}[]}
+ */
+export function listProjectEvents(db, projectId) {
+  const id = String(projectId ?? '').trim();
+  if (!id) throw new Error('listProjectEvents 需要 project_id');
+  return db.prepare(`
+    SELECT id, project_id, action, verdict, note, actor_session_id, created_at
+      FROM b_project_events
+     WHERE project_id = ?
+     ORDER BY id
+  `).all(id).map((r) => ({
+    id: Number(r.id),
+    projectId: r.project_id,
+    action: r.action,
+    verdict: r.verdict ?? null,
+    note: r.note ?? null,
+    actorSessionId: r.actor_session_id ?? null,
+    createdAt: Number(r.created_at),
+  }));
 }
 
 /**

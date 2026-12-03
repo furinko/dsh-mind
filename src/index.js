@@ -22,7 +22,7 @@ import { sessionBlock, markAllSkillRefsStale, refreshSkillRefs, noteSkillsSeen,
   openSeat, archiveSeat, bindSeat, setSkillRefs, seatStatus } from './org.js';
 import { openIntent, submitIntent, closeIntent, reopenIntent, setIntentBlocked,
   getIntent, listIntents, delegateIntent, INTENT_STATES } from './intents.js';
-import { openProject, listProjects, closeProject } from './projects.js';
+import { openProject, listProjects, closeProject, reopenProject, listProjectEvents } from './projects.js';
 import { linkIntentTeam, listIntentTeamLinks } from './team-links.js';
 import { indexPosts } from './posts.js';
 
@@ -476,19 +476,22 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
     // 写入只走 openSeat / archiveSeat / setSkillRefs——和事件路径同一批函数，不另写 SQL。
     {
       name: 'org',
-      description: '组织与项目：open/archive/bind/list 管理席位；'
-        + 'project_open/project_list/project_close 管理最小项目对象（目标、负责人、状态；变更仅 Lead）。',
+      description: '组织与项目：open/archive/bind/list/reindex 管理席位；reindex 立即重扫岗位卡（仅 Lead）；'
+        + 'project_open/project_list/project_close/project_reopen/project_events 管理项目目标、负责人、状态与历史（变更仅 Lead）。',
       parameters: {
         type: 'object',
         properties: {
           action: {
             type: 'string',
-            enum: ['open', 'archive', 'bind', 'list', 'project_open', 'project_list', 'project_close'],
+            enum: ['open', 'archive', 'bind', 'list', 'reindex', 'project_open', 'project_list',
+              'project_close', 'project_reopen', 'project_events'],
           },
           seat_id: { type: 'string' },
           owner_seat_id: { type: 'string', description: 'project_open 用：同项目 active 负责人席位' },
           goal: { type: 'string', description: 'project_open 用：项目要达成的结果' },
           verdict: { type: 'string', enum: ['done', 'cancelled'], description: 'project_close 用' },
+          note: { type: 'string', description: 'project_close 用：可选关闭说明，写入项目历史' },
+          reason: { type: 'string', description: 'project_reopen 用：热修复/恢复原因，必填并写入项目历史' },
           state: {
             type: 'string', enum: ['active', 'done', 'cancelled', 'all'],
             description: 'project_list 用：默认 active；all 包含历史项目',
@@ -540,10 +543,29 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
             return { ok: false, action: 'bind', seat_id: a.seat_id, reason: e.message };
           }
         }
+        if (a.action === 'reindex') {
+          if (!callerIsRoot(args2)) {
+            return { ok: false, action: 'reindex', reason: '岗位卡重索引只允许同一 Lead 的根会话窗口' };
+          }
+          try {
+            const r = await indexPosts(db, { skills: env.get?.('skills') });
+            // indexPosts.ok 是数字计数，展开必须先于 ok:true，否则会把成功状态覆盖成数字。
+            return { ...r, ok: true, action: 'reindex' };
+          } catch (e) {
+            return { ok: false, action: 'reindex', reason: e.message };
+          }
+        }
+        if (a.action === 'project_events') {
+          try {
+            return { ok: true, action: a.action, projectId: a.project_id, events: listProjectEvents(db, a.project_id) };
+          } catch (e) {
+            return { ok: false, action: a.action, projectId: a.project_id ?? null, reason: e.message };
+          }
+        }
         if (a.action === 'project_list') {
           return { ok: true, action: a.action, projects: listProjects(db, { state: a.state }) };
         }
-        if (a.action === 'project_open' || a.action === 'project_close') {
+        if (['project_open', 'project_close', 'project_reopen'].includes(a.action)) {
           if (!callerIsRoot(args2)) {
             return { ok: false, action: a.action, reason: '项目开立与关闭只允许当前根会话 Lead' };
           }
@@ -553,12 +575,25 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
                 ok: true, action: a.action,
                 ...openProject(db, {
                   project_id: a.project_id, goal: a.goal, owner_seat_id: a.owner_seat_id,
+                  actor_session_id: callerSessionId(args2),
+                }),
+              };
+            }
+            if (a.action === 'project_reopen') {
+              return {
+                ok: true, action: a.action,
+                ...reopenProject(db, {
+                  project_id: a.project_id, reason: a.reason,
+                  actor_session_id: callerSessionId(args2),
                 }),
               };
             }
             return {
               ok: true, action: a.action,
-              ...closeProject(db, { project_id: a.project_id, verdict: a.verdict }),
+              ...closeProject(db, {
+                project_id: a.project_id, verdict: a.verdict, note: a.note,
+                actor_session_id: callerSessionId(args2),
+              }),
             };
           } catch (e) {
             return { ok: false, action: a.action, projectId: a.project_id ?? null, reason: e.message };
@@ -586,11 +621,14 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
           }
         }
         if (a.action === 'list') {
-          return { ok: true, action: 'list', seats: seatStatus(db, { hasSkills: Boolean(hasSkills) }) };
+          return {
+            ok: true, action: 'list',
+            seats: seatStatus(db, { hasSkills: Boolean(env.get?.('skills')) }),
+          };
         }
         return {
           ok: false,
-          reason: `未知 action：${a.action}（席位 open/archive/bind/list；项目 project_open/project_list/project_close）`,
+          reason: `未知 action：${a.action}（席位 open/archive/bind/list/reindex；项目 project_open/project_list/project_close/project_reopen/project_events）`,
         };
       },
     },

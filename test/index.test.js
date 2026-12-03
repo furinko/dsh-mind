@@ -1789,6 +1789,39 @@ test('【生产入口】org bind / intent submit / intent delegate（共用一�
   }
 });
 
+test('生产入口：新增岗位卡经 org reindex 后无需重启即可派活', async () => {
+  const postsDir = mkPostsDir([{ id: 'base-post', skills: [] }]);
+  const h = boot({ db: ':memory:', postsDir });
+  const org = h.tools.get('org');
+  const intent = h.tools.get('intent');
+  const asRoot = { agent: { session: { id: 'session-reindex-root', header: {} } } };
+  const asChild = { agent: { session: { id: 'session-reindex-child', header: { origin: 'subagent' } } } };
+  try {
+    await settle();
+    writeFileSync(join(postsDir, 'gameplay-designer.md'), cardText({ id: 'gameplay-designer', skills: [] }), 'utf8');
+    const denied = await org.execute({ action: 'reindex' }, asChild);
+    assert.equal(denied.ok, false, '子代理不能触发岗位重索引');
+    const indexed = await org.execute({ action: 'reindex' }, asRoot);
+    assert.equal(indexed.ok, true, indexed.reason);
+    assert.equal(indexed.total, 2);
+
+    await org.execute({ action: 'open', seat_id: 'designer', post_id: 'gameplay-designer', project_id: 'gameX' });
+    const opened = await intent.execute({ action: 'open', title: '玩法设计', criteria: '给出完整设计' }, asRoot);
+    let prompt = '';
+    h.services.tools = {
+      execute: async (call) => {
+        prompt = call.arguments.prompt;
+        return { isError: false, value: { kind: 'activation', name: 'reindexed-child' } };
+      },
+    };
+    const delegated = await intent.execute({ action: 'delegate', id: opened.id, seat_id: 'designer' }, asRoot);
+    assert.equal(delegated.ok, true, delegated.reason);
+    assert.match(prompt, /我是gameplay-designer/, '重索引后的新身份必须进入真实派单提示');
+  } finally {
+    rmSync(postsDir, { recursive: true, force: true });
+  }
+});
+
 test('生产入口：Project、控制面阻塞与一对多 Team 引用走通工具层', async () => {
   const h = boot({ db: ':memory:', postsDir: join(tmpdir(), 'mind-project-no-posts') });
   const org = h.tools.get('org');

@@ -8,7 +8,7 @@
  */
 import { DatabaseSync } from 'node:sqlite';
 
-export const SCHEMA_VERSION = 12;
+export const SCHEMA_VERSION = 13;
 
 /** scope 的种类。`org` 全局；`project` 项目内；`seat` 席位私有；`post` 岗位级（跨项目）。 */
 export const SCOPE_KINDS = ['org', 'project', 'seat', 'post'];
@@ -166,6 +166,39 @@ CREATE TABLE IF NOT EXISTS b_projects (
 CREATE INDEX IF NOT EXISTS b_projects_state ON b_projects(state);
 `;
 
+/**
+ * 项目生命周期事件（v13）。
+ *
+ * `b_projects.state` 只记**现在是哪一步**；这张表记**它是怎么走到这一步的**。
+ * 没有它，一个被关掉又重开的项目看起来从来没有关过——而"为什么重开"恰恰是
+ * 长周期项目里最需要回看的那一句话。
+ *
+ * ## append-only
+ *
+ * 只 INSERT，没有 UPDATE / DELETE。已经发生的事**不可改写**：
+ * 重开项目不是删掉那条 `closed`，而是再追加一条 `reopened`。
+ *
+ * ## `note` 与 `actor_session_id` 可空，但不是"随便填"
+ *
+ * - 关闭时可以不写理由（关一个做完了的项目不需要解释）
+ * - **重开时 reason 必填**（`reopenProject` 里校验）——把已经宣判结案的东西重新打开，
+ *   是唯一必须有理由的转换
+ * - `actor_session_id` 不知道就是 NULL：迁移来的历史事件**没有人知道当时是谁点的**，
+ *   猜一个 Lead 上去就是伪造审计
+ */
+const DDL_PROJECT_EVENTS = `
+CREATE TABLE IF NOT EXISTS b_project_events (
+  id               INTEGER PRIMARY KEY AUTOINCREMENT,
+  project_id       TEXT NOT NULL,
+  action           TEXT NOT NULL,          -- opened | closed | reopened
+  verdict          TEXT,                   -- closed 时：done|cancelled；其它为 NULL
+  note             TEXT,                   -- closed 可选 / reopened 必填（= reason）
+  actor_session_id TEXT,                   -- 谁做的；历史未知为 NULL
+  created_at       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS b_project_events_project ON b_project_events(project_id, id);
+`;
+
 const DDL = `
 CREATE TABLE b_items (
   id           TEXT PRIMARY KEY,
@@ -314,6 +347,8 @@ const ALL_TABLES = [
   'b_seats', 'b_skill_refs', 'b_posts', 'b_orphan_scope',
   // v11
   'b_projects', 'b_attempts', 'b_intent_team_links',
+  // v13
+  'b_project_events',
 ];
 
 /**
@@ -427,6 +462,10 @@ function ensureSchema(db) {
     migrateFrom11(db);
     current = 12;
   }
+  if (current === 12) {
+    migrateFrom12(db);
+    current = 13;
+  }
   if (current === SCHEMA_VERSION) {
     // 版本号**只在梯子走完之后写一次**，各级迁移自己不写：
     // 否则中途抛错会留下"版本已涨、结构没迁"的库，下一次启动直接跳过那一级。
@@ -467,6 +506,7 @@ function ensureSchema(db) {
   db.exec(DDL_PROJECTS);
   db.exec(DDL_ATTEMPTS);
   db.exec(DDL_TEAM_LINKS);
+  db.exec(DDL_PROJECT_EVENTS);
   db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
 }
 
@@ -752,6 +792,87 @@ function migrateFrom11(db) {
     addCol('decided_by_role');         // 'lead' | 'owner' | NULL(历史未知)
     addCol('decided_by_seat_id');      // owner 的持久席位；Lead 为 NULL
     addCol('decided_by_session_id');   // 实际执行验收的窗口；历史未知可为 NULL
+    db.exec('COMMIT');
+  } catch (e) {
+    try { db.exec('ROLLBACK'); } catch { /* 回滚失败也要把原来的异常抛出去 */ }
+    throw e;
+  }
+}
+
+/**
+ * v12 → v13：建 `b_project_events`，并给**存量项目补历史事件**。
+ *
+ * 这一级不是"加一张空表"，是**给已经存在的项目补它本该早就有的账**：
+ * 没有这一步，v13 之前开的项目在事件史里是空白的——`listProjectEvents` 返回 `[]`，
+ * 而它明明已经"开过、也许还关过"。空历史比没有这张表更误导（看起来像"从没打开过"）。
+ *
+ * ## 从 `b_projects` 自身能推出来的两件事
+ *
+ * | 事件 | 触发条件 | 时刻 |
+ * |---|---|---|
+ * | `opened` | **每一个**存量项目 | `created_at` |
+ * | `closed` | 当前是 `done` / `cancelled` **且** 有 `closed_at` | `closed_at` |
+ *
+ * 为什么 `closed` 要额外要求 `closed_at` 非空：状态说"它现在是关的"，但**没有时刻**就
+ * 意味着我们说不出它何时关的。补一条 `created_at` 冒充关闭时刻，就是把推测写成历史。
+ * 那种行宁可没有 `closed` 事件——"缺失"是诚实的，"编一个"不是。
+ *
+ * ## `reopened` 不补
+ *
+ * 以前的项目**没有过**重开这回事（`reopenProject` 是这一级才有的）。
+ * 硬造一条 `reopened` 等于承认一个从未发生的决定。
+ *
+ * ## actor 一律 NULL
+ *
+ * 旧库里没记过是谁开的、谁关的。**禁止猜 Lead**——同 v12 那条：审计记录不能编。
+ *
+ * ## 幂等
+ *
+ * 表是 `IF NOT EXISTS`；回填用 `NOT EXISTS` 判重（每个项目至多一条 `opened`、
+ * 至多一条 `closed`）。半途失败后重跑不会补出第二份。
+ *
+ * @param {DatabaseSync} db
+ */
+function migrateFrom12(db) {
+  db.exec('BEGIN');
+  try {
+    db.exec(DDL_PROJECT_EVENTS);
+
+    // `b_projects` 是 v11 才建的。正常梯级上它一定在；但**半途失败的库**可能没有
+    // （v10→v11 建表那一步挂了、版本却已涨）。那时回填会直接抛 `no such table`，
+    // 把一个"少一张表"问题变成"整个库打不开"。没有项目表 = 没有项目可补事件。
+    const hasProjects = Boolean(db.prepare(
+      "SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'b_projects'",
+    ).get());
+    if (!hasProjects) {
+      db.exec('COMMIT');
+      return;
+    }
+
+    // 每个存量项目补一条 opened（时刻 = created_at，那是它真实开出来的时刻）
+    db.exec(`
+      INSERT INTO b_project_events(project_id, action, verdict, note, actor_session_id, created_at)
+      SELECT p.project_id, 'opened', NULL, NULL, NULL, p.created_at
+      FROM b_projects p
+      WHERE NOT EXISTS (
+        SELECT 1 FROM b_project_events e
+         WHERE e.project_id = p.project_id AND e.action = 'opened'
+      )
+    `);
+
+    // 已关闭且有真实关闭时刻的，补一条 closed（没有 closed_at 的不补——不编时刻）
+    db.exec(`
+      INSERT INTO b_project_events(project_id, action, verdict, note, actor_session_id, created_at)
+      SELECT p.project_id, 'closed', p.state, NULL, NULL, p.closed_at
+      FROM b_projects p
+      WHERE p.state IN ('done', 'cancelled')
+        AND p.closed_at IS NOT NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM b_project_events e
+           WHERE e.project_id = p.project_id AND e.action = 'closed'
+        )
+    `);
+
     db.exec('COMMIT');
   } catch (e) {
     try { db.exec('ROLLBACK'); } catch { /* 回滚失败也要把原来的异常抛出去 */ }

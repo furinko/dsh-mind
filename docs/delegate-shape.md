@@ -2,7 +2,7 @@
 
 > **设计稿，不是实现契约**。以真机事实为准（第七节是实测，`t-2` 已跑完一次完整闭环）。
 >
-> **P1b 现行口径（2026-12-02）**：可执行真源是 `src/db.js` schema v12 与 `src/intents.js`。状态为 open/delegated/submitted/rejected/done/cancelled；attempts 保存每轮交卷、验收与验收主体，rejected 可 reopen，cancelled 与拒收分离。项目 owner 可审本项目成员提交但不能自审；owner 综合交卷只能由 Lead 最终验收。Lead 是组织级单一身份，根会话是其工作窗口。Team 只存一对多身份引用。下文保留 abandoned 的段落是迁移前历史。
+> **P1b 现行口径（2026-12-02）**：可执行真源是 `src/db.js` schema v13 与 `src/intents.js`。状态为 open/delegated/submitted/rejected/done/cancelled；attempts 保存每轮交卷、验收与验收主体，rejected 可 reopen，cancelled 与拒收分离。项目 owner 可审本项目成员提交但不能自审；owner 综合交卷只能由 Lead 最终验收。Lead 是组织级单一身份，根会话是其工作窗口。Team 只存一对多身份引用。下文保留 abandoned 的段落是迁移前历史。
 ## 一、状态机 5 态
 
 | 状态 | 入口 → 出口 | 谁有权写 |

@@ -357,6 +357,43 @@ function newSubmitToken() {
   return randomBytes(9).toString('base64url');
 }
 
+/** 席位职责只认字符串数组；坏 JSON / 错类型都表示没有可注入的职责，不影响派活。 */
+function seatDuties(raw) {
+  try {
+    const value = JSON.parse(raw ?? '[]');
+    if (!Array.isArray(value)) return [];
+    return value.filter((x) => typeof x === 'string').map((x) => x.trim()).filter(Boolean);
+  } catch { return []; }
+}
+
+const REWORK_NOTE_MAX = 500;
+const REWORK_REFS_MAX = 5;
+const REWORK_REF_MAX = 160;
+const clipPrompt = (value, limit) => {
+  const text = String(value ?? '').trim();
+  return text.length > limit ? `${text.slice(0, limit)}…（已截断）` : text;
+};
+
+/** 最近一次带有效意见的拒收自动生成返工上下文，不需要 Lead 再手抄 note 或产物正文。 */
+function latestReworkContext(db, intentId) {
+  const row = db.prepare(`
+    SELECT attempt, note, artifacts FROM b_attempts
+    WHERE intent_id = ? AND verdict = 'rejected'
+    ORDER BY attempt DESC LIMIT 1
+  `).get(intentId);
+  // 历史 rejected 可能没留下意见：这时不拿更旧的拒收冒充本次上下文。
+  if (!row || !String(row.note ?? '').trim()) return null;
+  const refs = [...new Set(parseArtifacts(row.artifacts)
+    .map((a) => typeof a?.ref === 'string' ? a.ref.trim() : '')
+    .filter(Boolean))];
+  return {
+    attempt: Number(row.attempt),
+    note: clipPrompt(row.note, REWORK_NOTE_MAX),
+    artifactRefs: refs.slice(0, REWORK_REFS_MAX).map((ref) => clipPrompt(ref, REWORK_REF_MAX)),
+    artifactsTotal: refs.length,
+  };
+}
+
 /**
  * 派活时注入的首条消息。**形状是实测的**（`messageSample.data.message`）：
  * `{ role, content: [{ type: 'text', text }] }`，不是字符串。
@@ -366,16 +403,38 @@ function newSubmitToken() {
  * `secret` 必须红）——模型照着这段文字调工具，名字写错就被拒，而那时没人会回来查模板。
  *
  * @param {{seatId:string, postId:string|null, id:string, title:string, criteria:string, token:string,
- *   identity?:string|null, rules?:string|null}} v
+ *   identity?:string|null, rules?:string|null, duties?:string[], isProjectOwner?:boolean,
+ *   rework?:{attempt:number, note:string, artifactRefs:string[], artifactsTotal:number}|null}} v
  * @returns {{role:'user', content:{type:'text', text:string}[]}}
  */
 export function firstContactMessage(v) {
+  const duties = Array.isArray(v.duties)
+    ? v.duties.filter((x) => typeof x === 'string').map((x) => x.trim()).filter(Boolean)
+    : [];
+  const reworkRefs = v.rework?.artifactRefs ?? [];
   const text = [
     `你是席位 ${v.seatId}（岗位 ${v.postId ?? '未知'}）。`,
     // 岗位卡的**身份部分**：被派的那一方读不到卡（卡在 Lead 那边扫进了库），
     // 不给它就会按"通用助手"的方式干活，而岗位的价值恰恰在"不做什么"。
     ...(v.identity ? ['', '你的身份核心：', v.identity] : []),
     ...(v.rules ? ['', '你的作业规则：', v.rules] : []),
+    ...(duties.length ? ['', `你在本项目中的职责：${duties.join('；')}`] : []),
+    ...(v.isProjectOwner === true ? [
+      '',
+      '你是本项目负责人：可验收或拒收本项目其他成员的提交；不可自审、不可跨项目验收、不可取消任务，也不可关闭 Project。',
+    ] : []),
+    ...(v.rework ? [
+      '',
+      '这是返工：先解决最近一次拒收意见，再开始本轮修改。',
+      `最近拒收：attempt ${v.rework.attempt}；意见：${v.rework.note}`,
+      ...(reworkRefs.length ? [
+        '上次产物引用（仅 ref，正文请按需读取）：',
+        ...reworkRefs.map((ref) => `- ${ref}`),
+        ...(v.rework.artifactsTotal > reworkRefs.length ? [
+          `- …（仅列前 ${reworkRefs.length} 条，共 ${v.rework.artifactsTotal} 条，其余已省略）`,
+        ] : []),
+      ] : []),
+    ] : []),
     '',
     `你被派了一件事：任务 id ${v.id}；要做：${v.title}；判据：${v.criteria}`,
     `交卷凭据：${v.token}（下面调用若被拒，把它原样带上）`,
@@ -471,7 +530,7 @@ export async function delegateIntent(db, input = {}) {
   }
 
   // 2 席位存在且 active
-  const seat = db.prepare('SELECT seat_id, post_id, project_id, state FROM b_seats WHERE seat_id = ?').get(seatId);
+  const seat = db.prepare('SELECT seat_id, post_id, project_id, roles, state FROM b_seats WHERE seat_id = ?').get(seatId);
   if (!seat) return { ok: false, id: key, state: 'open', woken: false, reason: `席位 ${seatId} 不存在` };
   if (seat.state !== 'active') {
     return { ok: false, id: key, state: 'open', woken: false, reason: `席位 ${seatId} 已归档，不能派` };
@@ -549,10 +608,18 @@ export async function delegateIntent(db, input = {}) {
   //   `typeof tools?.selectExecutor === 'function'`。抄一半等于没抄——另一半决定这一半什么时候用。
   // 岗位卡的身份部分：只读库（扫描时已投影），**这里不做文件 IO**
   const card = seat.post_id ? loadPostBody(db, seat.post_id) : null;
+  const isProjectOwner = projectId
+    ? Boolean(db.prepare(
+      'SELECT 1 AS ok FROM b_projects WHERE project_id = ? AND owner_seat_id = ?',
+    ).get(projectId, seatId))
+    : false;
   const contact = firstContactMessage({
     seatId, postId: seat.post_id, id: key, title: task.title, criteria: task.criteria, token,
     identity: card?.identity ?? null,
     rules: card?.rules ?? null,
+    duties: seatDuties(seat.roles),
+    isProjectOwner,
+    rework: latestReworkContext(db, key),
   });
   // 判定也要抄：v1.10 是 `typeof tools?.selectExecutor === 'function'`
   const batchApi = typeof tools.selectExecutor === 'function';
