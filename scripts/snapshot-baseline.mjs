@@ -1,7 +1,7 @@
 /**
  * 采集停机对账基准（只读）。
  * 跑法：node scripts/snapshot-baseline.mjs <输出.json> [库路径]
- *       库路径缺省 <DSH_HOME>/mind-data/mind-index.db
+ *       库路径缺省按 MIND_INDEX_DB / DSH_HOME/mind-data 解析
  * 退出码：0 已采集｜1 采集中源库被改动（这次读数不可信）｜64 用法错误
  *
  * 为什么它必须也在仓库里：`compare-baselines` 是判断依据，而**依据的来源**同样决定结论。
@@ -18,8 +18,9 @@ import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { ITEM_FIELDS, cols, itemsMultisetHash, one, rows, snapDb, vnum } from './verify-shared.mjs';
+import { mindDbPath } from './mind-paths.mjs';
 
-const DEFAULT_DB = '<DSH_HOME>/mind-data/mind-index.db';
+const DEFAULT_DB = mindDbPath();
 const PARTS = ['', '-wal', '-shm'];
 
 /** 只读打开；打不开就复制三件再读（活库的 -shm 可能被独占）。 */

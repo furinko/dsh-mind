@@ -18,7 +18,7 @@
 项目无运行时 npm 依赖。使用 `package.json` 支持的 Node 版本（`engines` 要求 ≥24.9.0，本轮实测 24.21.0），在仓库根目录执行：
 
 ```powershell
-node --test "test/*.test.js"        # 2026-12-03 实测 381 pass / 0 fail
+node --test "test/*.test.js"        # 2026-12-03 实测 382 pass / 0 fail
 node scripts/smoke.mjs              # 同日实测 SMOKE OK / exit 0
 node scripts/verify-profile-install.mjs --selftest
 node scripts/backup-mind.mjs --help
@@ -38,7 +38,7 @@ git diff --check
 | `node test/preflight.mjs` | **已失效**：`Cannot find module ...\test\preflight.mjs`（exit 1）。v3 无此脚本，v2 那份在 `docs/归档/v1.10/test/preflight.mjs` | **删除**，替换为测试池命令 |
 | `node components/board/test/client-harness.mjs` | **已失效**：`Cannot find module ...\components\board\test\client-harness.mjs`（exit 1）。v3 无 `components/` | **删除** |
 | `node --test "test/*.test.js" "components/board/test/*.test.js"` | 能跑通（244 pass / 0 fail），但第二段 glob **静默匹配 0 个文件**：单独跑它也是 exit 0、`pass 0`，等于什么都没测 | 把第二段 glob **删掉**（留着是假绿） |
-| `node scripts/verify-profile-install.mjs --selftest` | **已失效**：`ERR_MODULE_NOT_FOUND ...\src\paths.js`（exit 1）。该脚本与 `check-deployment-layout.mjs`、`migrate-memory-layout.mjs`、`preflight-migrate.mjs` 仍是 v1.10 遗留，依赖 v3 已无的 `src/paths.js` | **暂缓**：脚本本身待迁移或移除，迁移前不得把它的 exit 0 当门禁 |
+| `node scripts/verify-profile-install.mjs --selftest` | 当时因 `src/paths.js` 缺失而失败 | **已解决**：2026-12-03 已迁移为 v3 单包自检；`check-deployment-layout.mjs`、`migrate-memory-layout.mjs` 与旧兼容清单已删除，历史只从 Git 取 |
 | `npm test`（`node --test test/`） | **已失效**：`Cannot find module ...\dsh-mind\test`（exit 1） | 用 `node --test "test/*.test.js"` |
 
 ⚠️ 两条**静默假绿**（比报错更危险）：缺失的 glob 让整条命令 exit 0；`node --test test/` 这类路径错误则直接崩，别用。
@@ -76,8 +76,8 @@ v2 期 preflight 检查过出厂文档、岗位能力引用、包导出、三组
 > 本节写的是 **v2（npm 1.x）** 期的部署边界。2026-11-30 实跑复核（v3，`3.0.0-alpha.1`）：
 > · **`scripts/deploy*` 不存在**——`scripts/` 下无任何 `deploy` 开头的脚本（已核实）；
 > · **`runtime/deployed-*` 分支停在 v2 时代**，v3 尚无部署回执；
-> · `scripts/` 下仍是 v1.10 遗留、在 v3 会崩的还有：`verify-profile-install.mjs`、`check-deployment-layout.mjs`、`migrate-memory-layout.mjs`（都 `import '../src/paths.js'`，v3 无此文件）；
-> · `scripts/local-dsh.sh` 本体在，但它依赖的 `npm run dsh:*` 入口已不在 `package.json`。
+> · v1 的 `check-deployment-layout.mjs`、`migrate-memory-layout.mjs` 与 `storage-compatibility.json` 已于 2026-12-03 删除；它们依赖 v3 不存在的目录与迁移器，历史只从 Git 取；`verify-profile-install.mjs` 已迁移为 v3 单包检查；
+> · `scripts/local-dsh.sh` 已于 2026-12-03 删除：它包含旧组件检查与自动停机/切换/回滚，不符合现行逐次授权边界；
 > ⇒ **本节整段照抄即失效**，部署/重启一律按 [DEPLOY-PRECHECK.md](DEPLOY-PRECHECK.md)，不要把这里的命令当可执行步骤。
 
 开发、提交、推送、包发布与本机源码同步是分开的操作。任何部署、真库替换、装载与重启都需当次明确同意，历史授权不沿用；当前状态见[状态页](STATUS.md)。运行部署前需核对成员文件范围、历史项目绑定、原有私有叠加与岗位钉版，以及实际宿主接口；新出厂卡不会自动重写已有实例的权限。

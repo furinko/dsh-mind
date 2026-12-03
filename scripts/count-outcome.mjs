@@ -1,6 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
+import { mindDbPath } from './mind-paths.mjs';
 
-const db = new DatabaseSync('<DSH_HOME>/mind-data/mind-index.db', { readOnly: true });
+const db = new DatabaseSync(mindDbPath(), { readOnly: true });
 
 console.log('outcome 分布：');
 for (const r of db.prepare("SELECT COALESCE(outcome,'NULL') AS o, COUNT(*) AS n FROM b_items GROUP BY o ORDER BY n DESC").all()) {

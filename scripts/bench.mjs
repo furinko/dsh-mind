@@ -4,15 +4,14 @@
  * 纪律：每组预热 20 次再计时（第一次含 JIT 与建表），计时走 process.hrtime.bigint()，
  * 库一律 :memory:，不落盘、不引外部依赖。任一基准未达标 → 退出码 1。
  *
- * ⚠ 本脚本**已失效**（2026-11-30 复核）：`recall` 的详细签名与 `remember({claim, domain…})`
- * 都是 v1.10 的调用形状，v3 的 `write()` 要 `kind/title/sourceType/evidence/ifWrong/supports`。
- * 修它属于另开的活；在修好之前，**不得把它的退出码当成门禁**（见 docs/DEFERRED.md）。
+ * v3 使用 write({ kind, title, sourceType, evidence, ifWrong, supports, scope }) 与
+ * recall({ query, viewer, limit })；任何灌库失败或召回零命中都会让基准失败。
  *
  * 跑法（node 不在 PATH，须给绝对路径）：node scripts/bench.mjs
  */
 import { openIndex, stats } from '../src/db.js';
 import { recall } from '../src/recall.js';
-import { remember } from '../src/memory.js';
+import { write } from '../src/memory.js';
 
 const WARMUP = 20;
 const RUNS = 200;
@@ -25,10 +24,10 @@ const CJK = ['验收', '预算', '排期', '回归', '灰度', '部署', '接口
 const EN = ['latency', 'budget', 'rollout', 'schema', 'index', 'recall', 'assemble', 'token',
   'quota', 'review', 'bench', 'slo', 'cache', 'graph', 'vector', 'fuse', 'seed', 'edge',
   'claim', 'trust'];
-const DOMAINS = ['preference', 'fact', 'lesson', 'method', 'decision', 'person'];
+const DOMAINS = ['preference', 'fact', 'lesson', 'method', 'decision', 'tool'];
 const SOURCES = ['verified', 'user-stated', 'observed', 'imported', 'inferred'];
 
-/** 第 i 条的 claim：四槽按 7/11/13/17 取模，组合由 i mod 17017 唯一决定（不会被去重合并）。 */
+/** 第 i 条标题：词槽组合 + 重复唯一编号，避免近似标题触发 Jaccard 冲突。 */
 function claimOf(i) {
   const cjk = i % 10 < 7; // 中文占 70%
   const pool = cjk ? CJK : EN;
@@ -36,7 +35,26 @@ function claimOf(i) {
   const b = pool[(i * 3) % 11];
   const c = pool[(i * 5) % 13];
   const d = pool[(i * 7) % 17];
-  return cjk ? `${a}${b}与${c}${d}` : `${a} ${b} and ${c} ${d}`;
+  const stem = cjk ? `${a}${b}与${c}${d}` : `${a} ${b} and ${c} ${d}`;
+  return `${stem} row${i}row${i}row${i}`;
+}
+
+function inputOf(i, evidence) {
+  return {
+    kind: DOMAINS[i % DOMAINS.length],
+    title: claimOf(i),
+    sourceType: SOURCES[i % SOURCES.length],
+    evidence,
+    ifWrong: '基准条目若错误，对应测试行为会不同',
+    supports: [],
+    scope: 'project:bench',
+  };
+}
+
+function writeChecked(db, input) {
+  const result = write(db, input);
+  if (!result.ok) throw new Error(`基准写入失败（${input.title}）：${result.reason ?? '未知原因'}`);
+  return result;
 }
 
 const hrtime = process.hrtime.bigint;
@@ -58,46 +76,49 @@ function benchRecall() {
   const db = openIndex(':memory:');
   const base = Date.now() - SEEDS * 60_000;
   for (let i = 0; i < SEEDS; i++) {
-    remember(db, {
-      claim: claimOf(i),
-      domain: DOMAINS[i % DOMAINS.length],
-      sourceType: SOURCES[i % SOURCES.length],
-      evidence: `bench:row${i}`,
+    writeChecked(db, {
+      ...inputOf(i, `bench:row${i}`),
       now: base + i * 60_000,
     });
   }
-  const seeded = stats(db).beliefs;
+  const seeded = stats(db).items;
   if (seeded < SEEDS * 0.98) {
     throw new Error(`灌库失败：只有 ${seeded} 条（预期 ${SEEDS}），被去重合并吃掉了`);
   }
-  const q = { query: '验收预算与排期回归', limit: 8, now: Date.now() };
-  if (recall(db, q).length === 0) throw new Error('召回零命中（中文 bigram 未生效？）——基准无意义');
-  for (let i = 0; i < WARMUP; i++) recall(db, q);
+  const q = { query: claimOf(0), limit: 8, viewer: { member: 'lead', projects: ['bench'] } };
+  const runRecall = () => {
+    const result = recall(db, q);
+    if (result.items.length === 0) throw new Error('召回零命中（中文 bigram 未生效？）——基准无意义');
+    return result;
+  };
+  runRecall();
+  for (let i = 0; i < WARMUP; i++) runRecall();
   const samples = [];
-  for (let i = 0; i < RUNS; i++) samples.push(once(() => recall(db, q)));
-  return { name: '召回 recall', goal: 50, samples, extra: `库内 ${seeded} 条（中文 70%）· limit 8` };
+  for (let i = 0; i < RUNS; i++) samples.push(once(runRecall));
+  const result = { name: '召回 recall', goal: 50, samples, extra: `库内 ${seeded} 条（中文 70%）· limit 8` };
+  db.close();
+  return result;
 }
 
 /** ③ 写入：连写 1000 条不同 claim，报总额与单条均值。 */
 function benchRemember() {
   const db = openIndex(':memory:');
   const input = (i) => ({
-    claim: claimOf(500 + i),
-    domain: DOMAINS[i % DOMAINS.length],
-    sourceType: SOURCES[i % SOURCES.length],
-    evidence: `bench:w${i}`,
+    ...inputOf(500 + i, `bench:w${i}`),
     now: Date.now() - (WRITES - i) * 1000,
   });
-  for (let i = 0; i < WARMUP; i++) remember(db, input(i));
+  for (let i = 0; i < WARMUP; i++) writeChecked(db, input(i));
   const samples = [];
   const t0 = hrtime();
-  for (let i = WARMUP; i < WARMUP + WRITES; i++) samples.push(once(() => remember(db, input(i))));
+  for (let i = WARMUP; i < WARMUP + WRITES; i++) samples.push(once(() => writeChecked(db, input(i))));
   const total = toMs(hrtime() - t0);
   const mean = samples.reduce((a, b) => a + b, 0) / samples.length;
-  return {
-    name: '写入 remember', goal: 5, samples, pass: mean <= 5,
-    extra: `总耗时 ${total.toFixed(1)} ms · 单条均值 ${mean.toFixed(3)} ms · ${WRITES} 条 · 库内 ${stats(db).beliefs} 条`,
+  const result = {
+    name: '写入 write', goal: 5, metric: '均值', samples, pass: mean <= 5,
+    extra: `总耗时 ${total.toFixed(1)} ms · 单条均值 ${mean.toFixed(3)} ms · ${WRITES} 条 · 库内 ${stats(db).items} 条`,
   };
+  db.close();
+  return result;
 }
 
 /** 显示宽度（CJK 记 2 宽），用于表格对齐。 */
@@ -115,7 +136,7 @@ for (const r of rows) {
   r.pass = r.pass ?? r.p99 <= r.goal;
   console.log(
     pad(r.name, 18) + pad(r.p50.toFixed(3), 11) + pad(r.p99.toFixed(3), 11)
-    + pad(`P99 ≤ ${r.goal}`, 12) + (r.pass ? 'PASS' : 'FAIL'),
+    + pad(`${r.metric ?? 'P99'} ≤ ${r.goal}`, 12) + (r.pass ? 'PASS' : 'FAIL'),
   );
   console.log(`  ↳ ${r.extra}`);
 }

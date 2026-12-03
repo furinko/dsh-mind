@@ -1,6 +1,6 @@
 /**
  * 迁移预检 —— 停机后一条命令，回答「这次 v3 → v8 迁移能不能安全发生」。
- * 跑法：node scripts/preflight-migrate.mjs [源库目录]（缺省 <DSH_HOME>/mind-data）
+ * 跑法：node scripts/preflight-migrate.mjs [源库目录]（缺省按 DSH_HOME/mind-data 解析）
  * 流程：db/-wal/-shm 三件复制到 os.tmpdir() 下的唯一目录 → 源库（只读）与副本各读一遍 →
  * 对**副本**调 openIndex 走迁移梯子 → 迁移后重读，逐条核对。
  * 基准一律取自源库，不与副本自比（同源比对永远绿）；真库只被复制，从不打开写入。
@@ -14,8 +14,9 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { openIndex, SCHEMA_VERSION } from '../src/db.js';
 import { cols, hasTable, itemsMultisetHash, one, rowKey, rows, snapDb, vnum, vocabDiff, vocabToMap } from './verify-shared.mjs';
+import { mindDataDir } from './mind-paths.mjs';
 
-const DEFAULT_SRC = '<DSH_HOME>/mind-data';
+const DEFAULT_SRC = mindDataDir();
 const DB_NAME = 'mind-index.db';
 const PASS = 'pass', FAIL = 'fail', UNKNOWN = 'unknown', NA = 'na';
 const refOf = (dir) => { const p = join(dir, DB_NAME); return !existsSync(p) ? '-' : `${statSync(p).mtimeMs}:${statSync(p).size}`; };

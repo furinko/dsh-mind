@@ -15,6 +15,7 @@ import {
 } from '../scripts/backup-mind.mjs';
 
 const SCRIPT = fileURLToPath(new URL('../scripts/backup-mind.mjs', import.meta.url));
+const LEGACY_BACKUP_SCRIPT = fileURLToPath(new URL('../scripts/check-backup.mjs', import.meta.url));
 
 function tempDir(t, prefix = 'mind-backup-') {
   const dir = mkdtempSync(join(tmpdir(), prefix));
@@ -49,8 +50,8 @@ function makeCurrentDb(file) {
   } finally { db.close(); }
 }
 
-function runCli(args, env = {}) {
-  return spawnSync(process.execPath, [SCRIPT, ...args], {
+function runCli(args, env = {}, script = SCRIPT) {
+  return spawnSync(process.execPath, [script, ...args], {
     encoding: 'utf8',
     env: {
       ...process.env,
@@ -99,6 +100,18 @@ test('成功：按 DSH_HOME 默认路径在线备份，七张权威表逐表相�
   assert.notEqual(second.backupPath, backup);
   assert.equal(readdirSync(backupDir).length, 2);
   assert.deepEqual(readFileSync(source), bytesBefore);
+});
+
+test('旧 check-backup 命令名只走安全备份，不删除固定目标', (t) => {
+  const home = tempDir(t, 'mind-backup-legacy-');
+  const source = join(home, 'mind-data', 'mind-index.db');
+  makeCurrentDb(source);
+  const result = runCli([], { DSH_HOME: home }, LEGACY_BACKUP_SCRIPT);
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  const backupDir = join(home, 'mind-data', 'private', 'backup');
+  assert.equal(readdirSync(backupDir).length, 1);
+  assert.match(result.stdout, /在线一致性备份与核对完成/);
+  assert.match(result.stdout, /b_items：1 === 1 行/);
 });
 
 test('拒绝覆盖：已有输出文件原样保留，CLI 非零退出', (t) => {

@@ -64,7 +64,7 @@ if ($LASTEXITCODE -ne 0) { throw '备份或核对失败：停止后续部署/迁
 
 ## 4. 迁移预检：只允许迁移副本
 
-当前副本预检入口是 `scripts/preflight-migrate.mjs`。必须显式传源库目录，不能使用脚本里的历史占位默认值：
+当前副本预检入口是 `scripts/preflight-migrate.mjs`。仍建议显式传源库目录，避免把别的数据根误当本次源库；缺省路径按 `DSH_HOME/mind-data` 解析：
 
 ```powershell
 & $Node (Join-Path $Repo 'scripts\preflight-migrate.mjs') $MindData
@@ -128,7 +128,7 @@ if ($LASTEXITCODE -ne 0) { throw '恢复演练失败：禁止使用这份备份�
 ## 7. 明确禁止
 
 - 禁止自动重启、自动部署、自动迁移或自动覆盖真库。
-- 禁止用 `scripts/check-backup.mjs` 做在线备份：它含历史占位路径且会先删除目标，不符合“不覆盖唯一新文件”的现行护栏。
+- 备份实现只维护 `scripts/backup-mind.mjs` 一份；旧 `scripts/check-backup.mjs` 已改为不接收覆盖路径的安全兼容入口，不得恢复旧版“先删固定目标”的实现。
 - 禁止在真库上调用 `openIndex()` 做“检查”，因为检查可能直接触发迁移。
 - 禁止只复制活库 `.db` 而忽略 WAL，也禁止把旧 `-wal/-shm` 留在恢复文件旁。
 - 禁止把缺表写成 0、把 `unknown / na / refused` 写成通过、把测试夹具结果写成真库结果。

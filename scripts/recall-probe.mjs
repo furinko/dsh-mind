@@ -10,8 +10,9 @@
  */
 import { DatabaseSync } from 'node:sqlite';
 import { recall } from '../src/recall.js';
+import { mindDbPath } from './mind-paths.mjs';
 
-const DB = process.argv[2] ?? '<DSH_HOME>/mind-data/mind-index.db';
+const DB = process.argv[2] ?? mindDbPath();
 const db = new DatabaseSync(DB, { readOnly: true });
 
 const QUERIES = [

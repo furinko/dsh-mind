@@ -3,8 +3,9 @@
  * 只读打开，不干扰运行中的进程（WAL 允许并发读）。
  */
 import { DatabaseSync } from 'node:sqlite';
+import { mindDbPath } from './mind-paths.mjs';
 
-const DB = '<DSH_HOME>/mind-data/mind-index.db';
+const DB = mindDbPath();
 const db = new DatabaseSync(DB, { readOnly: true });
 
 const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all().map((r) => r.name);
