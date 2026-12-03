@@ -9,8 +9,8 @@ Updated: 2026-12-03。**本文件只写"现在是什么样"，历史见 git 与�
 ```
 分支 main（远端只有单提交 817eea1；完整 456 提交在 local-full-history/2026-11-30）
 版本 3.0.0-alpha.1 · 测试 382 全绿（node --test "test/*.test.js"，2026-12-03 P2 后）
-真库 ~/.dsh/mind-data/mind-index.db · 当前运行 schema v13；本轮新源码尚未重载
-b_items 117（active / disputed 92；其余保留历史，不物理删除）· 清理 20 条重复或过期 active 记录，另用 supersede 更新 1 条 owner 决策
+真库 ~/.dsh/mind-data/mind-index.db · 当前运行 schema v13；P2 已重载并做生产核验
+b_items 118（active / disputed 93；其余保留历史，不物理删除）· 清理 20 条重复或过期 active 记录，另用 supersede 更新 1 条 owner 决策
 b_seats 3 · b_intents 6 · b_projects 1（done）· b_attempts 5
 工具面 9 个名字：7 个原语 + 2 个指路空壳
   实装 remember / recall / forget / correct / status / org / intent（含 submit artifacts · show）
@@ -18,7 +18,7 @@ b_seats 3 · b_intents 6 · b_projects 1（done）· b_attempts 5
 装配：2 段固定文本（目录层 mind:catalog · 提炼指令 mind:extract）+ **3 张自产技能**
   mind-memory（记忆怎么用）· mind-org（席位与派活）· mind-workflow（接需求走的标准流程）
   自动召回走 agent/inbox/inserted → agent.inject() 的 durable inbox，不塞进 systemPrompt
-运行边界：P0–P1c 已装载；P2 的写入、自动召回、备份和看板修正要等另行授权重载后才算生效
+运行边界：P0–P2 已装载；自动召回、Lead 默认视角、批量回执和看板新字段已做生产核验；三屏点击未自动验证
 ```
 
 ## 一·五、P0 可信底座（2026-12-01）
@@ -55,7 +55,7 @@ b_seats 3 · b_intents 6 · b_projects 1（done）· b_attempts 5
 - 可运行 UI/服务/插件的验收规则明确包含真实启动与最小用户操作，mock 不冒充真实试玩。
 - 通用 `plugin-eng` 卡去掉固定机器测试命令与过宽宿主重启规则；新增独立 `game-designer` / `game-dev` 卡。三张卡已由当前运行实例索引。
 
-## 一·九、P2 写入正确性与召回接线（2026-12-03，源码已改，未重载）
+## 一·九、P2 写入正确性与召回接线（2026-12-03，已重载并做生产核验）
 
 - 批量 `remember` 回执递归保持 lossless JSON，不再出现“已落库但宿主报 invalid output”；成功、部分失败和 conflict 都有生产入口测试。
 - 查重收窄到同 scope + kind；跨项目同标题不再误合并。数组型证据/支持关系统一并集，pinned 可置位；标量或正文分叉时明确 conflict，不静默丢新证据。`supersede` 强制新建，不会 merged 回旧行后一起退役。
@@ -66,6 +66,7 @@ b_seats 3 · b_intents 6 · b_projects 1（done）· b_attempts 5
 - `smoke.mjs` 实跑 `SMOKE OK`；v3 安装自检 13 个正反例通过；真实 desktop profile 只读安装检查通过；CI 改为 Node 24 × Ubuntu/Windows；v1 布局/目录迁移脚本删除，旧备份命令改为安全兼容入口。
 - 活动脚本的默认库路径统一走 `MIND_INDEX_DB / DSH_HOME / ~/.dsh`；v3 性能基准实测 5000 条 recall P99 12.572ms、1000 次写入均值 0.564ms，均通过既有门槛。
 - 真库清理前后均留在线一致性备份；20 条重复或过期记录仅转 superseded/retired，另 1 条 owner 决策用 supersede 更新；active 重复组归零，integrity_check=ok。
+- 生产核验：用户重启后实际收到自动召回注入；不传 projects 能召回 post 与其他项目；看板含 graphEdges；批量 remember 对已有条目返回 merged、added=0，未再出现 lossless JSON 错误。
 - 全量 382/382 通过，约 3.6s；仍超过 README 的 2.5s 减耗线，后续不能靠再抬高阈值解决。
 
 
@@ -109,7 +110,7 @@ b_seats 3 · b_intents 6 · b_projects 1（done）· b_attempts 5
 | 缺口 | 现在为什么不做 |
 |---|---|
 | **工具库的「用法卡」这半边** | `tools/` 下的脚本还没有一张把它们写成可复用做法的卡；三张技能卡管的是记忆 / 组织 / 流程的**规矩**，不是脚本用法 |
-| **知识库的形态没定义** | 蓝图只说"知识库"三个字，没定义它存什么（对应 `b_items` 的哪一类？还是另开表？）。当前 117 条也不证明需要另拆 schema |
+| **知识库的形态没定义** | 蓝图只说"知识库"三个字，没定义它存什么（对应 `b_items` 的哪一类？还是另开表？）。当前 118 条也不证明需要另拆 schema |
 | 召回语义（只有词面 bigram） | 自动标题接线已有，向量/语义召回仍没有；先攒真实查询与误召回样本，不为空图加融合 |
 | 自动提炼、对齐与体检 | 对话内提炼和证据边已有，仍依赖模型主动执行；没有后台对齐、冲突归因、定期体检和可信的效果指标 |
 | 组织权限与席位活性 | scope 仍是检索过滤而非完整授权；部分 open/delegate/archive 未统一强制 Lead；席位缺解绑与可靠失效清理 |
