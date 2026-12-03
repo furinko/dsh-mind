@@ -9,7 +9,7 @@ Updated: 2026-12-03。**本文件只写"现在是什么样"，历史见 git 与�
 ```
 分支 main（远端只有单提交 817eea1；完整 456 提交在 local-full-history/2026-11-30）
 版本 3.0.0-alpha.1 · 测试 385 全绿（node --test "test/*.test.js"，2026-12-03 P2.1 后）
-真库 ~/.dsh/mind-data/mind-index.db · 当前运行 schema v13；P2 已重载，P2.1 召回降噪尚未重载
+真库 ~/.dsh/mind-data/mind-index.db · 当前运行 schema v13；P2 / P2.1 均已重载
 b_items 120（active / disputed 94；其余保留历史，不物理删除）· 清理 20 条重复或过期 active 记录，另用 supersede 更新 1 条 owner 决策
 b_seats 3 · b_intents 6 · b_projects 1（done）· b_attempts 5
 工具面 9 个名字：7 个原语 + 2 个指路空壳
@@ -18,7 +18,7 @@ b_seats 3 · b_intents 6 · b_projects 1（done）· b_attempts 5
 装配：2 段固定文本（目录层 mind:catalog · 提炼指令 mind:extract）+ **3 张自产技能**
   mind-memory（记忆怎么用）· mind-org（席位与派活）· mind-workflow（接需求走的标准流程）
   自动召回走 agent/inbox/inserted → agent.inject() 的 durable inbox，不塞进 systemPrompt
-运行边界：P0–P2 已装载并做生产核验；P2.1 的低信息过滤与长查询代表取样仍待另行重载；三屏点击未自动验证
+运行边界：P0–P2.1 已装载；新版技能与长查询生产召回已核对；低信息注入抑制未另做用户输入验证；三屏点击未自动验证
 ```
 
 ## 一·五、P0 可信底座（2026-12-01）
@@ -69,12 +69,13 @@ b_seats 3 · b_intents 6 · b_projects 1（done）· b_attempts 5
 - 生产核验：用户重启后实际收到自动召回注入；不传 projects 能召回 post 与其他项目；看板含 graphEdges；批量 remember 对已有条目返回 merged、added=0，未再出现 lossless JSON 错误。
 - 全量 382/382 通过，约 3.6s；仍超过 README 的 2.5s 减耗线，后续不能靠再抬高阈值解决。
 
-## 一·十、P2.1 召回降噪（2026-12-03，源码已改，未重载）
+## 一·十、P2.1 召回降噪（2026-12-03，已重载）
 
 - 客套、收到、继续吧、重启好啦等低信息输入归一为空查询，只保留 pinned；不再拿“继续”命中工作记忆。生产入口用“继续执行部署流程”做过反例校准。
 - `selectQueryTerms` 将长查询的最多 6 个 bigram 等距覆盖到首末；真实召回测试证明只含末尾“没做”的条目也能命中。
 - 真库“预检文档缺失”已通过 correct 更新为“文档已恢复”；旧条退出默认召回。
 - 全量 385/385 通过；5000 条 recall P99 9.672ms、1000 次写入均值 0.503ms，均通过既有门槛。
+- 重载核验：插件禁用→启用均 application=applied；新版技能含低信息过滤说明；真实长查询将“低信息输入不触发词面召回，长查询覆盖首末”排在第一。
 
 
 ## 二、端到端链路（每一环都有真机证据或生产入口用例）
