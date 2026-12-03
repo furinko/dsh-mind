@@ -65,7 +65,7 @@ remember { kind: "lesson", title: "…", derivedFrom: [{ id: "i_a", polarity: "s
 **别自己乱钉**：只有用户明确表态才给 true。
 
 ## 召回
-- 用户输入有候选命中时，插件会通过 durable inbox 自动注入标题与条目 id；零命中不注入无关分布
+- 用户输入有候选命中时，插件会通过 durable inbox 自动注入标题与条目 id；零命中不注入无关分布；客套/继续类低信息输入只做空查询，pinned 仍可出现
 - 要正文就 \`recall { ids: [...] }\`；换说法重查用 \`recall { query }\`
 - \`why\` 字段告诉你它属于哪个 scope、多可信、到什么成熟度、命中了哪几个词
 - 结论级（\`stage: "concluded"\`/\`"actionable"\`）会排在单次观察前面；**但还是你自己判断它适不适用**

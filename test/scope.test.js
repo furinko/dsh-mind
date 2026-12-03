@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
-import { openIndex, viewerScopes, orphans, rebuildOrphans, seatIdOf } from '../src/db.js';
+import { openIndex, viewerScopes, orphans, rebuildOrphans, seatIdOf, selectQueryTerms } from '../src/db.js';
 import { openSeat } from '../src/org.js';
 import { write } from '../src/memory.js';
 
@@ -84,6 +84,15 @@ test('根会话 Lead 视角覆盖全组织项目与已登记岗位，普通视�
   assert.ok(!ordinary.some((x) => x.kind === 'project' && x.id === 'starport-dash'));
   assert.ok(!ordinary.some((x) => x.kind === 'post' && x.id === 'plugin-eng'));
   db.close();
+});
+
+test('长查询代表性取词覆盖开头与末尾，不只截取前六个 bigram', () => {
+  const terms = selectQueryTerms('现在mind插件还有什么没做');
+  assert.equal(terms.length, 6);
+  assert.equal(terms[0], '"现在"');
+  assert.equal(terms.at(-1), '"没做"', '查询末尾的意图词必须有机会进入检索');
+  assert.equal(new Set(terms).size, terms.length);
+  assert.deepEqual(selectQueryTerms('验收 部署'), ['"验收"', '"部署"'], '短查询保持原顺序');
 });
 
 // ── 无主 scope：两种各有各的判据，不许混成一个数 ──

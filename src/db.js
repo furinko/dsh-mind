@@ -399,6 +399,22 @@ export function queryTerms(text) {
 }
 
 /**
+ * 长查询最多取 6 个词面项，但均匀覆盖整句，不再只截取开头。
+ * 首末必在，中间按原顺序等距取样；短查询原样返回。
+ * @param {string} text
+ * @param {number} [limit=6]
+ * @returns {string[]}
+ */
+export function selectQueryTerms(text, limit = 6) {
+  const all = queryTerms(text);
+  const max = Number.isFinite(limit) ? Math.max(1, Math.floor(limit)) : 6;
+  if (all.length <= max) return all;
+  if (max === 1) return [all[0]];
+  const picked = Array.from({ length: max }, (_, i) => Math.round(i * (all.length - 1) / (max - 1)));
+  return picked.map((index) => all[index]);
+}
+
+/**
  * 打开索引库。
  *
  * 版本不匹配时走**迁移阶梯**（2 → 3 → 4 → 5，逐级 ALTER/补表），

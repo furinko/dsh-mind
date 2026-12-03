@@ -8,9 +8,9 @@ Updated: 2026-12-03。**本文件只写"现在是什么样"，历史见 git 与�
 
 ```
 分支 main（远端只有单提交 817eea1；完整 456 提交在 local-full-history/2026-11-30）
-版本 3.0.0-alpha.1 · 测试 382 全绿（node --test "test/*.test.js"，2026-12-03 P2 后）
-真库 ~/.dsh/mind-data/mind-index.db · 当前运行 schema v13；P2 已重载并做生产核验
-b_items 118（active / disputed 93；其余保留历史，不物理删除）· 清理 20 条重复或过期 active 记录，另用 supersede 更新 1 条 owner 决策
+版本 3.0.0-alpha.1 · 测试 385 全绿（node --test "test/*.test.js"，2026-12-03 P2.1 后）
+真库 ~/.dsh/mind-data/mind-index.db · 当前运行 schema v13；P2 已重载，P2.1 召回降噪尚未重载
+b_items 120（active / disputed 94；其余保留历史，不物理删除）· 清理 20 条重复或过期 active 记录，另用 supersede 更新 1 条 owner 决策
 b_seats 3 · b_intents 6 · b_projects 1（done）· b_attempts 5
 工具面 9 个名字：7 个原语 + 2 个指路空壳
   实装 remember / recall / forget / correct / status / org / intent（含 submit artifacts · show）
@@ -18,7 +18,7 @@ b_seats 3 · b_intents 6 · b_projects 1（done）· b_attempts 5
 装配：2 段固定文本（目录层 mind:catalog · 提炼指令 mind:extract）+ **3 张自产技能**
   mind-memory（记忆怎么用）· mind-org（席位与派活）· mind-workflow（接需求走的标准流程）
   自动召回走 agent/inbox/inserted → agent.inject() 的 durable inbox，不塞进 systemPrompt
-运行边界：P0–P2 已装载；自动召回、Lead 默认视角、批量回执和看板新字段已做生产核验；三屏点击未自动验证
+运行边界：P0–P2 已装载并做生产核验；P2.1 的低信息过滤与长查询代表取样仍待另行重载；三屏点击未自动验证
 ```
 
 ## 一·五、P0 可信底座（2026-12-01）
@@ -69,6 +69,13 @@ b_seats 3 · b_intents 6 · b_projects 1（done）· b_attempts 5
 - 生产核验：用户重启后实际收到自动召回注入；不传 projects 能召回 post 与其他项目；看板含 graphEdges；批量 remember 对已有条目返回 merged、added=0，未再出现 lossless JSON 错误。
 - 全量 382/382 通过，约 3.6s；仍超过 README 的 2.5s 减耗线，后续不能靠再抬高阈值解决。
 
+## 一·十、P2.1 召回降噪（2026-12-03，源码已改，未重载）
+
+- 客套、收到、继续吧、重启好啦等低信息输入归一为空查询，只保留 pinned；不再拿“继续”命中工作记忆。生产入口用“继续执行部署流程”做过反例校准。
+- `selectQueryTerms` 将长查询的最多 6 个 bigram 等距覆盖到首末；真实召回测试证明只含末尾“没做”的条目也能命中。
+- 真库“预检文档缺失”已通过 correct 更新为“文档已恢复”；旧条退出默认召回。
+- 全量 385/385 通过；5000 条 recall P99 9.672ms、1000 次写入均值 0.503ms，均通过既有门槛。
+
 
 ## 二、端到端链路（每一环都有真机证据或生产入口用例）
 
@@ -82,7 +89,7 @@ b_seats 3 · b_intents 6 · b_projects 1（done）· b_attempts 5
 任务  intent open（判据必填）→ delegate（带身份卡 + 一次性凭据）→ submit（artifacts）→ show → close
 交付  artifacts 一条交付物一行，ref 要能直接打开；**不登记 ≠ 没有产物**（artifactsRegistered 分开报）
 记忆  remember（ifWrong 必填 · 证据边 · pinned）→ recall（by id / by query，先排后截断）→ correct / forget
-沉淀  mind:extract 教"两条观察 → 一条结论"；带证据边的条目不参与 Jaccard 合并
+沉淀  mind:extract 教"两条观察 → 一条结论"；证据观察保持 active，重复证据边稳定并集
 ```
 
 ## 三、召回与排序的现状（真机验过）
@@ -110,7 +117,7 @@ b_seats 3 · b_intents 6 · b_projects 1（done）· b_attempts 5
 | 缺口 | 现在为什么不做 |
 |---|---|
 | **工具库的「用法卡」这半边** | `tools/` 下的脚本还没有一张把它们写成可复用做法的卡；三张技能卡管的是记忆 / 组织 / 流程的**规矩**，不是脚本用法 |
-| **知识库的形态没定义** | 蓝图只说"知识库"三个字，没定义它存什么（对应 `b_items` 的哪一类？还是另开表？）。当前 118 条也不证明需要另拆 schema |
+| **知识库的形态没定义** | 蓝图只说"知识库"三个字，没定义它存什么（对应 `b_items` 的哪一类？还是另开表？）。当前 120 条也不证明需要另拆 schema |
 | 召回语义（只有词面 bigram） | 自动标题接线已有，向量/语义召回仍没有；先攒真实查询与误召回样本，不为空图加融合 |
 | 自动提炼、对齐与体检 | 对话内提炼和证据边已有，仍依赖模型主动执行；没有后台对齐、冲突归因、定期体检和可信的效果指标 |
 | 组织权限与席位活性 | scope 仍是检索过滤而非完整授权；部分 open/delegate/archive 未统一强制 Lead；席位缺解绑与可靠失效清理 |

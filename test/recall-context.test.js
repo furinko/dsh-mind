@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { openIndex } from '../src/db.js';
 import { write } from '../src/memory.js';
-import { recallContext, createRecallMessage, userQuery, MIND_RECALL_SOURCE } from '../src/recall-context.js';
+import { recallContext, createRecallMessage, userQuery, recallQuery, MIND_RECALL_SOURCE } from '../src/recall-context.js';
 
 const viewer = { member: 'lead', projects: ['repos'] };
 const add = (db, over = {}) => write(db, {
@@ -49,6 +49,15 @@ test('只认真实用户文本，跳过 mind 自己和其他来源', () => {
   assert.equal(userQuery({ ...message, source: { kind: MIND_RECALL_SOURCE } }), '');
   assert.equal(userQuery({ ...message, source: { kind: 'working-directory' } }), '');
   assert.equal(userQuery({ ...message, content: [{ type: 'image', attachment: {} }] }), '');
+});
+
+test('低信息输入退为空查询，保留 pinned 而不制造词面噪声', () => {
+  const message = (text) => ({ content: [{ type: 'text', text }], source: { kind: 'user' } });
+  for (const text of ['好的', '继续吧', '重启好啦', '好的。继续吧', '嗯，收到，谢谢']) {
+    assert.equal(recallQuery(message(text)), '', `不应拿「${text}」做普通词面检索`);
+  }
+  assert.equal(recallQuery(message('好的，继续处理召回质量')), '继续处理召回质量');
+  assert.equal(recallQuery(message('部署预检文档还在吗')), '部署预检文档还在吗');
 });
 
 test('召回消息是 lossless JSON，并带完整宿主消息身份', () => {

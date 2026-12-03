@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 正文层 —— 模型主动取详情。
  *
  * 与标题层的分工：
@@ -12,7 +12,7 @@
  * @module mind/recall
  */
 import { maturity } from './maturity.js';
-import { scopeKey, viewerScopes, queryTerms } from './db.js';
+import { scopeKey, viewerScopes, selectQueryTerms } from './db.js';
 
 /**
  * `kinds` 一个名字最多对应多少条×多少阶段的权重项。
@@ -54,8 +54,8 @@ export const FULL_COLUMNS = `
  */
 export function recall(db, q) {
   const rows = q.ids?.length ? byIds(db, q.ids) : byQuery(db, q);
-  // 命中词：与 byQuery **同一个分词口径**（前 6 个 bigram），每个条目最多显示 2 个
-  const qbis = q.query ? queryTerms(q.query).slice(0, 6) : [];
+  // 命中词：与 byQuery **同一个代表取样口径**（最多 6 项，覆盖首末），每个条目最多显示 2 个
+  const qbis = q.query ? selectQueryTerms(q.query) : [];
   const lookup = (id) => db.prepare('SELECT state, outcome FROM b_items WHERE id = ?').get(id);
   const weightOf = weightTable(q.kinds);
 
@@ -167,7 +167,7 @@ function byQuery(db, q) {
   // 只取 `limit` 条会让重排变成"前 N 条里再挑前 N 条"——排序等于没做。
   // 上限仍是 32：它原来就是"一次召回最多看多少条"的天花板，别借这次悄悄抬高。
   const { fetch } = limits(q);
-  const bis = queryTerms(q.query).slice(0, 6);
+  const bis = selectQueryTerms(q.query);
   if (bis.length === 0) return [];
 
   const scopes = viewerScopes(db, q.viewer);

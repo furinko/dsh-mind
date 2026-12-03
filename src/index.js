@@ -17,7 +17,7 @@ import { registerMindSkills } from './skills.js';
 import { registerBoardRoute, BOARD_PATH } from './board.js';
 import { write, setState, supersede, KINDS, SOURCE_TYPES } from './memory.js';
 import { headlines, renderHeadlines } from './headlines.js';
-import { userQuery, recallContext, createRecallMessage } from './recall-context.js';
+import { recallQuery, recallContext, createRecallMessage } from './recall-context.js';
 import { replaySession } from './replay.js';
 import { sessionBlock, markAllSkillRefsStale, refreshSkillRefs, noteSkillsSeen,
   openSeat, archiveSeat, bindSeat, setSkillRefs, seatStatus } from './org.js';
@@ -1239,7 +1239,7 @@ export function apply(ctx) {
   ctx.on('agent/inbox/inserted', (payload) => {
     try {
       const { agent, message } = payload ?? {};
-      const query = userQuery(message);
+      const query = recallQuery(message);
       if (!query || !agent?.session || typeof agent.inject !== 'function') return;
       const viewer = viewerOf(db, { agent: { session: agent.session } });
       const result = recallContext(db, { query, viewer });

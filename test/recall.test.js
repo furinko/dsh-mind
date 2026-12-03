@@ -1,4 +1,4 @@
-﻿import { test } from 'node:test';
+import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { openIndex, rebuildVocab } from '../src/db.js';
 import { write, setState } from '../src/memory.js';
@@ -312,6 +312,18 @@ test('kinds 有一项非法 → 整批作废、按原序（不许"部分生效"�
     const ids = recall(db, { query: '灰度', viewer: VIEWER, kinds: bad, limit: 4 }).items.map((x) => x.id);
     assert.deepEqual(ids, good, `非法表必须整体忽略，实际按 ${JSON.stringify(bad)} 排了`);
   }
+  db.close();
+});
+
+test('长查询末尾的意图词能进入真实召回路径', () => {
+  const db = fresh();
+  const target = add(db, { title: '交付判据是没做完不能验收' });
+  const r = recall(db, {
+    query: '现在mind插件还有什么没做',
+    viewer: { member: 'lead', projects: [] },
+  });
+  assert.ok(r.items.some((x) => x.id === target.id), '只含末尾“没做”的条目也必须能命中');
+  assert.match(r.items.find((x) => x.id === target.id).why, /没做/);
   db.close();
 });
 

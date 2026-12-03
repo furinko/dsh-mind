@@ -117,13 +117,18 @@ test('生产入口：根 Lead 能自动召回其他项目岗位经验，未绑�
   }
 });
 
-test('生产入口：零命中不注入，召回异常不阻断用户输入', async () => {
+test('生产入口：零命中与低信息输入都不制造噪声', async () => {
   const previous = { db: process.env.MIND_INDEX_DB, posts: process.env.MIND_POSTS_DIR };
   const postsDir = mkdtempSync(join(tmpdir(), 'mind-auto-recall-empty-'));
   process.env.MIND_INDEX_DB = ':memory:';
   process.env.MIND_POSTS_DIR = postsDir;
   const h = boot();
   try {
+    const seeded = await h.tools.get('remember').execute({
+      kind: 'fact', title: '继续执行部署流程', sourceType: 'verified', evidence: '核对过',
+      ifWrong: '召回行为会不同', supports: [], scope: 'project:repos',
+    }, {});
+    assert.equal(seeded.ok, true, seeded.reason);
     const handler = h.handlers.get('agent/inbox/inserted');
     const injected = [];
     const agent = {
@@ -132,6 +137,8 @@ test('生产入口：零命中不注入，召回异常不阻断用户输入', as
     };
     handler({ agent, message: userMessage('没有任何记忆的输入') });
     assert.equal(injected.length, 0);
+    handler({ agent, message: userMessage('好的。继续吧', 'u-ack') });
+    assert.equal(injected.length, 0, '低信息输入不能拿“继续”去命中部署流程');
   } finally {
     for (const dispose of h.effects) {
       try { dispose?.(); } catch { /* 测试清理 */ }

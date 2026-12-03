@@ -8,7 +8,7 @@
  *
  * @module mind/headlines
  */
-import { scopeKey, viewerScopes, queryTerms } from './db.js';
+import { scopeKey, viewerScopes, queryTerms, selectQueryTerms } from './db.js';
 
 /** 图扩展最多占几个名额。高 degree 节点不限槽会把词面命中全挤掉。 */
 const GRAPH_SLOTS = 5;
@@ -106,7 +106,7 @@ function scopePairs(scopes, alias = '') {
  * @param {number} limit
  */
 function lexicalHits(db, query, scopes, limit) {
-  const bis = queryTerms(query).slice(0, 6);
+  const bis = selectQueryTerms(query);
   if (bis.length === 0) return [];
   // `queryTerms` 返回的就是 FTS5 片段（bigram 已加引号，单字是 `x*`），这里只拼 OR
   const expr = bis.join(' OR ');
