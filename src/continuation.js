@@ -24,11 +24,14 @@ function continuationLimit(value) {
  * @param {{projectId?:string, limit?:number}} [input]
  * @returns {{ok:false, reason:'missing_project'}|{
  *   ok:true, projectId:string,
- *   project:{goal:string, state:string, owner:string}|null,
+ *   project:{goal:string, state:string, owner:string,
+ *     handoffSummary:string|null, nextAction:string|null,
+ *     sourceRef:string|null, updatedAt:number|null}|null,
  *   tasks:{id:string, title:string, state:string, seat:string|null,
  *     project:string|null, lastActivityAt:number}[],
  *   memory:{id:string, kind:string, title:string, body:string, evidence:string,
- *     sourceRef:string|null, state:string, updatedAt:number}[]
+ *     sourceRef:string|null, state:string, updatedAt:number}[],
+ *   gaps:('no_project'|'no_handoff'|'no_next_action')[]
  * }}
  */
 export function continuationContext(db, input = {}) {
@@ -37,7 +40,8 @@ export function continuationContext(db, input = {}) {
   const limit = continuationLimit(input?.limit);
 
   const projectRow = db.prepare(`
-    SELECT goal, state, owner_seat_id
+    SELECT goal, state, owner_seat_id,
+           handoff_summary, next_action, handoff_source_ref, handoff_updated_at
       FROM b_projects
      WHERE project_id = ?
   `).get(projectId);
@@ -45,7 +49,19 @@ export function continuationContext(db, input = {}) {
     goal: projectRow.goal,
     state: projectRow.state,
     owner: projectRow.owner_seat_id,
+    handoffSummary: projectRow.handoff_summary ?? null,
+    nextAction: projectRow.next_action ?? null,
+    sourceRef: projectRow.handoff_source_ref ?? null,
+    updatedAt: projectRow.handoff_updated_at == null ? null : Number(projectRow.handoff_updated_at),
   } : null;
+
+  // 缺口只报告结构中实际缺少的字段，不评分，也不从任务或记忆猜下一步。
+  const gaps = [];
+  if (!project) gaps.push('no_project');
+  else {
+    if (!project.handoffSummary?.trim()) gaps.push('no_handoff');
+    if (!project.nextAction?.trim()) gaps.push('no_next_action');
+  }
 
   // 老任务可能没有 last_activity_at；排序与展示都使用同一个真实创建时刻兜底。
   // SELECT 故意不含 criteria / result / artifacts，避免摘要成为正文旁路。
@@ -86,5 +102,5 @@ export function continuationContext(db, input = {}) {
     updatedAt: Number(row.updated_at),
   }));
 
-  return { ok: true, projectId, project, tasks, memory };
+  return { ok: true, projectId, project, tasks, memory, gaps };
 }

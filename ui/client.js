@@ -155,7 +155,7 @@ window.__ModuleLoader__.load({
         ul(...(now.projects || []).map((p) => row(
           p.projectId,
           `${p.projectId} · ${p.goal}`,
-          `${p.owner} · ${p.state} · ${p.openTasks} 条未结`,
+          `${p.owner} · ${p.state} · ${p.openTasks} 条未结${p.nextAction ? ` · 下一步：${p.nextAction}` : ''}`,
         ))),
         '尚未立项', (now.projects || []).length > 0),
 

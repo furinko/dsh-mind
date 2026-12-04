@@ -44,6 +44,10 @@ test('openProject：正常开一个，默认 active，closed_at 为空', () => {
   assert.equal(row.state, 'active');
   assert.equal(row.closedAt, null, '刚开出来的项目没有关闭时刻');
   assert.equal(row.openTasks, 0);
+  assert.equal(row.handoffSummary, null);
+  assert.equal(row.nextAction, null);
+  assert.equal(row.handoffSourceRef, null);
+  assert.equal(row.handoffUpdatedAt, null);
   db.close();
 });
 
@@ -163,6 +167,7 @@ test('closeProject：active → done 正常关闭', () => {
   const row = getProject(db, 'gameX');
   assert.equal(row.state, 'done');
   assert.equal(row.closedAt, 500);
+  assert.equal(row.nextAction, '无后续动作（项目已关闭）');
 
   // 终态不能再关一次
   assert.throws(() => closeProject(db, { project_id: 'gameX', verdict: 'cancelled' }), /终态/);

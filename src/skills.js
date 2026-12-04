@@ -66,7 +66,7 @@ remember { kind: "lesson", title: "…", derivedFrom: [{ id: "i_a", polarity: "s
 
 ## 召回
 - **先理解用户意图，再决定是否检索**；普通闲聊或不需要历史时不调用，也可明确 \`recall { need: false }\`
-- 用户说“继续/接着做”时用 \`recall { mode: "continue" }\`，取当前项目目标、未结任务和最近进度，不检索“继续”这个词
+- 需要续接项目时用 \`recall { mode: "continue" }\`，取当前项目目标、交接摘要、下一步、未结任务和最近进度
 - 明确事实问题用 \`recall { query }\`；已知条目用 \`recall { ids: [...] }\` 取正文
 - 系统提示只给确定性的当前项目、席位、有效任务与 pinned，不再自动撒词面候选
 - member/projects/ids 都受当前会话权限约束，不能靠显式参数越权
@@ -104,6 +104,7 @@ remember { kind: "lesson", title: "…", derivedFrom: [{ id: "i_a", polarity: "s
 - \`intent show / team_links\` 按 Lead、责任席位、项目 owner 判定可读域；\`intent list\` 只返回该范围内的任务
 - \`org unbind\` 由根 Lead 或当前绑定会话执行；其他会话不能替别人解绑。agent 销毁时自动清理其活跃席位绑定
 - \`bindingLive\` 有在线、失效、未知三态；失效或未知都不改写席位 readiness，也不证明任务已结束
+- \`org project_handoff\` 由 Lead 或项目 owner 写入结构化 summary/nextAction/sourceRef；目录与 continue 确定性展示，不由模型编造
 
 ## 派活纪律
 - **不许"每轮自动派活"**：不派只是慢，派错是错
@@ -170,6 +171,11 @@ Lead 是组织级单一身份，多根会话窗口通过 mind 共享长期信息
 - 它应该 \`intent submit\` 在 \`result\` 里写明卡在哪，而不是静默结束
 - 卡在"判据本身有问题"的，**由你决定改判据还是关闭任务**，别让它自己改判据
 - **Lead 是唯一的对外出口**：成员不需要、也不该直接去找别人要东西
+
+## 信息不足时
+- 先看结构化 gaps：缺项目、缺交接、缺下一步、缺产物或缺权限；不要根据用户用了哪个词来决定行为
+- 缺失信息会显著改变动作时，问一个能消除最大不确定性的具体问题；否则继续执行，不为了形式反问
+- 项目交接由 Lead/owner 写，模型不编造 summary/nextAction；没有交接就如实暴露缺口
 
 ## 收尾沉淀
 - 任务验收后，把可复用的判断写成 \`remember\`（带证据边，见 \`mind-memory\`）

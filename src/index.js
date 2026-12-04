@@ -22,7 +22,7 @@ import { sessionBlock, markAllSkillRefsStale, refreshSkillRefs, noteSkillsSeen,
   openSeat, archiveSeat, bindSeat, unbindSeat, clearSeatBinding, setSkillRefs, seatStatus } from './org.js';
 import { openIntent, submitIntent, closeIntent, reopenIntent, setIntentBlocked,
   getIntent, listIntents, delegateIntent, authorizeIntentRead, INTENT_STATES } from './intents.js';
-import { openProject, listProjects, closeProject, reopenProject, listProjectEvents } from './projects.js';
+import { openProject, listProjects, closeProject, reopenProject, listProjectEvents, recordHandoff } from './projects.js';
 import { linkIntentTeam, listIntentTeamLinks } from './team-links.js';
 import { indexPosts } from './posts.js';
 import { memoryHealth } from './health.js';
@@ -550,14 +550,14 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
     {
       name: 'org',
       description: '组织与项目：open/archive/bind/unbind/list/reindex 管理席位；reindex 立即重扫岗位卡（仅同一 Lead 的根会话窗口）；'
-        + 'project_open/project_list/project_close/project_reopen/project_events 管理项目目标、负责人、状态与历史（变更仅 Lead）。',
+        + 'project_open/project_list/project_close/project_reopen/project_events/project_handoff 管理项目目标、负责人、状态、历史与交接。',
       parameters: {
         type: 'object',
         properties: {
           action: {
             type: 'string',
             enum: ['open', 'archive', 'bind', 'unbind', 'list', 'reindex', 'project_open', 'project_list',
-              'project_close', 'project_reopen', 'project_events'],
+              'project_close', 'project_reopen', 'project_events', 'project_handoff'],
           },
           seat_id: { type: 'string' },
           owner_seat_id: { type: 'string', description: 'project_open 用：同项目 active 负责人席位' },
@@ -573,6 +573,9 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
           token: { type: 'string', description: '子代理绑定用：首条消息注入的一次性任务凭据' },
           post_id: { type: 'string' },
           project_id: { type: 'string' },
+          summary: { type: 'string', description: 'project_handoff 用：当前完成状态与已验证结论' },
+          next_action: { type: 'string', description: 'project_handoff 用：下一次续接可直接推进的动作' },
+          source_ref: { type: 'string', description: 'project_handoff 用：交接对应的提交/文件/命令定位' },
           roles: { type: 'array', items: { type: 'string' } },
         },
         required: ['action'],
@@ -651,6 +654,21 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
             return { ok: false, action: 'reindex', reason: e.message };
           }
         }
+        if (a.action === 'project_handoff') {
+          try {
+            const result = recordHandoff(db, {
+              projectId: a.project_id,
+              summary: a.summary,
+              nextAction: a.next_action,
+              sourceRef: a.source_ref,
+              callerIsLead: callerIsRoot(args2),
+              actorSessionId: callerSessionId(args2),
+            });
+            return { action: a.action, ...result };
+          } catch (e) {
+            return { ok: false, action: a.action, projectId: a.project_id ?? null, reason: e.message };
+          }
+        }
         if (a.action === 'project_events') {
           try {
             return { ok: true, action: a.action, projectId: a.project_id, events: listProjectEvents(db, a.project_id) };
@@ -727,7 +745,7 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
         }
         return {
           ok: false,
-          reason: `未知 action：${a.action}（席位 open/archive/bind/unbind/list/reindex；项目 project_open/project_list/project_close/project_reopen/project_events）`,
+          reason: `未知 action：${a.action}（席位 open/archive/bind/unbind/list/reindex；项目 project_open/project_list/project_close/project_reopen/project_events/project_handoff）`,
         };
       },
     },

@@ -109,6 +109,7 @@ test('未登记 Project 仍返回该项目的任务与记忆详情，project 为
       body: '未登记项目也有进度正文', evidence: '用户原话', sourceRef: null,
       state: 'active', updatedAt: 15,
     }],
+    gaps: ['no_project'],
   });
 });
 
@@ -125,13 +126,45 @@ test('Project 返回 goal/state/owner，任务仅含四种未结状态并按活�
   addTask(db, 't-other-project', { projectId: 'other', createdAt: 996, lastActivityAt: 996 });
 
   const out = continuationContext(db, { projectId: PROJECT });
-  assert.deepEqual(out.project, { goal: '验证项目目标会进入续接', state: 'active', owner: 'owner-seat' });
+  assert.deepEqual(out.project, {
+    goal: '验证项目目标会进入续接', state: 'active', owner: 'owner-seat',
+    handoffSummary: null, nextAction: null, sourceRef: null, updatedAt: null,
+  });
+  assert.deepEqual(out.gaps, ['no_handoff', 'no_next_action']);
   assert.deepEqual(out.tasks.map((task) => task.id), [
     't-delegated', 't-submitted', 't-rejected', 't-open',
   ]);
   assert.equal(out.tasks.find((task) => task.id === 't-submitted').lastActivityAt, 40,
     '没有 last_activity_at 时必须用 created_at 兜底');
   assert.equal(out.tasks.find((task) => task.id === 't-open').lastActivityAt, 10);
+});
+
+test('交接字段进入 project，gaps 只按 no_project/no_handoff/no_next_action 的确定顺序报告', (t) => {
+  const db = fresh(t);
+  assert.deepEqual(continuationContext(db, { projectId: 'ghost' }).gaps, ['no_project']);
+
+  addProject(db);
+  assert.deepEqual(continuationContext(db, { projectId: PROJECT }).gaps, ['no_handoff', 'no_next_action']);
+
+  db.prepare('UPDATE b_projects SET next_action = ? WHERE project_id = ?')
+    .run('只有下一步，摘要仍缺失', PROJECT);
+  assert.deepEqual(continuationContext(db, { projectId: PROJECT }).gaps, ['no_handoff']);
+
+  db.prepare(`
+    UPDATE b_projects
+       SET handoff_summary = ?, next_action = ?, handoff_source_ref = ?, handoff_updated_at = ?
+     WHERE project_id = ?
+  `).run('垂直切片已验收', '处理第二轮反馈', 'docs/handoff.md', 1234, PROJECT);
+  const complete = continuationContext(db, { projectId: PROJECT });
+  assert.deepEqual(complete.project, {
+    goal: '完成可玩的第一章', state: 'active', owner: 'art-p1',
+    handoffSummary: '垂直切片已验收', nextAction: '处理第二轮反馈',
+    sourceRef: 'docs/handoff.md', updatedAt: 1234,
+  });
+  assert.deepEqual(complete.gaps, []);
+
+  db.prepare('UPDATE b_projects SET next_action = NULL WHERE project_id = ?').run(PROJECT);
+  assert.deepEqual(continuationContext(db, { projectId: PROJECT }).gaps, ['no_next_action']);
 });
 
 test('记忆只取本 project scope 的 active/disputed，按 updated_at 倒序且 retired 不混入', (t) => {
@@ -231,6 +264,11 @@ test('返回值可无损往返 JSON，null、Unicode、引号与换行均保持'
   addProject(db, {
     projectId, goal: '目标 "quoted" \\ \n第一行\u2028第二行💾', owner: '席位\towner',
   });
+  db.prepare(`
+    UPDATE b_projects
+       SET handoff_summary = ?, next_action = ?, handoff_source_ref = ?, handoff_updated_at = ?
+     WHERE project_id = ?
+  `).run('交接 "quoted" \\ \n💾', '下一步\t\u2028继续', 'docs/"next".md', 1_700_000_000_000, projectId);
   addTask(db, 't-json', {
     projectId, seatId: null, title: '标题 "quoted" \\ \n💾',
     createdAt: 1_700_000_000_000, lastActivityAt: null,
@@ -242,7 +280,11 @@ test('返回值可无损往返 JSON，null、Unicode、引号与换行均保持'
   });
 
   const out = continuationContext(db, { projectId });
-  assert.deepEqual(Object.keys(out), ['ok', 'projectId', 'project', 'tasks', 'memory']);
+  assert.deepEqual(Object.keys(out), ['ok', 'projectId', 'project', 'tasks', 'memory', 'gaps']);
+  assert.equal(out.project.handoffSummary, '交接 "quoted" \\ \n💾');
+  assert.equal(out.project.nextAction, '下一步\t\u2028继续');
+  assert.equal(out.project.sourceRef, 'docs/"next".md');
+  assert.deepEqual(out.gaps, []);
   assert.equal(out.tasks[0].seat, null);
   assert.equal(out.memory[0].sourceRef, null);
   assert.deepEqual(JSON.parse(JSON.stringify(out)), out);

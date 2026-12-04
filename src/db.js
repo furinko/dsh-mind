@@ -9,7 +9,7 @@
  */
 import { DatabaseSync } from 'node:sqlite';
 
-export const SCHEMA_VERSION = 13;
+export const SCHEMA_VERSION = 14;
 
 /** scope 的种类。`org` 全局；`project` 项目内；`seat` 席位私有；`post` 岗位级（跨项目）。 */
 export const SCOPE_KINDS = ['org', 'project', 'seat', 'post'];
@@ -149,20 +149,25 @@ CREATE TABLE IF NOT EXISTS b_attempts (
 /**
  * 项目（v11）。
  *
- * ⚠ **故意只有这六列**：没有 phase、没有人员申请、没有群聊。
- * 那些都要先有"多席位跑过真实项目"的证据才谈——现在建就是给不存在的对象写审计。
+ * 没有 phase、没有人员申请、没有群聊——那些都要先有真实项目证据才谈。
+ * v14 增加四列结构化交接：当前摘要、下一步、来源定位与交接时刻。
+ * 它们全部可空：旧项目没有交接时保持 NULL，不编造摘要或下一步。
  *
  * `owner_seat_id` 存的是**席位号**（`b_seats.seat_id`），不是会话 id：
  * 会话是活指针、席位是持久的，项目负责的是"这个岗位在这个项目里的那个存在"。
  */
 const DDL_PROJECTS = `
 CREATE TABLE IF NOT EXISTS b_projects (
-  project_id    TEXT PRIMARY KEY,
-  goal          TEXT NOT NULL,
-  owner_seat_id TEXT NOT NULL,
-  state         TEXT NOT NULL DEFAULT 'active',   -- active | done | cancelled
-  created_at    INTEGER NOT NULL,
-  closed_at     INTEGER                           -- 只有 done / cancelled 才有
+  project_id         TEXT PRIMARY KEY,
+  goal               TEXT NOT NULL,
+  owner_seat_id      TEXT NOT NULL,
+  state              TEXT NOT NULL DEFAULT 'active',   -- active | done | cancelled
+  created_at         INTEGER NOT NULL,
+  closed_at          INTEGER,                          -- 只有 done / cancelled 才有
+  handoff_summary    TEXT,
+  next_action        TEXT,
+  handoff_source_ref TEXT,
+  handoff_updated_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS b_projects_state ON b_projects(state);
 `;
@@ -191,7 +196,7 @@ const DDL_PROJECT_EVENTS = `
 CREATE TABLE IF NOT EXISTS b_project_events (
   id               INTEGER PRIMARY KEY AUTOINCREMENT,
   project_id       TEXT NOT NULL,
-  action           TEXT NOT NULL,          -- opened | closed | reopened
+  action           TEXT NOT NULL,          -- opened | handoff | closed | reopened
   verdict          TEXT,                   -- closed 时：done|cancelled；其它为 NULL
   note             TEXT,                   -- closed 可选 / reopened 必填（= reason）
   actor_session_id TEXT,                   -- 谁做的；历史未知为 NULL
@@ -489,6 +494,10 @@ function ensureSchema(db) {
   if (current === 12) {
     migrateFrom12(db);
     current = 13;
+  }
+  if (current === 13) {
+    migrateFrom13(db);
+    current = 14;
   }
   if (current === SCHEMA_VERSION) {
     // 版本号**只在梯子走完之后写一次**，各级迁移自己不写：
@@ -897,6 +906,38 @@ function migrateFrom12(db) {
         )
     `);
 
+    db.exec('COMMIT');
+  } catch (e) {
+    try { db.exec('ROLLBACK'); } catch { /* 回滚失败也要把原来的异常抛出去 */ }
+    throw e;
+  }
+}
+
+/**
+ * v13 → v14：项目增加四列结构化交接。只加可空列，不改旧项目，也不改事件史。
+ * 每列独立判重，半途迁移与人为重跑都不会重复 ALTER；四列与同事务一起提交。
+ * @param {DatabaseSync} db
+ */
+function migrateFrom13(db) {
+  db.exec('BEGIN');
+  try {
+    // 旧迁移测试与半途库可能只有 attempts 等局部表；没有项目表就没有列可补，
+    // 与 v12 回填事件一样跳过，而不是把局部历史库变成打不开。
+    const hasProjects = Boolean(db.prepare(
+      "SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'b_projects'",
+    ).get());
+    if (!hasProjects) {
+      db.exec('COMMIT');
+      return;
+    }
+    const cols = db.prepare('PRAGMA table_info(b_projects)').all().map((r) => r.name);
+    const addCol = (name, type) => {
+      if (!cols.includes(name)) db.exec(`ALTER TABLE b_projects ADD COLUMN ${name} ${type}`);
+    };
+    addCol('handoff_summary', 'TEXT');
+    addCol('next_action', 'TEXT');
+    addCol('handoff_source_ref', 'TEXT');
+    addCol('handoff_updated_at', 'INTEGER');
     db.exec('COMMIT');
   } catch (e) {
     try { db.exec('ROLLBACK'); } catch { /* 回滚失败也要把原来的异常抛出去 */ }

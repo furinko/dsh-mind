@@ -622,10 +622,14 @@ function currentContextBlock(db, { projectHint, visible, canReadTasks }) {
   const lines = [];
   if (projectHint) {
     const project = db.prepare(
-      'SELECT goal, state, owner_seat_id FROM b_projects WHERE project_id = ?',
+      'SELECT goal, state, owner_seat_id, handoff_summary, next_action FROM b_projects WHERE project_id = ?',
     ).get(projectHint);
     lines.push(`项目：${projectHint}${project ? ` · ${project.state}` : '（未登记 Project）'}`);
-    if (project) lines.push(`目标：${project.goal} · owner ${project.owner_seat_id}`);
+    if (project) {
+      lines.push(`目标：${project.goal} · owner ${project.owner_seat_id}`);
+      lines.push(`交接：${project.handoff_summary ?? '未记录'}`);
+      lines.push(`下一步：${project.next_action ?? '未记录'}`);
+    }
     if (canReadTasks) {
       const tasks = db.prepare(`
         SELECT id, title, state FROM b_intents

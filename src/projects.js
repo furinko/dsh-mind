@@ -1,7 +1,7 @@
 /**
  * 项目 —— 超长周期工作的**顶层容器**。
  *
- * 四件事，而且只有四件：开项目、列项目、关项目、带理由重开已关闭项目。
+ * 五件事：开项目、列项目、记录结构化交接、关项目、带理由重开已关闭项目。
  * **不做**：阶段（phase）、人员申请、项目群聊。
  * 那些都要先有"多席位跑过真实项目"的证据才谈——现在建就是给不存在的对象写审计。
  *
@@ -24,6 +24,9 @@ export const PROJECT_STATES = ['active', 'done', 'cancelled'];
 
 /** 关闭项目的两种合法结论。 */
 export const CLOSE_VERDICTS = ['done', 'cancelled'];
+
+/** 终态项目没有待执行的下一步；关闭时显式写入，避免续接误报缺口。 */
+const CLOSED_NEXT_ACTION = '无后续动作（项目已关闭）';
 
 /**
  * 开一个项目。同 id 已存在时：**语义完全相同才算幂等成功**，否则抛错。
@@ -95,7 +98,9 @@ export function openProject(db, input = {}) {
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {{state?:string}} [input] `state='all'` 表示不筛
  * @returns {{projectId:string, goal:string, owner:string, state:string,
- *   createdAt:number, closedAt:number|null, openTasks:number}[]}
+ *   createdAt:number, closedAt:number|null, openTasks:number,
+ *   handoffSummary:string|null, nextAction:string|null,
+ *   handoffSourceRef:string|null, handoffUpdatedAt:number|null}[]}
  */
 export function listProjects(db, input = {}) {
   const state = input.state;
@@ -108,6 +113,7 @@ export function listProjects(db, input = {}) {
   const params = state && state !== 'all' ? [state] : [];
   return db.prepare(`
     SELECT p.project_id, p.goal, p.owner_seat_id, p.state, p.created_at, p.closed_at,
+           p.handoff_summary, p.next_action, p.handoff_source_ref, p.handoff_updated_at,
            ${OPEN_TASK_COUNT('p.project_id')} AS open_tasks
       FROM b_projects p
       ${where}
@@ -120,6 +126,10 @@ export function listProjects(db, input = {}) {
     createdAt: Number(r.created_at),
     closedAt: r.closed_at == null ? null : Number(r.closed_at),
     openTasks: Number(r.open_tasks ?? 0),
+    handoffSummary: r.handoff_summary ?? null,
+    nextAction: r.next_action ?? null,
+    handoffSourceRef: r.handoff_source_ref ?? null,
+    handoffUpdatedAt: r.handoff_updated_at == null ? null : Number(r.handoff_updated_at),
   }));
 }
 
@@ -140,13 +150,73 @@ function OPEN_TASK_COUNT(projectExpr) {
 }
 
 /**
+ * 记录当前项目交接，并追加一条 handoff 历史事件。状态行与事件必须一起成功。
+ *
+ * 生产入口必须从宿主身份传入 callerIsLead / actorSessionId：根 Lead 可写；
+ * 其他调用方仅当 actorSessionId 是当前 active owner 席位的绑定会话时可写。
+ * 两个 caller 字段都不出现只保留给内部持久层夹具，不作为生产授权声明。
+ *
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {{projectId?:string, summary?:string, nextAction?:string,
+ *   sourceRef?:string|null, actorSessionId?:string|null, now?:number,
+ *   callerIsLead?:boolean}} input
+ * @returns {{ok:true, projectId:string, handoffSummary:string, nextAction:string,
+ *   sourceRef:string|null, updatedAt:number}}
+ */
+export function recordHandoff(db, input = {}) {
+  const projectId = String(input.projectId ?? '').trim();
+  const summary = String(input.summary ?? '').trim();
+  const nextAction = String(input.nextAction ?? '').trim();
+  const sourceRef = input.sourceRef == null ? null : String(input.sourceRef).trim() || null;
+  const actor = input.actorSessionId == null ? null : String(input.actorSessionId).trim() || null;
+  const now = input.now ?? Date.now();
+  if (!projectId) throw new Error('recordHandoff 需要 projectId');
+  if (!summary) throw new Error(`项目 ${projectId} 的 summary 必填且不能全为空白`);
+  if (!nextAction) throw new Error(`项目 ${projectId} 的 nextAction 必填且不能全为空白`);
+
+  const project = db.prepare(
+    'SELECT owner_seat_id, state FROM b_projects WHERE project_id = ?',
+  ).get(projectId);
+  if (!project) throw new Error(`项目 ${projectId} 不存在`);
+  if (project.state !== 'active') {
+    throw new Error(`项目 ${projectId} 当前状态是 ${project.state}，只有 active 项目能记录交接`);
+  }
+
+  const hasCallerContext = Object.prototype.hasOwnProperty.call(input, 'callerIsLead')
+    || Object.prototype.hasOwnProperty.call(input, 'actorSessionId');
+  if (hasCallerContext && input.callerIsLead !== true) {
+    const owner = actor ? db.prepare(`
+      SELECT 1 AS ok FROM b_seats
+       WHERE seat_id = ? AND project_id = ? AND session_id = ? AND state = 'active'
+    `).get(project.owner_seat_id, projectId, actor) : null;
+    if (!owner) {
+      throw new Error(`授权失败：项目 ${projectId} 交接只允许根 Lead 或当前活跃绑定的 owner 写入`);
+    }
+  }
+
+  return withTx(db, () => {
+    const result = db.prepare(`
+      UPDATE b_projects
+         SET handoff_summary = ?, next_action = ?, handoff_source_ref = ?, handoff_updated_at = ?
+       WHERE project_id = ? AND state = 'active'
+    `).run(summary, nextAction, sourceRef, now, projectId);
+    if (!result.changes) {
+      throw new Error(`项目 ${projectId} 的状态在判定与写入之间被改了，本次交接未写入`);
+    }
+    appendEvent(db, {
+      projectId, action: 'handoff', verdict: null, note: summary, actorSessionId: actor, now,
+    });
+    return { ok: true, projectId, handoffSummary: summary, nextAction, sourceRef, updatedAt: now };
+  });
+}
+
+/**
  * 项目生命周期事件的动作枚举。
  *
- * 只有三件：开了、关了、又开了。**没有 `edited` / `reassigned`**——
- * 改目标或换负责人现在会被 `openProject` 拒绝，还没有"改"这个动作，
- * 提前给枚举留位置，就是给一个不存在的路径写代码。
+ * 交接也是追加事件；**没有 `edited` / `reassigned`**——改目标或换负责人
+ * 现在会被 `openProject` 拒绝，还没有这两个动作。
  */
-export const PROJECT_ACTIONS = ['opened', 'closed', 'reopened'];
+export const PROJECT_ACTIONS = ['opened', 'handoff', 'closed', 'reopened'];
 
 /**
  * 在一个事务里跑一段。**已经是事务里就别再 BEGIN**（SQLite 不支持嵌套）。
@@ -224,7 +294,7 @@ export function closeProject(db, input = {}) {
     throw new Error(`closeProject 的 verdict 只能是 ${CLOSE_VERDICTS.join(' / ')}（收到 ${verdict || '空'}）`);
   }
 
-  const row = db.prepare('SELECT state FROM b_projects WHERE project_id = ?').get(projectId);
+  const row = db.prepare('SELECT state, handoff_summary FROM b_projects WHERE project_id = ?').get(projectId);
   if (!row) throw new Error(`项目 ${projectId} 不存在`);
   if (row.state !== 'active') {
     throw new Error(`项目 ${projectId} 当前是 ${row.state}（终态，不能再关一次；要重新开工请用 reopen）`);
@@ -238,14 +308,19 @@ export function closeProject(db, input = {}) {
   }
 
   const note = typeof input.note === 'string' && input.note.trim() ? input.note.trim() : null;
+  const closeSummary = typeof row.handoff_summary === 'string' && row.handoff_summary.trim()
+    ? row.handoff_summary
+    : note;
   const actor = input.actor_session_id == null ? null : String(input.actor_session_id);
 
   return withTx(db, () => {
     // 判据与写入同一句 WHERE：避免"判完再写"之间被别的路径改掉（同 submitIntent 的形状）。
+    // 关闭同时把当前下一步写成终态；已有交接摘要优先，否则可沿用关闭说明。
     const r = db.prepare(`
-      UPDATE b_projects SET state = ?, closed_at = ?
+      UPDATE b_projects
+         SET state = ?, closed_at = ?, handoff_summary = ?, next_action = ?
        WHERE project_id = ? AND state = 'active'
-    `).run(verdict, now, projectId);
+    `).run(verdict, now, closeSummary, CLOSED_NEXT_ACTION, projectId);
     if (!r.changes) {
       // 并发关闭：**不追加事件**，因为这一次没生效
       throw new Error(`项目 ${projectId} 的状态在判定与写入之间被改了（并发关闭？），本次未写入`);
@@ -310,7 +385,7 @@ export function reopenProject(db, input = {}) {
   return withTx(db, () => {
     // 同样把判据写进 WHERE：只有"仍是终态"才允许改，避免并发重开互相覆盖。
     const r = db.prepare(`
-      UPDATE b_projects SET state = 'active', closed_at = NULL
+      UPDATE b_projects SET state = 'active', closed_at = NULL, next_action = NULL
        WHERE project_id = ? AND state IN ('done','cancelled')
     `).run(projectId);
     if (!r.changes) {
@@ -358,13 +433,16 @@ export function listProjectEvents(db, projectId) {
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {string} projectId
  * @returns {{projectId:string, goal:string, owner:string, state:string,
- *   createdAt:number, closedAt:number|null, openTasks:number}|null}
+ *   createdAt:number, closedAt:number|null, openTasks:number,
+ *   handoffSummary:string|null, nextAction:string|null,
+ *   handoffSourceRef:string|null, handoffUpdatedAt:number|null}|null}
  */
 export function getProject(db, projectId) {
   const id = String(projectId ?? '').trim();
   if (!id) throw new Error('getProject 需要 project_id');
   const row = db.prepare(`
     SELECT p.project_id, p.goal, p.owner_seat_id, p.state, p.created_at, p.closed_at,
+           p.handoff_summary, p.next_action, p.handoff_source_ref, p.handoff_updated_at,
            ${OPEN_TASK_COUNT('p.project_id')} AS open_tasks
       FROM b_projects p WHERE p.project_id = ?
   `).get(id);
@@ -377,5 +455,9 @@ export function getProject(db, projectId) {
     createdAt: Number(row.created_at),
     closedAt: row.closed_at == null ? null : Number(row.closed_at),
     openTasks: Number(row.open_tasks ?? 0),
+    handoffSummary: row.handoff_summary ?? null,
+    nextAction: row.next_action ?? null,
+    handoffSourceRef: row.handoff_source_ref ?? null,
+    handoffUpdatedAt: row.handoff_updated_at == null ? null : Number(row.handoff_updated_at),
   };
 }
