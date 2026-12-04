@@ -36,9 +36,9 @@ function addSeat(db, seatId, projectId = 'gameX') {
 }
 
 async function openAndDelegate(db, { title = '工作包', projectId, seatId = 'dev', now = 100, token = 'tok-1' } = {}) {
-  const opened = openIntent(db, { title, criteria: '可验收', projectId, now });
+  const opened = openIntent(db, { callerIsLead: true, title, criteria: '可验收', projectId, now });
   const tools = toolsStub();
-  const delegated = await delegateIntent(db, {
+  const delegated = await delegateIntent(db, { callerIsLead: true,
     id: opened.id, seatId, tools, exec: {}, makeToken: () => token, hasSkills: false, now: now + 1,
   });
   assert.equal(delegated.ok, true, delegated.reason);
@@ -55,7 +55,7 @@ test('完整返工链：open→delegate→submit→rejected→reopen→delegate�
     addSeat(db, 'dev');
     addProject(db);
 
-    const opened = openIntent(db, {
+    const opened = openIntent(db, { callerIsLead: true,
       title: '整合角色场景', criteria: '两专业结果合成且通过验收', projectId: 'gameX', now: 1000,
     });
     assert.equal(opened.project, 'gameX');
@@ -66,11 +66,11 @@ test('完整返工链：open→delegate→submit→rejected→reopen→delegate�
     assert.equal(blocked.state, 'open');
 
     const tools = toolsStub();
-    const firstDispatch = await delegateIntent(db, {
+    const firstDispatch = await delegateIntent(db, { callerIsLead: true,
       id: opened.id, seatId: 'dev', tools, exec: {}, makeToken: () => 'tok-first', hasSkills: false, now: 1200,
     });
     assert.equal(firstDispatch.ok, true, firstDispatch.reason);
-    let current = getIntent(db, opened.id);
+    let current = getIntent(db, opened.id, { callerIsLead: true });
     assert.equal(current.project, 'gameX');
     assert.equal(current.delegatedAt, 1200);
     assert.equal(current.lastActivityAt, 1200);
@@ -111,7 +111,7 @@ test('完整返工链：open→delegate→submit→rejected→reopen→delegate�
     assert.equal(rejected.ok, true, rejected.reason);
     assert.equal(rejected.state, 'rejected');
     assert.equal(rejected.closed_at, null, '打回返工不是终态');
-    current = getIntent(db, opened.id);
+    current = getIntent(db, opened.id, { callerIsLead: true });
     assert.equal(current.closedAt, null);
     assert.equal(current.attempts.length, 1);
     assert.equal(current.attempts[0].verdict, 'rejected');
@@ -121,17 +121,17 @@ test('完整返工链：open→delegate→submit→rejected→reopen→delegate�
     setIntentBlocked(db, {
       id: opened.id, blocked: true, reason: '返工前等资源', callerIsLead: true, now: 1500,
     });
-    assert.equal(reopenIntent(db, { id: opened.id, callerIsLead: false, now: 1550 }).ok, false);
-    const reopened = reopenIntent(db, { id: opened.id, callerIsLead: true, now: 1600 });
+    assert.equal(reopenIntent(db, { callerIsLead: true, id: opened.id, callerIsLead: false, now: 1550 }).ok, false);
+    const reopened = reopenIntent(db, { callerIsLead: true, id: opened.id, callerIsLead: true, now: 1600 });
     assert.equal(reopened.ok, true, reopened.reason);
     assert.equal(reopened.state, 'open');
-    current = getIntent(db, opened.id);
+    current = getIntent(db, opened.id, { callerIsLead: true });
     assert.equal(current.blocked, false);
     assert.equal(current.blockedReason, null);
     assert.equal(current.closedAt, null);
     assert.equal(current.attempts.length, 1, '重开不抹除上一轮');
 
-    const secondDispatch = await delegateIntent(db, {
+    const secondDispatch = await delegateIntent(db, { callerIsLead: true,
       id: opened.id, seatId: 'dev', tools, exec: {}, makeToken: () => 'tok-second', hasSkills: false, now: 1700,
     });
     assert.equal(secondDispatch.ok, true, secondDispatch.reason);
@@ -162,7 +162,7 @@ test('完整返工链：open→delegate→submit→rejected→reopen→delegate�
     assert.equal(done.attempt, 2);
     assert.equal(done.closed_at, 1900);
 
-    current = getIntent(db, opened.id);
+    current = getIntent(db, opened.id, { callerIsLead: true });
     assert.equal(current.state, 'done');
     assert.equal(current.result, '第二版：负责人已汇总实现与验证');
     assert.deepEqual(current.artifacts, [], '当前摘要不得把第一轮产物冒充第二轮');
@@ -182,12 +182,12 @@ test('完整返工链：open→delegate→submit→rejected→reopen→delegate�
     assert.equal(current.attempts[1].submittedAt, 1800);
     assert.equal(current.attempts[1].decidedAt, 1900);
 
-    const listed = listIntents(db, { state: 'done' }).find((x) => x.id === opened.id);
+    const listed = listIntents(db, { state: 'done', callerIsLead: true }).find((x) => x.id === opened.id);
     assert.equal(listed.project, 'gameX');
     assert.equal(listed.lastActivityAt, 1900);
     assert.equal(listed.delegatedAt, 1700);
     assert.equal(listed.blocked, false);
-    assert.throws(() => listIntents(db, { state: 'abandoned' }), /未知任务状态/);
+    assert.throws(() => listIntents(db, { state: 'abandoned', callerIsLead: true }), /未知任务状态/);
     assert.equal(closeIntent(db, { id: opened.id, verdict: 'done', callerIsLead: true }).ok, false);
   } finally { db.close(); }
 });
@@ -201,7 +201,7 @@ test('无 attempt 历史的旧任务未给 artifacts 仍保留旧登记；无项
     db.prepare('UPDATE b_intents SET artifacts = ? WHERE id = ?').run(legacy, id);
     const submitted = submitIntent(db, { id, result: '旧库第一次留痕', token, now: 300 });
     assert.equal(submitted.ok, true, submitted.reason);
-    const shown = getIntent(db, id);
+    const shown = getIntent(db, id, { callerIsLead: true });
     assert.equal(shown.project, 'repos');
     assert.deepEqual(shown.artifacts, [{ ref: 'docs/legacy.md', kind: 'file' }]);
     assert.equal(shown.attempts.length, 1);
@@ -217,18 +217,18 @@ test('项目校验、跨项目派单拒绝，以及 cancelled 与 rejected 的�
     addSeat(db, 'other', 'otherProject');
     addProject(db, 'gameX');
     addProject(db, 'closedGame', 'owner', 'done');
-    assert.throws(() => openIntent(db, { title: 'x', criteria: 'x', projectId: 'missing' }), /不存在/);
-    assert.throws(() => openIntent(db, { title: 'x', criteria: 'x', projectId: 'closedGame' }), /只有 active/);
+    assert.throws(() => openIntent(db, { callerIsLead: true, title: 'x', criteria: 'x', projectId: 'missing' }), /不存在/);
+    assert.throws(() => openIntent(db, { callerIsLead: true, title: 'x', criteria: 'x', projectId: 'closedGame' }), /只有 active/);
 
-    const opened = openIntent(db, { title: '项目任务', criteria: 'x', projectId: 'gameX', now: 400 });
+    const opened = openIntent(db, { callerIsLead: true, title: '项目任务', criteria: 'x', projectId: 'gameX', now: 400 });
     const tools = toolsStub();
-    const mismatch = await delegateIntent(db, {
+    const mismatch = await delegateIntent(db, { callerIsLead: true,
       id: opened.id, seatId: 'other', tools, exec: {}, hasSkills: false, now: 401,
     });
     assert.equal(mismatch.ok, false);
     assert.match(mismatch.reason, /不能跨项目派发/);
     assert.equal(tools.calls, 0, '项目不一致时不能叫宿主');
-    assert.equal(getIntent(db, opened.id).state, 'open');
+    assert.equal(getIntent(db, opened.id, { callerIsLead: true }).state, 'open');
 
     const cancelled = closeIntent(db, {
       id: opened.id, verdict: 'cancelled', callerIsLead: true, now: 402,
@@ -236,17 +236,17 @@ test('项目校验、跨项目派单拒绝，以及 cancelled 与 rejected 的�
     assert.equal(cancelled.ok, true, cancelled.reason);
     assert.equal(cancelled.state, 'cancelled');
     assert.equal(cancelled.closed_at, 402);
-    const shown = getIntent(db, opened.id);
+    const shown = getIntent(db, opened.id, { callerIsLead: true });
     assert.equal(shown.closedAt, 402);
     assert.equal(shown.attempts.length, 0, '从未交卷的取消不能伪造 rejected attempt');
-    assert.equal(reopenIntent(db, { id: opened.id, callerIsLead: true, now: 403 }).ok, false);
+    assert.equal(reopenIntent(db, { callerIsLead: true, id: opened.id, callerIsLead: true, now: 403 }).ok, false);
   } finally { db.close(); }
 });
 
 test('正交阻塞要求 Lead 与原因，block/unblock 不复制 Team 执行状态', async () => {
   const db = fresh();
   try {
-    const opened = openIntent(db, { title: '长期任务', criteria: 'x', now: 500 });
+    const opened = openIntent(db, { callerIsLead: true, title: '长期任务', criteria: 'x', now: 500 });
     assert.equal(setIntentBlocked(db, {
       id: opened.id, blocked: true, reason: 'x', callerIsLead: false,
     }).ok, false);
@@ -258,7 +258,7 @@ test('正交阻塞要求 Lead 与原因，block/unblock 不复制 Team 执行状
     });
     assert.equal(blocked.state, 'open');
     assert.equal(blocked.blockedAt, 501);
-    let shown = getIntent(db, opened.id);
+    let shown = getIntent(db, opened.id, { callerIsLead: true });
     assert.equal(shown.state, 'open');
     assert.equal(shown.blockedReason, '等待用户选择美术方向');
     assert.equal(shown.blockedAt, 501);
@@ -267,7 +267,7 @@ test('正交阻塞要求 Lead 与原因，block/unblock 不复制 Team 执行状
       id: opened.id, blocked: false, callerIsLead: true, now: 502,
     });
     assert.equal(unblocked.state, 'open');
-    shown = getIntent(db, opened.id);
+    shown = getIntent(db, opened.id, { callerIsLead: true });
     assert.equal(shown.blocked, false);
     assert.equal(shown.blockedReason, null);
     assert.equal(shown.blockedAt, null);
@@ -278,7 +278,7 @@ test('正交阻塞要求 Lead 与原因，block/unblock 不复制 Team 执行状
     setIntentBlocked(db, {
       id: opened.id, blocked: true, reason: '资源仍未准备好', callerIsLead: true, now: 503,
     });
-    const failed = await delegateIntent(db, {
+    const failed = await delegateIntent(db, { callerIsLead: true,
       id: opened.id,
       seatId: 'dev',
       tools: { async execute() { throw new Error('host down'); } },
@@ -287,7 +287,7 @@ test('正交阻塞要求 Lead 与原因，block/unblock 不复制 Team 执行状
       now: 504,
     });
     assert.equal(failed.ok, false);
-    shown = getIntent(db, opened.id);
+    shown = getIntent(db, opened.id, { callerIsLead: true });
     assert.equal(shown.state, 'open');
     assert.equal(shown.delegatedAt, null);
     assert.equal(shown.blockedReason, '资源仍未准备好');
@@ -336,7 +336,7 @@ test('submit 与 close 任一步失败都回滚，不产生半个 attempt 或半
     assert.throws(() => closeIntent(db, {
       id, verdict: 'done', note: '会回滚的验收', callerIsLead: true, now: 630,
     }), /forced close failure/);
-    const current = getIntent(db, id);
+    const current = getIntent(db, id, { callerIsLead: true });
     assert.equal(current.state, 'submitted');
     assert.equal(current.closedAt, null);
     assert.equal(current.lastActivityAt, 620);

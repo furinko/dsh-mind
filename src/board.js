@@ -27,7 +27,11 @@ const STALE_DELEGATED_MS = 24 * 3600 * 1000;
 /** 页面里最多给几条标题——看板是地图，不是仓库。 */
 const TITLE_LIMIT = 40;
 
-/** 24 位、只读：给看板看的库视图（不暴露可变句柄）。 */
+/**
+ * 24 位、只读：给看板看的库视图（不暴露可变句柄）。
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {{query?:string, isSessionLive?:(sessionId:string)=>boolean|undefined}} [opts]
+ */
 export function boardSnapshot(db, opts = {}) {
   const now = Date.now();
   const query = String(opts.query ?? '').trim();
@@ -38,7 +42,7 @@ export function boardSnapshot(db, opts = {}) {
 
   // ① 现在：席位在做什么、哪些等验收、哪些派出去没回
   let seats = [];
-  try { seats = seatStatus(db); } catch (e) { notices.push(`读不到席位状态：${e?.message ?? e}`); }
+  try { seats = seatStatus(db, { isSessionLive: opts.isSessionLive }); } catch (e) { notices.push(`读不到席位状态：${e?.message ?? e}`); }
   const projects = listProjects(db, { state: 'all' });
   const tasks = db.prepare(`
     SELECT id, title, seat_id, project_id, state, created_at, delegated_at, last_activity_at,
@@ -117,7 +121,7 @@ export function boardSnapshot(db, opts = {}) {
       projects,
       seats: seats.map((s) => ({
         seatId: s.seatId, project: s.project, post: s.post, state: s.state,
-        bound: Boolean(s.bound), reasons: s.reasons,
+        bound: Boolean(s.bound), bindingStale: s.bindingStale, bindingLive: s.bindingLive, reasons: s.reasons,
       })),
       submitted: submittedFull.map((t) => {
         let count = 0;
@@ -155,6 +159,7 @@ export function boardSnapshot(db, opts = {}) {
       seats: seats.map((s) => ({
         seatId: s.seatId, project: s.project, post: s.post, state: s.state,
         reasons: s.reasons, bound: Boolean(s.bound),
+        bindingStale: s.bindingStale, bindingLive: s.bindingLive,
         // 这个席位引用了哪些技能、解析成功没有：装配前就能看出"缺哪一条"
         skills: skillRefs.filter((k) => k.seat_id === s.seatId)
           .map((k) => ({ name: k.name, resolved: Boolean(k.resolved) })),
@@ -171,9 +176,10 @@ export function boardSnapshot(db, opts = {}) {
  *
  * @param {any} ctx
  * @param {any} db
+ * @param {{isSessionLive?:(sessionId:string)=>boolean|undefined}} [opts]
  * @returns {{registered:boolean, reason?:string}}
  */
-export function registerBoardRoute(ctx, db) {
+export function registerBoardRoute(ctx, db, opts = {}) {
   let webServer;
   try {
     webServer = typeof ctx.get === 'function' ? ctx.get('webServer') : undefined;
@@ -201,7 +207,9 @@ export function registerBoardRoute(ctx, db) {
         let body;
         try {
           const url = new URL(req.url ?? BOARD_PATH, 'http://local');
-          body = JSON.stringify(boardSnapshot(db, { query: url.searchParams.get('q') ?? '' }));
+          body = JSON.stringify(boardSnapshot(db, {
+            query: url.searchParams.get('q') ?? '', isSessionLive: opts.isSessionLive,
+          }));
         } catch (e) {
           body = JSON.stringify({ ok: false, error: String(e?.message ?? e) });
         }

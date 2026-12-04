@@ -54,6 +54,21 @@ const parseArtifacts = (raw) => {
   } catch { return []; }
 };
 
+const hasOwn = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
+
+/**
+ * 生产工具必须把宿主推导出的调用方身份传进领域服务。直接数据夹具没有 caller 字段时，
+ * 仍可按内部持久层原语使用；一旦出现 caller 字段，就只有明确的根 Lead 能写。
+ * 这样既不信任工具参数里的自报身份，也不让旧的内部建库/迁移夹具冒充一条生产授权路径。
+ */
+function requireIntentLead(input, action) {
+  const hasCallerContext = ['callerIsLead', 'callerSessionId', 'callerSession']
+    .some((key) => hasOwn(input, key));
+  if (hasCallerContext && input.callerIsLead !== true) {
+    throw new Error(`授权失败：intent ${action} 只允许有宿主会话身份的根 Lead；子代理与缺少会话身份的调用均被拒绝`);
+  }
+}
+
 /**
  * 下一个任务 id：`t-<n>`，n = 现有 `t-*` 里最大数字 + 1。
  *
@@ -79,11 +94,13 @@ function nextIntentId(db) {
  * 那种任务最后一定靠"我觉得差不多了"收尾。
  *
  * @param {import('node:sqlite').DatabaseSync} db
- * @param {{title?:string, criteria?:string, projectId?:string, now?:number}} [input]
+ * @param {{title?:string, criteria?:string, projectId?:string, now?:number,
+ *   callerIsLead?:boolean, callerSessionId?:string|null}} [input]
  * @returns {{ok:true, id:string, state:'open', project:string|null}}
  * @throws title / criteria 缺失或为空、项目不存在或不是 active 时抛
  */
 export function openIntent(db, input = {}) {
+  requireIntentLead(input, 'open');
   const title = String(input.title ?? '').trim();
   const criteria = String(input.criteria ?? '').trim();
   if (!title) throw new Error('intent open 需要 title');
@@ -257,9 +274,62 @@ export function submitIntent(db, input = {}) {
 }
 
 /**
+ * 任务可读域的唯一构造点。根 Lead 读全组织；其他会话只能凭当前活跃绑定得到
+ * 责任席位与所拥有的项目。没有会话身份时不猜 Lead，也不把组织目录当授权。
+ */
+function intentReadScope(db, input = {}) {
+  if (input.callerIsLead === true) {
+    return { lead: true, seatIds: new Set(), ownerProjectIds: new Set() };
+  }
+  const sessionId = typeof input.callerSessionId === 'string' && input.callerSessionId.trim()
+    ? input.callerSessionId.trim()
+    : null;
+  if (!sessionId) return { lead: false, seatIds: new Set(), ownerProjectIds: new Set() };
+  const seatIds = new Set(db.prepare(
+    "SELECT seat_id FROM b_seats WHERE session_id = ? AND state = 'active'",
+  ).all(sessionId).map((row) => row.seat_id));
+  const ownerProjectIds = new Set(db.prepare(`
+    SELECT p.project_id FROM b_projects p
+    JOIN b_seats s ON s.seat_id = p.owner_seat_id AND s.project_id = p.project_id
+    WHERE s.session_id = ? AND s.state = 'active'
+  `).all(sessionId).map((row) => row.project_id));
+  return { lead: false, seatIds, ownerProjectIds };
+}
+
+function intentReadRole(row, scope) {
+  if (scope.lead) return 'lead';
+  if (row.seat_id && scope.seatIds.has(row.seat_id)) return 'seat';
+  if (row.project_id && scope.ownerProjectIds.has(row.project_id)) return 'owner';
+  return null;
+}
+
+function readableIntentRow(db, key, input = {}) {
+  const row = db.prepare('SELECT * FROM b_intents WHERE id = ?').get(key);
+  if (!row) return { ok: false, id: key, reason: `无此任务：${key}` };
+  const auth = intentReadRole(row, intentReadScope(db, input));
+  if (!auth) {
+    return {
+      ok: false,
+      id: key,
+      reason: `授权失败：任务 ${key} 只允许根 Lead、当前绑定责任席位或当前绑定项目 owner 读取`,
+    };
+  }
+  return { ok: true, row, auth };
+}
+
+/** team_links 与 show 共用同一读闸，避免 Team 引用成为绕过任务可见性的旁路。 */
+export function authorizeIntentRead(db, id, input = {}) {
+  const key = String(id ?? '').trim();
+  if (!key) throw new Error('intent show/team_links 需要 id');
+  const access = readableIntentRow(db, key, input);
+  return access.ok ? { ok: true, id: key, auth: access.auth } : access;
+}
+
+/**
  * 列任务摘要。**不含 `result` 正文**——列表是给人挑任务看的，交卷正文按 id 单独取。
+ * 非 Lead 只返回同一读域里的任务；未绑定子会话与缺会话身份调用得到空列表。
  * @param {import('node:sqlite').DatabaseSync} db
- * @param {{state?:string}} [input]
+ * @param {{state?:string, callerIsLead?:boolean, callerSessionId?:string|null}} [input]
  * @returns {{id:string, title:string, seat:string|null, state:string, project:string|null,
  *   delegatedAt:number|null, lastActivityAt:number|null, blocked:boolean,
  *   blockedReason:string|null, blockedAt:number|null}[]}
@@ -274,9 +344,11 @@ export function listIntents(db, input = {}) {
            blocked_reason, blocked_at
     FROM b_intents
   `;
-  const rows = state
+  const scope = intentReadScope(db, input);
+  const rows = (state
     ? db.prepare(`${cols} WHERE state = ? ORDER BY created_at, id`).all(state)
-    : db.prepare(`${cols} ORDER BY created_at, id`).all();
+    : db.prepare(`${cols} ORDER BY created_at, id`).all())
+    .filter((row) => intentReadRole(row, scope));
   return rows.map((r) => ({
     id: r.id,
     title: r.title,
@@ -300,17 +372,19 @@ export function listIntents(db, input = {}) {
  *
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {string} id
+ * @param {{callerIsLead?:boolean, callerSessionId?:string|null}} [input]
  * @returns {{ok:boolean, id:string, title?:string, criteria?:string, state?:string, seat?:string|null,
  *   project?:string|null, result?:string|null, artifacts?:object[], artifactsRegistered?:boolean,
  *   submitAuth?:string|null, createdAt?:number, delegatedAt?:number|null, lastActivityAt?:number|null,
  *   closedAt?:number|null, blocked?:boolean, blockedReason?:string|null, blockedAt?:number|null,
  *   attempts?:object[], reason?:string}}
  */
-export function getIntent(db, id) {
+export function getIntent(db, id, input = {}) {
   const key = String(id ?? '').trim();
   if (!key) throw new Error('intent show 需要 id');
-  const row = db.prepare('SELECT * FROM b_intents WHERE id = ?').get(key);
-  if (!row) return { ok: false, id: key, reason: `无此任务：${key}` };
+  const access = readableIntentRow(db, key, input);
+  if (!access.ok) return access;
+  const row = access.row;
   const artifacts = parseArtifacts(row.artifacts);
   const attempts = db.prepare(`
     SELECT attempt, result, artifacts, submit_auth, verdict, note, submitted_at, decided_at,
@@ -505,7 +579,8 @@ function pickChildSessionId(value) {
  * | 子代理跑失败 / 不回 | **停在 `delegated`** | 无（我们知道派出去了，只是不知结果） |
  *
  * @param {import('node:sqlite').DatabaseSync} db
- * @param {{id?:string, seatId?:string, callerSession?:string|null, hasSkills?:boolean, now?:number,
+ * @param {{id?:string, seatId?:string, callerSession?:string|null, callerIsLead?:boolean,
+ *   hasSkills?:boolean, now?:number,
  *   tools?:any, exec?:any, makeToken?:()=>string,
  *   onFail?:(stage:'dispatch', message:string)=>void, log?:(m:string)=>void,
  *   probeApi?:(handles:Record<string, any>)=>void,
@@ -514,6 +589,7 @@ function pickChildSessionId(value) {
  *   stage?:string, reason?:string}>}
  */
 export async function delegateIntent(db, input = {}) {
+  requireIntentLead(input, 'delegate');
   const key = String(input.id ?? '').trim();
   if (!key) throw new Error('intent delegate 需要 id');
   const seatId = String(input.seatId ?? '').trim();

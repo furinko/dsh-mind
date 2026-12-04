@@ -96,6 +96,13 @@ remember { kind: "lesson", title: "…", derivedFrom: [{ id: "i_a", polarity: "s
 5. 成员提交可由项目 owner 或 Lead 验收；owner 的综合提交只能由 Lead 验收，子代理不能自审
 6. 活干完了才 \`org archive\`；**还有未结任务时归档会被拒**，那是故意的
 
+## 动作权限与席位活性
+- 根 Lead 才能开任务、派活、开/归档席位、重开任务、设置阻塞、关联 Team；项目开立/关闭/重开同样只归 Lead
+- 责任席位只读并提交自己的任务；项目 owner 可读并验收本项目其他席位提交，但不能自审、取消或跨项目
+- \`intent show / team_links\` 按 Lead、责任席位、项目 owner 判定可读域；\`intent list\` 只返回该范围内的任务
+- \`org unbind\` 由根 Lead 或当前绑定会话执行；其他会话不能替别人解绑。agent 销毁时自动清理其活跃席位绑定
+- \`bindingLive\` 有在线、失效、未知三态；失效或未知都不改写席位 readiness，也不证明任务已结束
+
 ## 派活纪律
 - **不许"每轮自动派活"**：不派只是慢，派错是错
 - 成员应比 lead 更专业：专业问题让成员自己判断，别把答案一起塞过去

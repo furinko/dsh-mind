@@ -8,17 +8,17 @@ Updated: 2026-12-03。**本文件只写"现在是什么样"，历史见 git 与�
 
 ```
 分支 main（远端只有单提交 817eea1；完整 456 提交在 local-full-history/2026-11-30）
-版本 3.0.0-alpha.1 · 测试 385 全绿（node --test "test/*.test.js"，2026-12-03 P2.1 后）
-真库 ~/.dsh/mind-data/mind-index.db · 当前运行 schema v13；P2 / P2.1 均已重载
-b_items 121（active / disputed 95；其余保留历史，不物理删除）· 清理 20 条重复或过期 active 记录，另用 supersede 更新 1 条 owner 决策
-b_seats 3 · b_intents 6 · b_projects 1（done）· b_attempts 5
+版本 3.0.0-alpha.1 · 测试 397 全绿（node --test "test/*.test.js"，2026-12-04 P3 后）
+真库 ~/.dsh/mind-data/mind-index.db · 当前运行 schema v13；P2 / P2.1 已重载，P3 待重载
+b_items 122（active / disputed 96；其余保留历史，不物理删除）· 清理 20 条重复或过期 active 记录，另用 supersede 更新 1 条 owner 决策
+b_seats 3 · b_intents 6（含已验收 t-6）· b_projects 1（done）· b_attempts 6
 工具面 9 个名字：7 个原语 + 2 个指路空壳
   实装 remember / recall / forget / correct / status / org / intent（含 submit artifacts · show）
   空壳 artifact → intent submit / show、delegate → intent delegate（同一动作不开第二个入口）
 装配：2 段固定文本（目录层 mind:catalog · 提炼指令 mind:extract）+ **3 张自产技能**
   mind-memory（记忆怎么用）· mind-org（席位与派活）· mind-workflow（接需求走的标准流程）
   自动召回走 agent/inbox/inserted → agent.inject() 的 durable inbox，不塞进 systemPrompt
-运行边界：P0–P2.1 已装载；新版技能与长查询生产召回已核对；低信息注入抑制未另做用户输入验证；三屏点击未自动验证
+运行边界：P0–P2.1 已装载并做生产核验；P3 的权限矩阵与席位活性待重载；低信息注入抑制未另做用户输入验证；三屏点击未自动验证
 ```
 
 ## 一·五、P0 可信底座（2026-12-01）
@@ -77,6 +77,15 @@ b_seats 3 · b_intents 6 · b_projects 1（done）· b_attempts 5
 - 全量 385/385 通过；5000 条 recall P99 9.672ms、1000 次写入均值 0.503ms，均通过既有门槛。
 - 重载核验：插件禁用→启用均 application=applied；新版技能含低信息过滤说明；真实长查询将“低信息输入不触发词面召回，长查询覆盖首末”排在第一。
 
+## 一·十一、P3 组织权限与席位活性（2026-12-04，源码已改，待重载）
+
+- `intent open / delegate`、`org open / archive` 只允许根 Lead；子代理与缺会话明确拒绝。submit 四路与 Lead/owner 分层验收保持原样。
+- `show / team_links` 共用 Lead、当前责任席位、当前项目 owner 的读域；`list` 只返回该域内任务，无项目未派任务仅 Lead 可读。
+- `org unbind` 支持根 Lead 或当前绑定会话，其他会话不能解绑；`agent/disposed` 自动清理其全部活跃席位绑定，不改 readiness/roles/任务。
+- `bindingLive` 分在线、失效、未知三态；目录、看板和 UI 不再把历史绑定冒充在线，活性不改写席位状态。
+- `t-6` 已通过 seat 授权交卷并由 Lead 验收 done，attempts 与 artifacts 留痕；reindex 新增/修改岗位卡用例通过。
+- 全量 397/397 通过；较 P2.1 增加 12 项权限与生命周期用例，没有删用例。
+
 
 ## 二、端到端链路（每一环都有真机证据或生产入口用例）
 
@@ -118,10 +127,10 @@ b_seats 3 · b_intents 6 · b_projects 1（done）· b_attempts 5
 | 缺口 | 现在为什么不做 |
 |---|---|
 | **工具库的「用法卡」这半边** | `tools/` 下的脚本还没有一张把它们写成可复用做法的卡；三张技能卡管的是记忆 / 组织 / 流程的**规矩**，不是脚本用法 |
-| **知识库的形态没定义** | 蓝图只说"知识库"三个字，没定义它存什么（对应 `b_items` 的哪一类？还是另开表？）。当前 121 条也不证明需要另拆 schema |
+| **知识库的形态没定义** | 蓝图只说"知识库"三个字，没定义它存什么（对应 `b_items` 的哪一类？还是另开表？）。当前 122 条也不证明需要另拆 schema |
 | 召回语义（只有词面 bigram） | 自动标题接线已有，向量/语义召回仍没有；先攒真实查询与误召回样本，不为空图加融合 |
 | 自动提炼、对齐与体检 | 对话内提炼和证据边已有，仍依赖模型主动执行；没有后台对齐、冲突归因、定期体检和可信的效果指标 |
-| 组织权限与席位活性 | scope 仍是检索过滤而非完整授权；部分 open/delegate/archive 未统一强制 Lead；席位缺解绑与可靠失效清理 |
+| 记忆可见性的安全边界 | P3 已收口任务动作与席位绑定活性；但 scope 仍是检索过滤，显式 member/projects/ids 不能被当成安全授权 |
 | 项目群聊 | 三屏**只读看板**已存在于 `ui/client.js` + `src/board.js`；项目群聊未实现 |
 
 ## 五、组织层：现状与下一条

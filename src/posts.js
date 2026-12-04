@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 成员卡（岗位卡）——从文件到可查询状态。
  *
  * 权威在文件（`members/_template.md` 的四段格式），这里只做「扫描 + 解析 + 落库」。
@@ -248,7 +248,7 @@ export function loadPostBody(db, postId) {
 /**
  * 扫目录 → 落 `b_posts`（投影）+ 给已有席位重写技能引用 + 解析技能存在性。
  *
- * **这个函数是异步的（要探 `ctx.skills`），所以只能在启动与 `skills/change` 之后调用**，
+ * **这个函数是异步的（要探 `ctx.skills`），所以只能在启动、`skills/change` 与 `org reindex` 工具路径调用**，
  * 绝不能在装配期调（装配是同步、零 await 的硬约束）。
  *
  * @param {import('node:sqlite').DatabaseSync} db

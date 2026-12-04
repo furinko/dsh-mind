@@ -32,10 +32,10 @@ async function submitted(db, {
     openSeat(db, { seat_id: workerSeat, post_id: 'plugin-eng', project_id: projectId });
   }
   addProject(db, projectId, ownerSeat);
-  const opened = openIntent(db, {
+  const opened = openIntent(db, { callerIsLead: true,
     title: `${projectId} 综合工作包`, criteria: '通过分层验收', projectId, now: 100,
   });
-  const dispatched = await delegateIntent(db, {
+  const dispatched = await delegateIntent(db, { callerIsLead: true,
     id: opened.id,
     seatId: workerSeat,
     tools: toolsStub(),
@@ -83,7 +83,7 @@ test('owner 可通过或拒收其他席位提交，审计角色/席位/窗口正
     });
     assert.equal(done.ok, true, done.reason);
     assert.equal(done.state, 'done');
-    let shown = getIntent(db, accepted.id);
+    let shown = getIntent(db, accepted.id, { callerSessionId: accepted.ownerSession });
     assert.equal(shown.attempts[0].verdict, 'done');
     assert.equal(shown.attempts[0].decidedByRole, 'owner');
     assert.equal(shown.attempts[0].decidedBySeatId, 'owner');
@@ -109,7 +109,7 @@ test('owner 可通过或拒收其他席位提交，审计角色/席位/窗口正
     assert.equal(rejected.ok, true, rejected.reason);
     assert.equal(rejected.state, 'rejected');
     assert.equal(rejected.closed_at, null);
-    shown = getIntent(db, rejectedTask.id);
+    shown = getIntent(db, rejectedTask.id, { callerSessionId: rejectedTask.ownerSession });
     assert.equal(shown.closedAt, null);
     assert.equal(shown.attempts[0].note, '跨专业结果仍未对齐');
     assert.equal(shown.attempts[0].decidedByRole, 'owner');
@@ -135,7 +135,7 @@ test('owner 自审两条路径都拒绝；Lead 可验收 owner 综合交卷并�
     assert.equal(selfByAuth.ok, false);
     assert.match(selfByAuth.reason, /不能自审/);
     assert.equal(selfByAuth.state, 'submitted');
-    assert.equal(getIntent(db, ownerSubmitted.id).attempts[0].verdict, null, '拒绝自审不得部分写入');
+    assert.equal(getIntent(db, ownerSubmitted.id, { callerSessionId: ownerSubmitted.ownerSession }).attempts[0].verdict, null, '拒绝自审不得部分写入');
 
     const leadDone = closeIntent(db, {
       id: ownerSubmitted.id,
@@ -146,7 +146,7 @@ test('owner 自审两条路径都拒绝；Lead 可验收 owner 综合交卷并�
       now: 210,
     });
     assert.equal(leadDone.ok, true, leadDone.reason);
-    const leadShown = getIntent(db, ownerSubmitted.id);
+    const leadShown = getIntent(db, ownerSubmitted.id, { callerIsLead: true });
     assert.equal(leadShown.attempts[0].decidedByRole, 'lead');
     assert.equal(leadShown.attempts[0].decidedBySeatId, null);
     assert.equal(leadShown.attempts[0].decidedBySessionTail, 'same-lead-another-root-window'.slice(-8));
@@ -165,7 +165,7 @@ test('owner 自审两条路径都拒绝；Lead 可验收 owner 综合交卷并�
     });
     assert.equal(selfBySeat.ok, false);
     assert.match(selfBySeat.reason, /不能自审/);
-    assert.equal(getIntent(db, ownSeat.id).attempts[0].verdict, null);
+    assert.equal(getIntent(db, ownSeat.id, { callerSessionId: ownSeat.ownerSession }).attempts[0].verdict, null);
   } finally { db.close(); }
 });
 
@@ -184,9 +184,9 @@ test('owner 不能跨项目验收，也不能 cancelled；Lead 的取消语义�
     });
     assert.equal(cross.ok, false);
     assert.match(cross.reason, /跨项目|不是项目/);
-    assert.equal(getIntent(db, b.id).attempts[0].verdict, null);
+    assert.equal(getIntent(db, b.id, { callerIsLead: true }).attempts[0].verdict, null);
 
-    const opened = openIntent(db, {
+    const opened = openIntent(db, { callerIsLead: true,
       title: 'owner 不得取消的任务', criteria: '只有 Lead 能取消', projectId: 'gameCrossA', now: 320,
     });
     const ownerCancel = closeIntent(db, {
@@ -198,7 +198,7 @@ test('owner 不能跨项目验收，也不能 cancelled；Lead 的取消语义�
     });
     assert.equal(ownerCancel.ok, false);
     assert.match(ownerCancel.reason, /只有 Lead 能取消/);
-    assert.equal(getIntent(db, opened.id).state, 'open');
+    assert.equal(getIntent(db, opened.id, { callerSessionId: a.ownerSession }).state, 'open');
     const leadCancel = closeIntent(db, {
       id: opened.id,
       verdict: 'cancelled',
@@ -214,12 +214,12 @@ test('owner 不能跨项目验收，也不能 cancelled；Lead 的取消语义�
 test('历史 attempt 没有验收审计字段时按未知返回，不猜 Lead 或 owner', () => {
   const db = fresh();
   try {
-    const opened = openIntent(db, { title: '历史任务', criteria: '兼容读取', now: 400 });
+    const opened = openIntent(db, { callerIsLead: true, title: '历史任务', criteria: '兼容读取', now: 400 });
     db.prepare(`
       INSERT INTO b_attempts(intent_id, attempt, result, artifacts, submitted_at)
       VALUES(?,1,'历史交卷','[]',NULL)
     `).run(opened.id);
-    const shown = getIntent(db, opened.id);
+    const shown = getIntent(db, opened.id, { callerIsLead: true });
     assert.equal(shown.attempts.length, 1);
     assert.equal(shown.attempts[0].submittedAt, null);
     assert.equal(shown.attempts[0].decidedByRole, null);

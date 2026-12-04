@@ -20,9 +20,9 @@ import { headlines, renderHeadlines } from './headlines.js';
 import { recallQuery, recallContext, createRecallMessage } from './recall-context.js';
 import { replaySession } from './replay.js';
 import { sessionBlock, markAllSkillRefsStale, refreshSkillRefs, noteSkillsSeen,
-  openSeat, archiveSeat, bindSeat, setSkillRefs, seatStatus } from './org.js';
+  openSeat, archiveSeat, bindSeat, unbindSeat, clearSeatBinding, setSkillRefs, seatStatus } from './org.js';
 import { openIntent, submitIntent, closeIntent, reopenIntent, setIntentBlocked,
-  getIntent, listIntents, delegateIntent, INTENT_STATES } from './intents.js';
+  getIntent, listIntents, delegateIntent, authorizeIntentRead, INTENT_STATES } from './intents.js';
 import { openProject, listProjects, closeProject, reopenProject, listProjectEvents } from './projects.js';
 import { linkIntentTeam, listIntentTeamLinks } from './team-links.js';
 import { indexPosts } from './posts.js';
@@ -240,6 +240,23 @@ function callerIsRoot(args2) {
     return args2?.agent?.session?.header?.origin !== 'subagent';
   } catch {
     return false;
+  }
+}
+
+/**
+ * 活性只做现场只读探测。没有 agents 服务或 get 失败都返回 undefined（未知），
+ * 不把历史绑定判死，也不把未知冒充在线。
+ * @param {{get?:(name:string)=>any}} env
+ * @param {string} sessionId
+ * @returns {boolean|undefined}
+ */
+function sessionLiveOf(env, sessionId) {
+  try {
+    const agents = env.get?.('agents');
+    if (!agents || typeof agents.get !== 'function') return undefined;
+    return agents.get(sessionId) ? true : false;
+  } catch {
+    return undefined;
   }
 }
 
@@ -484,14 +501,14 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
     // 写入只走 openSeat / archiveSeat / setSkillRefs——和事件路径同一批函数，不另写 SQL。
     {
       name: 'org',
-      description: '组织与项目：open/archive/bind/list/reindex 管理席位；reindex 立即重扫岗位卡（仅 Lead）；'
+      description: '组织与项目：open/archive/bind/unbind/list/reindex 管理席位；reindex 立即重扫岗位卡（仅同一 Lead 的根会话窗口）；'
         + 'project_open/project_list/project_close/project_reopen/project_events 管理项目目标、负责人、状态与历史（变更仅 Lead）。',
       parameters: {
         type: 'object',
         properties: {
           action: {
             type: 'string',
-            enum: ['open', 'archive', 'bind', 'list', 'reindex', 'project_open', 'project_list',
+            enum: ['open', 'archive', 'bind', 'unbind', 'list', 'reindex', 'project_open', 'project_list',
               'project_close', 'project_reopen', 'project_events'],
           },
           seat_id: { type: 'string' },
@@ -515,6 +532,14 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
       output: out({ type: 'object', properties: { action: { type: 'string' } } }),
       async execute(args = {}, args2) {
         const a = args ?? {};
+        if ((a.action === 'open' || a.action === 'archive') && !callerIsRoot(args2)) {
+          return {
+            ok: false,
+            action: a.action,
+            ...(a.seat_id ? { seat_id: a.seat_id } : {}),
+            reason: `org ${a.action} 只允许有宿主会话身份的根 Lead；子代理与缺少会话身份的调用均被拒绝`,
+          };
+        }
         if (a.action === 'bind') {
           if (!a.seat_id) return { ok: false, action: 'bind', reason: 'bind 需要 seat_id' };
           // **会话 id 只认宿主**：调用方在 args 里传 sessionId / session_id 一律不读
@@ -549,6 +574,21 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
             };
           } catch (e) {
             return { ok: false, action: 'bind', seat_id: a.seat_id, reason: e.message };
+          }
+        }
+        if (a.action === 'unbind') {
+          if (!a.seat_id) return { ok: false, action: 'unbind', reason: 'unbind 需要 seat_id' };
+          try {
+            return {
+              action: 'unbind',
+              ...unbindSeat(db, {
+                seatId: a.seat_id,
+                sessionId: callerSessionId(args2),
+                callerIsLead: callerIsRoot(args2),
+              }),
+            };
+          } catch (e) {
+            return { ok: false, action: 'unbind', seat_id: a.seat_id, reason: e.message };
           }
         }
         if (a.action === 'reindex') {
@@ -631,12 +671,15 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
         if (a.action === 'list') {
           return {
             ok: true, action: 'list',
-            seats: seatStatus(db, { hasSkills: Boolean(env.get?.('skills')) }),
+            seats: seatStatus(db, {
+              hasSkills: Boolean(env.get?.('skills')),
+              isSessionLive: (id) => sessionLiveOf(env, id),
+            }),
           };
         }
         return {
           ok: false,
-          reason: `未知 action：${a.action}（席位 open/archive/bind/list/reindex；项目 project_open/project_list/project_close/project_reopen/project_events）`,
+          reason: `未知 action：${a.action}（席位 open/archive/bind/unbind/list/reindex；项目 project_open/project_list/project_close/project_reopen/project_events）`,
         };
       },
     },
@@ -694,11 +737,14 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
       output: out({ type: 'object', properties: { action: { type: 'string' } } }),
       async execute(args = {}, args2) {
         const a = args ?? {};
+        const caller = { callerIsLead: callerIsRoot(args2), callerSessionId: callerSessionId(args2) };
         if (a.action === 'open') {
           try {
             return {
               action: 'open',
-              ...openIntent(db, { title: a.title, criteria: a.criteria, projectId: a.project_id }),
+              ...openIntent(db, {
+                title: a.title, criteria: a.criteria, projectId: a.project_id, ...caller,
+              }),
             };
           } catch (e) {
             return { ok: false, action: 'open', reason: e.message };
@@ -711,8 +757,9 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
               ...await delegateIntent(db, {
                 id: a.id,
                 seatId: a.seat_id,
-                // 父会话只从第二参读：args 里传的不采信
-                callerSession: callerSessionId(args2),
+                // 父会话与根 Lead 身份只从第二参读：args 里传的不采信
+                callerSession: caller.callerSessionId,
+                callerIsLead: caller.callerIsLead,
                 // 技能服务可能晚于插件加载，派活这一刻现场探测；blocked 判定不使用启动时旧快照。
                 hasSkills: Boolean(env.get?.('skills')),
                 // **走官方 `subagent` 工具**，不再自己 `agents.create`（手搓的必然缺 cwd）
@@ -737,7 +784,7 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
             return {
               action: 'submit',
               ...submitIntent(db, {
-                id: a.id, result: a.result, token: a.token, callerSessionId: callerSessionId(args2),
+                id: a.id, result: a.result, token: a.token, callerSessionId: caller.callerSessionId,
                 artifacts: a.artifacts,
                 // 探针入参（**只传不判**）：交卷方会话的 header 形状，用来判"主路能不能当场恢复"
                 callerSessionHeader: (() => { try { return args2?.agent?.session?.header ?? null; } catch { return null; } })(),
@@ -752,7 +799,7 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
           try {
             return {
               ok: true, action: 'reopen',
-              ...reopenIntent(db, { id: a.id, callerIsLead: callerIsRoot(args2) }),
+              ...reopenIntent(db, { id: a.id, callerIsLead: caller.callerIsLead }),
             };
           } catch (e) {
             return { ok: false, action: 'reopen', id: a.id, reason: e.message };
@@ -764,7 +811,7 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
               ok: true, action: a.action,
               ...setIntentBlocked(db, {
                 id: a.id, blocked: a.action === 'block', reason: a.reason,
-                callerIsLead: callerIsRoot(args2),
+                callerIsLead: caller.callerIsLead,
               }),
             };
           } catch (e) {
@@ -773,6 +820,8 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
         }
         if (a.action === 'team_links') {
           try {
+            const access = authorizeIntentRead(db, a.id, caller);
+            if (!access.ok) return { action: a.action, ...access };
             return { ok: true, action: a.action, id: a.id, links: listIntentTeamLinks(db, a.id) };
           } catch (e) {
             return { ok: false, action: a.action, id: a.id, reason: e.message };
@@ -795,7 +844,7 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
         }
         if (a.action === 'show') {
           try {
-            return { action: 'show', ...getIntent(db, a.id) };
+            return { action: 'show', ...getIntent(db, a.id, caller) };
           } catch (e) {
             return { ok: false, action: 'show', id: a.id, reason: e.message };
           }
@@ -806,7 +855,7 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
               action: 'close',
               ...closeIntent(db, {
                 id: a.id, verdict: a.verdict, note: a.note,
-                callerSessionId: callerSessionId(args2), callerIsLead: callerIsRoot(args2),
+                callerSessionId: caller.callerSessionId, callerIsLead: caller.callerIsLead,
               }),
             };
           } catch (e) {
@@ -815,7 +864,7 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
         }
         if (a.action === 'list') {
           try {
-            return { ok: true, action: 'list', intents: listIntents(db, { state: a.state }) };
+            return { ok: true, action: 'list', intents: listIntents(db, { state: a.state, ...caller }) };
           } catch (e) {
             return { ok: false, action: 'list', reason: e.message };
           }
@@ -1190,7 +1239,7 @@ export function apply(ctx) {
   // **不碰 `/api`**——那条通道被 `dsh-api-*` 官方插件占着，一个通道只容一个拦截器。
   // 失败不许让插件不加载：看板是补充，记忆才是主功能。
   try {
-    const r = registerBoardRoute(ctx, db);
+    const r = registerBoardRoute(ctx, db, { isSessionLive: (id) => sessionLiveOf(env, id) });
     if (r.registered) ctx.logger?.info?.(`[mind] 看板路由 ${BOARD_PATH}`);
     else if (r.reason) ctx.logger?.warn?.(`[mind] 看板未启用：${r.reason}`);
   } catch (e) {
@@ -1215,7 +1264,10 @@ export function apply(ctx) {
           const live = Boolean(typeof ctx.get === 'function' ? ctx.get('skills') : undefined);
           const header = context?.agent?.session?.header;
           const isRoot = Boolean(sessionId && header && header.origin !== 'subagent');
-          return sessionBlock(db, { hasSkills: live, sessionId, isRoot });
+          return sessionBlock(db, {
+            hasSkills: live, sessionId, isRoot,
+            isSessionLive: (id) => sessionLiveOf(env, id),
+          });
         } catch (e) {
           return `⚠️ 目录层暂不可用：${e?.message ?? e}`;
         }
@@ -1232,6 +1284,20 @@ export function apply(ctx) {
       text: () => EXTRACT_HINT,
     });
   }
+
+  // 活指针与生命周期绑定：agent 销毁时只清理该会话持有的活跃席位绑定。
+  // 归档席位和任务保持原样；无法取到会话 id 时不清，避免误伤别人的绑定。
+  ctx.on('agent/disposed', (payload) => {
+    try {
+      const id = payload?.agent?.session?.id ?? payload?.agent?.id ?? null;
+      const result = clearSeatBinding(db, id);
+      if (result.cleared) {
+        ctx.logger?.info?.(`[mind] agent/disposed → 清理 ${result.cleared} 个席位绑定：${result.seatIds.join(', ')}`);
+      }
+    } catch (e) {
+      ctx.logger?.warn?.(`[mind] agent/disposed 清理席位绑定失败：${e?.message ?? e}`);
+    }
+  });
 
   // 自动召回走 durable inbox，不走 systemPrompt：当前安装的宿主在 prompt 装配后才提交
   // 本轮用户消息，section 拿不到当前查询。inbox/inserted 则在 wake 前同步发生；

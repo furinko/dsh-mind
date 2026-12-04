@@ -124,6 +124,74 @@ export function bindSeat(db, bind) {
 }
 
 /**
+ * 解除一个活跃席位的会话绑定。Lead 可以解绑任意活跃席位；非 Lead 只能由当前绑定会话解绑自己。
+ * 已经解绑是幂等成功；归档席位不经过这里改状态，也不借解绑顺手清历史。
+ *
+ * `sessionId` 与 `callerIsLead` 都必须由工具层从宿主身份推导，不能采信调用方自报。
+ *
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {{seatId?:string, sessionId?:string|null, callerIsLead?:boolean}} [input]
+ * @returns {{ok:boolean, seat_id:string, state?:string, sessionId?:string|null,
+ *   changed?:boolean, alreadyUnbound?:boolean, reason?:string}}
+ */
+export function unbindSeat(db, input = {}) {
+  const seatId = String(input.seatId ?? '').trim();
+  if (!seatId) throw new Error('unbind 需要 seatId');
+  const row = db.prepare('SELECT state, session_id FROM b_seats WHERE seat_id = ?').get(seatId);
+  if (!row) return { ok: false, seat_id: seatId, reason: `席位 ${seatId} 不存在` };
+  if (row.state !== 'active') {
+    return {
+      ok: false, seat_id: seatId, state: row.state,
+      reason: `席位 ${seatId} 当前状态是 ${row.state}，只有 active 席位能解绑`,
+    };
+  }
+
+  const boundSession = row.session_id == null || row.session_id === '' ? null : String(row.session_id);
+  if (!boundSession) {
+    return { ok: true, seat_id: seatId, sessionId: null, changed: false, alreadyUnbound: true };
+  }
+  const caller = typeof input.sessionId === 'string' && input.sessionId.trim()
+    ? input.sessionId.trim()
+    : null;
+  if (input.callerIsLead !== true && caller !== boundSession) {
+    return {
+      ok: false, seat_id: seatId, state: row.state,
+      reason: `授权失败：席位 ${seatId} 只能由根 Lead 或当前绑定会话解绑`,
+    };
+  }
+
+  // 只解除活指针；state / roles / updated_at / 任务都不是解绑的写入对象。
+  const r = db.prepare(`
+    UPDATE b_seats SET session_id = NULL, bound_at = NULL
+    WHERE seat_id = ? AND state = 'active' AND session_id = ?
+  `).run(seatId, boundSession);
+  if (!r.changes) {
+    return { ok: false, seat_id: seatId, state: row.state, reason: `席位 ${seatId} 的绑定已变化，本次未写入` };
+  }
+  return { ok: true, seat_id: seatId, sessionId: boundSession, changed: true, alreadyUnbound: false };
+}
+
+/**
+ * 会话销毁时清掉它持有的全部**活跃**席位绑定。只清 `session_id / bound_at`，
+ * 不改席位状态、角色、更新时间或任何任务；归档席位保留历史原样。
+ *
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {string|null|undefined} sessionId
+ * @returns {{cleared:number, seatIds:string[]}}
+ */
+export function clearSeatBinding(db, sessionId) {
+  if (typeof sessionId !== 'string' || !sessionId) return { cleared: 0, seatIds: [] };
+  const seatIds = db.prepare(
+    "SELECT seat_id FROM b_seats WHERE session_id = ? AND state = 'active' ORDER BY seat_id",
+  ).all(sessionId).map((r) => r.seat_id);
+  if (!seatIds.length) return { cleared: 0, seatIds: [] };
+  const r = db.prepare(
+    "UPDATE b_seats SET session_id = NULL, bound_at = NULL WHERE session_id = ? AND state = 'active'",
+  ).run(sessionId);
+  return { cleared: Number(r.changes), seatIds };
+}
+
+/**
  * 席位关系边 = `b_seats` 的**派生投影**（不是第二份真相）：
  * active 席位有一条 `project → seat` 的 `seat` 边；没有这个席位 / 已归档 → 一条都没有。
  * 图谱消费方只读 `b_edges`，所以它必须在**同一处**随 b_seats 变化，别在事件处理里另写一遍。
@@ -267,14 +335,19 @@ export function stateOf(codes) {
  * > 技能层 `blocked` > `pending` > `ready` 取先命中者）。改次序请改那张表，测试会拦住。
  *
  * @param {import('node:sqlite').DatabaseSync} db
- * @param {{knownPosts?:Set<string>, hasSkills?:boolean, posts?:ReturnType<typeof loadPosts>}} [opts]
+ * 绑定活性与席位可用性是两条正交事实：回调 false 只隐藏失效的 bound，不改 ready/blocked/pending；
+ * undefined（含没有回调、回调抛错或返回其他值）是"无法校验"，保留历史 bound，绝不冒充在线或失效。
+ *
+ * @param {{knownPosts?:Set<string>, hasSkills?:boolean, posts?:ReturnType<typeof loadPosts>,
+ *   isSessionLive?:(sessionId:string)=>boolean|undefined}} [opts]
  * @returns {{seatId:string, project:string, post:string, state:string, ready:boolean,
- *   bound:{sessionTail:string, at:number|null}|null,
+ *   bound:{sessionTail:string, at:number|null}|null, bindingStale:boolean, bindingLive:boolean|null,
  *   pending:number, postChecked:boolean, unverifiedReason:string|null, reasons:string[], reasonCodes:string[]}[]}
  */
 export function seatStatus(db, opts = {}) {
   const knownPosts = opts.knownPosts;
   const postsInfo = opts.posts ?? loadPosts(db);
+  const isSessionLive = typeof opts.isSessionLive === 'function' ? opts.isSessionLive : null;
   const seats = db.prepare(`
     SELECT seat_id, post_id, project_id, session_id, bound_at FROM b_seats WHERE state = 'active'
     ORDER BY project_id, seat_id
@@ -330,15 +403,28 @@ export function seatStatus(db, opts = {}) {
     if (!canVerify || unverifiedReason) codes.add('unverified');
     const state = stateOf(codes);
 
+    // 活性是当次只读探测，不回写绑定。只有严格 boolean 有结论；未知不能交给 Boolean() 变成 true。
+    let bindingLive = null;
+    let probed;
+    if (s.session_id && isSessionLive) {
+      try { probed = isSessionLive(String(s.session_id)); } catch { probed = undefined; }
+      if (probed === true) bindingLive = true;
+      else if (probed === false) bindingLive = false;
+    }
+    const bindingStale = bindingLive === false;
+
     return {
       seatId: s.seat_id,
       project: s.project_id,
       post: s.post_id,
       // 绑定只给**末 8 位 + 时刻**：完整会话 id 每轮都进上下文就是白付 token，
       // 而"是不是同一个会话"用末 8 位足够判（租户 / 进程前缀相同，尾部随机）。
-      bound: s.session_id
+      // 明确失效时不再展示 bound；未知则保留历史绑定并同时给 bindingLive=null。
+      bound: s.session_id && !bindingStale
         ? { sessionTail: String(s.session_id).slice(-8), at: s.bound_at == null ? null : Number(s.bound_at) }
         : null,
+      bindingStale,
+      bindingLive,
       state,
       ready: state === 'ready',
       pending: pendingCount,
@@ -359,14 +445,20 @@ export function seatStatus(db, opts = {}) {
  */
 function seatLine(s) {
   const label = `${s.project}/${s.seatId}`;
+  // 历史绑定不是在线证明：明确失效、确认在线、无法校验三种文案互不冒充。
+  const binding = s.bindingStale === true
+    ? ' · 绑定失效'
+    : s.bound
+      ? (s.bindingLive === true ? ' · 会话在线' : ' · 活性未知')
+      : '';
   // **内部值不许进文案**：个数说不出来时（skills 读不出 / 形状不是有限数）就说"读不出来"。
   const pendingText = (x) => (x.skillsUnreadable || !Number.isFinite(x.pending) ? '技能声明读不出来' : `${x.pending} 条`);
-  if (s.state === 'ready') return `${label}    ✅ 就绪`;
-  if (s.state === 'unverified') return `${label}    —  ${s.unverifiedReason ?? '未校验'}`;
-  if (s.state === 'pending') return `${label}    ?  技能待复验（${pendingText(s)}）`;   // 不冒充就绪，也不判死
+  if (s.state === 'ready') return `${label}    ✅ 就绪${binding}`;
+  if (s.state === 'unverified') return `${label}    —  ${s.unverifiedReason ?? '未校验'}${binding}`;
+  if (s.state === 'pending') return `${label}    ?  技能待复验（${pendingText(s)}）${binding}`;   // 不冒充就绪，也不判死
   // 「有话说」的判据不能只看 pending > 0：NaN 比不出大小，Infinity 只是碰巧 > 0
   const stale = (s.skillsUnreadable || !Number.isFinite(s.pending) || s.pending > 0) ? `；技能待复验（${pendingText(s)}）` : '';
-  return `${label}    ⚠️ 不可用：${s.reasons.join('；')}${stale}`;
+  return `${label}    ⚠️ 不可用：${s.reasons.join('；')}${stale}${binding}`;
 }
 
 /**
@@ -522,7 +614,8 @@ export function renderPending(db) {
  * 同步、零 await、零文件 IO：按绑定席位做有限次索引/主键点查，不扫描记忆正文。
  *
  * @param {import('node:sqlite').DatabaseSync} db
- * @param {{knownPosts?:Set<string>, hasSkills?:boolean, sessionId?:string|null, isRoot?:boolean}} [opts]
+ * @param {{knownPosts?:Set<string>, hasSkills?:boolean, sessionId?:string|null, isRoot?:boolean,
+ *   isSessionLive?:(sessionId:string)=>boolean|undefined}} [opts]
  * @returns {string}
  */
 export function sessionBlock(db, opts = {}) {

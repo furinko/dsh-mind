@@ -92,6 +92,14 @@ window.__ModuleLoader__.load({
       return h('p', { style: { margin: 0, fontSize: 12, opacity: 0.6 } }, text);
     }
 
+    /** 绑定活性：明确 false 才是失效；缺字段 / null 都只能显示未知，不能把历史绑定画成在线。 */
+    function bindingLabel(s) {
+      if (s.bindingStale === true || s.bindingLive === false) return '绑定失效';
+      if (!s.bound) return '未绑会话';
+      if (s.bindingLive === true) return '会话在线';
+      return '活性未知';
+    }
+
   /** 页签定义。 */
   const TABS = [
     ['now', '现在'],
@@ -155,7 +163,7 @@ window.__ModuleLoader__.load({
         ul(...now.seats.map((s) => row(
           `${s.project}/${s.seatId}`,
           `${s.project}/${s.seatId}`,
-          `${s.post} · ${s.state}${s.bound ? ' · 已绑会话' : ''}`,
+          `${s.post} · ${s.state} · ${bindingLabel(s)}`,
         ))),
         '本机没有活跃席位', now.seats.length > 0),
 
@@ -217,10 +225,10 @@ window.__ModuleLoader__.load({
         ul(...people.seats.map((s) => row(
           `${s.project}/${s.seatId}`,
           `${s.project}/${s.seatId}`,
-          // 技能：缺哪条、还是根本没校验
-          (s.skills || []).length
-            ? s.skills.map((k) => `${k.name}${k.resolved ? '' : '(缺)'}`).join(' ')
-            : `${s.post} · ${s.state}`,
+          // 活性始终显示；技能只是追加信息，不能把绑定状态挤掉。
+          `${s.post} · ${s.state} · ${bindingLabel(s)}${(s.skills || []).length
+            ? ` · ${s.skills.map((k) => `${k.name}${k.resolved ? '' : '(缺)'}`).join(' ')}`
+            : ''}`,
         ))),
         '本机没有活跃席位', people.seats.length > 0),
 
