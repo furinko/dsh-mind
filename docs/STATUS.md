@@ -9,7 +9,7 @@ Updated: 2026-12-03。**本文件只写"现在是什么样"，历史见 git 与�
 ```
 分支 main（远端只有单提交 817eea1；完整 456 提交在 local-full-history/2026-11-30）
 版本 3.0.0-alpha.1 · 测试 418 全绿（node --test "test/*.test.js"，2026-12-04 P5 后）
-真库 ~/.dsh/mind-data/mind-index.db · 当前运行 schema v13；P2 / P2.1 / P3 / P4 已重载，P5 待重载
+真库 ~/.dsh/mind-data/mind-index.db · 当前运行 schema v13；P2 / P2.1 / P3 / P4 / P5 均已重载
 b_items 125（active / disputed 99；其余保留历史，不物理删除）· 清理 20 条重复或过期 active 记录，另用 supersede 更新 1 条 owner 决策
 b_seats 3 · b_intents 6（含已验收 t-6）· b_projects 1（done）· b_attempts 6
 工具面 9 个名字：7 个原语 + 2 个指路空壳
@@ -18,7 +18,7 @@ b_seats 3 · b_intents 6（含已验收 t-6）· b_projects 1（done）· b_atte
 装配：2 段固定文本（目录层 mind:catalog · 提炼指令 mind:extract）+ **3 张自产技能**
   mind-memory（记忆怎么用）· mind-org（席位与派活）· mind-workflow（接需求走的标准流程）
   自动召回走 agent/inbox/inserted → agent.inject() 的 durable inbox，不塞进 systemPrompt
-运行边界：P0–P4 已装载并做生产核验；P5 的只读体检待重载；三屏点击未自动验证
+运行边界：P0–P5 已装载并做生产核验；三屏点击未自动验证
 ```
 
 ## 一·五、P0 可信底座（2026-12-01）
@@ -97,13 +97,14 @@ b_seats 3 · b_intents 6（含已验收 t-6）· b_projects 1（done）· b_atte
 - 生产核验：generic-recall-probe-5 第一条无自动召回块；topic-recall-probe 仅返回“部署预检文档已恢复”及 i_6ac38486。
 - 全量 404/404 通过；5000 条 recall P99 10.204ms、1000 次写入均值 0.478ms，均通过既有门槛。
 
-## 一·十三、P5 记忆体检与可见待办（2026-12-04，源码已改，待重载）
+## 一·十三、P5 记忆体检与可见待办（2026-12-04，已重载并做生产核验）
 
 - 新增只读 `memoryHealth()`：重复、缺失/失效/自引用证据边、成熟度、争议、过期工具、长期零命中、缺 ifWrong 与 orphan scope 都有有界诊断。
 - `duplicateMemoryGroups()` 是轻量重复检测唯一实现，memoryHealth 与目录待办共用；目录不做每轮全量成熟度扫描。
 - `status` 返回完整 health，目录只在有行动项时提示，看板增加健康摘要；快照只读，数据库 size/mtime 不变。
 - 真库体检暴露并修复 correct 混淆取代与证据的问题：supersedes 改存独立图边，旧条不再混入 derived_from；4 组已核对历史关系完成迁移，invalidEdges/staleEvidence 归零。
 - “继续继续”补入低信息规则，真实问句反例由红转绿。
+- 生产核验：status.health.summary=ok；duplicates/invalidEdges/orphans 均为 0，缺 ifWrong 与长期零命中只作诊断。
 - 全量 418/418 通过，较 P4 新增 13 项健康/关系测试与 1 项生产接线测试。
 
 
