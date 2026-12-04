@@ -9,8 +9,8 @@ Updated: 2026-12-03。**本文件只写"现在是什么样"，历史见 git 与�
 ```
 分支 main（远端只有单提交 817eea1；完整 456 提交在 local-full-history/2026-11-30）
 版本 3.0.0-alpha.1 · 测试 420 全绿（node --test "test/*.test.js"，2026-12-04 P6 后）
-真库 ~/.dsh/mind-data/mind-index.db · 当前运行 schema v13；P2 / P2.1 / P3 / P4 / P5 已重载，P6 待重载
-b_items 125（active / disputed 99；其余保留历史，不物理删除）· 清理 20 条重复或过期 active 记录，另用 supersede 更新 1 条 owner 决策
+真库 ~/.dsh/mind-data/mind-index.db · 当前运行 schema v13；P2 / P2.1 / P3 / P4 / P5 / P6 均已重载
+b_items 126（active / disputed 100；其余保留历史，不物理删除）· 清理 20 条重复或过期 active 记录，另用 supersede 更新 1 条 owner 决策
 b_seats 3 · b_intents 6（含已验收 t-6）· b_projects 1（done）· b_attempts 6
 工具面 9 个名字：7 个原语 + 2 个指路空壳
   实装 remember / recall / forget / correct / status / org / intent（含 submit artifacts · show）
@@ -18,7 +18,7 @@ b_seats 3 · b_intents 6（含已验收 t-6）· b_projects 1（done）· b_atte
 装配：2 段固定文本（目录层 mind:catalog · 提炼指令 mind:extract）+ **3 张自产技能**
   mind-memory（记忆怎么用）· mind-org（席位与派活）· mind-workflow（接需求走的标准流程）
   当前上下文由 mind:catalog 确定性提供；recall search/continue 由模型理解意图后按需调用
-运行边界：P0–P5 已装载并做生产核验；P6 的受约束续接与目录上下文待重载；三屏点击未自动验证
+运行边界：P0–P6 已装载并做生产核验；三屏点击未自动验证
 ```
 
 ## 一·五、P0 可信底座（2026-12-01）
@@ -107,12 +107,13 @@ b_seats 3 · b_intents 6（含已验收 t-6）· b_projects 1（done）· b_atte
 - 生产核验：status.health.summary=ok；duplicates/invalidEdges/orphans 均为 0，缺 ifWrong 与长期零命中只作诊断。
 - 全量 418/418 通过，较 P4 新增 13 项健康/关系测试与 1 项生产接线测试。
 
-## 一·十四、P6 受约束的混合召回与项目续接（2026-12-04，源码已改，待重载）
+## 一·十四、P6 受约束的混合召回与项目续接（2026-12-04，已重载并做生产核验）
 
 - 原始用户消息上的宽泛词面预注入退出主链；mind:catalog 改为确定性当前项目、目标、未结任务和 pinned，未绑子代理不看到项目任务。
 - `recall mode=continue` 返回项目目标、未结任务和 project scope 最近进度正文；普通 search 仍按 query/ids 工作，`need=false` 可明确跳过。
 - continue 的任务继续套 P3 可读域；普通子代理不能通过 member/projects 换身份或跨项目，ids 未授权进入 denied，不泄漏正文、不记 hit。
 - 不新增独立 LLM planner；当前模型先理解意图，再选择 search/continue，根据结果迭代。
+- 生产核验：根 Lead continue 返回 repos 进度；未绑子代理跨项目 projects 被拒，continue 的 tasks=0；p6-silence-probe 第一条无自动召回块。
 - 旧预注入模块及测试移除，新增续接、按 id 权限与生产入口测试；全量 420/420 通过。
 
 
@@ -156,7 +157,7 @@ b_seats 3 · b_intents 6（含已验收 t-6）· b_projects 1（done）· b_atte
 | 缺口 | 现在为什么不做 |
 |---|---|
 | **工具库的「用法卡」这半边** | `tools/` 下的脚本还没有一张把它们写成可复用做法的卡；三张技能卡管的是记忆 / 组织 / 流程的**规矩**，不是脚本用法 |
-| **知识库的形态没定义** | 蓝图只说"知识库"三个字，没定义它存什么（对应 `b_items` 的哪一类？还是另开表？）。当前 125 条也不证明需要另拆 schema |
+| **知识库的形态没定义** | 蓝图只说"知识库"三个字，没定义它存什么（对应 `b_items` 的哪一类？还是另开表？）。当前 126 条也不证明需要另拆 schema |
 | 召回语义（只有词面 bigram） | P6 已有按需 search/continue 与确定性上下文，向量/语义召回仍没有；继续积累误召回与漏召回样本 |
 | 自动提炼与冲突归因 | P5 已有只读体检与可见待办；后台自动提炼、冲突归因和自动处置仍不实现，先让模型看到真实健康问题 |
 | 记忆可见性的安全边界 | P3 已收口任务动作与席位绑定活性；但 scope 仍是检索过滤，显式 member/projects/ids 不能被当成安全授权 |
