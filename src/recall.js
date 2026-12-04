@@ -34,6 +34,7 @@ export const FULL_COLUMNS = `
  * @typedef {object} Viewer
  * @property {string} member
  * @property {string[]} projects
+ * @property {boolean} [lead]  组织级 Lead：按 id 取时全组织可读
  */
 
 /**
@@ -44,22 +45,27 @@ export const FULL_COLUMNS = `
  * @param {string[]} [q.ids]     按 id 取（标题层之后最常用）
  * @param {string} [q.query]     重新检索
  * @param {Viewer} [q.viewer]
+ * @param {boolean} [q.enforceScope=false]  仅对 ids 路径启用可见 scope 闸门
  * @param {number} [q.limit=8]
  * @param {{kind:string, stage:string, weight:number}[]} [q.kinds]
  *   **成熟度权重**。给了就按它排序；不给就保持 bm25 / id 原序（= 现状，一字不改）。
  *   为什么不在这里直接 import `MATURITY_WEIGHT`：那是**策略常量**（`[拍板]` 0.9/1.0/1.05），
  *   住的模块是 `maturity.js`；排序是 `recall.js` 的事。策略由调用方（工具层）给，
  *   这一层只管"怎么排"。同一件事写在两层 = 两处漂移，这个仓库栽过四次。
- * @returns {{items:object[], missing?:string[]}}
+ * @returns {{items:object[], denied?:string[], missing?:string[]}}
  */
 export function recall(db, q) {
   const rows = q.ids?.length ? byIds(db, q.ids) : byQuery(db, q);
+  const enforceIds = q.enforceScope === true && Boolean(q.ids?.length);
+  const access = enforceIds
+    ? authorizeIds(db, rows, q.viewer)
+    : { rows, deniedIds: new Set() };
   // 命中词：与 byQuery **同一个代表取样口径**（最多 6 项，覆盖首末），每个条目最多显示 2 个
   const qbis = q.query ? selectQueryTerms(q.query) : [];
   const lookup = (id) => db.prepare('SELECT state, outcome FROM b_items WHERE id = ?').get(id);
   const weightOf = weightTable(q.kinds);
 
-  const items = rows.map((r) => {
+  const items = access.rows.map((r) => {
     const m = maturity(r, lookup);
     const stale = isStale(r);
     return {
@@ -90,8 +96,13 @@ export function recall(db, q) {
   if (ordered.length) touch(db, ordered.map((x) => x.id));
 
   const found = new Set(ordered.map((x) => x.id));
-  const missing = (q.ids ?? []).filter((id) => !found.has(id));
-  return missing.length ? { items: ordered, missing } : { items: ordered };
+  const denied = enforceIds ? q.ids.filter((id) => access.deniedIds.has(id)) : [];
+  const missing = (q.ids ?? []).filter((id) => !found.has(id) && !access.deniedIds.has(id));
+  return {
+    items: ordered,
+    ...(denied.length ? { denied } : {}),
+    ...(missing.length ? { missing } : {}),
+  };
 }
 
 /**
@@ -156,6 +167,25 @@ function rankByMaturity(items, weightOf) {
 function byIds(db, ids) {
   const ph = ids.map(() => '?').join(',');
   return db.prepare(`SELECT ${FULL_COLUMNS} FROM b_items WHERE id IN (${ph})`).all(...ids);
+}
+
+/**
+ * ids 路径的可见性闸门。先分流再映射正文，未授权条目不会进入排序、返回或 touch。
+ * Lead 是组织级身份，包含其他席位的私有条目；普通 viewer 严格复用 viewerScopes。
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {object[]} rows
+ * @param {Viewer} [viewer]
+ */
+function authorizeIds(db, rows, viewer) {
+  if (viewer?.lead === true) return { rows, deniedIds: new Set() };
+  const scopes = new Set(viewerScopes(db, viewer).map((s) => JSON.stringify([s.kind, s.id])));
+  const allowed = [];
+  const deniedIds = new Set();
+  for (const row of rows) {
+    if (scopes.has(JSON.stringify([row.scope_kind, row.scope_id]))) allowed.push(row);
+    else deniedIds.add(row.id);
+  }
+  return { rows: allowed, deniedIds };
 }
 
 /**

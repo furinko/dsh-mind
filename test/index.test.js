@@ -479,7 +479,9 @@ test('session/event 能把 mind/* 事件折进索引（按 id 可回读）', asy
     },
   );
 
-  const r = await h.tools.get('recall').execute({ ids: ['i_x1'] }, {});
+  const r = await h.tools.get('recall').execute({ ids: ['i_x1'] }, {
+    agent: { session: { id: 'lead', header: {} } },
+  });
   assert.equal(r.items.length, 1, '事件应已落进 b_items');
   assert.equal(r.items[0].title, '美术资源统一放在 assets/art');
   assert.equal(r.items[0].trust, 'A');
@@ -1018,9 +1020,10 @@ test('【生产入口】批量部分失败与 conflict 回执仍是 lossless JSO
   assert.equal(Object.hasOwn(out.results[1], 'id'), false, '失败项不应携带值为 undefined 的 id');
   assert.match(out.results[2].reason, /evidence/);
 
-  const goodRead = await h.tools.get('recall').execute({ ids: [out.results[0].id] }, {});
+  const leadArgs = { agent: { session: { id: 'lead', header: {} } } };
+  const goodRead = await h.tools.get('recall').execute({ ids: [out.results[0].id] }, leadArgs);
   assert.equal(goodRead.items.length, 1, '后续冲突不能回滚已成功的条目');
-  const original = await h.tools.get('recall').execute({ ids: [existing.id] }, {});
+  const original = await h.tools.get('recall').execute({ ids: [existing.id] }, leadArgs);
   assert.equal(original.items[0].evidence, '原始证据', 'conflict 不得覆盖原证据');
   assert.equal(original.items[0].sourceRef, 'docs/original.md');
 });
@@ -1040,7 +1043,9 @@ test('【生产入口】同标题按 project 与 kind 隔离，第二次写入�
   assert.deepEqual(out.results.map((r) => r.action), ['added', 'added', 'added']);
   assert.equal(new Set(out.results.map((r) => r.id)).size, 3);
 
-  const recalled = await h.tools.get('recall').execute({ ids: out.results.map((r) => r.id) }, {});
+  const recalled = await h.tools.get('recall').execute({ ids: out.results.map((r) => r.id) }, {
+    agent: { session: { id: 'lead', header: {} } },
+  });
   const byId = new Map(recalled.items.map((item) => [item.id, item]));
   const ordered = out.results.map((result) => byId.get(result.id));
   assert.deepEqual(ordered.map((r) => [r.scope, r.kind, r.evidence, r.sourceRef]), [
@@ -1289,18 +1294,21 @@ test('【生产入口·v7】同 post 跨项目可见；不同 post 不可见', a
     const h = boot({ db: dbFile, postsDir, services: { skills: { get: async () => undefined } } });
     await settle();
     const recall = h.tools.get('recall');
+    const leadArgs = { agent: { session: { id: 'root-lead', header: {} } } };
 
     // 同 post、不同项目（p1 与 p2）都能看到那条岗位级经验
     for (const [member, project] of [['art-p1', 'p1'], ['art-p2', 'p2']]) {
-      const r = await recall.execute({ ids: ['i_art', 'i_oth'], member, projects: [project] }, {});
-      assert.equal(r.items.length, 2, '按 id 取不受 scope 限制');
-      const q = await recall.execute({ query: '回滚冻结', member, projects: [project] }, {});
+      const r = await recall.execute({ ids: ['i_art', 'i_oth'], member, projects: [project] }, leadArgs);
+      assert.equal(r.items.length, 1, '按 id 也必须受 scope 限制');
+      assert.equal(r.items[0].id, 'i_art');
+      assert.deepEqual(r.denied, ['i_oth']);
+      const q = await recall.execute({ query: '回滚冻结', member, projects: [project] }, leadArgs);
       assert.ok(q.items.some((x) => x.id === 'i_art'), `${member} 应能看到本岗位的岗位级经验`);
       assert.ok(!q.items.some((x) => x.id === 'i_oth'), `${member} 不该看到别的岗位的经验`);
     }
 
     // 别的岗位的席位看得见自己那条，看不见 art-lead 那条
-    const q2 = await recall.execute({ query: '回滚冻结', member: 'oth-p1', projects: ['p1'] }, {});
+    const q2 = await recall.execute({ query: '回滚冻结', member: 'oth-p1', projects: ['p1'] }, leadArgs);
     assert.ok(!q2.items.some((x) => x.id === 'i_art'), '不同 post 不可见');
   } finally {
     process.env.MIND_INDEX_DB = prevDb;

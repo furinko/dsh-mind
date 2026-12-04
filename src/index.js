@@ -17,7 +17,6 @@ import { registerMindSkills } from './skills.js';
 import { registerBoardRoute, BOARD_PATH } from './board.js';
 import { write, setState, supersede, KINDS, SOURCE_TYPES } from './memory.js';
 import { headlines, renderHeadlines } from './headlines.js';
-import { recallQuery, recallContext, createRecallMessage } from './recall-context.js';
 import { replaySession } from './replay.js';
 import { sessionBlock, markAllSkillRefsStale, refreshSkillRefs, noteSkillsSeen,
   openSeat, archiveSeat, bindSeat, unbindSeat, clearSeatBinding, setSkillRefs, seatStatus } from './org.js';
@@ -27,6 +26,7 @@ import { openProject, listProjects, closeProject, reopenProject, listProjectEven
 import { linkIntentTeam, listIntentTeamLinks } from './team-links.js';
 import { indexPosts } from './posts.js';
 import { memoryHealth } from './health.js';
+import { continuationContext } from './continuation.js';
 
 export const name = 'dsh-mind';
 /**
@@ -283,8 +283,14 @@ function sessionLiveOf(env, sessionId) {
  * @param {{member?:string, projects?:string[]}} args - 调用方显式给的就**不覆盖**
  * @returns {{member:string, projects:string[], auto:boolean, lead:boolean}}
  */
+function projectOfCwd(cwd) {
+  if (typeof cwd !== 'string' || !cwd) return null;
+  return cwd.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || null;
+}
+
 function viewerOf(db, args2, args = {}) {
   const sessionId = callerSessionId(args2);
+  const isRoot = callerIsRoot(args2);
   let seatMember = null;
   let seatProject = null;
   if (sessionId) {
@@ -296,25 +302,32 @@ function viewerOf(db, args2, args = {}) {
     } catch { /* 读不出来就当没绑：不猜 */ }
   }
 
-  const member = args.member ?? seatMember ?? 'lead';
-
-  let projects = Array.isArray(args.projects) ? [...args.projects] : [];
-  let auto = false;
-  if (projects.length === 0) {
-    if (seatProject) { projects.push(seatProject); auto = true; }
-    // 会话 header 的 cwd：`.../repos/dsh-mind` → `dsh-mind`；取不到就什么都不加
-    const cwd = args2?.agent?.session?.header?.cwd;
-    if (typeof cwd === 'string' && cwd) {
-      const leaf = cwd.replace(/[\\/]+$/, '').split(/[\\/]/).pop();
-      if (leaf && !projects.includes(leaf)) { projects.push(leaf); auto = true; }
-    }
+  if (!isRoot && args.member !== undefined && args.member !== seatMember) {
+    return { error: '普通子代理不能通过 member 换成其他身份；只能使用当前绑定席位' };
   }
-  const lead = !seatMember
-    && args.member === undefined
-    && !Array.isArray(args.projects)
-    && callerIsRoot(args2);
-  if (lead) auto = true;
-  return { member, projects, auto, lead };
+  const member = isRoot ? (args.member ?? seatMember ?? 'lead') : (seatMember ?? 'lead');
+  const cwdProject = projectOfCwd(args2?.agent?.session?.header?.cwd);
+  const allowedProjects = new Set([seatProject, cwdProject].filter(Boolean));
+  let projects = [];
+  if (Array.isArray(args.projects)) {
+    projects = [...new Set(args.projects.map((p) => String(p).trim()).filter(Boolean))];
+    if (!isRoot) {
+      const denied = projects.filter((p) => !allowedProjects.has(p));
+      if (denied.length) {
+        return { error: `当前会话不能读取项目：${denied.join(', ')}；projects 不能越过席位与 cwd 范围` };
+      }
+    }
+  } else {
+    if (seatProject) projects.push(seatProject);
+    if (cwdProject && !projects.includes(cwdProject)) projects.push(cwdProject);
+  }
+  const lead = !seatMember && args.member === undefined && !Array.isArray(args.projects) && isRoot;
+  return {
+    member, projects, lead,
+    auto: !Array.isArray(args.projects),
+    currentProject: seatProject ?? cwdProject,
+    sessionId,
+  };
 }
 
 /**
@@ -334,38 +347,69 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
     {
       name: 'recall',
       description:
-        '取记忆详情。给 ids 按 id 取正文；给 query 重新检索。' +
-        '不传 member / projects 时按**本会话绑定的席位与所在项目**取视角（不需要自己指定）。' +
-        '每条的 why 字段说明它是哪个 scope、多可信、到什么成熟度。',
+        '先理解用户意图，再决定是否取记忆。mode=search（默认）按 ids/query 检索；' +
+        'mode=continue 取当前项目目标、未结任务与最近进度，用于“继续/接着做”。' +
+        'need=false 表示无需召回。member/projects/ids 都受当前会话权限约束。',
       parameters: {
         type: 'object',
         properties: {
-          ids: { type: 'array', items: { type: 'string' }, description: '标题层看到的 id' },
+          mode: { type: 'string', enum: ['search', 'continue'], description: 'search 默认；continue 用于项目续接' },
+          need: { type: 'boolean', description: '理解后判断无需记忆时传 false' },
+          projectId: { type: 'string', description: 'continue 的目标项目；缺省取当前席位或 cwd 项目' },
+          reason: { type: 'string', description: '一句话说明为什么需要这次召回' },
+          ids: { type: 'array', items: { type: 'string' }, description: '已知且当前视角可读的条目 id' },
           query: { type: 'string', description: '没看到想要的标题时，换个说法再查' },
           limit: { type: 'number', description: '默认 8，上限 32' },
-          member: { type: 'string', description: '可选：换一个成员视角，如 gameX/art（缺省=本会话绑定的席位）' },
-          projects: { type: 'array', items: { type: 'string' }, description: '可选：换项目视角（缺省=本会话所在项目）' },
+          member: { type: 'string', description: '根 Lead 可指定其他成员视角；普通子代理不可换身份' },
+          projects: { type: 'array', items: { type: 'string' }, description: '可选项目子集；普通子代理不能越过席位与 cwd 范围' },
         },
       },
-      output: out({ type: 'object', properties: { items: { type: 'array' } }, required: ['items'] }),
+      output: out({
+        type: 'object',
+        properties: {
+          items: { type: 'array' }, tasks: { type: 'array' }, memory: { type: 'array' },
+          project: { oneOf: [{ type: 'object' }, { type: 'null' }] }, projectId: { type: 'string' },
+          denied: { type: 'array' }, skipped: { type: 'boolean' },
+        },
+      }),
       async execute(args, args2) {
+        if (args.need === false) {
+          return { ok: true, skipped: true, reason: args.reason ?? '当前问题不需要历史记忆' };
+        }
+        const viewer = viewerOf(db, args2, args);
+        if (viewer.error) return { ok: false, reason: viewer.error };
+        if (args.mode === 'continue') {
+          const projectId = String(args.projectId ?? viewer.currentProject ?? '').trim();
+          if (!projectId) return { ok: false, reason: 'continue 需要 projectId，或当前席位/cwd 项目线索' };
+          if (!viewer.lead && !viewer.projects.includes(projectId)) {
+            return { ok: false, reason: `当前会话不能续接项目 ${projectId}` };
+          }
+          const context = continuationContext(db, { projectId, limit: args.limit });
+          if (!context.ok) return context;
+          // P3 的任务读域不能因 continue 旁路失效；项目记忆已经过 viewer.projects 约束。
+          const readable = listIntents(db, {
+            callerIsLead: callerIsRoot(args2), callerSessionId: callerSessionId(args2),
+          });
+          const readableIds = new Set(readable.map((task) => task.id));
+          context.tasks = context.tasks.filter((task) => readableIds.has(task.id));
+          return { ...context, mode: 'continue', ...(args.reason ? { reason: args.reason } : {}) };
+        }
+
         // **权重的另一维在 `kinds` 的名字里**：每一项必须带 `kind`，否则 `weightTable` 整批作废。
-        // 维度只有两维：(kind, stage)。`kind` 的全集是 `KINDS`。
         const kinds = KINDS.flatMap((kind) => Object.entries(MATURITY_WEIGHT)
           .map(([stage, weight]) => ({ kind, stage, weight })));
-        return recall(db, {
+        const result = recall(db, {
           ids: args.ids,
           query: args.query,
           limit: args.limit,
-          // 调用方显式给的就用给的；没给就按本会话（席位 + 项目）补，见 viewerOf
-          viewer: viewerOf(db, args2, args),
-          // **成熟度权重在这里接上**（生产入口：工具 → recall）。以前 `MATURITY_WEIGHT`
-          // 只在优先级测试里被读过，`why` 里那句「结论级 / 单次观察」也就只是个装饰——
-          // 「结论比观察更值得先看」这条规则从来没有作用于任何真实路径。
-          // 形状刻意做成 `[{kind, stage, weight}]`：SQLite 没有"按 JSON 常量表加权"的能力，
-          // 排序权重要么进 C 表达式、要么进 SQL 参数；后者是显式的、可测的。
+          viewer,
+          enforceScope: true,
           kinds,
         });
+        return {
+          ok: true, mode: 'search', ...result,
+          ...(args.reason ? { reason: args.reason } : {}),
+        };
       },
     },
 
@@ -1270,6 +1314,7 @@ export function apply(ctx) {
           const isRoot = Boolean(sessionId && header && header.origin !== 'subagent');
           return sessionBlock(db, {
             hasSkills: live, sessionId, isRoot,
+            projectHint: projectOfCwd(header?.cwd),
             isSessionLive: (id) => sessionLiveOf(env, id),
           });
         } catch (e) {
@@ -1303,25 +1348,8 @@ export function apply(ctx) {
     }
   });
 
-  // 自动召回走 durable inbox，不走 systemPrompt：当前安装的宿主在 prompt 装配后才提交
-  // 本轮用户消息，section 拿不到当前查询。inbox/inserted 则在 wake 前同步发生；
-  // 这里用 agent.inject() 写入下一条可持久化上下文，恢复与重放仍能还原模型所见。
-  ctx.on('agent/inbox/inserted', (payload) => {
-    try {
-      const { agent, message } = payload ?? {};
-      const query = recallQuery(message);
-      if (!query || !agent?.session || typeof agent.inject !== 'function') return;
-      const viewer = viewerOf(db, { agent: { session: agent.session } });
-      const result = recallContext(db, { query, viewer });
-      if (result.lexicalError) ctx.logger?.warn?.(`[mind] 自动召回检索失败：${result.lexicalError}`);
-      if (!result.text) return;
-      // createRecallMessage 的 source.kind='dsh-mind'，userQuery 会跳过它，不会递归注入。
-      agent.inject(createRecallMessage(result.text));
-    } catch (e) {
-      // 召回是补充能力；一次索引错误不能阻断用户输入进入正常对话。
-      ctx.logger?.warn?.(`[mind] 自动召回注入失败：${e?.message ?? e}`);
-    }
-  });
+  // P6 不再从原始用户消息自动撒词面候选。确定性项目/席位/任务上下文在
+  // mind:catalog 中提供；模型先理解意图，再通过受约束的 recall 工具取详情。
 
   // 订阅会话事件流，增量折叠进索引。只认 mind/* 类型。
   ctx.on('session/event', (session, event) => {

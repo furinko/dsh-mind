@@ -615,6 +615,41 @@ export function renderPending(db) {
 }
 
 /**
+ * 理解前的确定性上下文：当前项目、有效任务与用户 pinned。
+ * 不做词面猜测；任务只对根 Lead 或已绑定席位展示。
+ */
+function currentContextBlock(db, { projectHint, visible, canReadTasks }) {
+  const lines = [];
+  if (projectHint) {
+    const project = db.prepare(
+      'SELECT goal, state, owner_seat_id FROM b_projects WHERE project_id = ?',
+    ).get(projectHint);
+    lines.push(`项目：${projectHint}${project ? ` · ${project.state}` : '（未登记 Project）'}`);
+    if (project) lines.push(`目标：${project.goal} · owner ${project.owner_seat_id}`);
+    if (canReadTasks) {
+      const tasks = db.prepare(`
+        SELECT id, title, state FROM b_intents
+        WHERE project_id = ? AND state NOT IN ('done','cancelled','abandoned')
+        ORDER BY last_activity_at DESC, created_at DESC LIMIT 3
+      `).all(projectHint);
+      const count = Number(db.prepare(`
+        SELECT COUNT(*) AS n FROM b_intents
+        WHERE project_id = ? AND state NOT IN ('done','cancelled','abandoned')
+      `).get(projectHint)?.n ?? 0);
+      lines.push(`未结任务：${count} 条${tasks.map((t) => ` · [${t.id}] ${t.title} · ${t.state}`).join('')}`);
+    }
+  }
+  if (visible) {
+    const pinned = db.prepare(`
+      SELECT id, title, scope_kind, scope_id FROM b_items
+      WHERE pinned = 1 AND state IN ('active','disputed') ORDER BY updated_at DESC
+    `).all().filter((row) => visible.has(scopeKey(row.scope_kind, row.scope_id)));
+    for (const item of pinned.slice(0, 3)) lines.push(`钉住：[${item.id}] ${item.title}`);
+  }
+  return lines.length ? `## 当前上下文\n${lines.join('\n')}` : '';
+}
+
+/**
  * 目录层整段：记忆存量 + 席位（按会话过滤）+ 任务 + 待处理。一轮不变，吃满前缀缓存。
  *
  * **装配期可以知道"我是谁"**：真机实测 `systemPrompt.section({text})` 的 thunk 收一个
@@ -630,7 +665,7 @@ export function renderPending(db) {
  *
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {{knownPosts?:Set<string>, hasSkills?:boolean, sessionId?:string|null, isRoot?:boolean,
- *   isSessionLive?:(sessionId:string)=>boolean|undefined}} [opts]
+ *   projectHint?:string|null, isSessionLive?:(sessionId:string)=>boolean|undefined}} [opts]
  * @returns {string}
  */
 export function sessionBlock(db, opts = {}) {
@@ -669,6 +704,11 @@ export function sessionBlock(db, opts = {}) {
         : `## 记忆存量（全部 scope）\n${shown.map((r) => `${r.scope}(${r.n})`).join(' · ')}\n（本会话未绑席位：这些默认不可见，要取先 \`org bind\`）`)
     : '';
 
+  const current = currentContextBlock(db, {
+    projectHint: opts.projectHint ?? myProjects[0] ?? null,
+    visible,
+    canReadTasks: opts.isRoot === true || mySeatIds.length > 0,
+  });
   const seatsAll = seatStatus(db, opts);
 
   const mine = mySeatIds.length ? seatsAll.find((s) => s.seatId === mySeatIds[0]) : undefined;
@@ -686,5 +726,5 @@ export function sessionBlock(db, opts = {}) {
   }
 
   const pending = renderPending(db);
-  return [memory, seatText, taskText, pending].filter(Boolean).join('\n\n');
+  return [current, memory, seatText, taskText, pending].filter(Boolean).join('\n\n');
 }

@@ -1,0 +1,99 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { apply } from '../src/index.js';
+import { openIndex } from '../src/db.js';
+import { write } from '../src/memory.js';
+import { openSeat } from '../src/org.js';
+import { openProject } from '../src/projects.js';
+import { openIntent } from '../src/intents.js';
+
+function boot() {
+  const tools = new Map();
+  const handlers = new Map();
+  const sections = [];
+  const effects = [];
+  const ctx = {
+    get(name) {
+      if (name === 'systemPrompt') return { section(def) { sections.push(def); return () => {}; } };
+      return undefined;
+    },
+    tools: { register(def) { tools.set(def.name, def); return () => tools.delete(def.name); } },
+    on(name, fn) { handlers.set(name, fn); return () => handlers.delete(name); },
+    effect(fn) { const dispose = fn(); effects.push(dispose); return dispose; },
+    logger: { info() {}, warn() {} },
+  };
+  apply(ctx);
+  return { tools, handlers, sections, effects };
+}
+
+test('生产入口：确定性续接与受约束 recall，不再注册词面预注入', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'mind-intent-recall-'));
+  const file = join(dir, 'mind.db');
+  const previous = { db: process.env.MIND_INDEX_DB, posts: process.env.MIND_POSTS_DIR };
+  process.env.MIND_INDEX_DB = file;
+  process.env.MIND_POSTS_DIR = join(dir, 'no-posts');
+  const db = openIndex(file);
+  openSeat(db, { seat_id: 'owner', post_id: 'plugin-eng', project_id: 'repos' });
+  openProject(db, { project_id: 'repos', goal: '完成项目续接', owner_seat_id: 'owner' });
+  const intent = openIntent(db, {
+    title: '完成召回规划', criteria: '通过生产测试', projectId: 'repos',
+    callerIsLead: true, callerSessionId: 'root',
+  });
+  assert.equal(intent.ok, true);
+  const progress = write(db, {
+    kind: 'fact', title: '上次进度已完成检索接口', body: '下一步接入权限',
+    sourceType: 'verified', evidence: '核对过', ifWrong: '续接行为会不同', supports: [], scope: 'project:repos',
+  });
+  const pinned = write(db, {
+    kind: 'preference', title: '用户钉住的部署红线', sourceType: 'user-stated', evidence: '别忘',
+    ifWrong: '会漏掉用户要求', supports: [], scope: 'project:repos', pinned: true,
+  });
+  const other = write(db, {
+    kind: 'fact', title: '外部项目私有进度', sourceType: 'verified', evidence: '核对过',
+    ifWrong: '权限行为会不同', supports: [], scope: 'project:other',
+  });
+  assert.ok(progress.ok && pinned.ok && other.ok);
+  db.close();
+
+  const h = boot();
+  const rootArgs = { agent: { session: { id: 'root', header: { cwd: 'C:/work/repos' } } } };
+  const childArgs = { agent: { session: { id: 'child', header: { cwd: 'C:/work/repos', origin: 'subagent' } } } };
+  try {
+    assert.equal(h.handlers.get('agent/inbox/inserted'), undefined, '不再注册原始输入词面预注入');
+    const catalog = h.sections.find((section) => section.name === 'mind:catalog').text(rootArgs);
+    assert.match(catalog, /当前上下文/);
+    assert.match(catalog, /完成项目续接/);
+    assert.match(catalog, /完成召回规划/);
+    assert.match(catalog, /用户钉住的部署红线/);
+
+    const recall = h.tools.get('recall');
+    const context = await recall.execute({ mode: 'continue', reason: '继续当前项目' }, rootArgs);
+    assert.equal(context.ok, true, context.reason);
+    assert.equal(context.project.goal, '完成项目续接');
+    assert.deepEqual(context.tasks.map((task) => task.id), [intent.id]);
+    assert.equal(context.memory.find((item) => item.id === progress.id).body, '下一步接入权限');
+
+    const childContext = await recall.execute({ mode: 'continue' }, childArgs);
+    assert.deepEqual(childContext.tasks, [], '未绑子代理不能借 continue 读项目任务');
+    assert.ok(childContext.memory.some((item) => item.id === progress.id));
+
+    assert.equal((await recall.execute({ need: false }, childArgs)).skipped, true);
+    assert.equal((await recall.execute({ query: '部署', projects: ['other'] }, childArgs)).ok, false);
+    assert.equal((await recall.execute({ query: '部署', member: 'lead' }, childArgs)).ok, false);
+    const denied = await recall.execute({ ids: [other.id] }, childArgs);
+    assert.deepEqual(denied.denied, [other.id]);
+    assert.equal(denied.items.length, 0);
+    const leadRead = await recall.execute({ ids: [other.id] }, rootArgs);
+    assert.equal(leadRead.items.length, 1, '根 Lead 仍可读全组织');
+  } finally {
+    for (const dispose of h.effects) {
+      try { dispose?.(); } catch { /* 测试清理 */ }
+    }
+    if (previous.db === undefined) delete process.env.MIND_INDEX_DB; else process.env.MIND_INDEX_DB = previous.db;
+    if (previous.posts === undefined) delete process.env.MIND_POSTS_DIR; else process.env.MIND_POSTS_DIR = previous.posts;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
