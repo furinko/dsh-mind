@@ -9,7 +9,7 @@ Updated: 2026-12-03。**本文件只写"现在是什么样"，历史见 git 与�
 ```
 分支 main（远端只有单提交 817eea1；完整 456 提交在 local-full-history/2026-11-30）
 版本 3.0.0-alpha.1 · 测试 397 全绿（node --test "test/*.test.js"，2026-12-04 P3 后）
-真库 ~/.dsh/mind-data/mind-index.db · 当前运行 schema v13；P2 / P2.1 已重载，P3 待重载
+真库 ~/.dsh/mind-data/mind-index.db · 当前运行 schema v13；P2 / P2.1 / P3 均已重载
 b_items 122（active / disputed 96；其余保留历史，不物理删除）· 清理 20 条重复或过期 active 记录，另用 supersede 更新 1 条 owner 决策
 b_seats 3 · b_intents 6（含已验收 t-6）· b_projects 1（done）· b_attempts 6
 工具面 9 个名字：7 个原语 + 2 个指路空壳
@@ -18,7 +18,7 @@ b_seats 3 · b_intents 6（含已验收 t-6）· b_projects 1（done）· b_atte
 装配：2 段固定文本（目录层 mind:catalog · 提炼指令 mind:extract）+ **3 张自产技能**
   mind-memory（记忆怎么用）· mind-org（席位与派活）· mind-workflow（接需求走的标准流程）
   自动召回走 agent/inbox/inserted → agent.inject() 的 durable inbox，不塞进 systemPrompt
-运行边界：P0–P2.1 已装载并做生产核验；P3 的权限矩阵与席位活性待重载；低信息注入抑制未另做用户输入验证；三屏点击未自动验证
+运行边界：P0–P3 已装载并做生产核验；低信息注入抑制未另做用户输入验证；三屏点击未自动验证
 ```
 
 ## 一·五、P0 可信底座（2026-12-01）
@@ -77,13 +77,14 @@ b_seats 3 · b_intents 6（含已验收 t-6）· b_projects 1（done）· b_atte
 - 全量 385/385 通过；5000 条 recall P99 9.672ms、1000 次写入均值 0.503ms，均通过既有门槛。
 - 重载核验：插件禁用→启用均 application=applied；新版技能含低信息过滤说明；真实长查询将“低信息输入不触发词面召回，长查询覆盖首末”排在第一。
 
-## 一·十一、P3 组织权限与席位活性（2026-12-04，源码已改，待重载）
+## 一·十一、P3 组织权限与席位活性（2026-12-04，已重载并做生产核验）
 
 - `intent open / delegate`、`org open / archive` 只允许根 Lead；子代理与缺会话明确拒绝。submit 四路与 Lead/owner 分层验收保持原样。
 - `show / team_links` 共用 Lead、当前责任席位、当前项目 owner 的读域；`list` 只返回该域内任务，无项目未派任务仅 Lead 可读。
 - `org unbind` 支持根 Lead 或当前绑定会话，其他会话不能解绑；`agent/disposed` 自动清理其全部活跃席位绑定，不改 readiness/roles/任务。
 - `bindingLive` 分在线、失效、未知三态；目录、看板和 UI 不再把历史绑定冒充在线，活性不改写席位状态。
 - `t-6` 已通过 seat 授权交卷并由 Lead 验收 done，attempts 与 artifacts 留痕；reindex 新增/修改岗位卡用例通过。
+- 生产核验：重载后 org unbind 成功，历史绑定显示 bindingLive=false；真实未绑子代理的 intent open 与 show t-6 均被拒绝，未创建任务。
 - 全量 397/397 通过；较 P2.1 增加 12 项权限与生命周期用例，没有删用例。
 
 
