@@ -18,7 +18,7 @@
 项目无运行时 npm 依赖。使用 `package.json` 支持的 Node 版本（`engines` 要求 ≥24.9.0，本轮实测 24.21.0），在仓库根目录执行：
 
 ```powershell
-node --test "test/*.test.js"        # 2026-12-04 实测 404 pass / 0 fail
+node --test "test/*.test.js"        # 2026-12-04 实测 418 pass / 0 fail
 node scripts/smoke.mjs              # 同日实测 SMOKE OK / exit 0
 node scripts/verify-profile-install.mjs --selftest
 node scripts/backup-mind.mjs --help

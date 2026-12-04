@@ -190,6 +190,12 @@ window.__ModuleLoader__.load({
   function MemoryTab({ data }) {
     const mem = data && data.memory;
     if (!mem) return empty('没有读到记忆数据');
+    const health = mem.health;
+    const healthLines = health ? [
+      `状态：${health.summary?.status === 'attention' ? '需要处理' : '正常'}`,
+      `重复 ${health.duplicates?.count ?? 0} 组 · 坏边 ${health.derivedEdges?.invalid?.count ?? 0} · 争议 ${health.disputed?.count ?? 0} · 证据失效 ${health.maturity?.staleEvidence?.count ?? 0}`,
+      `长期零命中 ${health.zeroHit?.count ?? 0} · 过期工具 ${health.staleTools?.count ?? 0} · 缺 ifWrong ${health.missingIfWrong?.count ?? 0}（仅诊断）`,
+    ] : [];
     return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 10 } },
       h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 8 } },
         stat('可读存量', mem.totals.live, 'active + disputed'),
@@ -205,6 +211,10 @@ window.__ModuleLoader__.load({
         h('div', { style: { fontSize: 12, opacity: 0.78, lineHeight: 1.7 } },
           (mem.kinds || []).map((k) => `${k.kind}(${k.n})`).join(' · ')),
         '还没有记忆', (mem.kinds || []).length > 0),
+
+      section('记忆健康',
+        h('div', { style: { fontSize: 12, opacity: 0.78, lineHeight: 1.7 } }, healthLines.join('\n')),
+        health ? '未见需要处理的记忆问题' : '当前快照未提供健康信息', Boolean(health)),
 
       section('最近更新',
         ul(...mem.recent.slice(0, 12).map((r) => row(

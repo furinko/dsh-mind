@@ -17,6 +17,7 @@
 import { catalog, stats, orphans } from './db.js';
 import { seatStatus } from './org.js';
 import { listProjects } from './projects.js';
+import { memoryHealth } from './health.js';
 
 /** 路由前缀。一条 exact 路由 + 一个路径，够用就不开第二种。 */
 export const BOARD_PATH = '/mind-board/snapshot';
@@ -38,6 +39,7 @@ export function boardSnapshot(db, opts = {}) {
   const notices = [];
 
   const counts = stats(db);
+  const health = memoryHealth(db);
   const scopes = catalog(db);
 
   // ① 现在：席位在做什么、哪些等验收、哪些派出去没回
@@ -144,6 +146,7 @@ export function boardSnapshot(db, opts = {}) {
     },
     memory: {
       totals: { all: counts.items, live: activeTotal, edges: evidenceEdges, graphEdges },
+      health,
       // 存量口径就是 `catalog()`：它只数可读存量（active / disputed），与目录层同一个来源
       scopes: scopes.map((s) => ({ scope: s.scope, n: s.n })),
       kinds: kindRows.map((r) => ({ kind: r.kind, n: Number(r.n) })),

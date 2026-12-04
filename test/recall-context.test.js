@@ -53,7 +53,7 @@ test('只认真实用户文本，跳过 mind 自己和其他来源', () => {
 
 test('低信息输入退为空查询，保留 pinned 而不制造词面噪声', () => {
   const message = (text) => ({ content: [{ type: 'text', text }], source: { kind: 'user' } });
-  for (const text of ['好的', '继续吧', '重启好啦', '好的。继续吧', '嗯，收到，谢谢']) {
+  for (const text of ['好的', '继续吧', '继续继续', '重启好啦', '好的。继续吧', '好的。继续继续', '嗯，收到，谢谢']) {
     assert.equal(recallQuery(message(text)), '', `不应拿「${text}」做普通词面检索`);
   }
   assert.equal(recallQuery(message('好的，继续处理召回质量')), '继续处理召回质量');

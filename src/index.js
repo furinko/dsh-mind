@@ -26,6 +26,7 @@ import { openIntent, submitIntent, closeIntent, reopenIntent, setIntentBlocked,
 import { openProject, listProjects, closeProject, reopenProject, listProjectEvents } from './projects.js';
 import { linkIntentTeam, listIntentTeamLinks } from './team-links.js';
 import { indexPosts } from './posts.js';
+import { memoryHealth } from './health.js';
 
 export const name = 'dsh-mind';
 /**
@@ -480,7 +481,7 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
 
     {
       name: 'status',
-      description: '自检：存量、分布、索引健康，以及**实际打开的那个库文件**。',
+      description: '自检：存量、分布、索引健康，以及重复/证据/争议/零命中等只读体检；返回实际打开的库文件。',
       parameters: { type: 'object', properties: {} },
       output: out({ type: 'object', properties: { items: { type: 'number' } } }),
       async execute(args, args2) {
@@ -493,7 +494,10 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
         env.probeServicesLive?.();
         // 顺手：离线会话取不取得到 live agent（只测 get，**不真发 followup**）
         env.probeOfflineAgent?.();
-        return { ok: true, ...stats(db), catalog: catalog(db), db: indexPath, callerSession };
+        return {
+          ok: true, ...stats(db), catalog: catalog(db), db: indexPath, callerSession,
+          health: memoryHealth(db),
+        };
       },
     },
 

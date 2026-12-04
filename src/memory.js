@@ -460,7 +460,8 @@ function validateDerivedFrom(list) {
 }
 
 /**
- * 取代：旧条转 superseded，新条记 derived_from。
+ * 取代：旧条转 superseded，新条与旧条用 b_edges(kind='supersedes') 连接。
+ * derived_from 只保留证据，不再混入取代关系，否则每条更正都会被体检误判为证据失效。
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {string} oldId
  * @param {WriteInput} patch
@@ -470,19 +471,34 @@ export function supersede(db, oldId, patch) {
   const old = db.prepare('SELECT * FROM b_items WHERE id = ?').get(oldId);
   if (!old) return { ok: false, reason: 'not_found' };
 
-  const res = write(db, {
-    ...patch,
-    // 取代必须生成新 id；否则同标题更正可能 merged 回旧行，再把唯一一行标成 superseded。
-    skipDedup: true,
-    scope: patch.scope ?? scopeKey(old.scope_kind, old.scope_id),
-    owner: patch.owner ?? old.owner,
-    // 更正通常不改变"错了会怎样"：patch 没给就继承旧条；旧条也没有（v4 前导入的）则要求调用方补
-    ifWrong: patch.ifWrong ?? old.if_wrong ?? undefined,
-    supports: patch.supports ?? JSON.parse(old.supports ?? '[]'),
-    derivedFrom: [...new Set([...(patch.derivedFrom ?? []), oldId])],
-  });
-  if (!res.ok) return res;
+  db.exec('BEGIN');
+  try {
+    const res = write(db, {
+      ...patch,
+      // 取代必须生成新 id；否则同标题更正可能 merged 回旧行，再把唯一一行标成 superseded。
+      skipDedup: true,
+      scope: patch.scope ?? scopeKey(old.scope_kind, old.scope_id),
+      owner: patch.owner ?? old.owner,
+      // 更正通常不改变"错了会怎样"：patch 没给就继承旧条；旧条也没有（v4 前导入的）则要求调用方补
+      ifWrong: patch.ifWrong ?? old.if_wrong ?? undefined,
+      supports: patch.supports ?? JSON.parse(old.supports ?? '[]'),
+      // 证据边只表达证据；调用方显式给的 derivedFrom 保留，旧条关系改存 b_edges。
+      derivedFrom: patch.derivedFrom ?? [],
+    });
+    if (!res.ok) {
+      db.exec('ROLLBACK');
+      return res;
+    }
 
-  setState(db, oldId, 'superseded');
-  return { ok: true, id: res.id, superseded: oldId };
+    setState(db, oldId, 'superseded');
+    db.prepare(`
+      INSERT INTO b_edges(from_id, to_id, kind, weight) VALUES(?,?,'supersedes',1.0)
+      ON CONFLICT(from_id, to_id, kind) DO UPDATE SET weight = 1.0
+    `).run(oldId, res.id);
+    db.exec('COMMIT');
+    return { ok: true, id: res.id, superseded: oldId };
+  } catch (e) {
+    try { db.exec('ROLLBACK'); } catch { /* 保留原始异常 */ }
+    throw e;
+  }
 }

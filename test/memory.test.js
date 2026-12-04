@@ -229,7 +229,7 @@ function scopeOf(row) {
   return row.scope_kind === 'org' ? 'org' : `${row.scope_kind}:${row.scope_id}`;
 }
 
-test('supersede：旧条转 superseded，新条 derived_from 含旧 id', () => {
+test('supersede：旧条转 superseded，证据与取代关系分离', () => {
   const db = fresh();
   const old = write(db, base());
   const res = supersede(db, old.id, {
@@ -246,8 +246,10 @@ test('supersede：旧条转 superseded，新条 derived_from 含旧 id', () => {
   assert.equal(oldRow.state, 'superseded', '旧条不删除，只转状态');
 
   const newRow = db.prepare('SELECT derived_from, supports FROM b_items WHERE id = ?').get(res.id);
-  assert.deepEqual(JSON.parse(newRow.derived_from), [old.id]);
+  assert.deepEqual(JSON.parse(newRow.derived_from), [], '取代关系不能冒充证据');
   assert.deepEqual(JSON.parse(newRow.supports), [], 'supports 应从旧条继承');
+  const edge = db.prepare("SELECT from_id, to_id FROM b_edges WHERE from_id = ? AND to_id = ? AND kind = 'supersedes'").get(old.id, res.id);
+  assert.ok(edge, '旧条与新条必须有独立的 supersedes 图边');
   db.close();
 });
 
@@ -266,7 +268,8 @@ test('supersede 同标题也必须新建活跃行，不能 merged 回旧行再�
   assert.equal(rows.length, 2);
   assert.equal(rows[0].state, 'superseded');
   assert.equal(rows[1].state, 'active');
-  assert.deepEqual(JSON.parse(rows[1].derived_from), [old.id]);
+  assert.deepEqual(JSON.parse(rows[1].derived_from), []);
+  assert.ok(db.prepare("SELECT 1 AS ok FROM b_edges WHERE from_id = ? AND to_id = ? AND kind = 'supersedes'").get(old.id, res.id));
   db.close();
 });
 

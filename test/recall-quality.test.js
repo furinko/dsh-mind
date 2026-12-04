@@ -36,7 +36,7 @@ function query(db, text) {
 test('真实问句：泛化问话与客套继续不应制造召回', () => {
   const db = fixture();
   try {
-    for (const text of ['现在应该做什么', '现在应该做什么啦', '好的。继续吧', '重启好啦']) {
+    for (const text of ['现在应该做什么', '现在应该做什么啦', '好的。继续吧', '继续继续', '重启好啦']) {
       assert.equal(query(db, text), '', `「${text}」不应命中任何普通记忆`);
     }
     const withHostContext = `现在应该做什么\n<system-reminder>\n${TITLES.p3}\n${TITLES.deployDoc}\n</system-reminder>`;

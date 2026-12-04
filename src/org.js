@@ -12,6 +12,7 @@
  * @module mind/org
  */
 import { catalog, orphans, scopeKey, viewerScopes } from './db.js';
+import { duplicateMemoryGroups } from './health.js';
 /** 席位状态枚举。 */
 export const SEAT_STATES = ['active', 'archived'];
 
@@ -593,6 +594,20 @@ export function renderPending(db) {
     const names = rows.slice(0, 2).map((x) => x.id);
     const more = rows.length > 2 ? ` 等 ${rows.length} 个` : '';
     lines.push(`⚠️ ${total} ${text}（${names.join('、')}${more}）`);
+  }
+
+  // ③ 重复与争议：目录只跑轻量重复检测，不在这里做全量成熟度扫描。
+  try {
+    const duplicates = duplicateMemoryGroups(db);
+    if (duplicates.length) {
+      const names = duplicates.slice(0, 2).map((x) => x.title);
+      const more = duplicates.length > 2 ? ` 等 ${duplicates.length} 组` : '';
+      lines.push(`⚠️ ${duplicates.length} 组重复记忆（${names.join('、')}${more}；status 的 health.duplicates 可定位）`);
+    }
+    const disputed = Number(db.prepare("SELECT COUNT(*) AS n FROM b_items WHERE state = 'disputed'").get()?.n ?? 0);
+    if (disputed) lines.push(`⚠️ ${disputed} 条争议记忆待裁决（status 的 health.disputed 可定位）`);
+  } catch (e) {
+    lines.push(`⚠️ 记忆体检暂不可用：${e?.message ?? e}`);
   }
 
   if (!lines.length) return '';
