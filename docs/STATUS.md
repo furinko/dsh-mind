@@ -9,16 +9,16 @@ Updated: 2026-12-03。**本文件只写"现在是什么样"，历史见 git 与�
 ```
 分支 main（远端只有单提交 817eea1；完整 456 提交在 local-full-history/2026-11-30）
 版本 3.0.0-alpha.1 · 测试 429 全绿（node --test "test/*.test.js"，2026-12-04 P7 后）
-真库 ~/.dsh/mind-data/mind-index.db · 当前运行 schema v13；P2 / P2.1 / P3 / P4 / P5 / P6 已重载，P7 待重载
-b_items 126（active / disputed 100；其余保留历史，不物理删除）· 清理 20 条重复或过期 active 记录，另用 supersede 更新 1 条 owner 决策
-b_seats 3 · b_intents 6（含已验收 t-6）· b_projects 1（done）· b_attempts 6
+真库 ~/.dsh/mind-data/mind-index.db · 当前运行 schema v14；P2 / P2.1 / P3 / P4 / P5 / P6 / P7 均已重载
+b_items 130（active / disputed 104；其余保留历史，不物理删除）· 清理 20 条重复或过期 active 记录，另用 supersede 更新 1 条 owner 决策
+b_seats 3 · b_intents 6（含已验收 t-6）· b_projects 2（repos active / starport-dash done）· b_project_events 5 · b_attempts 6
 工具面 9 个名字：7 个原语 + 2 个指路空壳
   实装 remember / recall / forget / correct / status / org / intent（含 submit artifacts · show）
   空壳 artifact → intent submit / show、delegate → intent delegate（同一动作不开第二个入口）
 装配：2 段固定文本（目录层 mind:catalog · 提炼指令 mind:extract）+ **3 张自产技能**
   mind-memory（记忆怎么用）· mind-org（席位与派活）· mind-workflow（接需求走的标准流程）
   当前上下文由 mind:catalog 确定性提供；recall search/continue 由模型理解意图后按需调用
-运行边界：P0–P6 已装载并做生产核验；P7 的结构化交接待重载；三屏点击未自动验证
+运行边界：P0–P7 已装载并做生产核验；三屏点击未自动验证
 ```
 
 ## 一·五、P0 可信底座（2026-12-01）
@@ -117,12 +117,13 @@ b_seats 3 · b_intents 6（含已验收 t-6）· b_projects 1（done）· b_atte
 - 旧预注入模块及测试移除，新增续接、按 id 权限与生产入口测试；全量 420/420 通过。
 
 
-## 一·十五、P7 结构化项目交接与低信息输入推进（2026-12-04，源码已改，待重载）
+## 一·十五、P7 结构化项目交接与低信息输入推进（2026-12-04，已重载并做生产核验）
 
 - schema v14 为 Project 增加 handoff_summary / next_action / handoff_source_ref / handoff_updated_at；迁移可重入并保留旧项目、席位、任务和事件。
 - `org project_handoff` 由根 Lead 或当前 active owner 写入，状态行与 handoff 事件同事务回滚；其他会话不能写。
 - 目录与 recall continue 直接展示交接摘要和下一步；缺失信息只报告 no_project/no_handoff/no_next_action，供模型判断是否需要澄清，不做自然语言句式路由。
 - 关闭项目写入终态下一步，重开只清当前 nextAction，历史事件不变。
+- 生产核验：v13 备份后真库迁移到 v14；repos 项目建立并写入交接，project_list 暴露四字段，recall continue 返回 handoffSummary/nextAction 且 gaps=[]。
 - 全量 429/429 通过，包含交接权限、回滚、迁移、目录与生产入口测试。
 
 ## 二、端到端链路（每一环都有真机证据或生产入口用例）
@@ -165,7 +166,7 @@ b_seats 3 · b_intents 6（含已验收 t-6）· b_projects 1（done）· b_atte
 | 缺口 | 现在为什么不做 |
 |---|---|
 | **工具库的「用法卡」这半边** | `tools/` 下的脚本还没有一张把它们写成可复用做法的卡；三张技能卡管的是记忆 / 组织 / 流程的**规矩**，不是脚本用法 |
-| **知识库的形态没定义** | 蓝图只说"知识库"三个字，没定义它存什么（对应 `b_items` 的哪一类？还是另开表？）。当前 126 条也不证明需要另拆 schema |
+| **知识库的形态没定义** | 蓝图只说"知识库"三个字，没定义它存什么（对应 `b_items` 的哪一类？还是另开表？）。当前 130 条也不证明需要另拆 schema |
 | 召回语义（只有词面 bigram） | P6 已有按需 search/continue 与确定性上下文，向量/语义召回仍没有；继续积累误召回与漏召回样本 |
 | 自动提炼与冲突归因 | P5 已有只读体检与可见待办；后台自动提炼、冲突归因和自动处置仍不实现，先让模型看到真实健康问题 |
 | 低信息输入的交接与澄清 | P7 已有结构化交接与 gaps；还需在真实模糊输入中验证推进与澄清，不做句式路由 |
