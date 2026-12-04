@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { selectQueryTerms, viewerScopes } from './db.js';
 import { headlines, renderHeadlines } from './headlines.js';
 
 /** 自动召回消息的来源。监听方据此跳过自己的注入，避免递归。 */
@@ -21,9 +22,13 @@ export function userQuery(message) {
   const text = (message.content ?? [])
     .filter((block) => block?.type === 'text' && typeof block.text === 'string')
     .map((block) => block.text)
-    .join('\n')
-    .trim();
-  return text.slice(0, QUERY_MAX_CHARS);
+    .join('\n');
+  // 宿主塞在用户消息里的 system-reminder 是环境说明，不是用户的新意图。
+  // 不剥掉它，通用问话也会命中 AGENTS、部署、owner、迁移等词，形成稳定的误召回。
+  const withoutReminders = text.replace(/<system-reminder\b[^>]*>[\s\S]*?<\/system-reminder>/gi, '');
+  // 子代理 prompt 还会被宿主追加英文交付说明；它和 system-reminder 一样不是用户意图。
+  const withoutHostSuffix = withoutReminders.replace(/\n?Your final answer is delivered automatically\b[\s\S]*$/i, '');
+  return withoutHostSuffix.trim().slice(0, QUERY_MAX_CHARS);
 }
 
 /**
@@ -42,6 +47,58 @@ export function recallQuery(message) {
   return meaningful.length === parts.length ? raw : meaningful.join(' ');
 }
 
+/** 查询项在条目的 bigram 索引里是否出现；单字前缀与完整 bigram 分开判。 */
+function termPresent(tokens, term) {
+  if (term.endsWith('*')) {
+    const prefix = term.slice(0, -1);
+    return [...tokens].some((token) => token.startsWith(prefix));
+  }
+  return tokens.has(term.replace(/^"|"$/g, ''));
+}
+
+/**
+ * 当前视角下的稀有查询项。只计算一次，供所有候选复用；df<=2 表示强区分度。
+ */
+function specificTerms(db, terms, viewer) {
+  if (terms.length < 2) return new Set();
+  const scopes = viewerScopes(db, viewer);
+  const cond = scopes.map(() => '(i.scope_kind = ? AND i.scope_id = ?)').join(' OR ');
+  const params = scopes.flatMap((scope) => [scope.kind, scope.id]);
+  const count = db.prepare(`
+    SELECT COUNT(*) AS n FROM b_fts JOIN b_items i ON i.rowid = b_fts.rowid
+    WHERE b_fts MATCH ? AND i.state IN ('active','disputed') AND (${cond})
+  `);
+  return new Set(terms.filter((term) => Number(count.get(term, ...params).n) <= 2));
+}
+
+/**
+ * 自动召回的有效命中覆盖：短查询至少 1 项；长查询通常至少 2 项，
+ * 但允许一个在当前 scope 中足够稀有的强命中。图邻居只在有效种子存在时保留。
+ */
+function relevantItems(db, result, query, viewer) {
+  const terms = selectQueryTerms(query);
+  const pinned = result.items.filter((item) => item.via === 'pinned');
+  if (terms.length === 0) return { pinned, text: [], graph: [] };
+  const required = Math.min(2, terms.length);
+  const rare = specificTerms(db, terms, viewer);
+  const candidates = result.items.filter((item) => item.via === 'text').map((item) => {
+    const tokens = new Set(String(item.search_text ?? '').split(' ').filter(Boolean));
+    return { item, matched: terms.filter((term) => termPresent(tokens, term)) };
+  });
+  const covered = candidates.filter((candidate) => candidate.matched.length >= required);
+  // 已有多词覆盖时，不让弱相关项借一个稀有词混进来；强单命中只在无多词候选时启用。
+  const winners = covered.length > 0 ? covered
+    : candidates.filter((candidate) => required > 1
+      && candidate.matched.length > 0
+      && candidate.matched.some((term) => rare.has(term)));
+  const text = winners.map((candidate) => candidate.item);
+  return {
+    pinned,
+    text,
+    graph: text.length ? result.items.filter((item) => item.via === 'graph') : [],
+  };
+}
+
 /**
  * 根据当前输入生成一条可选上下文。零命中且没有 pinned 时返回空文本：
  * 自动召回的职责是提供候选，不是每轮都拿一份无关分布占用上下文。
@@ -55,10 +112,16 @@ export function recallContext(db, input) {
     viewer: input.viewer,
     limit: input.limit ?? 12,
   });
-  if (result.mode === 'vocab' && result.items.length === 0) {
+  const relevant = relevantItems(db, result, input.query, input.viewer);
+  const items = [...relevant.pinned, ...relevant.text, ...relevant.graph];
+  if (items.length === 0) {
     return { text: '', ...(result.lexicalError ? { lexicalError: result.lexicalError } : {}) };
   }
-  const titles = renderHeadlines(result);
+  const titles = renderHeadlines({
+    ...result,
+    mode: relevant.text.length || result.mode === 'titles' ? 'titles' : 'vocab',
+    items,
+  });
   if (!titles) return { text: '' };
   return {
     text: [

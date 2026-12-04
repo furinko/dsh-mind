@@ -83,6 +83,9 @@ function toHeadline(row, via, query) {
     updatedAt: Number(row.updated_at),
     via,
     hits: via === 'text' ? hitWords(row.title, query) : [],
+    // 仅供自动召回做有效命中覆盖判定；渲染层不输出这份内部索引文本。
+    search_text: row.search_text,
+    score: Number(row.score),
   };
 }
 
@@ -113,7 +116,7 @@ function lexicalHits(db, query, scopes, limit) {
   const cond = scopePairs(scopes, 'i');
   try {
     return db.prepare(`
-      SELECT i.id, i.title, i.kind, i.scope_kind, i.scope_id, i.updated_at, bm25(b_fts) AS score
+      SELECT i.id, i.title, i.kind, i.scope_kind, i.scope_id, i.updated_at, i.search_text, bm25(b_fts) AS score
       FROM b_fts JOIN b_items i ON i.rowid = b_fts.rowid
       WHERE b_fts MATCH ? AND i.state IN ('active','disputed') AND (${cond.sql})
       ORDER BY bm25(b_fts) LIMIT ?

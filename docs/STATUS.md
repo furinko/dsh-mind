@@ -8,9 +8,9 @@ Updated: 2026-12-03。**本文件只写"现在是什么样"，历史见 git 与�
 
 ```
 分支 main（远端只有单提交 817eea1；完整 456 提交在 local-full-history/2026-11-30）
-版本 3.0.0-alpha.1 · 测试 397 全绿（node --test "test/*.test.js"，2026-12-04 P3 后）
-真库 ~/.dsh/mind-data/mind-index.db · 当前运行 schema v13；P2 / P2.1 / P3 均已重载
-b_items 122（active / disputed 96；其余保留历史，不物理删除）· 清理 20 条重复或过期 active 记录，另用 supersede 更新 1 条 owner 决策
+版本 3.0.0-alpha.1 · 测试 404 全绿（node --test "test/*.test.js"，2026-12-04 P4 后）
+真库 ~/.dsh/mind-data/mind-index.db · 当前运行 schema v13；P2 / P2.1 / P3 / P4 均已重载
+b_items 123（active / disputed 97；其余保留历史，不物理删除）· 清理 20 条重复或过期 active 记录，另用 supersede 更新 1 条 owner 决策
 b_seats 3 · b_intents 6（含已验收 t-6）· b_projects 1（done）· b_attempts 6
 工具面 9 个名字：7 个原语 + 2 个指路空壳
   实装 remember / recall / forget / correct / status / org / intent（含 submit artifacts · show）
@@ -18,7 +18,7 @@ b_seats 3 · b_intents 6（含已验收 t-6）· b_projects 1（done）· b_atte
 装配：2 段固定文本（目录层 mind:catalog · 提炼指令 mind:extract）+ **3 张自产技能**
   mind-memory（记忆怎么用）· mind-org（席位与派活）· mind-workflow（接需求走的标准流程）
   自动召回走 agent/inbox/inserted → agent.inject() 的 durable inbox，不塞进 systemPrompt
-运行边界：P0–P3 已装载并做生产核验；低信息注入抑制未另做用户输入验证；三屏点击未自动验证
+运行边界：P0–P4 已装载并做生产核验；三屏点击未自动验证
 ```
 
 ## 一·五、P0 可信底座（2026-12-01）
@@ -87,6 +87,16 @@ b_seats 3 · b_intents 6（含已验收 t-6）· b_projects 1（done）· b_atte
 - 生产核验：重载后 org unbind 成功，历史绑定显示 bindingLive=false；真实未绑子代理的 intent open 与 show t-6 均被拒绝，未创建任务。
 - 全量 397/397 通过；较 P2.1 增加 12 项权限与生命周期用例，没有删用例。
 
+## 一·十二、P4 召回质量基线与低信噪比（2026-12-04，已重载并做生产核验）
+
+- 新增真实中文问句评测：泛化问话与客套继续应静默，组织权限、部署文档、整窗改造等主题只带相关项，长查询保留末尾意图。
+- 通用时间/问话词不再独立构成查询；先剥离用户消息中的 `<system-reminder>` 与子代理英文交付后缀，再计算有效命中，避免宿主说明冒充用户意图。
+- 自动注入区分多词覆盖与稀有单命中，稀有度按当前 scope 的 df≤2 计算。
+- 已有多词覆盖时，弱相关不能借一个稀有词混入；没有多词候选时才允许稀有单命中，pinned 不受这道闸影响。
+- 真库只读验证：现在应该做什么 → 空；部署预检文档 → 仅“文档已恢复”；整窗改造 → 仅相关工作台记忆。
+- 生产核验：generic-recall-probe-5 第一条无自动召回块；topic-recall-probe 仅返回“部署预检文档已恢复”及 i_6ac38486。
+- 全量 404/404 通过；5000 条 recall P99 10.204ms、1000 次写入均值 0.478ms，均通过既有门槛。
+
 
 ## 二、端到端链路（每一环都有真机证据或生产入口用例）
 
@@ -128,8 +138,8 @@ b_seats 3 · b_intents 6（含已验收 t-6）· b_projects 1（done）· b_atte
 | 缺口 | 现在为什么不做 |
 |---|---|
 | **工具库的「用法卡」这半边** | `tools/` 下的脚本还没有一张把它们写成可复用做法的卡；三张技能卡管的是记忆 / 组织 / 流程的**规矩**，不是脚本用法 |
-| **知识库的形态没定义** | 蓝图只说"知识库"三个字，没定义它存什么（对应 `b_items` 的哪一类？还是另开表？）。当前 122 条也不证明需要另拆 schema |
-| 召回语义（只有词面 bigram） | 自动标题接线已有，向量/语义召回仍没有；先攒真实查询与误召回样本，不为空图加融合 |
+| **知识库的形态没定义** | 蓝图只说"知识库"三个字，没定义它存什么（对应 `b_items` 的哪一类？还是另开表？）。当前 123 条也不证明需要另拆 schema |
+| 召回语义（只有词面 bigram） | 自动标题与真实问句评测已有，向量/语义召回仍没有；继续积累误召回与漏召回样本，不为空图加融合 |
 | 自动提炼、对齐与体检 | 对话内提炼和证据边已有，仍依赖模型主动执行；没有后台对齐、冲突归因、定期体检和可信的效果指标 |
 | 记忆可见性的安全边界 | P3 已收口任务动作与席位绑定活性；但 scope 仍是检索过滤，显式 member/projects/ids 不能被当成安全授权 |
 | 项目群聊 | 三屏**只读看板**已存在于 `ui/client.js` + `src/board.js`；项目群聊未实现 |

@@ -406,7 +406,14 @@ export function queryTerms(text) {
  * @returns {string[]}
  */
 export function selectQueryTerms(text, limit = 6) {
-  const all = queryTerms(text);
+  // 通用时间、问话与客套词不能独立构成记忆相关性。它们只从查询侧剔除，
+  // 不改变入库 bigram，也不删除记忆正文中的同形文字。
+  const cleaned = String(text ?? '').replace(
+    /现在|目前|当前|最近|今天|明天|昨天|我们|你们|大家|请问|谢谢|好的?|好呀|应该|该做|该干|干嘛|什么|怎么|怎样|如何|为什么|哪个|哪些|一下|可以|可能|还是|还有|嘛|吗|呢|吧|啊|呀|啦/g,
+    ' ',
+  ).trim();
+  if (!cleaned || /^(?:做|干|说|看|想|问|听|讲|啥|那|没有|还没|有吗|有没有)$/.test(cleaned)) return [];
+  const all = queryTerms(cleaned);
   const max = Number.isFinite(limit) ? Math.max(1, Math.floor(limit)) : 6;
   if (all.length <= max) return all;
   if (max === 1) return [all[0]];

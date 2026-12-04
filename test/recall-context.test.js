@@ -60,6 +60,39 @@ test('低信息输入退为空查询，保留 pinned 而不制造词面噪声', 
   assert.equal(recallQuery(message('部署预检文档还在吗')), '部署预检文档还在吗');
 });
 
+test('宿主 system-reminder 不进入召回查询', () => {
+  const db = openIndex(':memory:');
+  const item = write(db, {
+    kind: 'decision', title: '项目 owner 可审成员提交但不可自审', sourceType: 'user-stated',
+    evidence: '非常对', ifWrong: '权限行为会不同', supports: [], scope: 'project:repos',
+  });
+  assert.equal(item.ok, true, item.reason);
+  const message = {
+    content: [{ type: 'text', text: '现在应该做什么\n<system-reminder>\n项目 owner 可审成员提交、P1c 已加载 v13、准备重载。\n</system-reminder>' }],
+    source: { kind: 'user' },
+  };
+  assert.equal(userQuery(message), '现在应该做什么');
+  assert.equal(recallContext(db, { query: userQuery(message), viewer }).text, '');
+  db.close();
+});
+
+test('子代理宿主交付后缀不进入召回查询', () => {
+  const db = openIndex(':memory:');
+  const item = write(db, {
+    kind: 'decision', title: '项目 owner 可审成员提交但不可自审', sourceType: 'user-stated',
+    evidence: '非常对', ifWrong: '权限行为会不同', supports: [], scope: 'project:repos',
+  });
+  assert.equal(item.ok, true, item.reason);
+  const suffix = 'Your final answer is delivered automatically if your parent is still online. Include the result and relevant evidence in that answer; the parent does not receive your full transcript, tool output, or reasoning. If your last action is a message to your parent, the completion notice omits your final answer; include the result and relevant evidence in that message.';
+  const message = {
+    content: [{ type: 'text', text: `现在应该做什么\n${suffix}` }],
+    source: { kind: 'user' },
+  };
+  assert.equal(userQuery(message), '现在应该做什么');
+  assert.equal(recallContext(db, { query: userQuery(message), viewer }).text, '');
+  db.close();
+});
+
 test('召回消息是 lossless JSON，并带完整宿主消息身份', () => {
   const message = createRecallMessage('候选标题');
   assert.ok(message.id);

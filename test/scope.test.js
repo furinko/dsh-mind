@@ -89,10 +89,12 @@ test('根会话 Lead 视角覆盖全组织项目与已登记岗位，普通视�
 test('长查询代表性取词覆盖开头与末尾，不只截取前六个 bigram', () => {
   const terms = selectQueryTerms('现在mind插件还有什么没做');
   assert.equal(terms.length, 6);
-  assert.equal(terms[0], '"现在"');
+  assert.equal(terms[0], '"mi"', '通用词“现在”不占用检索名额');
+  assert.ok(!terms.includes('"现在"') && !terms.includes('"什么"'));
   assert.equal(terms.at(-1), '"没做"', '查询末尾的意图词必须有机会进入检索');
   assert.equal(new Set(terms).size, terms.length);
   assert.deepEqual(selectQueryTerms('验收 部署'), ['"验收"', '"部署"'], '短查询保持原顺序');
+  assert.deepEqual(selectQueryTerms('现在应该做什么'), [], '通用问话词不能独立构成查询');
 });
 
 // ── 无主 scope：两种各有各的判据，不许混成一个数 ──
