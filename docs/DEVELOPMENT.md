@@ -25,7 +25,7 @@ node scripts/backup-mind.mjs --help
 git diff --check
 ```
 
-`npm test` 当前就是 `node --test "test/*.test.js"`，可以正常使用。本机 PATH 没有 node 时，用 `load_workspace_dependencies` 返回的绝对 Node 路径，不要把 PATH 失败误判为项目测试失败。
+`npm test` / `pnpm test` 当前依次执行 `node --test "test/*.test.js"` 与 `node scripts/smoke.mjs`，可以正常使用；2026-12-07 实测 429 pass / 0 fail 且 `SMOKE OK`。本机 PATH 没有 node 时，用 `load_workspace_dependencies` 返回的绝对 Node 路径，不要把 PATH 失败误判为项目测试失败。
 
 ### v3 勘误（2026-11-30 实跑复核）
 
