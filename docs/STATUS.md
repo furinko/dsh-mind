@@ -11,14 +11,14 @@ Updated: 2026-12-07。**本文件只写"现在是什么样"，历史见 git 与�
 版本 3.0.0-alpha.1 · 测试 429 全绿（pnpm test 含核心 smoke，2026-12-07 P8b 独立复核）
 真库 ~/.dsh/mind-data/mind-index.db · 当前运行 schema v14；P2 / P2.1 / P3 / P4 / P5 / P6 / P7 均已重载
 b_items 148（active / disputed 121；其余保留历史，不物理删除）· 清理 20 条重复或过期 active 记录，另用 supersede 更新 1 条 owner 决策
-b_seats 4（probe-owner 已归档）· b_intents 8（t-8 待 Lead 验收）· b_projects 3（repos active，mind-no-handoff-probe cancelled，starport-dash done）· b_project_events 11 · b_attempts 8
+b_seats 4（probe-owner 已归档）· b_intents 8（t-8 已验收）· b_projects 3（repos active，mind-no-handoff-probe cancelled，starport-dash done）· b_project_events 12 · b_attempts 8
 工具面 9 个名字：7 个原语 + 2 个指路空壳
   实装 remember / recall / forget / correct / status / org / intent（含 submit artifacts · show）
   空壳 artifact → intent submit / show、delegate → intent delegate（同一动作不开第二个入口）
 装配：2 段固定文本（目录层 mind:catalog · 提炼指令 mind:extract）+ **3 张自产技能**
   mind-memory（记忆怎么用）· mind-org（席位与派活）· mind-workflow（接需求走的标准流程）
   当前上下文由 mind:catalog 确定性提供；recall search/continue 由模型理解意图后按需调用
-运行边界：P0–P7 已装载并做生产核验；P8a 技能已重载并读回；P8b 两类真实新根会话样本已由 t-8 独立复核，待 Lead 验收；三屏点击未自动验证
+运行边界：P0–P7 已装载并做生产核验；P8a 技能已重载并读回；P8b 两类真实新根会话样本经 t-8 独立复核并由 Lead 验收；三屏点击未自动验证
 ```
 
 ## 一·五、P0 可信底座（2026-12-01）
@@ -136,7 +136,7 @@ b_seats 4（probe-owner 已归档）· b_intents 8（t-8 待 Lead 验收）· b_
 - 本轮 continue 的无关候选经真库只读核对全部属于 project:repos，不是跨项目或岗位串读；噪声来自显式 limit=16 的最近进度候选，不足以支持改召回算法。
 - **当时的未验证边界**：样本来自已有对话的同窗口续接，不等于新根会话冷启动；缺交接时的真实澄清质量也需要后续用户样本，不能用 mock 冒充。P8b 接续验证这两项。
 
-## 一·十七、P8b 新根会话冷启动与缺交接实测（2026-12-07，t-8 独立复核通过，待 Lead 验收）
+## 一·十七、P8b 新根会话冷启动与缺交接实测（2026-12-07，t-8 已验收）
 
 - 新根会话 `session-17fa2439-11b7-45d1-9730-8845d2160978` 的首条用户输入只有“继续”，不是计划中的原句“那就继续吧”。Lead 调 `recall mode=continue` 后实际得到 repos=`active`、173372c 的交接摘要与下一步、`tasks=[]`、`gaps=[]`；没有反问续接目标，也没有重开 t-7，而是读取其验收记录、核对干净 HEAD 173372c，并为两项真实样本验证新开 t-8。
 - 另一新根会话 `session-c392e052-cde7-4821-be46-25a9917ae352` 以专用目录启动，首条真实用户消息（seq9）也是“继续”。seq27–28 的 `recall continue` 返回 `handoffSummary=null`、`nextAction=null`、`tasks=[]`、`memory=[]`、`gaps=[no_handoff,no_next_action]`；除技能读取外，仅另做了 `get_goal` 只读检查。
