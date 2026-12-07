@@ -215,7 +215,9 @@ test('生产入口：有 skills 服务时，apply 把三张自产技能登记进
   }
 
   // 流程卡也要按同一把尺子查：它教的每个 `intent <动作>` 都得是真的
-  const mindFlow = registered.find((d) => d.name === 'mind-workflow').content;
+  const flowDef = registered.find((d) => d.name === 'mind-workflow');
+  const mindFlow = flowDef.content;
+  assert.match(flowDef.whenToUse, /低信息/, '低信息续接也必须触发流程卡，不能只覆盖明确需求');
   const taughtActions = [...mindFlow.matchAll(/intent ([a-z]+)/g)].map((m) => m[1])
     .filter((a) => !['submit', 'action', 'show'].includes(a) || true);
   assert.ok(taughtActions.length >= 4, `流程卡应教至少 4 个动作，实际 ${taughtActions.join(',')}`);
@@ -226,6 +228,21 @@ test('生产入口：有 skills 服务时，apply 把三张自产技能登记进
   }
   assert.match(mindFlow, /判据/, '流程必须以判据为准绳');
   assert.match(mindFlow, /Lead 是唯一的对外出口/, '成员协作边界要写清楚');
+
+  // 低信息输入不靠句式路由，但流程卡必须给出稳定的动作次序。这里钉标题层级与次序，
+  // 防止把“继续”写成关键词触发器，或把问进度/问建议误当成执行授权。
+  assert.match(mindFlow, /^### 低信息输入：先看结构，再决定动作$/m);
+  const decisionLabels = ['问进度 \/ 问建议', '授权继续', '需要澄清', '停止 \/ 切换'];
+  const decisionAt = decisionLabels.map((label) => mindFlow.indexOf(`**${label}**`));
+  assert.ok(decisionAt.every((at) => at >= 0), `缺少低信息动作分支：${decisionLabels.join(' / ')}`);
+  assert.ok(decisionAt.every((at, i) => i === 0 || at > decisionAt[i - 1]), '低信息动作分支必须保持既定次序');
+  assert.match(mindFlow, /submitted 先验收/);
+  assert.match(mindFlow, /rejected 先返工/);
+  assert.match(mindFlow, /open\/delegated 先接原任务/);
+  for (const gap of ['no_project', 'no_handoff', 'no_next_action']) {
+    assert.ok(mindFlow.includes(gap), `流程卡必须解释结构化缺口 ${gap}`);
+  }
+  assert.match(mindFlow, /done\/cancelled 不自动重开/);
 });
 
 test('宿主注册期的校验真能咬人：把 source 删掉，这条断言必须变红（负对照）', async () => {

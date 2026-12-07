@@ -1,6 +1,6 @@
 # 当前状态（v3）
 
-Updated: 2026-12-03。**本文件只写"现在是什么样"，历史见 git 与本地完整历史标签。**
+Updated: 2026-12-07。**本文件只写"现在是什么样"，历史见 git 与本地完整历史标签。**
 
 ---
 
@@ -8,7 +8,7 @@ Updated: 2026-12-03。**本文件只写"现在是什么样"，历史见 git 与�
 
 ```
 分支 main（远端只有单提交 817eea1；完整 456 提交在 local-full-history/2026-11-30）
-版本 3.0.0-alpha.1 · 测试 429 全绿（node --test "test/*.test.js"，2026-12-04 P7 后）
+版本 3.0.0-alpha.1 · 测试 429 全绿（pnpm test 含核心 smoke，2026-12-07 P8a 后）
 真库 ~/.dsh/mind-data/mind-index.db · 当前运行 schema v14；P2 / P2.1 / P3 / P4 / P5 / P6 / P7 均已重载
 b_items 130（active / disputed 104；其余保留历史，不物理删除）· 清理 20 条重复或过期 active 记录，另用 supersede 更新 1 条 owner 决策
 b_seats 3 · b_intents 6（含已验收 t-6）· b_projects 2（repos active / starport-dash done）· b_project_events 5 · b_attempts 6
@@ -18,7 +18,7 @@ b_seats 3 · b_intents 6（含已验收 t-6）· b_projects 2（repos active / s
 装配：2 段固定文本（目录层 mind:catalog · 提炼指令 mind:extract）+ **3 张自产技能**
   mind-memory（记忆怎么用）· mind-org（席位与派活）· mind-workflow（接需求走的标准流程）
   当前上下文由 mind:catalog 确定性提供；recall search/continue 由模型理解意图后按需调用
-运行边界：P0–P7 已装载并做生产核验；三屏点击未自动验证
+运行边界：P0–P7 已装载并做生产核验；P8a 技能已重载并读回，新窗口行为待验；三屏点击未自动验证
 ```
 
 ## 一·五、P0 可信底座（2026-12-01）
@@ -126,6 +126,16 @@ b_seats 3 · b_intents 6（含已验收 t-6）· b_projects 2（repos active / s
 - 生产核验：v13 备份后真库迁移到 v14；repos 项目建立并写入交接，project_list 暴露四字段，recall continue 返回 handoffSummary/nextAction 且 gaps=[]。
 - 全量 429/429 通过，包含交接权限、回滚、迁移、目录与生产入口测试。
 
+## 一·十六、P8a 真实模糊输入评估与推进次序（2026-12-07，技能已重载）
+
+- 同窗口真实序列覆盖“问进度 → 问建议 → 授权继续”：用户说“那就继续吧”后，Lead 按 repos 交接恢复唯一下一步，未反问，建立 t-7 并开始评估；问进度与问建议没有被当成执行授权。
+- `mind-workflow` 的 whenToUse 明确覆盖低信息续接；动作次序固定为：问进度/问建议只答不执行；active 且交接与 nextAction 足够时直接推进；no_project/no_handoff/no_next_action 会改变动作时只问一个关键问题；done/cancelled 不自动重开，明确新主题不套旧下一步。
+- 已有任务不重复开单：submitted 先验收，rejected 先返工，open/delegated 先接原任务。判断依据是结构化项目与任务状态，不是“继续”等自然语言句式。
+- 新提示词结构断言与 whenToUse 断言均先红后绿；全量 429/429 通过，核心 smoke 输出 `SMOKE OK`。smoke 旧的 supersede/derived_from 断言已按 P5 契约修正，并接入 `pnpm test` 与 CI，避免手动脚本再次静默过期。
+- 插件禁用→启用均 `application=applied`；重载后实际读回新版技能，continue 返回 repos 交接、t-7 与 gaps=[]，真库 health.summary=ok。
+- 本轮 continue 的无关候选经真库只读核对全部属于 project:repos，不是跨项目或岗位串读；噪声来自显式 limit=16 的最近进度候选，不足以支持改召回算法。
+- **未验证边界**：样本来自已有对话的同窗口续接，不等于新根会话冷启动；缺交接时的真实澄清质量也需要后续用户样本，不能用 mock 冒充。
+
 ## 二、端到端链路（每一环都有真机证据或生产入口用例）
 
 ```
@@ -169,7 +179,7 @@ b_seats 3 · b_intents 6（含已验收 t-6）· b_projects 2（repos active / s
 | **知识库的形态没定义** | 蓝图只说"知识库"三个字，没定义它存什么（对应 `b_items` 的哪一类？还是另开表？）。当前 130 条也不证明需要另拆 schema |
 | 召回语义（只有词面 bigram） | P6 已有按需 search/continue 与确定性上下文，向量/语义召回仍没有；继续积累误召回与漏召回样本 |
 | 自动提炼与冲突归因 | P5 已有只读体检与可见待办；后台自动提炼、冲突归因和自动处置仍不实现，先让模型看到真实健康问题 |
-| 低信息输入的交接与澄清 | P7 已有结构化交接与 gaps；还需在真实模糊输入中验证推进与澄清，不做句式路由 |
+| 低信息输入的交接与澄清 | P8a 已有同窗口真实样本、四类动作次序与生产重载读回；仍缺新根会话冷启动和缺交接时的真实澄清样本，不做句式路由 |
 | 记忆可见性的安全边界 | P3 已收口任务动作与席位绑定活性；但 scope 仍是检索过滤，显式 member/projects/ids 不能被当成安全授权 |
 | 项目群聊 | 三屏**只读看板**已存在于 `ui/client.js` + `src/board.js`；项目群聊未实现 |
 

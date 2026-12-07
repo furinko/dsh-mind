@@ -12,6 +12,7 @@ test('包清单：宿主可直接 JSON.parse，且 client 声明与导出形状�
   assert.equal(pkg.name, 'dsh-mind');
   assert.equal(pkg.exports['./client'], './ui/client.js');
   assert.equal(pkg.exports['./package.json'], './package.json');
+  assert.match(pkg.scripts.test, /&& node scripts\/smoke\.mjs$/, '核心 smoke 必须随 npm test/CI 执行，不能靠人另记一条命令');
   assert.deepEqual(pkg.dsh.client, {
     platform: 'web',
     immediately: true,

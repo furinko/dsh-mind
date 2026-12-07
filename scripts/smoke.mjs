@@ -1,6 +1,6 @@
 /**
- * 手动冒烟：用内存库确认 v3 的核心路径与当前返回契约。
- * 跑法：node scripts/smoke.mjs
+ * 核心冒烟：用内存库确认 v3 的核心路径与当前返回契约，由 npm test/CI 统一执行。
+ * 也可单独运行：node scripts/smoke.mjs
  *
  * 所有预期都用硬断言校验；任何 write 被拒或结果变形都会非零退出，
  * 最后的 SMOKE OK 只会在全部断言通过且数据库成功关闭后输出。
@@ -109,7 +109,7 @@ try {
   assert.deepEqual(r.missing, ['nope']);
   console.log('[7] recall 条数', r.items.length, 'missing', JSON.stringify(r.missing));
 
-  // ⑦ supersede：继承 scope/supports，新条记录旧 id，旧条只转状态不删除。
+  // ⑦ supersede：继承 scope/supports，旧条只转状态不删除；证据与取代关系分开保存。
   const s = supersede(db, a.id, {
     kind: 'preference', title: '用户要求先说结论再展开',
     sourceType: 'user-stated', evidence: '以后都先说结论',
@@ -124,7 +124,12 @@ try {
   assert.equal(replacement.scope_kind, 'org');
   assert.equal(replacement.scope_id, '');
   assert.deepEqual(JSON.parse(replacement.supports), []);
-  assert.deepEqual(JSON.parse(replacement.derived_from), [a.id]);
+  assert.deepEqual(JSON.parse(replacement.derived_from), [], '取代关系不能混进证据边');
+  const supersedes = db.prepare(`
+    SELECT from_id, to_id FROM b_edges
+    WHERE from_id = ? AND to_id = ? AND kind = 'supersedes'
+  `).get(a.id, s.id);
+  assert.ok(supersedes, '旧条与新条必须有独立的 supersedes 图边');
   console.log('[8] supersede ok，旧条状态 superseded，新条 id', s.id);
 } finally {
   db.close();
