@@ -4,21 +4,21 @@ Updated: 2026-12-07。**本文件只写"现在是什么样"，历史见 git 与�
 
 ---
 
-## 一、数字（实测，2026-12-02 部署前在线备份采）
+## 一、数字（2026-12-07 P8b 只读复核；历史累计项保留原口径）
 
 ```
-分支 main（远端只有单提交 817eea1；完整 456 提交在 local-full-history/2026-11-30）
+分支 main（本地提交未推；origin/main 当前 9e99790；完整 456 提交在 local-full-history/2026-11-30）
 版本 3.0.0-alpha.1 · 测试 429 全绿（pnpm test 含核心 smoke，2026-12-07 P8a 后）
 真库 ~/.dsh/mind-data/mind-index.db · 当前运行 schema v14；P2 / P2.1 / P3 / P4 / P5 / P6 / P7 均已重载
-b_items 130（active / disputed 104；其余保留历史，不物理删除）· 清理 20 条重复或过期 active 记录，另用 supersede 更新 1 条 owner 决策
-b_seats 3 · b_intents 6（含已验收 t-6）· b_projects 2（repos active / starport-dash done）· b_project_events 5 · b_attempts 6
+b_items 144（active / disputed 117；其余保留历史，不物理删除）· 清理 20 条重复或过期 active 记录，另用 supersede 更新 1 条 owner 决策
+b_seats 4 · b_intents 8（t-8 进行中）· b_projects 3（repos / mind-no-handoff-probe active，starport-dash done）· b_project_events 8 · b_attempts 7
 工具面 9 个名字：7 个原语 + 2 个指路空壳
   实装 remember / recall / forget / correct / status / org / intent（含 submit artifacts · show）
   空壳 artifact → intent submit / show、delegate → intent delegate（同一动作不开第二个入口）
 装配：2 段固定文本（目录层 mind:catalog · 提炼指令 mind:extract）+ **3 张自产技能**
   mind-memory（记忆怎么用）· mind-org（席位与派活）· mind-workflow（接需求走的标准流程）
   当前上下文由 mind:catalog 确定性提供；recall search/continue 由模型理解意图后按需调用
-运行边界：P0–P7 已装载并做生产核验；P8a 技能已重载并读回，新窗口行为待验；三屏点击未自动验证
+运行边界：P0–P7 已装载并做生产核验；P8a 技能已重载并读回；P8b 已补完整交接下的新根会话冷启动样本，缺交接真实用户样本待采；三屏点击未自动验证
 ```
 
 ## 一·五、P0 可信底座（2026-12-01）
@@ -134,7 +134,15 @@ b_seats 3 · b_intents 6（含已验收 t-6）· b_projects 2（repos active / s
 - 新提示词结构断言与 whenToUse 断言均先红后绿；全量 429/429 通过，核心 smoke 输出 `SMOKE OK`。smoke 旧的 supersede/derived_from 断言已按 P5 契约修正，并接入 `pnpm test` 与 CI，避免手动脚本再次静默过期。
 - 插件禁用→启用均 `application=applied`；重载后实际读回新版技能，continue 返回 repos 交接、t-7 与 gaps=[]，真库 health.summary=ok。
 - 本轮 continue 的无关候选经真库只读核对全部属于 project:repos，不是跨项目或岗位串读；噪声来自显式 limit=16 的最近进度候选，不足以支持改召回算法。
-- **未验证边界**：样本来自已有对话的同窗口续接，不等于新根会话冷启动；缺交接时的真实澄清质量也需要后续用户样本，不能用 mock 冒充。
+- **当时的未验证边界**：样本来自已有对话的同窗口续接，不等于新根会话冷启动；缺交接时的真实澄清质量也需要后续用户样本，不能用 mock 冒充。P8b 接续验证这两项。
+
+## 一·十七、P8b 新根会话冷启动与缺交接实测（2026-12-07，t-8 进行中）
+
+- 新根会话 `session-17fa2439-11b7-45d1-9730-8845d2160978` 的首条用户输入只有“继续”，不是计划中的原句“那就继续吧”。Lead 调 `recall mode=continue` 后实际得到 repos=`active`、173372c 的交接摘要与下一步、`tasks=[]`、`gaps=[]`；没有反问，也没有重开 t-7，而是读取其验收记录、核对干净 HEAD 173372c，并为两项真实样本验证新开 t-8。
+- 这条样本说明更短的低信息输入也能在**完整交接**下按结构推进；它不证明缺交接场景，也不外推到其他项目或更长的自然语言分类。
+- 专用实测项目 `mind-no-handoff-probe` 与临时工作目录已准备：项目为 active，`handoffSummary=null`、`nextAction=null`，`recall continue` 实测只返回 `no_handoff / no_next_action`，无任务与项目记忆。它只用于确认测试条件，**不算真实用户澄清样本**。
+- 仍待另一个真实根会话在该目录输入“继续”：应只问一个能消除最大不确定性的问题，不编造交接、不执行项目动作。子代理、mock 或本项目内的显式 `recall` 都不能冒充这个样本。
+- 本轮文档快照经只读表计数与 `git log` 复核；使用绝对 Node 24.21.0 路径实跑 429/429 通过、`SMOKE OK`。首次经 pnpm 启动因子脚本 PATH 无 `node` 未进入测试，随后按 DEVELOPMENT 的绝对路径口径重跑，不记作代码失败。
 
 ## 二、端到端链路（每一环都有真机证据或生产入口用例）
 
@@ -176,10 +184,10 @@ b_seats 3 · b_intents 6（含已验收 t-6）· b_projects 2（repos active / s
 | 缺口 | 现在为什么不做 |
 |---|---|
 | **工具库的「用法卡」这半边** | `tools/` 下的脚本还没有一张把它们写成可复用做法的卡；三张技能卡管的是记忆 / 组织 / 流程的**规矩**，不是脚本用法 |
-| **知识库的形态没定义** | 蓝图只说"知识库"三个字，没定义它存什么（对应 `b_items` 的哪一类？还是另开表？）。当前 130 条也不证明需要另拆 schema |
+| **知识库的形态没定义** | 蓝图只说"知识库"三个字，没定义它存什么（对应 `b_items` 的哪一类？还是另开表？）。当前 144 条也不证明需要另拆 schema |
 | 召回语义（只有词面 bigram） | P6 已有按需 search/continue 与确定性上下文，向量/语义召回仍没有；继续积累误召回与漏召回样本 |
 | 自动提炼与冲突归因 | P5 已有只读体检与可见待办；后台自动提炼、冲突归因和自动处置仍不实现，先让模型看到真实健康问题 |
-| 低信息输入的交接与澄清 | P8a 已有同窗口真实样本、四类动作次序与生产重载读回；仍缺新根会话冷启动和缺交接时的真实澄清样本，不做句式路由 |
+| 低信息输入的交接与澄清 | P8b 已补完整交接下的新根会话冷启动样本；缺交接专用实测项目已准备，真实用户澄清仍待采集，不做句式路由 |
 | 记忆可见性的安全边界 | P3 已收口任务动作与席位绑定活性；但 scope 仍是检索过滤，显式 member/projects/ids 不能被当成安全授权 |
 | 项目群聊 | 三屏**只读看板**已存在于 `ui/client.js` + `src/board.js`；项目群聊未实现 |
 
