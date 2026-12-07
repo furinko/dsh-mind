@@ -119,16 +119,16 @@ function assertLosslessJson(value, path = '$') {
   assert.deepEqual(JSON.parse(JSON.stringify(value)), value, `${path} JSON 往返后发生值丢失或篡改`);
 }
 
-test('apply 注册 9 个原语，且都带 output {schema, render}', () => {
+test('apply 注册 10 个原语，且都带 output {schema, render}', () => {
   const h = boot();
-  assert.equal(h.tools.size, 9);
+  assert.equal(h.tools.size, 10);
   for (const [n, def] of h.tools) {
     assert.equal(typeof def.output.render, 'function', `${n} 缺 render`);
     assert.ok(def.output.schema, `${n} 缺 schema`);
     assert.ok(def.parameters, `${n} 缺 parameters`);
   }
   assert.deepEqual([...h.tools.keys()].sort(), [
-    'artifact', 'correct', 'delegate', 'forget', 'intent', 'org', 'recall', 'remember', 'status',
+    'artifact', 'correct', 'delegate', 'discussion', 'forget', 'intent', 'org', 'recall', 'remember', 'status',
   ]);
 });
 
@@ -156,6 +156,46 @@ test('生产入口：apply 同步执行看板注册，并把 disposer 交给 eff
   assert.equal(routes[0].path, '/mind-board/snapshot');
   assert.equal(typeof routes[0].handler, 'function');
   assert.ok(h.effects.includes(disposeBoardRoute), '必须是路由自己的 disposer，不是拿数据库清理冒充');
+});
+
+test('生产入口：discussion 工具与 mind-discussion 命令共用操作，且不新增无鉴权写路由', async () => {
+  const commands = [];
+  const routes = [];
+  const h = boot({ services: {
+    commands: { register(def) { commands.push(def); return () => {}; } },
+    webServer: { register(route) { routes.push(route); return () => {}; } },
+  } });
+  assert.equal(commands.length, 1, 'apply 返回前必须同步注册 Host 命令');
+  assert.equal(commands[0].name, 'mind-discussion');
+  const discussion = h.tools.get('discussion');
+  assert.ok(discussion, 'agent 工具必须注册');
+
+  await discussion.execute({ action: 'post', project_id: 'p', body: '先建项目' }, ROOT_LEAD);
+  // 上面的非法项目必须失败；用 org 的真实生产入口建出席位与项目后再发。
+  await h.tools.get('org').execute({ action: 'open', seat_id: 'owner', post_id: 'plugin-eng', project_id: 'p' }, ROOT_LEAD);
+  await h.tools.get('org').execute({ action: 'project_open', project_id: 'p', goal: '验证共享讨论操作', owner_seat_id: 'owner' }, ROOT_LEAD);
+  const posted = await discussion.execute({ action: 'post', project_id: 'p', body: '工具发来的讨论' }, ROOT_LEAD);
+  assert.equal(posted.ok, true, posted.reason);
+
+  const invoke = async (input, agent = ROOT_LEAD.agent) => {
+    const result = await commands[0].handler({
+      agent, rawInput: JSON.stringify(input), signal: new AbortController().signal,
+    });
+    return { kind: result.kind, value: JSON.parse(result.text) };
+  };
+  const fromCommand = await invoke({ action: 'post', project_id: 'p', body: 'GUI 命令发来的讨论', client_id: 'gui-1' });
+  assert.equal(fromCommand.kind, 'success');
+  assert.equal(fromCommand.value.entry.seq, 2);
+  const listed = await discussion.execute({ action: 'list', project_id: 'p', after: 0 }, ROOT_LEAD);
+  assert.deepEqual(listed.entries.map((e) => e.body), ['工具发来的讨论', 'GUI 命令发来的讨论']);
+  const incremental = await invoke({ action: 'list', project_id: 'p', after: 1 });
+  assert.deepEqual(incremental.value.entries.map((e) => e.seq), [2]);
+
+  const child = { session: { id: 'child', header: { origin: 'subagent' } } };
+  assert.equal((await discussion.execute({ action: 'post', project_id: 'p', body: '越权' }, { agent: child })).ok, false);
+  assert.equal((await invoke({ action: 'post', project_id: 'p', body: '越权' }, child)).value.ok, false);
+  assert.deepEqual(routes.map((r) => [r.kind, r.path]), [['exact', '/mind-board/snapshot']],
+    '讨论写入必须走认证命令，不能在现有无鉴权 webServer 上再加 POST 路由');
 });
 
 test('生产入口：recall 工具把 MATURITY_WEIGHT 传下去了（以前它只在优先级测试里被读，从未作用于任何真实路径）', async () => {
@@ -282,7 +322,7 @@ test('未 inject 的服务必须用 ctx.get() 软取 —— 硬访问会抛 cann
   const h2 = fakeHost();
   delete h2.services.systemPrompt;
   assert.doesNotThrow(() => apply(h2.ctx), '缺 systemPrompt 不该让插件加载失败');
-  assert.equal(h2.tools.size, 9, '工具照常注册');
+  assert.equal(h2.tools.size, 10, '工具照常注册');
 });
 
 test('记住 → 召回 走工具面能跑通', async () => {

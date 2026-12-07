@@ -8,8 +8,9 @@
  * @module mind/db
  */
 import { DatabaseSync } from 'node:sqlite';
+import { DDL_DISCUSSION } from './discussion-store.js';
 
-export const SCHEMA_VERSION = 14;
+export const SCHEMA_VERSION = 15;
 
 /** scope 的种类。`org` 全局；`project` 项目内；`seat` 席位私有；`post` 岗位级（跨项目）。 */
 export const SCOPE_KINDS = ['org', 'project', 'seat', 'post'];
@@ -355,6 +356,8 @@ const ALL_TABLES = [
   'b_projects', 'b_attempts', 'b_intent_team_links',
   // v13
   'b_project_events',
+  // v15：Project 讨论时间线；回复正文仍由 b_attempts 权威提供
+  'b_project_discussion',
 ];
 
 /**
@@ -499,6 +502,10 @@ function ensureSchema(db) {
     migrateFrom13(db);
     current = 14;
   }
+  if (current === 14) {
+    migrateFrom14(db);
+    current = 15;
+  }
   if (current === SCHEMA_VERSION) {
     // 版本号**只在梯子走完之后写一次**，各级迁移自己不写：
     // 否则中途抛错会留下"版本已涨、结构没迁"的库，下一次启动直接跳过那一级。
@@ -540,6 +547,7 @@ function ensureSchema(db) {
   db.exec(DDL_ATTEMPTS);
   db.exec(DDL_TEAM_LINKS);
   db.exec(DDL_PROJECT_EVENTS);
+  db.exec(DDL_DISCUSSION);
   db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
 }
 
@@ -941,6 +949,18 @@ function migrateFrom13(db) {
     db.exec('COMMIT');
   } catch (e) {
     try { db.exec('ROLLBACK'); } catch { /* 回滚失败也要把原来的异常抛出去 */ }
+    throw e;
+  }
+}
+
+/** v14 → v15：新增 Project 讨论时间线。纯补表与索引，不改任何存量行。 */
+function migrateFrom14(db) {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.exec(DDL_DISCUSSION);
+    db.exec('COMMIT');
+  } catch (e) {
+    try { db.exec('ROLLBACK'); } catch { /* 保留原始异常 */ }
     throw e;
   }
 }

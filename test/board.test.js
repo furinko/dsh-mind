@@ -186,4 +186,8 @@ test('浏览器半：文件是宿主认的 ModuleLoader 形状，id 与包名一
   assert.doesNotMatch(code, /require\('@deepseek-ai\/dsh-client-ui-/, '不许 require 任何宿主 UI 包');
   assert.match(code, /\$\{SNAPSHOT_PATH\}/, '数据走自己那条只读路由');
   assert.doesNotMatch(code, /createElement\('iframe'|document\.body/, '不许 iframe、不许碰 body');
+  assert.match(code, /remote\.commands\.execute/, '讨论写操作必须走现有认证 Host 命令通道');
+  assert.match(code, /mind-discussion/, 'UI 与 agent 必须落到同一个 discussion 操作');
+  assert.match(code, /after:\s*currentAfter/, '刷新必须携带 after=seq 增量游标');
+  assert.doesNotMatch(code, /fetch\([^\n]*method:\s*['"]POST/, '不许新增无鉴权 HTTP 写路由');
 });

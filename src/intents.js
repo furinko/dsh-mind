@@ -21,6 +21,7 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { loadPostBody } from './posts.js';
 import { seatStatus } from './org.js';
+import { projectDiscussionReceipt } from './discussion-store.js';
 
 /**
  * 任务六态。`abandoned` 只存在于迁移前历史数据，不是新出口。
@@ -265,6 +266,9 @@ export function submitIntent(db, input = {}) {
       if (!r.changes) throw new IntentWriteConflict(
         `任务 ${key} 的状态在判定与写入之间被改了（并发交卷？），本次未写入`,
       );
+      // 讨论回复不是成员手工再发一条消息：交卷状态、attempt 与时间线游标同事务成立。
+      // 普通任务没有 dispatch 链接时这是 O(主键/索引) 的 no-op，不改变任何既有语义。
+      projectDiscussionReceipt(db, { intentId: key, now });
       return { ok: true, id: key, state: 'submitted', auth, attempt };
     });
   } catch (e) {

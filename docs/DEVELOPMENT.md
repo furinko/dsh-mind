@@ -18,14 +18,14 @@
 项目无运行时 npm 依赖。使用 `package.json` 支持的 Node 版本（`engines` 要求 ≥24.9.0，本轮实测 24.21.0），在仓库根目录执行：
 
 ```powershell
-node --test "test/*.test.js"        # 2026-12-04 实测 429 pass / 0 fail
+node --test "test/*.test.js"        # 2026-12-07 实测 435 pass / 0 fail
 node scripts/smoke.mjs              # 同日实测 SMOKE OK / exit 0
 node scripts/verify-profile-install.mjs --selftest
 node scripts/backup-mind.mjs --help
 git diff --check
 ```
 
-`npm test` / `pnpm test` 当前依次执行 `node --test "test/*.test.js"` 与 `node scripts/smoke.mjs`，可以正常使用；2026-12-07 实测 429 pass / 0 fail 且 `SMOKE OK`。本机 PATH 没有 node 时，用 `load_workspace_dependencies` 返回的绝对 Node 路径，不要把 PATH 失败误判为项目测试失败。
+`npm test` / `pnpm test` 当前依次执行 `node --test "test/*.test.js"` 与 `node scripts/smoke.mjs`，可以正常使用；2026-12-07 实测 435 pass / 0 fail 且 `SMOKE OK`。本机 PATH 没有 node 时，用 `load_workspace_dependencies` 返回的绝对 Node 路径，不要把 PATH 失败误判为项目测试失败。
 
 ### v3 勘误（2026-11-30 实跑复核）
 

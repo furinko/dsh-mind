@@ -27,6 +27,8 @@ import { linkIntentTeam, listIntentTeamLinks } from './team-links.js';
 import { indexPosts } from './posts.js';
 import { memoryHealth } from './health.js';
 import { continuationContext } from './continuation.js';
+import { callerIsRoot, callerSessionId } from './caller.js';
+import { executeDiscussion } from './discussions.js';
 
 export const name = 'dsh-mind';
 /**
@@ -207,40 +209,6 @@ export function findDescriptorSample(opts = {}) {
     return { scanned, total: files.length, found: null };
   } catch (e) {
     return { scanned: 0, total: 0, found: null, err: e?.message ?? String(e) };
-  }
-}
-
-/**
- * **会话身份的唯一来源**：`execute` 的第二参 `args2.agent?.session?.id`（真机证实）。
- *
- * 反面清单（全部实测抛 `cannot get property … without inject`）：`ctx.session`、
- * `ctx.sessionId`、`ctx.agent`。所以这不是"顺手能读"，是**唯一那条路**。
- *
- * 取不到就 `null`——**不猜、不降级**：写一个空值/假值假装成功，比失败更糟
- * （"谁都能替别人交卷"就是这么来的）。
- *
- * @param {any} args2 - 宿主传给 execute 的第二个参数
- * @returns {string|null}
- */
-function callerSessionId(args2) {
-  try {
-    const v = args2?.agent?.session?.id;
-    return typeof v === 'string' && v ? v : null;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * 当前调用方是不是根会话 Lead。宿主会给子代理 header 写 origin:'subagent'；
- * 根会话没有该值。会话 id 与 origin 都只从 execute 第二参读取，调用方无法在工具参数里伪造。
- */
-function callerIsRoot(args2) {
-  if (!callerSessionId(args2)) return false;
-  try {
-    return args2?.agent?.session?.header?.origin !== 'subagent';
-  } catch {
-    return false;
   }
 }
 
@@ -542,6 +510,39 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
           ok: true, ...stats(db), catalog: catalog(db), db: indexPath, callerSession,
           health: memoryHealth(db),
         };
+      },
+    },
+
+    {
+      name: 'discussion',
+      description: 'Project 讨论区：list 按 after=seq 增量读取统一时间线；post 由根 Lead/当前用户发讨论；'
+        + 'reply 显式指定本项目 ready 席位，经 intent open/delegate 产生一次真实只读回复。'
+        + '回复由 submit 自动投影为 receipt，成员不得手工选择回执类型或另发群聊。',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['list', 'post', 'reply'] },
+          project_id: { type: 'string' },
+          after: { type: 'number', description: 'list 用：只取 seq 严格大于此值的条目，默认 0' },
+          limit: { type: 'number', description: 'list 用：1…200，默认 200' },
+          body: { type: 'string', description: 'post 用：讨论正文；不是 receipt 类型' },
+          client_id: { type: 'string', description: 'post 可选用：UI 重试幂等键' },
+          seq: { type: 'number', description: 'reply 用：要回复的 discussion seq' },
+          seat_id: { type: 'string', description: 'reply 用：本项目 ready 席位；绝不随机选择' },
+        },
+        required: ['action', 'project_id'],
+      },
+      output: out({
+        type: 'object',
+        properties: {
+          ok: { type: 'boolean' }, action: { type: 'string' },
+          projectId: { oneOf: [{ type: 'string' }, { type: 'null' }] },
+          entries: { type: 'array' }, nextAfter: { type: 'number' }, hasMore: { type: 'boolean' },
+          entry: { oneOf: [{ type: 'object' }, { type: 'null' }] }, reason: { type: 'string' },
+        },
+      }),
+      async execute(args = {}, args2) {
+        return executeDiscussion(db, args, env, args2);
       },
     },
 
@@ -1228,6 +1229,33 @@ export function apply(ctx) {
     },
   };
   for (const tool of buildTools(db, rejectMemory, hasSkills, indexPath, probeCaller, env)) ctx.tools.register(tool);
+
+  // UI 写操作走宿主认证 commands Remote，与 agent discussion 工具共用 executeDiscussion。
+  // 不在现有无鉴权 /mind-board/snapshot 旁再开任何 POST 路由。
+  const commandRegistry = env.get('commands');
+  if (typeof commandRegistry?.register === 'function') {
+    ctx.effect(() => commandRegistry.register({
+      name: 'mind-discussion',
+      description: 'Project 讨论区操作（JSON：list / post / reply）',
+      input: { hint: '{"action":"list","project_id":"…","after":0}' },
+      async handler({ agent, rawInput, signal }) {
+        let input;
+        try {
+          input = JSON.parse(String(rawInput ?? '').trim());
+        } catch (error) {
+          return {
+            kind: 'error',
+            text: JSON.stringify({ ok: false, action: null, projectId: null, reason: `mind-discussion 需要 JSON：${error?.message ?? error}` }),
+          };
+        }
+        const result = await executeDiscussion(db, input, env, { agent, signal });
+        return { kind: result.ok ? 'success' : 'error', text: JSON.stringify(result) };
+      },
+    }), 'mind-discussion-command');
+  } else {
+    ctx.logger?.info?.('[mind] 讨论命令未注册：宿主无 commands 服务；agent discussion 工具仍可用');
+  }
+
   import('@deepseek-ai/dsh-llm').then((m) => {
     probe.llm = 'ok';
     probe.createUserMessage = typeof m.createUserMessage;

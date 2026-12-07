@@ -4,16 +4,16 @@ Updated: 2026-12-07。**本文件只写"现在是什么样"，历史见 git 与�
 
 ---
 
-## 一、数字（2026-12-07 P8b 只读复核；历史累计项保留原口径）
+## 一、数字（2026-12-07 P9 实施中；历史累计项保留原口径）
 
 ```
 分支 main（本地提交未推；origin/main 当前 9e99790；完整 456 提交在 local-full-history/2026-11-30）
-版本 3.0.0-alpha.1 · 测试 429 全绿（pnpm test 含核心 smoke，2026-12-07 P8b 独立复核）
-真库 ~/.dsh/mind-data/mind-index.db · 当前运行 schema v14；P2 / P2.1 / P3 / P4 / P5 / P6 / P7 均已重载
-b_items 148（active / disputed 121；其余保留历史，不物理删除）· 清理 20 条重复或过期 active 记录，另用 supersede 更新 1 条 owner 决策
-b_seats 4（probe-owner 已归档）· b_intents 8（t-8 已验收）· b_projects 3（repos active，mind-no-handoff-probe cancelled，starport-dash done）· b_project_events 12 · b_attempts 8
-工具面 9 个名字：7 个原语 + 2 个指路空壳
-  实装 remember / recall / forget / correct / status / org / intent（含 submit artifacts · show）
+版本 3.0.0-alpha.1 · 测试 435 全绿（含新增讨论 smoke，2026-12-07 P9 实测）
+真库 ~/.dsh/mind-data/mind-index.db · 当前运行 schema v15；P9 已完成备份、副本预检与插件禁用→启用重载
+b_items 160（active / disputed 132；其余保留历史，不物理删除）
+b_seats 4（probe-owner 已归档）· b_intents 9（t-9 在办）· b_projects 3（repos active，mind-no-handoff-probe cancelled，starport-dash done）· b_project_events 12 · b_attempts 8 · b_project_discussion 1（根 Lead 真实发送）
+工具面 10 个名字：8 个原语 + 2 个指路空壳
+  实装 remember / recall / forget / correct / status / org / intent / discussion（含 submit artifacts · show）
   空壳 artifact → intent submit / show、delegate → intent delegate（同一动作不开第二个入口）
 装配：2 段固定文本（目录层 mind:catalog · 提炼指令 mind:extract）+ **3 张自产技能**
   mind-memory（记忆怎么用）· mind-org（席位与派活）· mind-workflow（接需求走的标准流程）
@@ -146,6 +146,16 @@ b_seats 4（probe-owner 已归档）· b_intents 8（t-8 已验收）· b_projec
 - t-8 独立复核重新逐帧解码两份原始会话：会话头均为 `isSeeded=false`、`delegationDepth=0`，首条真实用户消息均为“继续”。完整交接样本中 t-7 只被 `show` 且保持 `done`；缺交接样本的全部工具调用只有 3 次技能读取、`recall continue` 与 `get_goal`，最终可见回复只有一个问号，没有任务、项目或记忆写操作。复核环境 Node 24.21.0 再跑全量测试为 429/429、`SMOKE OK`。
 - **仍未验证**：自然发生的缺交接项目、用户对澄清的后续回答、其他低信息措辞及三屏点击。本轮只证明上述两个根会话的单次行为，不宣称已覆盖通用自然语言分类。
 
+## 一·十八、P9 Project 讨论最小切片（2026-12-07，实施中）
+
+- schema v15 新增 `b_project_discussion`；`discussion list/post/reply` 是共享操作。GUI 经认证 `remote.commands.execute` 调 `/mind-discussion`，不新增 HTTP 写路由。
+- `post` 由 Lead 写入项目内递增 seq，支持 `client_id` 幂等与 `after=seq` 增量读取；普通绑定子代理只读本项目，不能冒充 Lead 发送或派发。
+- `reply` 显式指定本项目 ready 席位，经现有 `intent open/delegate/submit` 执行；`submitIntent` 同事务自动追加唯一 receipt 游标。回复正文与 attempt 由 `b_attempts` 投影，不形成第二份回执/产物权威。
+- React 看板新增「讨论」页与主题化项目/席位选择、时间线和发送/回复控件；轮询不是订阅，没有私窗转发或随机出场。
+- 新回归先红后绿；全量 **435/435**、讨论 smoke `SMOKE OK`、安装自检 13 项与 `git diff --check` 均通过。真库在线备份、v14→v15 副本预检均 exit 0，插件禁用→启用均 `application=applied`，快照实读 schemaVersion=15。
+- 根 Lead 已在真库 `repos` 发出唯一讨论 `seq=1`（标记 `P9-LIVE-d2160978-001`）；同 client_id 重发返回 `created=false`。art-p1 随后用 `node:sqlite` 只读打开真库，独立确认 v15 下该项目只有这一条 discussion，未触发迁移或写入。
+- **当前阻断判据⑥**：本执行会话没有浏览器控制工具，真实 Web GUI 点击发送、真实子代理回复、唯一性与页面刷新持久化尚未完成；轻量夹具和 mock 不冒充真机。证据与后续步骤见 `docs/PROJECT-DISCUSSION.md`。
+
 ## 二、端到端链路（每一环都有真机证据或生产入口用例）
 
 ```
@@ -191,7 +201,7 @@ b_seats 4（probe-owner 已归档）· b_intents 8（t-8 已验收）· b_projec
 | 自动提炼与冲突归因 | P5 已有只读体检与可见待办；后台自动提炼、冲突归因和自动处置仍不实现，先让模型看到真实健康问题 |
 | 低信息输入的交接与澄清 | P8b 两类真实新根会话样本已由 t-8 独立复核，专用缺交接场景只问一个关键澄清；仍需积累自然缺交接项目、后续回答与其他措辞样本，不做句式路由 |
 | 记忆可见性的安全边界 | P3 已收口任务动作与席位绑定活性；但 scope 仍是检索过滤，显式 member/projects/ids 不能被当成安全授权 |
-| 项目群聊 | 三屏**只读看板**已存在于 `ui/client.js` + `src/board.js`；项目群聊未实现 |
+| 项目群聊 | P9 最小讨论切片已实现并通过自动回归与重载；真实 GUI 点击、真实子代理回复与刷新持久化仍待验证，不能冒充完整多人群聊 |
 
 ## 五、组织层：现状与下一条
 
@@ -199,7 +209,7 @@ b_seats 4（probe-owner 已归档）· b_intents 8（t-8 已验收）· b_projec
 派活带身份卡与判据、交卷带产物、验收能回看全部 attempts。
 
 最小 M2 已有 Project（目标 / owner 席位 / 状态）与 intent.project_id；项目负责人可 owner 交卷，Lead 最终验收。
-**还差的是**：成员之间不能直接协商（取消派活算违规），以及人员需求流转与项目群聊；这两项没有被最小 Project 冒充实现。
+**还差的是**：人员需求流转，以及 Project 讨论切片的真实 GUI/真实回复验收与后续群聊能力；这些都没有被最小 Project 或当前 P9 切片冒充完成。
 
 三条约束（不能越过）：
 1. 子代理创建只能发生在**工具调用**里——装配期同步、零 await 是硬约束

@@ -46,6 +46,8 @@ function makeCurrentDb(file) {
       VALUES('project-1','opened',1);
       INSERT INTO b_intent_team_links(intent_id,team_root_id,team_task_id,created_at)
       VALUES('intent-1','root-1','task-1',1);
+      INSERT INTO b_project_discussion(project_id,seq,kind,body,created_at)
+      VALUES('project-1',1,'discussion','讨论持久化',1);
     `);
   } finally { db.close(); }
 }
@@ -72,7 +74,7 @@ function counts(file) {
   } finally { db.close(); }
 }
 
-test('成功：按 DSH_HOME 默认路径在线备份，七张权威表逐表相等且源库字节不变', (t) => {
+test('成功：按 DSH_HOME 默认路径在线备份，八张权威表逐表相等且源库字节不变', (t) => {
   const home = tempDir(t, 'mind-backup-home-');
   const source = join(home, 'mind-data', 'mind-index.db');
   makeCurrentDb(source);

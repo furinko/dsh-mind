@@ -11,6 +11,9 @@ import { write, supersede } from '../src/memory.js';
 import { recall } from '../src/recall.js';
 import { headlines, renderHeadlines } from '../src/headlines.js';
 import { maturity } from '../src/maturity.js';
+import { openSeat } from '../src/org.js';
+import { openProject } from '../src/projects.js';
+import { executeDiscussion } from '../src/discussions.js';
 
 const db = openIndex(':memory:');
 const lookup = (id) => db.prepare('SELECT state, outcome FROM b_items WHERE id = ?').get(id);
@@ -131,6 +134,31 @@ try {
   `).get(a.id, s.id);
   assert.ok(supersedes, '旧条与新条必须有独立的 supersedes 图边');
   console.log('[8] supersede ok，旧条状态 superseded，新条 id', s.id);
+
+  // ⑨ Project 讨论：真实共享操作写内存库，项目内 seq 与 after 增量契约必须成立。
+  openSeat(db, { seat_id: 'owner', post_id: 'plugin-eng', project_id: 'chatDemo' });
+  openProject(db, { project_id: 'chatDemo', goal: '验证讨论 smoke', owner_seat_id: 'owner' });
+  const caller = { agent: { session: { id: 'smoke-root', header: {} } } };
+  const posted = await executeDiscussion(db, {
+    action: 'post', project_id: 'chatDemo', body: '讨论 smoke 持久化消息', client_id: 'smoke-post-1',
+  }, {}, caller);
+  assert.equal(posted.ok, true, posted.reason);
+  assert.equal(posted.entry.seq, 1);
+  const duplicate = await executeDiscussion(db, {
+    action: 'post', project_id: 'chatDemo', body: '讨论 smoke 持久化消息', client_id: 'smoke-post-1',
+  }, {}, caller);
+  assert.equal(duplicate.created, false);
+  const timeline = await executeDiscussion(db, {
+    action: 'list', project_id: 'chatDemo', after: 0,
+  }, {}, caller);
+  assert.deepEqual(timeline.entries.map((entry) => [entry.seq, entry.kind, entry.body]), [
+    [1, 'discussion', '讨论 smoke 持久化消息'],
+  ]);
+  const emptyTail = await executeDiscussion(db, {
+    action: 'list', project_id: 'chatDemo', after: timeline.nextAfter,
+  }, {}, caller);
+  assert.deepEqual(emptyTail.entries, []);
+  console.log('[9] Project discussion seq=1，client_id 幂等，after=1 增量为空');
 } finally {
   db.close();
 }

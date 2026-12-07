@@ -1,0 +1,167 @@
+/**
+ * Project 讨论时间线的持久层。
+ *
+ * discussion 的正文由本表权威保存；dispatch 只保存 intent 链接；receipt 只保存
+ * 一个幂等游标，正文与 attempt 始终从现有 b_attempts 投影，不形成第二份回执权威。
+ */
+
+export const DISCUSSION_KINDS = ['discussion', 'dispatch', 'receipt'];
+
+export const DDL_DISCUSSION = `
+CREATE TABLE IF NOT EXISTS b_project_discussion (
+  project_id       TEXT NOT NULL,
+  seq              INTEGER NOT NULL,          -- 项目内从 1 递增；由 BEGIN IMMEDIATE 保护取号
+  kind             TEXT NOT NULL,             -- discussion | dispatch | receipt
+  body             TEXT,                      -- 只有 discussion 存正文；dispatch/receipt 都是投影
+  actor_session_id TEXT,                      -- 讨论消息的真实宿主会话；历史/系统行可空
+  seat_id          TEXT,                      -- 被明确指定的回复席位
+  intent_id        TEXT,                      -- 现有 b_intents 权威任务
+  in_reply_to_seq  INTEGER,                   -- 所回复的 discussion seq
+  dedup_key        TEXT,                      -- JSON 编码的结构化幂等键；不是分隔符拼串
+  created_at       INTEGER NOT NULL,
+  PRIMARY KEY (project_id, seq)
+);
+CREATE INDEX IF NOT EXISTS b_project_discussion_after
+  ON b_project_discussion(project_id, seq);
+CREATE UNIQUE INDEX IF NOT EXISTS b_project_discussion_dedup
+  ON b_project_discussion(project_id, kind, dedup_key) WHERE dedup_key IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS b_project_discussion_intent_kind
+  ON b_project_discussion(intent_id, kind) WHERE intent_id IS NOT NULL;
+`;
+
+const ENTRY_SELECT = `
+  SELECT d.project_id, d.seq, d.kind, d.body, d.actor_session_id, d.seat_id,
+         d.intent_id, d.in_reply_to_seq, d.dedup_key, d.created_at,
+         i.state AS intent_state, i.last_error AS intent_last_error,
+         (SELECT a.result FROM b_attempts a
+           WHERE a.intent_id = d.intent_id ORDER BY a.attempt DESC LIMIT 1) AS attempt_result,
+         (SELECT a.attempt FROM b_attempts a
+           WHERE a.intent_id = d.intent_id ORDER BY a.attempt DESC LIMIT 1) AS attempt_number,
+         (SELECT a.submitted_at FROM b_attempts a
+           WHERE a.intent_id = d.intent_id ORDER BY a.attempt DESC LIMIT 1) AS attempt_submitted_at
+    FROM b_project_discussion d
+    LEFT JOIN b_intents i ON i.id = d.intent_id
+`;
+
+function numberOrNull(value) {
+  return value == null ? null : Number(value);
+}
+
+function toEntry(row) {
+  if (!row) return null;
+  const kind = String(row.kind);
+  const seatId = row.seat_id ?? null;
+  const anchor = numberOrNull(row.in_reply_to_seq);
+  return {
+    projectId: row.project_id,
+    seq: Number(row.seq),
+    kind,
+    // receipt 正文只认最新 attempt；dispatch 文案只认动作与目标，均不回读一份复制正文。
+    body: kind === 'receipt'
+      ? (row.attempt_result ?? '')
+      : kind === 'dispatch'
+        ? `请求 ${seatId ?? '未知席位'} 只读回复讨论 #${anchor ?? '?'}`
+        : String(row.body ?? ''),
+    actor: kind === 'discussion' ? 'lead' : seatId,
+    actorSessionId: row.actor_session_id ?? null,
+    seatId,
+    intentId: row.intent_id ?? null,
+    inReplyToSeq: anchor,
+    intentState: row.intent_state ?? null,
+    intentLastError: row.intent_last_error ?? null,
+    attempt: numberOrNull(row.attempt_number),
+    createdAt: Number(row.created_at),
+    attemptSubmittedAt: numberOrNull(row.attempt_submitted_at),
+  };
+}
+
+/** @returns {object|null} */
+export function readDiscussionEntry(db, projectId, seq) {
+  return toEntry(db.prepare(`${ENTRY_SELECT} WHERE d.project_id = ? AND d.seq = ?`).get(projectId, seq));
+}
+
+/**
+ * after 是严格大于；多取一行只用于 hasMore，不把它泄进 entries。
+ * nextAfter 是下一次请求的游标；空页保持传入 after，不倒退。
+ */
+export function listDiscussionEntries(db, input = {}) {
+  const projectId = String(input.projectId ?? '').trim();
+  const after = Number(input.after ?? 0);
+  const limit = Number(input.limit ?? 200);
+  if (!projectId) throw new Error('discussion list 需要 project_id');
+  if (!Number.isSafeInteger(after) || after < 0) throw new Error('after 必须是非负安全整数');
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200) throw new Error('limit 必须是 1…200 的整数');
+  const rows = db.prepare(`${ENTRY_SELECT}
+    WHERE d.project_id = ? AND d.seq > ? ORDER BY d.seq ASC LIMIT ?`)
+    .all(projectId, after, limit + 1);
+  const hasMore = rows.length > limit;
+  const entries = rows.slice(0, limit).map(toEntry);
+  return {
+    entries,
+    hasMore,
+    nextAfter: entries.length ? entries[entries.length - 1].seq : after,
+  };
+}
+
+/** 在已经打开的写事务里追加一行；项目内序号只有这一处取号实现。 */
+export function appendDiscussionInTx(db, input) {
+  const projectId = String(input.projectId ?? '').trim();
+  const kind = String(input.kind ?? '');
+  if (!projectId) throw new Error('讨论写入需要 projectId');
+  if (!DISCUSSION_KINDS.includes(kind)) throw new Error(`未知讨论时间线类型：${kind}`);
+  const seq = Number(db.prepare(
+    'SELECT COALESCE(MAX(seq), 0) + 1 AS next FROM b_project_discussion WHERE project_id = ?',
+  ).get(projectId).next);
+  db.prepare(`
+    INSERT INTO b_project_discussion(
+      project_id, seq, kind, body, actor_session_id, seat_id, intent_id,
+      in_reply_to_seq, dedup_key, created_at
+    ) VALUES(?,?,?,?,?,?,?,?,?,?)
+  `).run(
+    projectId, seq, kind, input.body ?? null, input.actorSessionId ?? null,
+    input.seatId ?? null, input.intentId ?? null, input.inReplyToSeq ?? null,
+    input.dedupKey ?? null, input.now ?? Date.now(),
+  );
+  return readDiscussionEntry(db, projectId, seq);
+}
+
+/** DatabaseSync 在 Node 24 提供 isTransaction；嵌套调用直接复用外层事务。 */
+export function withDiscussionTx(db, fn) {
+  if (db.isTransaction === true) return fn();
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const value = fn();
+    db.exec('COMMIT');
+    return value;
+  } catch (error) {
+    try { db.exec('ROLLBACK'); } catch { /* 保留原始异常 */ }
+    throw error;
+  }
+}
+
+/**
+ * submitIntent 的唯一讨论投影钩子。普通任务无 dispatch 链接时完全不动；
+ * 同一 intent 的重复提交/返工只复用已有 receipt 行，新正文由最新 attempt 投影。
+ */
+export function projectDiscussionReceipt(db, input = {}) {
+  const intentId = String(input.intentId ?? '').trim();
+  if (!intentId) return null;
+  const dispatch = db.prepare(`
+    SELECT project_id, seat_id, in_reply_to_seq FROM b_project_discussion
+    WHERE intent_id = ? AND kind = 'dispatch'
+  `).get(intentId);
+  if (!dispatch) return null;
+  const existing = db.prepare(`
+    SELECT seq FROM b_project_discussion WHERE intent_id = ? AND kind = 'receipt'
+  `).get(intentId);
+  if (existing) return readDiscussionEntry(db, dispatch.project_id, existing.seq);
+  return appendDiscussionInTx(db, {
+    projectId: dispatch.project_id,
+    kind: 'receipt',
+    body: null,
+    seatId: dispatch.seat_id,
+    intentId,
+    inReplyToSeq: dispatch.in_reply_to_seq,
+    now: input.now ?? Date.now(),
+  });
+}

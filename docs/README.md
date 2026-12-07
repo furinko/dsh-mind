@@ -8,6 +8,7 @@
 | 备份、迁移预检、部署与恢复判据 | [DEPLOY-PRECHECK.md](DEPLOY-PRECHECK.md) |
 | 已延期 / 已接受事项与重开条件 | [DEFERRED.md](DEFERRED.md) |
 | 派活形状：状态机、表列、授权主备路 | [delegate-shape.md](delegate-shape.md) |
+| Project 讨论最小切片、证据与未验证边界 | [PROJECT-DISCUSSION.md](PROJECT-DISCUSSION.md) |
 | 记忆模块定稿 | [memory-spec.md](memory-spec.md) |
 | 记忆模块实现风险 | [spec-risk.md](spec-risk.md) |
 | 提炼管线 | [extract-pipeline.md](extract-pipeline.md) |

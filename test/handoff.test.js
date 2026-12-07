@@ -39,7 +39,7 @@ function seedProject(db, over = {}) {
 test('recordHandoff 写四列并追加事件；get/list 输出完整字段，未记录时为 null', (t) => {
   const db = fresh(t);
   seedProject(db);
-  assert.equal(SCHEMA_VERSION, 14);
+  assert.equal(SCHEMA_VERSION, 15);
   assert.deepEqual(
     ['handoffSummary', 'nextAction', 'handoffSourceRef', 'handoffUpdatedAt']
       .map((key) => getProject(db, PROJECT)[key]),
@@ -189,7 +189,7 @@ test('没有交接的项目关闭时可沿用 note 作为摘要，nextAction 仍
   assert.deepEqual(continuationContext(db, { projectId: PROJECT }).gaps, []);
 });
 
-test('v13→v14 保留旧项目/席位/任务/事件，重入不重复加列也不改交接数据', async (t) => {
+test('v13→当前 schema 保留旧项目/席位/任务/事件，重入不重复加列也不改交接数据', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'mind-handoff-v14-'));
   t.after(() => { try { rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 20 }); } catch { /* WAL */ } });
   const path = join(dir, 'index.db');
@@ -219,7 +219,7 @@ test('v13→v14 保留旧项目/席位/任务/事件，重入不重复加列也�
   ];
   {
     const db = openIndex(path);
-    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 14);
+    assert.equal(db.prepare('PRAGMA user_version').get().user_version, SCHEMA_VERSION);
     assert.deepEqual(db.prepare(`
       SELECT project_id, goal, owner_seat_id, state, created_at, closed_at
         FROM b_projects ORDER BY project_id

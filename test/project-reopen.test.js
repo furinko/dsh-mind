@@ -217,7 +217,7 @@ test('重复 close 不产生重复事件；被拒的 close 也不产生事件', 
   } finally { db.close(); }
 });
 
-test('v10 沿梯级升到 v14：项目与事件都不丢，actor 一律 NULL', async (t) => {
+test('v10 沿梯级升到当前 schema：项目与事件都不丢，actor 一律 NULL', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'mind-v10-v13-'));
   t.after(() => { try { rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 20 }); } catch { /* WAL */ } });
   const path = join(dir, 'idx.db');
@@ -263,7 +263,7 @@ test('v10 沿梯级升到 v14：项目与事件都不丢，actor 一律 NULL', a
 
   const db = openIndex(path);
   try {
-    assert.equal(db.prepare('PRAGMA user_version').get().user_version, SCHEMA_VERSION, 'v10 必须能一路走到 v14');
+    assert.equal(db.prepare('PRAGMA user_version').get().user_version, SCHEMA_VERSION, 'v10 必须能一路走到当前 schema');
 
     // 既有数据一格不动
     assert.equal(db.prepare('SELECT title FROM b_items WHERE id=?').get('i_old').title, 'v10 的记忆');
@@ -286,7 +286,7 @@ test('v10 沿梯级升到 v14：项目与事件都不丢，actor 一律 NULL', a
   } finally { db.close(); }
 });
 
-test('v12 存量项目升级 v14：opened/closed 回填，actor 未知保持 NULL', async (t) => {
+test('v12 存量项目升级当前 schema：opened/closed 回填，actor 未知保持 NULL', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'mind-project-events-'));
   t.after(() => { try { rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 20 }); } catch { /* WAL */ } });
   const path = join(dir, 'idx.db');
@@ -302,7 +302,7 @@ test('v12 存量项目升级 v14：opened/closed 回填，actor 未知保持 NUL
 
   const db = openIndex(path);
   try {
-    assert.equal(SCHEMA_VERSION, 14);
+    assert.equal(SCHEMA_VERSION, 15);
     assert.equal(db.prepare('PRAGMA user_version').get().user_version, SCHEMA_VERSION);
     assert.deepEqual(listProjectEvents(db, 'doneGame').map((e) => [e.action, e.createdAt]), [
       ['opened', 100], ['closed', 200],

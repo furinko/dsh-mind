@@ -21,6 +21,7 @@ export const AUTHORITY_TABLES = Object.freeze([
   'b_projects',
   'b_project_events',
   'b_intent_team_links',
+  'b_project_discussion',
 ]);
 
 const HELP = `用法：

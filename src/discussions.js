@@ -1,0 +1,189 @@
+/**
+ * Project 讨论的共享操作实现。agent 工具与 Host 用户命令都调用 executeDiscussion，
+ * 不在 UI、HTTP 路由或工具里各写一份 SQL/权限判断。
+ */
+import { callerIsRoot, callerSessionId } from './caller.js';
+import { seatStatus } from './org.js';
+import { openIntent, delegateIntent } from './intents.js';
+import {
+  appendDiscussionInTx, listDiscussionEntries, readDiscussionEntry, withDiscussionTx,
+} from './discussion-store.js';
+
+const MESSAGE_MAX = 8000;
+const CLIENT_ID_MAX = 160;
+
+function failure(action, projectId, reason, extra = {}) {
+  return { ok: false, action, projectId: projectId || null, reason, ...extra };
+}
+
+function project(db, projectId) {
+  return db.prepare('SELECT state FROM b_projects WHERE project_id = ?').get(projectId);
+}
+
+/** Lead 全组织可读；普通子代理只能读当前活跃绑定席位所属项目。 */
+function access(db, projectId, args2) {
+  const sessionId = callerSessionId(args2);
+  const lead = callerIsRoot(args2);
+  if (lead) return { ok: true, lead: true, sessionId };
+  if (!sessionId) return { ok: false, reason: '宿主未提供调用方会话身份' };
+  const bound = db.prepare(`
+    SELECT seat_id FROM b_seats WHERE session_id = ? AND project_id = ? AND state = 'active'
+  `).get(sessionId, projectId);
+  return bound
+    ? { ok: true, lead: false, sessionId, seatId: bound.seat_id }
+    : { ok: false, reason: `授权失败：当前会话不是根 Lead，也没有绑定项目 ${projectId} 的活跃席位` };
+}
+
+function existingByDedup(db, projectId, kind, dedupKey) {
+  const row = db.prepare(`
+    SELECT seq FROM b_project_discussion WHERE project_id = ? AND kind = ? AND dedup_key = ?
+  `).get(projectId, kind, dedupKey);
+  return row ? readDiscussionEntry(db, projectId, row.seq) : null;
+}
+
+async function post(db, input, args2) {
+  const projectId = String(input.project_id ?? '').trim();
+  const auth = access(db, projectId, args2);
+  if (!auth.ok) return failure('post', projectId, auth.reason);
+  if (!auth.lead) return failure('post', projectId, '讨论消息只允许根 Lead/当前用户发送；成员回复由 intent submit 自动投影');
+  const target = project(db, projectId);
+  if (!target) return failure('post', projectId, `项目 ${projectId || '(空)'} 不存在`);
+  if (target.state !== 'active') return failure('post', projectId, `项目 ${projectId} 当前是 ${target.state}，不能新增讨论`);
+  const body = String(input.body ?? '').trim();
+  if (!body) return failure('post', projectId, '讨论消息 body 不能为空');
+  if (body.length > MESSAGE_MAX) return failure('post', projectId, `讨论消息不能超过 ${MESSAGE_MAX} 字`);
+  const clientId = input.client_id == null ? null : String(input.client_id).trim();
+  if (clientId !== null && (!clientId || clientId.length > CLIENT_ID_MAX)) {
+    return failure('post', projectId, `client_id 必须是 1…${CLIENT_ID_MAX} 字的非空字符串`);
+  }
+  const dedupKey = clientId === null ? null : JSON.stringify(['client', clientId]);
+  return withDiscussionTx(db, () => {
+    const existing = dedupKey ? existingByDedup(db, projectId, 'discussion', dedupKey) : null;
+    if (existing) return { ok: true, action: 'post', projectId, entry: existing, created: false };
+    const entry = appendDiscussionInTx(db, {
+      projectId, kind: 'discussion', body, actorSessionId: auth.sessionId,
+      dedupKey, now: input.now,
+    });
+    return { ok: true, action: 'post', projectId, entry, created: true };
+  });
+}
+
+/** 生成真实子代理任务；回复只由后续 intent submit 投影，调用方不能选择 receipt 类型。 */
+async function reply(db, input, env, args2) {
+  const projectId = String(input.project_id ?? '').trim();
+  const auth = access(db, projectId, args2);
+  if (!auth.ok) return failure('reply', projectId, auth.reason);
+  if (!auth.lead) return failure('reply', projectId, '只有根 Lead/当前用户可以指定席位发起只读讨论回复');
+  const target = project(db, projectId);
+  if (!target) return failure('reply', projectId, `项目 ${projectId || '(空)'} 不存在`);
+  if (target.state !== 'active') return failure('reply', projectId, `项目 ${projectId} 当前是 ${target.state}，不能请求回复`);
+  const anchor = Number(input.seq);
+  if (!Number.isSafeInteger(anchor) || anchor < 1) return failure('reply', projectId, 'reply 需要正整数 seq');
+  const source = readDiscussionEntry(db, projectId, anchor);
+  if (!source || source.kind !== 'discussion') {
+    return failure('reply', projectId, `项目 ${projectId} 没有讨论消息 seq=${anchor}；只能回复 discussion，不能回复 dispatch/receipt`);
+  }
+  const seatId = String(input.seat_id ?? '').trim();
+  if (!seatId) return failure('reply', projectId, 'reply 需要 seat_id');
+  const seat = db.prepare('SELECT project_id, state FROM b_seats WHERE seat_id = ?').get(seatId);
+  if (!seat) return failure('reply', projectId, `席位 ${seatId} 不存在`);
+  if (seat.state !== 'active') return failure('reply', projectId, `席位 ${seatId} 已归档，不能请求回复`);
+  if (seat.project_id !== projectId) {
+    return failure('reply', projectId, `席位 ${seatId} 属于 ${seat.project_id}，不能回复项目 ${projectId}`);
+  }
+  const readiness = seatStatus(db, { hasSkills: Boolean(env.get?.('skills')) })
+    .find((item) => item.seatId === seatId);
+  if (!readiness?.ready) {
+    return failure('reply', projectId,
+      `席位 ${seatId} 不是 ready（当前 ${readiness?.state ?? '未知'}）：${readiness?.reasons?.join('；') || readiness?.unverifiedReason || '未通过就绪校验'}`);
+  }
+
+  const dedupKey = JSON.stringify(['reply', anchor, seatId]);
+  let entry = existingByDedup(db, projectId, 'dispatch', dedupKey);
+  let intentId = entry?.intentId ?? null;
+  let created = false;
+  if (!entry) {
+    const createdRequest = withDiscussionTx(db, () => {
+      const opened = openIntent(db, {
+        title: `只读回复项目 ${projectId} 的讨论 #${anchor}`,
+        criteria: [
+          `只读回复项目 ${projectId} 的讨论 #${anchor}，原文：`,
+          source.body,
+          '只依据原文和必要的只读检查给出一条简洁、有依据的讨论回复。除任务要求的 org bind 与 intent submit 外，不得修改文件、写记忆、派发其他任务或执行任何写操作。',
+          '完成后把回复正文作为 result 通过 intent submit 交回；不要手工向讨论区发消息，系统会把交卷自动投影成唯一 receipt。',
+        ].join('\n'),
+        projectId,
+        callerIsLead: true,
+        callerSessionId: auth.sessionId,
+        now: input.now,
+      });
+      const dispatch = appendDiscussionInTx(db, {
+        projectId, kind: 'dispatch', body: null, seatId, intentId: opened.id,
+        inReplyToSeq: anchor, dedupKey, now: input.now,
+      });
+      return { intentId: opened.id, entry: dispatch };
+    });
+    intentId = createdRequest.intentId;
+    entry = createdRequest.entry;
+    created = true;
+  }
+
+  const task = db.prepare('SELECT state FROM b_intents WHERE id = ?').get(intentId);
+  if (!task) return failure('reply', projectId, `讨论派发 ${entry.seq} 指向不存在的任务 ${intentId}`);
+  if (task.state === 'cancelled') {
+    return failure('reply', projectId, `讨论回复任务 ${intentId} 已取消；本切片不自动复活或另派重复任务`, {
+      intentId, entry, existing: true, state: task.state,
+    });
+  }
+  if (task.state !== 'open') {
+    return {
+      ok: true, action: 'reply', projectId, intentId, entry, existing: true,
+      state: task.state, dispatched: false,
+    };
+  }
+
+  const dispatched = await delegateIntent(db, {
+    id: intentId,
+    seatId,
+    callerSession: auth.sessionId,
+    callerIsLead: true,
+    hasSkills: Boolean(env.get?.('skills')),
+    tools: env.get?.('tools'),
+    exec: args2 ?? {},
+    onFail: (stage, message) => env.probeDelegate?.(stage, message),
+    probeResult: (payload) => env.probeDelegateResult?.(payload),
+    probeApi: (handles) => env.probeApi?.(handles),
+    log: (message) => env.log?.(message),
+  });
+  entry = readDiscussionEntry(db, projectId, entry.seq);
+  return {
+    ...dispatched,
+    action: 'reply', projectId, intentId, entry, existing: !created,
+    dispatched: dispatched.ok === true,
+  };
+}
+
+/** 唯一共享操作入口；所有失败都变成可读 reason，不让命令/UI 自己猜授权或状态。 */
+export async function executeDiscussion(db, input = {}, env = {}, args2 = {}) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    return failure('(空)', null, 'discussion 参数必须是 JSON 对象');
+  }
+  const action = String(input.action ?? '').trim();
+  const projectId = String(input.project_id ?? '').trim();
+  try {
+    if (action === 'post') return await post(db, input, args2);
+    if (action === 'reply') return await reply(db, input, env, args2);
+    if (action === 'list') {
+      const auth = access(db, projectId, args2);
+      if (!auth.ok) return failure(action, projectId, auth.reason);
+      if (!project(db, projectId)) return failure(action, projectId, `项目 ${projectId || '(空)'} 不存在`);
+      const result = listDiscussionEntries(db, {
+        projectId, after: input.after ?? 0, limit: input.limit ?? 200,
+      });
+      return { ok: true, action, projectId, ...result };
+    }
+    return failure(action || '(空)', projectId, `未知 discussion action：${action || '(空)'}（只有 list / post / reply）`);
+  } catch (error) {
+    return failure(action || '(空)', projectId, error?.message ?? String(error));
+  }
+}
