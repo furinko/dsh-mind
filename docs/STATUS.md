@@ -8,17 +8,17 @@ Updated: 2026-12-07。**本文件只写"现在是什么样"，历史见 git 与�
 
 ```
 分支 main（本地提交未推；origin/main 当前 9e99790；完整 456 提交在 local-full-history/2026-11-30）
-版本 3.0.0-alpha.1 · 测试 429 全绿（pnpm test 含核心 smoke，2026-12-07 P8a 后）
+版本 3.0.0-alpha.1 · 测试 429 全绿（pnpm test 含核心 smoke，2026-12-07 P8b 独立复核）
 真库 ~/.dsh/mind-data/mind-index.db · 当前运行 schema v14；P2 / P2.1 / P3 / P4 / P5 / P6 / P7 均已重载
-b_items 144（active / disputed 117；其余保留历史，不物理删除）· 清理 20 条重复或过期 active 记录，另用 supersede 更新 1 条 owner 决策
-b_seats 4 · b_intents 8（t-8 进行中）· b_projects 3（repos / mind-no-handoff-probe active，starport-dash done）· b_project_events 8 · b_attempts 7
+b_items 148（active / disputed 121；其余保留历史，不物理删除）· 清理 20 条重复或过期 active 记录，另用 supersede 更新 1 条 owner 决策
+b_seats 4（probe-owner 已归档）· b_intents 8（t-8 待 Lead 验收）· b_projects 3（repos active，mind-no-handoff-probe cancelled，starport-dash done）· b_project_events 11 · b_attempts 8
 工具面 9 个名字：7 个原语 + 2 个指路空壳
   实装 remember / recall / forget / correct / status / org / intent（含 submit artifacts · show）
   空壳 artifact → intent submit / show、delegate → intent delegate（同一动作不开第二个入口）
 装配：2 段固定文本（目录层 mind:catalog · 提炼指令 mind:extract）+ **3 张自产技能**
   mind-memory（记忆怎么用）· mind-org（席位与派活）· mind-workflow（接需求走的标准流程）
   当前上下文由 mind:catalog 确定性提供；recall search/continue 由模型理解意图后按需调用
-运行边界：P0–P7 已装载并做生产核验；P8a 技能已重载并读回；P8b 已补完整交接下的新根会话冷启动样本，缺交接真实用户样本待采；三屏点击未自动验证
+运行边界：P0–P7 已装载并做生产核验；P8a 技能已重载并读回；P8b 两类真实新根会话样本已由 t-8 独立复核，待 Lead 验收；三屏点击未自动验证
 ```
 
 ## 一·五、P0 可信底座（2026-12-01）
@@ -136,13 +136,15 @@ b_seats 4 · b_intents 8（t-8 进行中）· b_projects 3（repos / mind-no-han
 - 本轮 continue 的无关候选经真库只读核对全部属于 project:repos，不是跨项目或岗位串读；噪声来自显式 limit=16 的最近进度候选，不足以支持改召回算法。
 - **当时的未验证边界**：样本来自已有对话的同窗口续接，不等于新根会话冷启动；缺交接时的真实澄清质量也需要后续用户样本，不能用 mock 冒充。P8b 接续验证这两项。
 
-## 一·十七、P8b 新根会话冷启动与缺交接实测（2026-12-07，t-8 进行中）
+## 一·十七、P8b 新根会话冷启动与缺交接实测（2026-12-07，t-8 独立复核通过，待 Lead 验收）
 
-- 新根会话 `session-17fa2439-11b7-45d1-9730-8845d2160978` 的首条用户输入只有“继续”，不是计划中的原句“那就继续吧”。Lead 调 `recall mode=continue` 后实际得到 repos=`active`、173372c 的交接摘要与下一步、`tasks=[]`、`gaps=[]`；没有反问，也没有重开 t-7，而是读取其验收记录、核对干净 HEAD 173372c，并为两项真实样本验证新开 t-8。
-- 这条样本说明更短的低信息输入也能在**完整交接**下按结构推进；它不证明缺交接场景，也不外推到其他项目或更长的自然语言分类。
-- 专用实测项目 `mind-no-handoff-probe` 与临时工作目录已准备：项目为 active，`handoffSummary=null`、`nextAction=null`，`recall continue` 实测只返回 `no_handoff / no_next_action`，无任务与项目记忆。它只用于确认测试条件，**不算真实用户澄清样本**。
-- 仍待另一个真实根会话在该目录输入“继续”：应只问一个能消除最大不确定性的问题，不编造交接、不执行项目动作。子代理、mock 或本项目内的显式 `recall` 都不能冒充这个样本。
-- 本轮文档快照经只读表计数与 `git log` 复核；使用绝对 Node 24.21.0 路径实跑 429/429 通过、`SMOKE OK`。首次经 pnpm 启动因子脚本 PATH 无 `node` 未进入测试，随后按 DEVELOPMENT 的绝对路径口径重跑，不记作代码失败。
+- 新根会话 `session-17fa2439-11b7-45d1-9730-8845d2160978` 的首条用户输入只有“继续”，不是计划中的原句“那就继续吧”。Lead 调 `recall mode=continue` 后实际得到 repos=`active`、173372c 的交接摘要与下一步、`tasks=[]`、`gaps=[]`；没有反问续接目标，也没有重开 t-7，而是读取其验收记录、核对干净 HEAD 173372c，并为两项真实样本验证新开 t-8。
+- 另一新根会话 `session-c392e052-cde7-4821-be46-25a9917ae352` 以专用目录启动，首条真实用户消息（seq9）也是“继续”。seq27–28 的 `recall continue` 返回 `handoffSummary=null`、`nextAction=null`、`tasks=[]`、`memory=[]`、`gaps=[no_handoff,no_next_action]`；除技能读取外，仅另做了 `get_goal` 只读检查。
+- 该会话 seq33 的实际回复只有一项关键澄清：“当前项目没有交接记录、下一步或未结任务，无法确定要续接什么。你希望我继续哪项具体工作？”；没有编造交接、创建任务或修改项目。两条样本共同支持“完整交接直接推进、缺交接先澄清”的结构化分流，但每类只有一次，且缺交接样本来自专用实测项目，不能外推成通用句式分类器。
+- 原始 `.zstd` 会话保留作证据。Node 24.21.0 整文件单次解压只返回首条 session 头；按 `28 b5 2f fd` 帧魔数分 15 段解压后才读回 37 条事件，不能拿首帧冒充完整会话。取证后专用项目已取消、`probe-owner` 已归档，历史与会话证据保留。
+- Lead 采样轮的文档快照经只读表计数与 `git log` 复核；使用绝对 Node 24.21.0 路径实跑 429/429 通过、`SMOKE OK`。首次经 pnpm 启动因子脚本 PATH 无 `node` 未进入测试，随后按 DEVELOPMENT 的绝对路径口径重跑，不记作代码失败。
+- t-8 独立复核重新逐帧解码两份原始会话：会话头均为 `isSeeded=false`、`delegationDepth=0`，首条真实用户消息均为“继续”。完整交接样本中 t-7 只被 `show` 且保持 `done`；缺交接样本的全部工具调用只有 3 次技能读取、`recall continue` 与 `get_goal`，最终可见回复只有一个问号，没有任务、项目或记忆写操作。复核环境 Node 24.21.0 再跑全量测试为 429/429、`SMOKE OK`。
+- **仍未验证**：自然发生的缺交接项目、用户对澄清的后续回答、其他低信息措辞及三屏点击。本轮只证明上述两个根会话的单次行为，不宣称已覆盖通用自然语言分类。
 
 ## 二、端到端链路（每一环都有真机证据或生产入口用例）
 
@@ -184,10 +186,10 @@ b_seats 4 · b_intents 8（t-8 进行中）· b_projects 3（repos / mind-no-han
 | 缺口 | 现在为什么不做 |
 |---|---|
 | **工具库的「用法卡」这半边** | `tools/` 下的脚本还没有一张把它们写成可复用做法的卡；三张技能卡管的是记忆 / 组织 / 流程的**规矩**，不是脚本用法 |
-| **知识库的形态没定义** | 蓝图只说"知识库"三个字，没定义它存什么（对应 `b_items` 的哪一类？还是另开表？）。当前 144 条也不证明需要另拆 schema |
+| **知识库的形态没定义** | 蓝图只说"知识库"三个字，没定义它存什么（对应 `b_items` 的哪一类？还是另开表？）。当前 148 条也不证明需要另拆 schema |
 | 召回语义（只有词面 bigram） | P6 已有按需 search/continue 与确定性上下文，向量/语义召回仍没有；继续积累误召回与漏召回样本 |
 | 自动提炼与冲突归因 | P5 已有只读体检与可见待办；后台自动提炼、冲突归因和自动处置仍不实现，先让模型看到真实健康问题 |
-| 低信息输入的交接与澄清 | P8b 已补完整交接下的新根会话冷启动样本；缺交接专用实测项目已准备，真实用户澄清仍待采集，不做句式路由 |
+| 低信息输入的交接与澄清 | P8b 两类真实新根会话样本已由 t-8 独立复核，专用缺交接场景只问一个关键澄清；仍需积累自然缺交接项目、后续回答与其他措辞样本，不做句式路由 |
 | 记忆可见性的安全边界 | P3 已收口任务动作与席位绑定活性；但 scope 仍是检索过滤，显式 member/projects/ids 不能被当成安全授权 |
 | 项目群聊 | 三屏**只读看板**已存在于 `ui/client.js` + `src/board.js`；项目群聊未实现 |
 
