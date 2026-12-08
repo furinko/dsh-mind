@@ -26,5 +26,8 @@
     "test": "node --test \"test/*.test.js\" && node scripts/smoke.mjs",
     "smoke": "node scripts/smoke.mjs"
   },
-  "license": "MIT"
+  "license": "MIT",
+  "devDependencies": {
+    "linkedom": "^0.18.15"
+  }
 }
