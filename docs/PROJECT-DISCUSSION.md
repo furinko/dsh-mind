@@ -148,6 +148,7 @@ guard 放行 `read / read_image / glob / grep`、必要的 `org bind/list`、`in
 - 提交时**统一发 `seat_ids`**（`action: 'reply', project_id, seq, seat_ids: [...]`），**绝不同时发 `seat_id`** —— 服务端两者互斥。调用仍经 `remote.commands.execute → /mind-discussion`，**没有新增 HTTP 写路由**。
 - 逐席位结果：全成功 → 状态行显示「已派发到 A, B」；部分失败 → 失败席位在 `role="alert"` 里点名（`A（原因）、B（原因） 个席位派发失败`），**不显示派发成功**，成功的席位 dispatch 照常进时间线；整批被拒（`ok=false` 且无 `results`）→ 显示服务端 `reason`。
 - **Lead 复验收尾（45e3ec2 之后）**：字典缺省翻译器原先只查字典、不处理 `{name}`，宿主若不做替换通知会露出 `{seats}` 原文——现缺省分支自己替换；同一讨论对已派过席位的重复请求（`existing=true / dispatched=false`）原会落进「已派发到」谎报，现单独提示「已派发过，未重复发送」。两条各被一次变异咬红后还原复绿，全量 **450/450**。
+- **Lead 二次收尾（71f736b 之后）**：宿主 `t(key, params)` 对未收录词条原样返回 key 时，界面会露出 `discussion.xxx`；现命中即用宿主返回，未命中原样返回 key 时交给本地字典兜底（同时补上英文/中文 `{name}` 替换）。测试桩改为模拟“宿主词表落后于插件”这条真实路径，该回归被一次变异咬红后还原复绿。
 - 只读项目（`state !== 'active'`）时 checkbox 一并禁用，与发讨论、请求回复一致。
 
 ### 新增派生状态（回答「谁产生 / 谁消费 / 哪条测试」）

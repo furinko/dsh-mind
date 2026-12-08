@@ -299,6 +299,13 @@ window.__ModuleLoader__.load({
   }
 
   /** Project 讨论最小纵向切片：发送 / 多选 ready 席位派发回复 / after=seq 增量读取。 */
+  /** 缺省翻译：查字典 + 替换 {name}；未收录的 key 原样返回，便于断言定位。 */
+  function fallback(key, params) {
+    const text = DISCUSSION_STRINGS.zh[key] ?? key;
+    if (!params) return text;
+    return String(text).replace(/\{(\w+)\}/g, (all, name) => (name in params ? String(params[name]) : all));
+  }
+
   function DiscussionTab({ data, sessionId, runDiscussion, t }) {
     const projects = data?.now?.projects ?? [];
     const seats = data?.now?.seats ?? [];
@@ -599,13 +606,14 @@ window.__ModuleLoader__.load({
     const useSessions = props.useSessions ?? ((selector) => selector({ byId: {} }));
     const sessionId = useSessions((snapshot) => Object.values(snapshot.byId ?? {})
       .find((row) => (row.retainedBy?.mainView ?? 0) > 0)?.id ?? null);
+    // 缺省翻译器自己补 {name} 替换：宿主的 t(key, params) 是否替换不由我们假定。
+    // 宿主 t 返回原 key（未收录该词条）时也交给我们的字典兜底，避免界面露出 discussion.xxx。
     const translate = typeof props.t === 'function'
-      ? props.t
-      : (key, params) => {
-        const text = DISCUSSION_STRINGS.zh[key] ?? key;
-        if (!params) return text;
-        return String(text).replace(/\{(\w+)\}/g, (all, name) => (name in params ? String(params[name]) : all));
-      };
+      ? (key, params) => {
+        const hostText = props.t(key, params);
+        return hostText === key ? fallback(key, params) : hostText;
+      }
+      : fallback;
 
     /** 页签上的计数：有就显示，没有就不占位。 */
     const countOf = (key) => {

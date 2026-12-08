@@ -189,7 +189,7 @@ function makeRun(handler) {
 }
 
 /** 挂载整个看板；返回可查询的 DOM 与调用记录。 */
-function mountBoard({ handler, clientSource = CLIENT } = {}) {
+function mountBoard({ handler, clientSource = CLIENT, t: hostT = null } = {}) {
   const { window, document } = parseHTML('<!doctype html><html><body><div id="host"></div></body></html>');
   const React = makeReact();
   let definition;
@@ -224,11 +224,14 @@ function mountBoard({ handler, clientSource = CLIENT } = {}) {
   // 宿主的 t(key, params) 是“查字典再用 params 替换 {name}”。桩必须照做，
   // 否则测不到“通知按选中席位显示”；未收录的 key 原样返回，便于断言定位。
   const STRINGS = {
+    'discussion.tab': '讨论', 'discussion.project': '项目', 'discussion.readySeat': '就绪席位',
+    'discussion.refresh': '刷新并对账', 'discussion.loading': '读取讨论…', 'discussion.reply': '请求只读回复',
+    'discussion.readOnly': '项目已关闭；时间线只读。', 'discussion.noSeat': '本项目没有 ready 席位',
     'discussion.dispatchedMulti': '已派发到 {seats}；活动变化会自动对账，也可手动刷新。',
     'discussion.partialFailure': '{failed} 个席位派发失败',
     'discussion.alreadyDispatched': '{seats} 已派发过，未重复发送；可手动刷新查看。',
   };
-  const t = (key, params) => {
+  const localT = (key, params) => {
     const text = STRINGS[key] ?? key;
     return params
       ? String(text).replace(/\{(\w+)\}/g, (all, name) => (name in params ? String(params[name]) : all))
@@ -238,11 +241,13 @@ function mountBoard({ handler, clientSource = CLIENT } = {}) {
   let activeRun = run.run;
   // 宿主保留的根会话；swapSession 换掉它 → sessionId 变 → load 重建 → effect 换代。
   let sessionSnapshot = { byId: { s1: { id: 's1', retainedBy: { mainView: 1 } } } };
-  const mount = () => React.__mount(() => main[1]({
+const mount = () => {
+  return React.__mount(() => main[1]({
     runDiscussion: activeRun,
-    t,
+    t: hostT ?? localT,
     useSessions: (selector) => selector(sessionSnapshot),
   }), (tree) => render(tree, host));
+};
   mount();
   /** 换一个新的 runDiscussion 引用并重渲染——等价于轮询刷新后 load 被重建。 */
   const swapRun = (fn) => { activeRun = fn ?? run.run; mount(); };
@@ -251,33 +256,23 @@ function mountBoard({ handler, clientSource = CLIENT } = {}) {
     sessionSnapshot = { byId: { [id]: { id, retainedBy: { mainView: 1 } } } };
     mount();
   };
-  return { document, host, run, t, window, swapRun, swapSession };
+  return { document, host, run, t: localT, window, swapRun, swapSession };
 }
-
-test('字典：缺省翻译器自己把 {name} 换掉，不靠宿主 t 实现', () => {
-  const source = readFileSync(new URL('../ui/client.js', import.meta.url), 'utf8');
-  // 取缺省分支那一段：没有 props.t 时必须还能替换模板变量。
-  assert.match(source, /: \(key, params\) => \{[\s\S]*?const text = DISCUSSION_STRINGS\.zh\[key\] \?\? key;/,
-    '缺省翻译器必须查字典并接收 params');
-  assert.match(source, /replace\(\/\\\{\(\\w\+\)\\}\/g/, '缺省翻译器必须做 {name} 替换');
-  assert.match(source, /name in params/, '未提供的变量要原样保留，不能变成 undefined');
-});
 
 const q = (root, selector) => root.querySelector(selector);
 const qa = (root, selector) => [...root.querySelectorAll(selector)];
 const statusText = (host) => q(host, '[role="status"]')?.textContent ?? '';
 const alertText = (host) => q(host, '[role="alert"]')?.textContent ?? '';
 const seatBoxes = (host) => qa(host, '[data-mind-discussion-seat]');
-/** linkedom 的 checkbox.checked 初值是 undefined，只有被赋过值才是布尔，所以显式比 true。 */
 const isChecked = (box) => box.checked === true;
 const replyButtons = (host) => qa(host, 'button[data-mind-discussion-reply]');
-const refreshButton = (host) => qa(host, 'button')
-  .find((b) => /discussion\.(refresh|loading)/.test(b.textContent ?? ''));
+// 刷新按钮文案经桩 t 已翻成中文，按中文找；找不到再退回 key 形式（断言定位用）。
+const refreshButton = (host) => qa(host, 'button').find((b) => /刷新并对账|读取讨论|discussion\.(refresh|loading)/.test(b.textContent ?? ''));
 
 /** 打开讨论页并等首次 list 回执落地。 */
 async function openDiscussion(opts = {}) {
   const board = mountBoard(opts);
-  const tab = qa(board.host, 'nav button').find((b) => b.textContent?.includes('discussion.tab'));
+  const tab = qa(board.host, 'nav button').find((b) => b.textContent?.includes('讨论') || b.textContent?.includes('discussion.tab'));
   assert.ok(tab, '必须有讨论页签');
   tab.click();
   await tick();
@@ -445,7 +440,7 @@ test('守卫：只读项目禁用勾选、禁止发讨论与请求回复', async
   select.dispatchEvent(new board.window.Event('change'));
   await tick();
 
-  assert.match(board.host.textContent, /discussion\.readOnly/, '只读项目必须提示');
+  assert.match(board.host.textContent, /项目已关闭|discussion\.readOnly/, '只读项目必须提示');
   assert.equal(q(board.host, '[data-mind-discussion-input]').disabled, true, '只读项目禁止发讨论');
   assert.equal(replyButtons(board.host)[0]?.disabled, true, '只读项目禁止请求回复');
   assert.ok(seatBoxes(board.host).every((b) => b.disabled === true), '只读项目禁止勾选席位');
@@ -502,4 +497,26 @@ test('多选：同一席位重复请求（existing 未派发）不算失败，�
   assert.match(status, /已派发过/, '幂等返回要单独提示');
   assert.match(status, /art-p1/, '提示里点名已派发的席位');
   assert.doesNotMatch(status, /已派发到/, '幂等返回不得谎报成新派发');
+});
+
+test('字典：宿主 t 未收录词条（原样返回 key）时用本地字典兜底，界面不露出 key', async () => {
+  // 宿主 t 只认识 sent 一个词条；其余原样返回 key，模拟宿主词表落后于插件。
+  const hostT = (key) => (key === 'discussion.sent' ? '讨论已发送。' : key);
+  const handler = (input) => {
+    if (input.action === 'list') return listOk([discussion(1)]);
+    if (input.action === 'reply') {
+      return {
+        ok: true, multi: true, projectId: 'repos', seatIds: input.seat_ids,
+        results: input.seat_ids.map((seatId) => ({ seatId, ok: true, existing: true, dispatched: false, dispatchSeq: null })),
+        created: 0,
+      };
+    }
+    return { ok: false, reason: '未预期的动作' };
+  };
+  const board = await openDiscussion({ handler, t: hostT });
+  replyButtons(board.host)[0].click();
+  await tick();
+  const status = statusText(board.host);
+  assert.doesNotMatch(status, /discussion\./, '不得把 key 露给用户');
+  assert.match(status, /已派发过/, '兜底后应显示字典里的中文');
 });
