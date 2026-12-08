@@ -72,14 +72,20 @@ guard 放行 `read / read_image / glob / grep`、必要的 `org bind/list`、`in
 - 备份时源库为 v14；源库与备份均 `integrity_check=ok`；160 条 `b_items` 及既有权威表逐项相等；`b_project_discussion` 在旧库中明确为“不适用（缺表）”，不是伪报 0 行。
 - `scripts/preflight-migrate.mjs` 只打开系统临时目录中的副本，v14 → v15 为 `pass` / exit 0；160/160 条记忆 id、多重集 hash 与 vocab 均一致，源库未改。
 - desktop profile 的 `node_modules/dsh-mind` 已核实为 Junction，目标 `C:\Users\kuro\.dsh\repos\dsh-mind`。
-- `include:dsh-mind` 禁用与启用均返回 `application=applied`、`warnings=[]`；没有重启整机。上述加载证据只对应 v15；**v16 审查修复尚未做真库备份/副本预检，也尚未重载**。
+- 2026-12-07 的 `include:dsh-mind` 禁用与启用均返回 `application=applied`、`warnings=[]`；没有重启整机。上述加载证据只对应当时的 v15；最终 v16 的备份/中态漂移与真实加载见下一节，不混为同一时点。
 - 重载后读取现有 Web GUI 同一地址的 `/mind-board/snapshot`，HTTP 200，`schemaVersion=15`，既有任务/席位/项目仍可见。
 - 根 Lead 随后通过真实 `discussion post` 在 `repos` 写入 `seq=1`，正文含唯一标记 `P9-LIVE-d2160978-001`；以同一 `client_id=p9-live-d2160978-001` 重发返回 `created=false` 且仍为 `seq=1`。art-p1 另用 `node:sqlite` **readOnly** 打开真库，实读 `user_version=15`、`repos` 仅 1 行，kind=discussion，dedup_key=`["client","p9-live-d2160978-001"]`；只读查询 exit 0，没有调用 `openIndex()`。这是真实工具发送与持久化证据，仍不是 GUI 点击证据。
 
+### 最终真实验收（2026-12-08，由 Lead/用户执行）
+
+- Lead 对最终代码提交 `0c7878f` 独立复跑 **439/439**、`SMOKE OK`。禁用→启用 `include:dsh-mind` 均 `application=applied`；`http://127.0.0.1:6028/mind-board/snapshot` 随后出现 `discussionSeq / discussionActivityAt`，证明最终 Host 而不是旧中态已加载。
+- **真实工具回复**：repos discussion `seq=1`（P9-LIVE-d2160978-001）→ t10 `dispatch seq=2` → `receipt seq=3`。回复确认看到唯一标记且未修改文件；重复 reply 返回 `existing=true / dispatched=false`，`after=3` 无新增；重载后原消息仍在。t10 已由 Lead close done。
+- **真实 GUI 回复**：用户在现有 6028 页面发送 `P9-GUI-001` → `discussion seq=4`；点击指定 art-p1 后形成 t11 `dispatch seq=5` → `receipt seq=6`，正文逐字为“已看到 P9-GUI-001”，`submitAuth=session`；刷新后原讨论与回复持久化，t11 已由 Lead close done。
+- art-p1 通过生产 `intent show` 读回 t10/t11 的结果、attempt=1 与 done 验收；再用 `node:sqlite` **readOnly** 独立读取真库，确认 `user_version=16`、repos 恰有 seq1…6 且每个意图只有一对 dispatch/receipt，receipt 原始 body 均为 NULL（正文继续由 attempts 投影）。八张权威表实数：items 169、seats 4、intents 11、attempts 10、projects 3、project_events 14、team_links 0、discussion 6。
+- 2026-12-08 的在线备份为 `C:\Users\kuro\.dsh\mind-data\private\backup\mind-index-2026-12-08T08-50-03-361Z-c5a62e7a48b2.db`，备份时八表逐项一致。由于当时真库已被某个中态迁到 v16，副本预检按设计返回 exit 2（当前版本不重复迁移），**这不是 v15→v16 的 pass 证据**；最终 Host 的加载证据来自上述 applied 与新增字段实读。
+
 ## 尚未验证与后续阶段
 
-- **判据⑥的真实 GUI 最小用户操作尚未完成。** 当前执行会话没有浏览器控制工具；源码审查、React 轻量渲染夹具、命令 mock 和 HTTP 快照都不能证明点击发送、真实回复、唯一性及页面刷新持久化。不得据此宣称 GUI 已可用。
-- 尚需根 Lead 对上述真实 `repos/seq=1` 指定 `art-p1` 请求回复，检查只有一个 dispatch 与一个 receipt；还需用户在现有页面完成同样的发送/回复操作并刷新页面核对原 seq 与正文。Lead 的真实工具发送已经完成，不替代其中任何一项 GUI/回复验证。
-- 真实子代理回复与真实 GUI 操作需要同一轮留证；假 `tools.execute` 的回归只证明生产编排与投影，不冒充模型实际回复。
-- 非 ready 状态、跨项目与未绑定身份已有自动反例；非 owner 的 LiveShare Peer 与多浏览器并发未做真实验证。
-- 下一候选阶段应先完成上述真实操作，再决定是否值得做订阅、消息修订通知或更完整的群聊能力；本切片不提前实现这些扩张。
+- 非 owner 的 LiveShare Peer、多浏览器并发、窄屏/长文、键盘与明暗双主题的视觉检查仍未做真实验证；真实 GUI 已证明的是上述一次最小发送/指定回复/刷新流程，不外推成所有环境。
+- 非 ready、跨项目、未绑定、越权提交其他 intent、guard 安装失败与返工增量已有自动反例/生产入口用例；真实子代理与 GUI 的两次成功链路也已留证。
+- 本切片仍不实现订阅、私窗转发、随机出场或完整多人群聊平台。后续若需要更丰富能力，应先有新真实需求，不把当前验收结果冒充平台级覆盖。
