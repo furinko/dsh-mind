@@ -177,7 +177,8 @@ b_seats 4（probe-owner 已归档）· b_intents 11（t-9 done；t10/t11 done）
 - 顺带修掉一处真实的单在途缺陷：`load` effect 的 cleanup 原先只 `generation++`，若换代（换项目/换根会话/轮询重建 `load`）时旧请求仍在飞，旧请求的 `finally` 会因 generation 不匹配跳过清理，`inFlight.current` 被永久占住 → 之后刷新全部被挡。现 cleanup 同时置空 `inFlight.current`。
 - 新回归 `test/discussion-multi-select-ui.test.js`（**6 条**，用 `linkedom` 真 DOM 挂载 `ui/client.js` 并真实点击）：多选 payload 只含 `seat_ids`、空选禁用、按钮文案按席位、部分失败点名、全成功提示、单席位、只读项目、单在途、换代释放 `inFlight`。先红（实现前 0/5）后绿（6/6）。
 - 变异校验（临时改 `ui/client.js` 后还原）：发 `seat_id` → 4 红；忽略失败项 → 部分失败红；空选不禁用 → 多选红；finally 不清 `inFlight` → 单在途红；cleanup 不清 `inFlight` → 换代红。证明 6 条不是"碰巧绿"。
-- 当前工作树实测：全量 **448/448**（442 基线 + 6 新增）、`SMOKE OK`。Node **v26.13.1**，DOM 用 `linkedom 0.18.15`（devDependencies，由 Lead 在 `0287a62` 引入）。
+- Lead 复验收尾（45e3ec2 之后）：补修两处 UI 措辞缺陷并各自加了闸门测试。①字典缺省翻译器原先只 `(key) => 字典[key]`，不处理 `{name}`；宿主若不做替换，通知会露出 `{seats}` 原文。现缺省分支自己替换，未提供的变量原样保留。②同一讨论对已派过席位的重复请求，服务端返回 `existing=true / dispatched=false`，原 UI 会落进 `dispatchedMulti` 谎报「已派发到」，现单独提示「已派发过，未重复发送」。两条新测试各被一次变异咬红（删幂等分支 → 1 红；缺省翻译器退回旧形状 → 1 红），还原后复绿。
+- 当前工作树实测：全量 **450/450**（442 基线 + 6 多选 + 2 收尾）、`SMOKE OK`、安装自检 13 项 `SELFTEST OK`。DOM 用 `linkedom 0.18.15`（devDependencies，由 Lead 在 `0287a62` 引入）。
 - **未验证边界**：不重载、不做真实点击，因此真实 Host 加载 `ui/client.js` 后的多选观感、真实多席位子代理回复链路、窄屏/双主题下 checkbox 布局都**没验证**。linkedom 与浏览器已知差异（`checkbox.click()` 不翻转、`select.value` 只读、`Event.target` 为空）在测试夹具里显式补齐；因此"切到另一个 active 项目后重建列表"这条路径换项目事件被 linkedom 吞掉、**未验证**，只验证了只读项目的静态禁用。
 
 ## 二、端到端链路（每一环都有真机证据或生产入口用例）

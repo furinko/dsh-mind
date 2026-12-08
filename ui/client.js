@@ -48,6 +48,7 @@ window.__ModuleLoader__.load({
         'discussion.sent': '讨论已发送。', 'discussion.dispatched': '已派发；活动变化会自动对账，也可手动刷新。',
         'discussion.dispatchedMulti': '已派发到 {seats}；活动变化会自动对账，也可手动刷新。',
         'discussion.partialFailure': '{failed} 个席位派发失败',
+        'discussion.alreadyDispatched': '{seats} 已派发过，未重复发送；可手动刷新查看。',
       },
       en: {
         'discussion.tab': 'Discuss', 'discussion.project': 'Project', 'discussion.readySeat': 'Ready seat',
@@ -62,6 +63,7 @@ window.__ModuleLoader__.load({
         'discussion.sent': 'Discussion sent.', 'discussion.dispatched': 'Dispatched. Activity changes trigger reconciliation; manual refresh is also available.',
         'discussion.dispatchedMulti': 'Dispatched to {seats}. Activity changes trigger reconciliation; manual refresh is also available.',
         'discussion.partialFailure': '{failed} seat(s) failed to dispatch',
+        'discussion.alreadyDispatched': 'Already dispatched to {seats}; nothing was re-sent. Refresh to review.',
       },
     };
 
@@ -463,9 +465,13 @@ window.__ModuleLoader__.load({
       setBusy(null);
       // replyMany 逐席位给出结果：成功的 dispatch 照常进时间线，失败的席位必须在 error 里点名。
       const results = Array.isArray(result?.results) ? result.results : null;
+      // 同一条讨论对同一席位的重复请求：服务端 returned existing=true / dispatched=false，
+      // 既不是新派发也不算失败，单独提示，避免被误判成派发失败。
+      // 两个派生集合都声明在 results 外，因为下面“幂等提示”判断要用 existing。
+      const failed = results ? results.filter((row) => !row?.ok) : [];
+      const existing = results ? results.filter((row) => row?.ok && row.existing && !row.dispatched) : [];
       if (results) {
         for (const row of results) { if (row?.ok && row.dispatchSeq) accept({ ...row, kind: 'dispatch', seq: row.dispatchSeq, projectId }); }
-        const failed = results.filter((row) => !row?.ok);
         if (failed.length > 0) {
           setError(t('discussion.partialFailure', {
             failed: failed.map((row) => `${row.seatId}（${row.reason ?? '未知原因'}）`).join('、'),
@@ -474,6 +480,11 @@ window.__ModuleLoader__.load({
         }
       } else if (!result?.ok) {
         setError(result?.reason ?? '派发失败');
+        return;
+      }
+      if (existing.length === results.length) {
+        setNotice(t('discussion.alreadyDispatched', { seats: existing.map((row) => row.seatId).join('、') }));
+        await load(false);
         return;
       }
       setNotice(t('discussion.dispatchedMulti', { seats: targets.join(', ') }));
@@ -590,7 +601,11 @@ window.__ModuleLoader__.load({
       .find((row) => (row.retainedBy?.mainView ?? 0) > 0)?.id ?? null);
     const translate = typeof props.t === 'function'
       ? props.t
-      : (key) => DISCUSSION_STRINGS.zh[key] ?? key;
+      : (key, params) => {
+        const text = DISCUSSION_STRINGS.zh[key] ?? key;
+        if (!params) return text;
+        return String(text).replace(/\{(\w+)\}/g, (all, name) => (name in params ? String(params[name]) : all));
+      };
 
     /** 页签上的计数：有就显示，没有就不占位。 */
     const countOf = (key) => {

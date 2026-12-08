@@ -226,6 +226,7 @@ function mountBoard({ handler, clientSource = CLIENT } = {}) {
   const STRINGS = {
     'discussion.dispatchedMulti': '已派发到 {seats}；活动变化会自动对账，也可手动刷新。',
     'discussion.partialFailure': '{failed} 个席位派发失败',
+    'discussion.alreadyDispatched': '{seats} 已派发过，未重复发送；可手动刷新查看。',
   };
   const t = (key, params) => {
     const text = STRINGS[key] ?? key;
@@ -252,6 +253,15 @@ function mountBoard({ handler, clientSource = CLIENT } = {}) {
   };
   return { document, host, run, t, window, swapRun, swapSession };
 }
+
+test('字典：缺省翻译器自己把 {name} 换掉，不靠宿主 t 实现', () => {
+  const source = readFileSync(new URL('../ui/client.js', import.meta.url), 'utf8');
+  // 取缺省分支那一段：没有 props.t 时必须还能替换模板变量。
+  assert.match(source, /: \(key, params\) => \{[\s\S]*?const text = DISCUSSION_STRINGS\.zh\[key\] \?\? key;/,
+    '缺省翻译器必须查字典并接收 params');
+  assert.match(source, /replace\(\/\\\{\(\\w\+\)\\}\/g/, '缺省翻译器必须做 {name} 替换');
+  assert.match(source, /name in params/, '未提供的变量要原样保留，不能变成 undefined');
+});
 
 const q = (root, selector) => root.querySelector(selector);
 const qa = (root, selector) => [...root.querySelectorAll(selector)];
@@ -470,4 +480,26 @@ test('守卫：在飞时换代（换根会话）作废旧请求后，inFlight �
   await tick();
   const sessions = board.run.calls.map((call) => call.sessionId);
   assert.ok(sessions.includes('s2'), '旧请求作废后仍能读取新会话，不存在闸门被永久占住的卡死路径');
+});
+
+test('多选：同一席位重复请求（existing 未派发）不算失败，也不谎报已派发', async () => {
+  const handler = (input) => {
+    if (input.action === 'list') return listOk([discussion(1)]);
+    if (input.action === 'reply') {
+      return {
+        ok: true, multi: true, projectId: 'repos', seatIds: input.seat_ids,
+        results: input.seat_ids.map((seatId) => ({ seatId, ok: true, existing: true, dispatched: false, dispatchSeq: null })),
+        created: 0,
+      };
+    }
+    return { ok: false, reason: '未预期的动作' };
+  };
+  const board = await openDiscussion({ handler });
+  replyButtons(board.host)[0].click();
+  await tick();
+  assert.equal(alertText(board.host), '', '幂等返回不是派发失败，不得出现在 error 里');
+  const status = statusText(board.host);
+  assert.match(status, /已派发过/, '幂等返回要单独提示');
+  assert.match(status, /art-p1/, '提示里点名已派发的席位');
+  assert.doesNotMatch(status, /已派发到/, '幂等返回不得谎报成新派发');
 });
