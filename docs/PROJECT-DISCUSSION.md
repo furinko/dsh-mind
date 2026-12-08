@@ -129,7 +129,53 @@ guard 放行 `read / read_image / glob / grep`、必要的 `org bind/list`、`in
 ### 未覆盖边界（不冒充完整多人群聊）
 
 - **真实多席位回复没验证**：本轮没有创建真实讨论消息、没有派真实子代理、没有重载，因此“多个真实子代理各自回复并投影 receipt”只有自动测试覆盖。
-- **GUI 没有多选**：看板仍是单席位下拉 + 单席位「请求只读回复」，只发 `seat_id`；`/mind-discussion` 命令接受 JSON 所以能透传 `seat_ids`，但没有 GUI 验证。
+- **GUI 没有多选**（P9b 当时的现状）：看板是单席位下拉 + 单席位「请求只读回复」，只发 `seat_id`；`/mind-discussion` 命令接受 JSON 所以能透传 `seat_ids`，但没有 GUI 验证。→ **已由下文「GUI 多选席位（P9c）」取代**。
 - 没有订阅/提醒（delivered/seen/unread 与已读分离）、没有随机出场、没有回复线程化、没有编辑/删除，也没有跨项目多席位。
 - 没有并发保护意义上的调度器：多席位是**顺序**派发（逐席位 await），派发耗时随席位数线性增长；真实多席位下的超时/重试行为未知。
 - 没有“取消整批”能力：某个席位失败后，已派出的席位任务照旧，需要逐个人工处理。
+
+## GUI 多选席位（P9c，2026-12-08，t-14）
+
+> 上面 P9b 一节里“**GUI 没有多选**”那条描述已被本节取代；其余 P9b 结论不变。
+
+### 能力
+
+看板「讨论」页的 ready 席位选择从单选框改为 **checkbox 多选**：
+
+- 只列**本项目**的 `ready` 席位；首帧默认勾上第一个 ready 席位（至少一个）。
+- 用户主动全部取消后保持「空选」状态，**不自动回填**；此时每条 discussion 的「请求只读回复」按钮禁用，不能派发。
+- 按钮文案按全部选中席位显示：`请求只读回复 · dev-p1, ops-p1`。
+- 提交时**统一发 `seat_ids`**（`action: 'reply', project_id, seq, seat_ids: [...]`），**绝不同时发 `seat_id`** —— 服务端两者互斥。调用仍经 `remote.commands.execute → /mind-discussion`，**没有新增 HTTP 写路由**。
+- 逐席位结果：全成功 → 状态行显示「已派发到 A, B」；部分失败 → 失败席位在 `role="alert"` 里点名（`A（原因）、B（原因） 个席位派发失败`），**不显示派发成功**，成功的席位 dispatch 照常进时间线；整批被拒（`ok=false` 且无 `results`）→ 显示服务端 `reason`。
+- 只读项目（`state !== 'active'`）时 checkbox 一并禁用，与发讨论、请求回复一致。
+
+### 新增派生状态（回答「谁产生 / 谁消费 / 哪条测试」）
+
+| 字段或行为 | 谁产生 | 谁消费 | 哪条测试证明接上 |
+|---|---|---|---|
+| `seatIds: string[]`（选中集合） | checkbox 的 `onChange`；换项目 effect 重置 | 按钮禁用判定、按钮文案、`requestReply` 的 payload | `多选：勾选席位 → payload 含 seat_ids…` |
+| `selectedSeatIds`（过滤掉不再 ready 的项） | 渲染期从 `seatIds ∩ readyIds` 派生 | 同上 | 同上 |
+| `discussion.dispatchedMulti` / `discussion.partialFailure` 文案 | `requestReply` 消费 `replyMany` 的 `results` | 状态行 / 告警行 | `全成功时状态行…`、`部分失败在 UI 点名…` |
+| 换代替换时释放 `inFlight.current` | `load` effect 的 cleanup | 下一次 `load()` 的单在途闸门 | `在飞时换代…inFlight 必须被释放` |
+
+### 已执行验证（2026-12-08，art-p1）
+
+- 先红：实现前 `node --test test/discussion-multi-select-ui.test.js` → **0/5**（席位选择仍是单个 `<select>`，找不到 checkbox）。
+- 后绿：实现后 `node --test test/discussion-multi-select-ui.test.js` → **6/6**。
+- 变异校验（临时改 `ui/client.js` 后还原，证明测试真的能咬住）：
+  - 发 `seat_id` 而非 `seat_ids` → 4 条红；
+  - 忽略 `results` 里的失败项 → 部分失败那条红；
+  - 空选不禁用按钮 → 多选那条红；
+  - `load` 的 finally 不清 `inFlight` → 单在途那条红；
+  - effect cleanup 只 `generation++` 不置空 `inFlight.current` → 换代那条红。
+- 全量：`node --test "test/*.test.js"` → **448 pass / 0 fail**（442 基线 + 6 新增）。
+- `node scripts/smoke.mjs` → `SMOKE OK`。
+- 执行环境 Node **v26.13.1**（本机 `node` 不在 PATH，用 `D:\nodejs\node.exe`）。DOM 用 `linkedom 0.18.15`（devDependencies）。
+
+### 未覆盖边界
+
+- **没有在真实 GUI 里点过**：本轮不重载、不做真实点击，多选、按钮文案、部分失败提示都只有 linkedom 渲染级自动测试覆盖；Host 加载 `ui/client.js` 后的实际观感未验证。
+- **没有真实多席位回复链路**：没有为验证造势讨论消息，`seat_ids` 派发到真实子代理、各席位 receipt 回填时间线这条链路仍未实测。
+- **linkedom 与浏览器有已知差异**，测试夹具里显式补齐而不是让组件迁就：`checkbox.click()` 不翻 `checked`/不发 `change`、`select.value` 只读、`Event` 派发时 `target` 为空。真实浏览器行为只有人工点击才算验证。
+- 窄屏布局、双主题下多选 checkbox 的换行与对比度未验证。
+- 换项目时用「点击 option」会被 linkedom 的 `target` 缺陷吞掉事件，所以**项目切换只验证了只读项目（静态断言），没有验证“切到另一 active 项目后重建列表”**。

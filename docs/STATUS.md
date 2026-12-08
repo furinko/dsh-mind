@@ -169,6 +169,17 @@ b_seats 4（probe-owner 已归档）· b_intents 11（t-9 done；t10/t11 done）
 - 当前工作树实测：全量 **442/442**（439 基线 + 3 新增）、`SMOKE OK`、安装自检 13 项 `SELFTEST OK`、`node --check src/index.js` 与 `--check src/discussions.js`、`git diff --check` 均 exit 0。
 - **未验证边界**：没有真实多席位子代理回复，也没有 GUI 多选；GUI 与 `/mind-discussion` 命令仍只发单个 `seat_id`，本轮只加了 agent 工具面的 `seat_ids`。不新增造势讨论消息、不重载，因此真实多 Peer 链路与最终 Host 加载都**没验证**。多席位下“同一席位派发失败后重试复用原任务”仍走既有单席位逻辑，只有自动测试覆盖。
 
+## 一·二十、P9c 看板讨论页多选席位（2026-12-08，t-14，渲染级自动化已验证、真实点击未验证）
+
+- 看板「讨论」页的 ready 席位选择从单选 `<select>` 改为 **checkbox 多选**：只列本项目 ready 席位，首帧默认勾上第一个；用户全部取消后保持空选、不自动回填，此时「请求只读回复」按钮禁用。
+- 提交统一走 `seat_ids`（**不同时发 `seat_id`**，服务端两者互斥），调用仍是 `remote.commands.execute → /mind-discussion`，**没有新增 HTTP 写路由**；只读项目下 checkbox 一并禁用。
+- 逐席位结果：全成功显示「已派发到 A, B」，部分失败在 `role="alert"` 里点名失败席位与原因且不显示成功，整批被拒显示服务端 `reason`。
+- 顺带修掉一处真实的单在途缺陷：`load` effect 的 cleanup 原先只 `generation++`，若换代（换项目/换根会话/轮询重建 `load`）时旧请求仍在飞，旧请求的 `finally` 会因 generation 不匹配跳过清理，`inFlight.current` 被永久占住 → 之后刷新全部被挡。现 cleanup 同时置空 `inFlight.current`。
+- 新回归 `test/discussion-multi-select-ui.test.js`（**6 条**，用 `linkedom` 真 DOM 挂载 `ui/client.js` 并真实点击）：多选 payload 只含 `seat_ids`、空选禁用、按钮文案按席位、部分失败点名、全成功提示、单席位、只读项目、单在途、换代释放 `inFlight`。先红（实现前 0/5）后绿（6/6）。
+- 变异校验（临时改 `ui/client.js` 后还原）：发 `seat_id` → 4 红；忽略失败项 → 部分失败红；空选不禁用 → 多选红；finally 不清 `inFlight` → 单在途红；cleanup 不清 `inFlight` → 换代红。证明 6 条不是"碰巧绿"。
+- 当前工作树实测：全量 **448/448**（442 基线 + 6 新增）、`SMOKE OK`。Node **v26.13.1**，DOM 用 `linkedom 0.18.15`（devDependencies，由 Lead 在 `0287a62` 引入）。
+- **未验证边界**：不重载、不做真实点击，因此真实 Host 加载 `ui/client.js` 后的多选观感、真实多席位子代理回复链路、窄屏/双主题下 checkbox 布局都**没验证**。linkedom 与浏览器已知差异（`checkbox.click()` 不翻转、`select.value` 只读、`Event.target` 为空）在测试夹具里显式补齐；因此"切到另一个 active 项目后重建列表"这条路径换项目事件被 linkedom 吞掉、**未验证**，只验证了只读项目的静态禁用。
+
 ## 二、端到端链路（每一环都有真机证据或生产入口用例）
 
 ```
@@ -214,7 +225,7 @@ b_seats 4（probe-owner 已归档）· b_intents 11（t-9 done；t10/t11 done）
 | 自动提炼与冲突归因 | P5 已有只读体检与可见待办；后台自动提炼、冲突归因和自动处置仍不实现，先让模型看到真实健康问题 |
 | 低信息输入的交接与澄清 | P8b 两类真实新根会话样本已由 t-8 独立复核，专用缺交接场景只问一个关键澄清；仍需积累自然缺交接项目、后续回答与其他措辞样本，不做句式路由 |
 | 记忆可见性的安全边界 | P3 已收口任务动作与席位绑定活性；但 scope 仍是检索过滤，显式 member/projects/ids 不能被当成安全授权 |
-| 项目群聊 | P9 最小讨论切片已由 Lead 验收（t-10 真实工具、t-11 真实 GUI 两条链路均完成 discussion→dispatch→receipt，`c862f3d`）：唯一性、幂等、`after` 增量、重载/刷新持久化全部实测；P9b（t-13）补了 agent 工具面的多 Peer 一次派发，仍是自动测试覆盖、无真实多席位回复；订阅、窄屏/双主题、完整多人群聊仍留待真实新需求再议，不冒充完整多人群聊 |
+| 项目群聊 | P9 最小讨论切片已由 Lead 验收（t-10 真实工具、t-11 真实 GUI 两条链路均完成 discussion→dispatch→receipt，`c862f3d`）：唯一性、幂等、`after` 增量、重载/刷新持久化全部实测；P9b（t-13）补了 agent 工具面的多 Peer 一次派发；P9c（t-14）补了看板讨论页的 GUI 多选并统一走 `seat_ids`，有 linkedom 渲染级回归但未在真实 GUI 点过、无真实多席位回复；订阅、窄屏/双主题、完整多人群聊仍留待真实新需求再议，不冒充完整多人群聊 |
 
 ## 五、组织层：现状与下一条
 
@@ -222,7 +233,7 @@ b_seats 4（probe-owner 已归档）· b_intents 11（t-9 done；t10/t11 done）
 派活带身份卡与判据、交卷带产物、验收能回看全部 attempts。
 
 最小 M2 已有 Project（目标 / owner 席位 / 状态）与 intent.project_id；项目负责人可 owner 交卷，Lead 最终验收。
-**还差的是**：人员需求流转。Project 讨论切片的真实 GUI/真实回复验收已由 t-10/t-11 完成（`c862f3d`）；P9b（t-13）在 agent 工具面补了多 Peer 一次派发（每席位独立 intent/dispatch，receipt 仍由 attempts 投影），但只有自动测试覆盖，真实多席位回复与 GUI 多选都没做。订阅、窄屏/双主题等后续群聊能力不在当前范围，按真实新需求再议，不冒充平台级完成。
+**还差的是**：人员需求流转。Project 讨论切片的真实 GUI/真实回复验收已由 t-10/t-11 完成（`c862f3d`）；P9b（t-13）在 agent 工具面补了多 Peer 一次派发（每席位独立 intent/dispatch，receipt 仍由 attempts 投影）；P9c（t-14）把看板讨论页改成 checkbox 多选并统一发 `seat_ids`，有 linkedom 渲染级回归，但**真实 GUI 点击与真实多席位回复仍没做**。订阅、窄屏/双主题等后续群聊能力不在当前范围，按真实新需求再议，不冒充平台级完成。
 
 三条约束（不能越过）：
 1. 子代理创建只能发生在**工具调用**里——装配期同步、零 await 是硬约束

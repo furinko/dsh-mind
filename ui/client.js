@@ -46,6 +46,8 @@ window.__ModuleLoader__.load({
         'discussion.discussion': '讨论', 'discussion.dispatch': '派发', 'discussion.receipt': '回复',
         'discussion.refresh': '刷新并对账', 'discussion.entries': '条', 'discussion.readOnly': '项目已关闭；时间线只读。',
         'discussion.sent': '讨论已发送。', 'discussion.dispatched': '已派发；活动变化会自动对账，也可手动刷新。',
+        'discussion.dispatchedMulti': '已派发到 {seats}；活动变化会自动对账，也可手动刷新。',
+        'discussion.partialFailure': '{failed} 个席位派发失败',
       },
       en: {
         'discussion.tab': 'Discuss', 'discussion.project': 'Project', 'discussion.readySeat': 'Ready seat',
@@ -58,6 +60,8 @@ window.__ModuleLoader__.load({
         'discussion.refresh': 'Refresh and reconcile', 'discussion.entries': 'entries',
         'discussion.readOnly': 'This project is closed; its timeline is read-only.',
         'discussion.sent': 'Discussion sent.', 'discussion.dispatched': 'Dispatched. Activity changes trigger reconciliation; manual refresh is also available.',
+        'discussion.dispatchedMulti': 'Dispatched to {seats}. Activity changes trigger reconciliation; manual refresh is also available.',
+        'discussion.partialFailure': '{failed} seat(s) failed to dispatch',
       },
     };
 
@@ -292,12 +296,18 @@ window.__ModuleLoader__.load({
     );
   }
 
-  /** Project 讨论最小纵向切片：发送 / 指定 ready 席位回复 / after=seq 增量读取。 */
+  /** Project 讨论最小纵向切片：发送 / 多选 ready 席位派发回复 / after=seq 增量读取。 */
   function DiscussionTab({ data, sessionId, runDiscussion, t }) {
     const projects = data?.now?.projects ?? [];
     const seats = data?.now?.seats ?? [];
     const [projectId, setProjectId] = React.useState(projects[0]?.projectId ?? '');
-    const [seatId, setSeatId] = React.useState('');
+    // 多选席位：保存座位 id 数组；空数组表示一个都没选（此时不允许派发）。
+    // 首帧就直接勾上本项目的第一个 ready 席位，避免“渲染出来却一个没勾”的中间态闪烁。
+    const [seatIds, setSeatIds] = React.useState(() => {
+      const firstProject = projects[0]?.projectId ?? '';
+      const firstSeat = seats.find((s) => s.project === firstProject && s.state === 'ready');
+      return firstSeat ? [firstSeat.seatId] : [];
+    });
     const [entries, setEntries] = React.useState([]);
     const [draft, setDraft] = React.useState('');
     const [clientId, setClientId] = React.useState(newClientId);
@@ -329,9 +339,16 @@ window.__ModuleLoader__.load({
       if (!projects.some((p) => p.projectId === projectId)) setProjectId(projects[0]?.projectId ?? '');
     }, [projects, projectId]);
     const readySeats = seats.filter((s) => s.project === projectId && s.state === 'ready');
+    const readyIds = readySeats.map((s) => s.seatId);
+    // 只保留仍在本项目 ready 列表里的选中项（席位变得不 ready 时不假装还选中）。
+    const selectedSeatIds = seatIds.filter((id) => readyIds.includes(id));
+    // 只在“换项目”时补一个默认勾选；用户主动全部取消后保持空，由按钮禁用拦住派发。
+    const selectedProjectRef = React.useRef(projectId);
     React.useEffect(() => {
-      if (!readySeats.some((s) => s.seatId === seatId)) setSeatId(readySeats[0]?.seatId ?? '');
-    }, [projectId, data, seatId]);
+      if (selectedProjectRef.current === projectId) return;
+      selectedProjectRef.current = projectId;
+      setSeatIds(readyIds.length > 0 ? [readyIds[0]] : []);
+    }, [projectId]);
 
     const accept = React.useCallback((entry) => {
       if (!entry || !Number.isSafeInteger(entry.seq)) return;
@@ -396,7 +413,9 @@ window.__ModuleLoader__.load({
       pendingActivity.current = activityKey;
       if (projectId && sessionId) load(true);
       else setLoading(false);
-      return () => { generation.current++; };
+      // 换代必须同时作废旧请求并释放单在途闸门：旧请求的 finally 会因 generation 不匹配
+      // 跳过清理，若这里不置空 inFlight.current，30 秒轮询重建 load 后就会永久卡住。
+      return () => { generation.current++; inFlight.current = null; };
     }, [load]);
 
     // 复用看板既有 30 秒只读快照：只在 seq/任务活动实际变化时对账，绝不定时写命令日志。
@@ -429,20 +448,35 @@ window.__ModuleLoader__.load({
     }
 
     async function requestReply(seq) {
-      if (!seatId || busy || !canWrite) return;
+      const targets = selectedSeatIds;
+      if (targets.length === 0 || busy || !canWrite) return;
       const context = { projectId, sessionId };
       setBusy(`reply:${seq}`); setError(null); setNotice(null);
       let result;
       try {
+        // 多选与单选统一走 seat_ids，绝不与 seat_id 同时出现（服务端两者互斥）。
         result = await runDiscussion(sessionId, {
-          action: 'reply', project_id: projectId, seq, seat_id: seatId,
+          action: 'reply', project_id: projectId, seq, seat_ids: [...targets],
         });
       } catch (e) { result = { ok: false, reason: String(e?.message ?? e) }; }
       if (currentContext.current.projectId !== context.projectId || currentContext.current.sessionId !== context.sessionId) return;
       setBusy(null);
-      if (!result?.ok) { setError(result?.reason ?? '派发失败'); return; }
-      accept(result.entry);
-      setNotice(t('discussion.dispatched'));
+      // replyMany 逐席位给出结果：成功的 dispatch 照常进时间线，失败的席位必须在 error 里点名。
+      const results = Array.isArray(result?.results) ? result.results : null;
+      if (results) {
+        for (const row of results) { if (row?.ok && row.dispatchSeq) accept({ ...row, kind: 'dispatch', seq: row.dispatchSeq, projectId }); }
+        const failed = results.filter((row) => !row?.ok);
+        if (failed.length > 0) {
+          setError(t('discussion.partialFailure', {
+            failed: failed.map((row) => `${row.seatId}（${row.reason ?? '未知原因'}）`).join('、'),
+          }));
+          return;
+        }
+      } else if (!result?.ok) {
+        setError(result?.reason ?? '派发失败');
+        return;
+      }
+      setNotice(t('discussion.dispatchedMulti', { seats: targets.join(', ') }));
       await load(false);
     }
 
@@ -456,14 +490,25 @@ window.__ModuleLoader__.load({
             value: projectId, onChange: (e) => setProjectId(e.target.value), disabled: Boolean(busy),
             style: { color: 'inherit', background: 'var(--dsw-alias-bg-secondary)', border: '1px solid var(--dsw-alias-border-primary)', borderRadius: 6, padding: 4 },
           }, projects.map((p) => h('option', { key: p.projectId, value: p.projectId }, `${p.projectId} · ${p.state}`)))),
-        h('label', { style: { fontSize: 12 } }, t('discussion.readySeat'), ' ',
-          h('select', {
-            'aria-label': t('discussion.readySeat'), 'data-mind-discussion-seat': true,
-            value: seatId, onChange: (e) => setSeatId(e.target.value), disabled: readySeats.length === 0 || Boolean(busy),
-            style: { color: 'inherit', background: 'var(--dsw-alias-bg-secondary)', border: '1px solid var(--dsw-alias-border-primary)', borderRadius: 6, padding: 4 },
-          }, readySeats.length
-            ? readySeats.map((s) => h('option', { key: s.seatId, value: s.seatId }, s.seatId))
-            : h('option', { value: '' }, t('discussion.noSeat')))),
+        h('div', {
+          'aria-label': t('discussion.readySeat'), 'data-mind-discussion-seats': true,
+          role: 'group', style: { display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center', fontSize: 12 },
+        },
+        h('span', null, t('discussion.readySeat')),
+        readySeats.length === 0 ? h('span', null, t('discussion.noSeat')) : readySeats.map((s) => {
+          const checked = selectedSeatIds.includes(s.seatId);
+          return h('label', {
+            key: s.seatId, 'data-mind-discussion-seat-label': true,
+            style: { display: 'inline-flex', alignItems: 'center', gap: 4 },
+          },
+          h('input', {
+            type: 'checkbox', 'data-mind-discussion-seat': s.seatId, 'data-seat-id': s.seatId,
+            checked, disabled: !canWrite || Boolean(busy),
+            onChange: () => setSeatIds((current) => (current.includes(s.seatId)
+              ? current.filter((id) => id !== s.seatId)
+              : [...current, s.seatId])),
+          }), s.seatId);
+        })),
         h('button', {
           type: 'button', onClick: () => load(true), disabled: loading || !projectId || !sessionId || Boolean(busy),
           style: { color: 'inherit', background: 'var(--dsw-alias-bg-secondary)', border: '1px solid var(--dsw-alias-border-primary)', borderRadius: 6, padding: '4px 8px' },
@@ -484,9 +529,9 @@ window.__ModuleLoader__.load({
       entry.intentLastError ? h('div', { style: { fontSize: 11, marginTop: 4 } }, entry.intentLastError) : null,
       entry.kind === 'discussion' ? h('button', {
         type: 'button', 'data-mind-discussion-reply': entry.seq,
-        disabled: !seatId || !canWrite || Boolean(busy), onClick: () => requestReply(entry.seq),
+        disabled: selectedSeatIds.length === 0 || !canWrite || Boolean(busy), onClick: () => requestReply(entry.seq),
         style: { marginTop: 7, fontSize: 12, color: 'inherit', background: 'transparent', border: '1px solid var(--dsw-alias-border-primary)', borderRadius: 6, padding: '4px 8px' },
-      }, `${t('discussion.reply')}${seatId ? ` · ${seatId}` : ''}`) : null))),
+      }, `${t('discussion.reply')}${selectedSeatIds.length ? ` · ${selectedSeatIds.join(', ')}` : ''}`) : null))),
       h('textarea', {
         'aria-label': t('discussion.placeholder'), 'data-mind-discussion-input': true,
         value: draft, onChange: (e) => { setDraft(e.target.value); setClientId(newClientId()); }, placeholder: t('discussion.placeholder'),

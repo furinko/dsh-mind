@@ -1,0 +1,473 @@
+/**
+ * 看板「讨论」页多选席位的渲染级回归：用 linkedom 真实挂载 ui/client.js，
+ * 真实点击 checkbox / 按钮，断言 payload 形状、空选择禁用、部分失败点名与守卫不回退。
+ *
+ * 与 test/seat-lifecycle.test.js 的文本级夹具不同：这里用真 DOM + 真 React 语义
+ * （useState 触发重渲染、useRef 跨渲染保持、useCallback 按 deps 记忆、effect cleanup
+ * 在依赖变化时先跑），因为多选的正确性恰恰在「状态怎么变」上，文本快照证明不了。
+ *
+ * linkedom 与浏览器的三处差异在夹具里显式补齐，不靠组件迁就测试环境：
+ *  1. checkbox.click() 不翻转 checked、不发 change → clickBox() 手动补这两步；
+ *  2. select.value 只读 → 项目切换改点 option；
+ *  3. 没有真实 React 调度器 → makeReact() 实现本看板用到的四个 hook 语义。
+ */
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { runInNewContext } from 'node:vm';
+import { parseHTML } from 'linkedom';
+
+const CLIENT = readFileSync(new URL('../ui/client.js', import.meta.url), 'utf8');
+const tick = async (rounds = 8) => {
+  for (let i = 0; i < rounds; i += 1) await new Promise((resolve) => setImmediate(resolve));
+};
+
+/** 与 React 一致：只有这些受控表单属性写 DOM property，其余（含 data-*、aria-*）写 attribute。 */
+const DOM_PROPS = new Set(['checked', 'disabled', 'value', 'selected', 'type']);
+
+/** 一个够用的 React：执行组件依赖的语义，不是对组件的简化。只支持本看板用到的四个 hook。 */
+function makeReact() {
+  const hooks = [];
+  let cursor = 0;
+  const effects = [];
+  let rerender = () => {};
+  const same = (a, b) => Array.isArray(a) && Array.isArray(b)
+    && a.length === b.length && a.every((v, i) => Object.is(v, b[i]));
+
+  const slotAt = (i, make) => {
+    if (!(i in hooks)) hooks[i] = make();
+    return hooks[i];
+  };
+  const React = {
+    createElement: (type, props, ...children) => ({ type, props: props ?? {}, children }),
+    useState(initial) {
+      const i = cursor++;
+      const slot = slotAt(i, () => ({ value: typeof initial === 'function' ? initial() : initial }));
+      return [slot.value, (next) => {
+        const value = typeof next === 'function' ? next(slot.value) : next;
+        if (Object.is(value, slot.value)) return;
+        slot.value = value;
+        rerender();
+      }];
+    },
+    useRef(initial) {
+      const i = cursor++;
+      return slotAt(i, () => ({ current: initial }));
+    },
+    useCallback(fn, deps) {
+      const i = cursor++;
+      const slot = slotAt(i, () => ({ fn, deps }));
+      if (!same(slot.deps, deps)) { slot.fn = fn; slot.deps = deps; }
+      return slot.fn;
+    },
+    useEffect(fn, deps) {
+      const i = cursor++;
+      const prev = hooks[i];
+      if (prev && same(prev.deps, deps)) return;
+      // 依赖变化时先跑旧 cleanup，再登记新 effect——与 React 提交顺序一致。
+      prev?.cleanup?.();
+      hooks[i] = { deps, cleanup: null, fn };
+      effects.push(i);
+    },
+  };
+  /** 挂载一次；之后每次 setState 都重跑 render 并（经 onCommit）把新树落到 DOM。 */
+  React.__mount = (render, onCommit = () => {}) => {
+    let committing = false;
+    let queued = false;
+    const runNow = () => {
+      cursor = 0;
+      const tree = render();
+      while (effects.length > 0) {
+        const i = effects.shift();
+        const slot = hooks[i];
+        slot.cleanup?.();
+        const cleanup = slot.fn();
+        slot.cleanup = typeof cleanup === 'function' ? cleanup : null;
+      }
+      onCommit(tree);
+      return tree;
+    };
+    rerender = () => {
+      // effect 体内 setState 不得重入本轮提交（真实 React 也把它推迟到提交之后），
+      // 否则 cursor 与 effects 会被打乱、cleanup 被冲掉，夹具就会失真。
+      if (committing) { queued = true; return; }
+      committing = true;
+      try {
+        let tree = runNow();
+        while (queued) { queued = false; tree = runNow(); }
+        return tree;
+      } finally {
+        committing = false;
+      }
+    };
+    return rerender();
+  };
+  return React;
+}
+
+/** 把 React 元素树落成真 DOM。组件函数就地展开，因此点击事件直达真元素。 */
+function makeRenderer(document) {
+  const toDom = (node) => {
+    if (node == null || typeof node === 'boolean') return document.createTextNode('');
+    if (typeof node === 'string' || typeof node === 'number') return document.createTextNode(String(node));
+    if (Array.isArray(node)) {
+      const frag = document.createDocumentFragment();
+      for (const child of node) frag.appendChild(toDom(child));
+      return frag;
+    }
+    if (typeof node.type === 'function') return toDom(node.type({ ...node.props }));
+    const el = document.createElement(node.type);
+    for (const [key, value] of Object.entries(node.props ?? {})) {
+      if (key === 'key' || value === undefined || value === null) continue;
+      if (key.startsWith('on') && typeof value === 'function') {
+        el.addEventListener(key.slice(2).toLowerCase(), value);
+        continue;
+      }
+      if (typeof value === 'boolean' || typeof value === 'number' || typeof value === 'string') {
+        // checked/disabled/value/selected 必须写 property：setAttribute('checked','false')
+        // 在浏览器与 linkedom 里都仍是“勾上”。data-* 写 property 会从属性表里消失，必须写 attribute。
+        if (DOM_PROPS.has(key)) {
+          try { el[key] = value; continue; } catch { /* 只读属性（如 select.value）：回落 attribute */ }
+        }
+        if (value === false) el.removeAttribute(key);
+        else el.setAttribute(key, String(value));
+        continue;
+      }
+      el.setAttribute(key, String(value));
+    }
+    for (const child of node.children ?? []) el.appendChild(toDom(child));
+    return el;
+  };
+  const render = (node, container) => {
+    container.textContent = '';
+    container.appendChild(toDom(node));
+  };
+  return { render };
+}
+
+const clock = 1_700_000_000_000;
+
+function snapshot(opts = {}) {
+  const seats = opts.seats ?? [
+    { seatId: 'art-p1', project: 'repos', post: 'plugin-eng', state: 'ready', reasons: [], skills: [], bound: true, bindingStale: false, bindingLive: true },
+    { seatId: 'dev-p1', project: 'repos', post: 'plugin-eng', state: 'ready', reasons: [], skills: [], bound: true, bindingStale: false, bindingLive: true },
+    { seatId: 'ops-p1', project: 'repos', post: 'ops', state: 'ready', reasons: [], skills: [], bound: false, bindingStale: false, bindingLive: null },
+    { seatId: 'other-p1', project: 'other', post: 'x', state: 'ready', reasons: [], skills: [], bound: false, bindingStale: false, bindingLive: null },
+    { seatId: 'closed-p1', project: 'closed', post: 'x', state: 'ready', reasons: [], skills: [], bound: false, bindingStale: false, bindingLive: null },
+  ];
+  const projects = opts.projects ?? [
+    { projectId: 'repos', state: 'active', goal: 'g', discussionSeq: 3, discussionActivityAt: 1 },
+    { projectId: 'other', state: 'active', goal: 'g', discussionSeq: 1, discussionActivityAt: 1 },
+    { projectId: 'closed', state: 'done', goal: 'g', discussionSeq: 0, discussionActivityAt: 0 },
+  ];
+  return {
+    schemaVersion: 1, at: clock, notices: [],
+    now: {
+      totals: { activeSeats: seats.length, submitted: 0, delegated: 0, staleDelegated: 0, rejected: 0, blocked: 0, liveTasks: 0 },
+      staleMs: 86400000, projects, seats, submitted: [], delegated: [],
+    },
+    memory: { totals: { live: 0, all: 0, edges: 0 }, scopes: [], kinds: [], recent: [] },
+    people: { seats, posts: [], orphans: [] },
+  };
+}
+
+const listOk = (entries = [], extra = {}) => ({
+  ok: true, entries, nextAfter: entries.at(-1)?.seq ?? 0, hasMore: false, ...extra,
+});
+const discussion = (seq, body = `第 ${seq} 条`) => ({
+  seq, kind: 'discussion', projectId: 'repos', body, createdAt: clock, seatId: null,
+});
+
+/** 手动可控的 discussion 回执；测试决定何时 resolve，用来钉住单在途与迟到响应。 */
+function makeRun(handler) {
+  const calls = [];
+  const run = (sessionId, input) => {
+    calls.push({ sessionId, input });
+    return Promise.resolve().then(() => handler(input, calls));
+  };
+  return { run, calls };
+}
+
+/** 挂载整个看板；返回可查询的 DOM 与调用记录。 */
+function mountBoard({ handler, clientSource = CLIENT } = {}) {
+  const { window, document } = parseHTML('<!doctype html><html><body><div id="host"></div></body></html>');
+  const React = makeReact();
+  let definition;
+  window.__ModuleLoader__ = { load(value) { definition = value; } };
+  window.AbortController = AbortController;
+  const snap = snapshot();
+  runInNewContext(clientSource, {
+    window, document, AbortController, queueMicrotask, console, crypto: globalThis.crypto,
+    setInterval: () => 0, clearInterval: () => {}, setTimeout: () => 0, clearTimeout: () => {},
+    fetch: async () => ({ ok: true, status: 200, json: async () => ({ ok: true, ...snap }) }),
+  });
+  assert.ok(definition, '客户端必须经 window.__ModuleLoader__.load 注册');
+  assert.equal(definition.id, 'dsh-mind', '仍是同一个模块 id');
+  const plugin = definition.factory((name) => {
+    assert.equal(name, 'react', 'React 只能由宿主提供，客户端不得自带第二份');
+    return React;
+  });
+  const registered = [];
+  plugin.apply({
+    slots: {
+      inject(_name, register) { register(); },
+      register(def, component) { registered.push([def, component]); return () => {}; },
+    },
+  });
+  const main = registered.find(([def]) => def.name === 'main');
+  assert.equal(typeof main?.[1], 'function', 'main 槽必须登记看板组件（仍 ModuleLoader + React）');
+  const { render } = makeRenderer(document);
+  const host = document.getElementById('host');
+  const run = makeRun(handler ?? ((input) => (input.action === 'list' ? listOk([discussion(1)]) : { ok: false, reason: '未预期的动作' })));
+  // 宿主在 main 槽里注入 useSessions 等 props；讨论页要靠它找到当前根会话（retainedBy.mainView）。
+  // 少了它 sessionId === null，讨论页会停在“先打开一个根会话”，整页逻辑都测不到。
+  // 宿主的 t(key, params) 是“查字典再用 params 替换 {name}”。桩必须照做，
+  // 否则测不到“通知按选中席位显示”；未收录的 key 原样返回，便于断言定位。
+  const STRINGS = {
+    'discussion.dispatchedMulti': '已派发到 {seats}；活动变化会自动对账，也可手动刷新。',
+    'discussion.partialFailure': '{failed} 个席位派发失败',
+  };
+  const t = (key, params) => {
+    const text = STRINGS[key] ?? key;
+    return params
+      ? String(text).replace(/\{(\w+)\}/g, (all, name) => (name in params ? String(params[name]) : all))
+      : text;
+  };
+  // 当前注入给 DiscussionTab 的 runDiscussion；swapRun 用来模拟 30 秒轮询重建（宿主换引用）。
+  let activeRun = run.run;
+  // 宿主保留的根会话；swapSession 换掉它 → sessionId 变 → load 重建 → effect 换代。
+  let sessionSnapshot = { byId: { s1: { id: 's1', retainedBy: { mainView: 1 } } } };
+  const mount = () => React.__mount(() => main[1]({
+    runDiscussion: activeRun,
+    t,
+    useSessions: (selector) => selector(sessionSnapshot),
+  }), (tree) => render(tree, host));
+  mount();
+  /** 换一个新的 runDiscussion 引用并重渲染——等价于轮询刷新后 load 被重建。 */
+  const swapRun = (fn) => { activeRun = fn ?? run.run; mount(); };
+  /** 换根会话（新 id）：load 的 deps 变化，effect 换代，旧请求作废。 */
+  const swapSession = (id) => {
+    sessionSnapshot = { byId: { [id]: { id, retainedBy: { mainView: 1 } } } };
+    mount();
+  };
+  return { document, host, run, t, window, swapRun, swapSession };
+}
+
+const q = (root, selector) => root.querySelector(selector);
+const qa = (root, selector) => [...root.querySelectorAll(selector)];
+const statusText = (host) => q(host, '[role="status"]')?.textContent ?? '';
+const alertText = (host) => q(host, '[role="alert"]')?.textContent ?? '';
+const seatBoxes = (host) => qa(host, '[data-mind-discussion-seat]');
+/** linkedom 的 checkbox.checked 初值是 undefined，只有被赋过值才是布尔，所以显式比 true。 */
+const isChecked = (box) => box.checked === true;
+const replyButtons = (host) => qa(host, 'button[data-mind-discussion-reply]');
+const refreshButton = (host) => qa(host, 'button')
+  .find((b) => /discussion\.(refresh|loading)/.test(b.textContent ?? ''));
+
+/** 打开讨论页并等首次 list 回执落地。 */
+async function openDiscussion(opts = {}) {
+  const board = mountBoard(opts);
+  const tab = qa(board.host, 'nav button').find((b) => b.textContent?.includes('discussion.tab'));
+  assert.ok(tab, '必须有讨论页签');
+  tab.click();
+  await tick();
+  return board;
+}
+
+/** 模拟浏览器点击 checkbox：linkedom 的 click() 不翻 checked 也不发 change。 */
+const clickBox = async (box, window) => {
+  const next = box.checked !== true;
+  box.click();
+  box.checked = next;
+  box.dispatchEvent(new window.Event('change'));
+  await tick();
+};
+
+test('多选：勾选席位 → payload 含 seat_ids 且不含 seat_id；按钮按选中席位显示', async () => {
+  const handler = (input) => {
+    if (input.action === 'list') return listOk([discussion(1)]);
+    if (input.action === 'reply') {
+      return {
+        ok: true, multi: true, projectId: 'repos', seatIds: input.seat_ids,
+        results: input.seat_ids.map((seatId, i) => ({ seatId, ok: true, dispatchSeq: 10 + i, existing: false })),
+        created: input.seat_ids.length,
+      };
+    }
+    return { ok: false, reason: '未预期的动作' };
+  };
+  const board = await openDiscussion({ handler });
+  const boxes = seatBoxes(board.host);
+  assert.equal(boxes.length, 3, '只列本项目 ready 席位（repos 下三个，不带 other/closed）');
+  assert.ok(boxes.every((b) => b.getAttribute('type') === 'checkbox'), '席位选择必须是 checkbox 多选');
+  assert.deepEqual(boxes.map((b) => b.getAttribute('data-seat-id')), ['art-p1', 'dev-p1', 'ops-p1']);
+
+  assert.equal(isChecked(boxes[0]), true, '至少一个默认选中');
+  await clickBox(boxes[0], board.window);
+  assert.equal(isChecked(seatBoxes(board.host)[0]), false, '再点一次取消勾选');
+  assert.deepEqual(seatBoxes(board.host).map(isChecked), [false, false, false], '全部取消后是空选');
+
+  const button = replyButtons(board.host)[0];
+  assert.ok(button, '每条 discussion 都有回复按钮');
+  assert.equal(button.disabled, true, '一个都没选时按钮禁用（至少选一个）');
+
+  await clickBox(seatBoxes(board.host)[1], board.window);
+  assert.deepEqual(seatBoxes(board.host).map(isChecked), [false, true, false], '勾选互不干扰');
+  await clickBox(seatBoxes(board.host)[2], board.window);
+  assert.match(replyButtons(board.host)[0].textContent, /dev-p1/, '按钮文案按选中席位显示');
+
+  replyButtons(board.host)[0].click();
+  await tick();
+  const replyCall = board.run.calls.find((c) => c.input.action === 'reply');
+  assert.ok(replyCall, '点击后必须真的调用一次 reply');
+  // 客户端在另一 realm 里造数组，转成本地数组再比，避免原型不同造成的假失败。
+  assert.deepEqual([...replyCall.input.seat_ids], ['dev-p1', 'ops-p1'], '按选中集合发 seat_ids');
+  assert.ok(!('seat_id' in replyCall.input), '多选不得再发 seat_id（服务端两者互斥）');
+  assert.equal(replyCall.input.project_id, 'repos');
+  assert.equal(replyCall.input.seq, 1);
+});
+
+test('多选：全成功显示成功，部分失败在 UI 点名且不谎报成功', async () => {
+  const handler = (input) => {
+    if (input.action === 'list') return listOk([discussion(1)]);
+    if (input.action === 'reply') {
+      const results = input.seat_ids.map((seatId) => (seatId === 'ops-p1'
+        ? { seatId, ok: false, reason: '席位 ops-p1 不是 ready（当前 blocked）' }
+        : { seatId, ok: true, dispatchSeq: 11, existing: false }));
+      const failed = results.filter((r) => !r.ok);
+      return {
+        ok: failed.length === 0, multi: true, projectId: 'repos', seatIds: input.seat_ids,
+        results, created: results.length - failed.length,
+        reason: failed.length === 0 ? undefined
+          : `${failed.length}/${results.length} 个席位派发失败：${failed.map((r) => `${r.seatId} ${r.reason}`).join('；')}`,
+      };
+    }
+    return { ok: false, reason: '未预期的动作' };
+  };
+  const board = await openDiscussion({ handler });
+  await clickBox(seatBoxes(board.host)[1], board.window); // dev-p1
+  await clickBox(seatBoxes(board.host)[2], board.window); // ops-p1
+  replyButtons(board.host)[0].click();
+  await tick();
+
+  const alert = alertText(board.host);
+  assert.match(alert, /ops-p1/, '失败席位必须在 error 里点名');
+  assert.match(alert, /不是 ready/, '失败原因要透传');
+  assert.doesNotMatch(alert, /dev-p1/, '成功的席位不应被报成失败');
+  assert.doesNotMatch(statusText(board.host), /dispatched/, '部分失败时状态行不得不报成功');
+});
+
+test('多选：全成功时状态行显示派发成功并点名席位', async () => {
+  const handler = (input) => {
+    if (input.action === 'list') return listOk([discussion(1)]);
+    if (input.action === 'reply') {
+      return {
+        ok: true, multi: true, projectId: 'repos', seatIds: input.seat_ids,
+        results: input.seat_ids.map((seatId) => ({ seatId, ok: true, dispatchSeq: 11, existing: false })),
+        created: input.seat_ids.length,
+      };
+    }
+    return { ok: false, reason: '未预期的动作' };
+  };
+  const board = await openDiscussion({ handler });
+  replyButtons(board.host)[0].click();
+  await tick();
+  assert.equal(alertText(board.host), '', '全成功不得报错');
+  assert.match(statusText(board.host), /已派发到/, '全成功显示派发成功');
+  assert.match(statusText(board.host), /art-p1/, '成功通知按选中席位显示');
+});
+
+test('守卫：单席位只传 seat_ids、单在途不重复发、结果回来后释放', async () => {
+  let releaseList;
+  const gate = new Promise((resolve) => { releaseList = resolve; });
+  const handler = async (input) => {
+    if (input.action === 'list') {
+      if (input.after === 0) return listOk([discussion(1)]);
+      await gate;
+      return listOk([]);
+    }
+    if (input.action === 'reply') {
+      return {
+        ok: true, multi: true, projectId: 'repos', seatIds: input.seat_ids,
+        results: input.seat_ids.map((seatId) => ({ seatId, ok: true, dispatchSeq: 9, existing: false })),
+        created: 1,
+      };
+    }
+    return { ok: false, reason: '未预期的动作' };
+  };
+  const board = await openDiscussion({ handler });
+
+  replyButtons(board.host)[0].click();
+  await tick();
+  const reply = board.run.calls.find((c) => c.input.action === 'reply');
+  assert.ok(reply, '单席位也必须能派发');
+  assert.deepEqual([...reply.input.seat_ids], ['art-p1'], '单席位走 seat_ids 数组');
+  assert.ok(!('seat_id' in reply.input), '单席位也不得同时带 seat_id，避免两者并存');
+
+  // 单在途：手动刷新在途时按钮禁用、不再发第二条 list。
+  const listBefore = board.run.calls.filter((c) => c.input.action === 'list').length;
+  const refresh = refreshButton(board.host);
+  assert.ok(refresh, '必须有刷新按钮');
+  refresh.click();
+  await tick(2);
+  assert.equal(refreshButton(board.host).disabled, true, '在途期间刷新按钮禁用');
+  assert.equal(board.run.calls.filter((c) => c.input.action === 'list').length, listBefore, '在途期间不得再发 list');
+  // 放行后 inFlight 必须释放：按钮恢复可点，再点一次真的会发出新的 list。
+  releaseList();
+  await tick();
+  const after = refreshButton(board.host);
+  assert.equal(after.disabled, false, '请求结束后刷新按钮恢复可用（inFlight 已释放）');
+  const listAfterRelease = board.run.calls.filter((c) => c.input.action === 'list').length;
+  after.click();
+  await tick();
+  assert.ok(board.run.calls.filter((c) => c.input.action === 'list').length > listAfterRelease,
+    '放行后能再发 list，不存在被旧请求卡死的路径');
+});
+
+test('守卫：只读项目禁用勾选、禁止发讨论与请求回复', async () => {
+  const handler = (input) => (input.action === 'list' ? listOk([discussion(1)]) : { ok: true });
+  const board = await openDiscussion({ handler });
+  const select = q(board.host, '[data-mind-discussion-project]');
+  assert.ok(select, '项目下拉必须存在');
+  // linkedom 的 select.value 只读，改点 option（浏览器里同样触发 change）。
+  const closedOption = [...select.querySelectorAll('option')].find((o) => o.getAttribute('value') === 'closed');
+  assert.ok(closedOption, '项目下拉必须列出 closed 项目');
+  closedOption.selected = true;
+  select.dispatchEvent(new board.window.Event('change'));
+  await tick();
+
+  assert.match(board.host.textContent, /discussion\.readOnly/, '只读项目必须提示');
+  assert.equal(q(board.host, '[data-mind-discussion-input]').disabled, true, '只读项目禁止发讨论');
+  assert.equal(replyButtons(board.host)[0]?.disabled, true, '只读项目禁止请求回复');
+  assert.ok(seatBoxes(board.host).every((b) => b.disabled === true), '只读项目禁止勾选席位');
+});
+
+test('守卫：在飞时换代（换根会话）作废旧请求后，inFlight 必须被释放（无卡死路径）', async () => {
+  // 慢请求一直挂着不返回；每次 list 调用都新建一个手动可控的 Promise。
+  // 注意 handler 签名是 (input, calls)——不是 (sessionId, input)，会话在 calls[i].sessionId。
+  const gates = [];
+  const slow = (input) => {
+    if (input.action !== 'list') return { ok: true };
+    return new Promise((resolve) => gates.push(resolve));
+  };
+  const board = await openDiscussion({ handler: slow });
+  assert.ok(gates.length >= 1, '慢请求已发出且在飛');
+  assert.deepEqual(board.run.calls.map((c) => c.sessionId), ['s1'], '首帧只读旧会话');
+
+  // 换代：宿主把根会话换成 s2 → sessionId 变 → load 重建 → effect cleanup 作废旧请求。
+  // cleanup 只做 generation++ 而不置空 inFlight.current 的话，闸门会被旧请求永久占住：
+  // 旧请求的 finally 因 generation 不匹配跳过清理，之后任何刷新都被 `inFlight !== null` 挡掉。
+  board.swapSession('s2');
+  await tick();
+
+  // 旧会话的慢请求此刻才返回：作废、不得落进新视图，也不得占住闸门。
+  for (const resolve of gates) resolve(listOk([{ ...discussion(1), projectId: 'repos' }]));
+  await tick();
+
+  // 用户可见契约：换代后刷新必须真的能发出新会话请求（闸门已释放）。
+  const refresh = refreshButton(board.host);
+  assert.ok(refresh, '必须有刷新按钮');
+  refresh.click();
+  await tick();
+  const sessions = board.run.calls.map((call) => call.sessionId);
+  assert.ok(sessions.includes('s2'), '旧请求作废后仍能读取新会话，不存在闸门被永久占住的卡死路径');
+});
