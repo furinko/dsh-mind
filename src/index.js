@@ -519,7 +519,8 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
     {
       name: 'discussion',
       description: 'Project 讨论区：list 按 after=seq 增量读取统一时间线；post 由根 Lead/当前用户发讨论；'
-        + 'reply 显式指定本项目 ready 席位，经 intent open/delegate 产生一次真实只读回复。'
+        + 'reply 显式指定本项目 ready 席位，经 intent open/delegate 产生一次真实只读回复；'
+        + 'reply 可用 seat_ids 一次派给多个 ready 席位，每个席位各自一个任务与一条 dispatch，同 seq+同席位重放返回 existing。'
         + '回复由 submit 自动投影为 receipt，成员不得手工选择回执类型或另发群聊。',
       parameters: {
         type: 'object',
@@ -531,7 +532,11 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
           body: { type: 'string', description: 'post 用：讨论正文；不是 receipt 类型' },
           client_id: { type: 'string', description: 'post 可选用：UI 重试幂等键' },
           seq: { type: 'number', description: 'reply 用：要回复的 discussion seq' },
-          seat_id: { type: 'string', description: 'reply 用：本项目 ready 席位；绝不随机选择' },
+          seat_id: { type: 'string', description: 'reply 用：本项目单个 ready 席位；绝不随机选择' },
+          seat_ids: {
+            type: 'array', items: { type: 'string' },
+            description: 'reply 可选用：一次派给多个本项目 ready 席位；与 seat_id 互斥，任一席位不合格则整批拒发',
+          },
         },
         required: ['action', 'project_id'],
       },
@@ -542,6 +547,7 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
           projectId: { oneOf: [{ type: 'string' }, { type: 'null' }] },
           entries: { type: 'array' }, nextAfter: { type: 'number' }, hasMore: { type: 'boolean' },
           entry: { oneOf: [{ type: 'object' }, { type: 'null' }] }, reason: { type: 'string' },
+          multi: { type: 'boolean' }, seatIds: { type: 'array' }, results: { type: 'array' },
         },
       }),
       async execute(args = {}, args2) {

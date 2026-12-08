@@ -83,21 +83,79 @@ async function reply(db, input, env, args2) {
   if (!source || source.kind !== 'discussion') {
     return failure('reply', projectId, `项目 ${projectId} 没有讨论消息 seq=${anchor}；只能回复 discussion，不能回复 dispatch/receipt`);
   }
+  if (input.seat_ids !== undefined) {
+    return replyMany(db, input, env, args2, { projectId, anchor, source, sessionId: auth.sessionId });
+  }
   const seatId = String(input.seat_id ?? '').trim();
   if (!seatId) return failure('reply', projectId, 'reply 需要 seat_id');
+  const rejection = seatRejection(db, projectId, seatId, env);
+  if (rejection) return failure('reply', projectId, rejection);
+  return dispatchReplyToSeat(db, { projectId, anchor, seatId, source, input, env, args2, sessionId: auth.sessionId });
+}
+
+/** reply 的席位校验只有这一份；单席位与多席位共用，批量校验失败时整批不派发。 */
+function seatRejection(db, projectId, seatId, env) {
   const seat = db.prepare('SELECT project_id, state FROM b_seats WHERE seat_id = ?').get(seatId);
-  if (!seat) return failure('reply', projectId, `席位 ${seatId} 不存在`);
-  if (seat.state !== 'active') return failure('reply', projectId, `席位 ${seatId} 已归档，不能请求回复`);
+  if (!seat) return `席位 ${seatId} 不存在`;
+  if (seat.state !== 'active') return `席位 ${seatId} 已归档，不能请求回复`;
   if (seat.project_id !== projectId) {
-    return failure('reply', projectId, `席位 ${seatId} 属于 ${seat.project_id}，不能回复项目 ${projectId}`);
+    return `席位 ${seatId} 属于 ${seat.project_id}，不能回复项目 ${projectId}`;
   }
   const readiness = seatStatus(db, { hasSkills: Boolean(env.get?.('skills')) })
     .find((item) => item.seatId === seatId);
   if (!readiness?.ready) {
-    return failure('reply', projectId,
-      `席位 ${seatId} 不是 ready（当前 ${readiness?.state ?? '未知'}）：${readiness?.reasons?.join('；') || readiness?.unverifiedReason || '未通过就绪校验'}`);
+    return `席位 ${seatId} 不是 ready（当前 ${readiness?.state ?? '未知'}）：${readiness?.reasons?.join('；') || readiness?.unverifiedReason || '未通过就绪校验'}`;
   }
+  return null;
+}
 
+/**
+ * 一次把同一条讨论派给多个 ready 席位。每个席位仍走单席位派发的同一条实现，
+ * 各自一个 intent、一条 dispatch；一个席位失败不影响其他席位，结果逐席位给出。
+ * 先整批校验再逐席位派发：任一席位不合格就整批拒发，不留半批。
+ */
+async function replyMany(db, input, env, args2, base) {
+  const raw = input.seat_ids;
+  if (!Array.isArray(raw) || raw.length === 0) {
+    return failure('reply', base.projectId, 'reply 的 seat_ids 必须是非空数组');
+  }
+  if (input.seat_id != null && String(input.seat_id).trim()) {
+    return failure('reply', base.projectId, 'reply 不能同时给 seat_id 与 seat_ids；单席位用 seat_id，多席位用 seat_ids');
+  }
+  const seatIds = [...new Set(raw.map((item) => String(item ?? '').trim()))];
+  if (seatIds.some((seatId) => !seatId)) {
+    return failure('reply', base.projectId, 'reply 的 seat_ids 不能包含空值');
+  }
+  for (const seatId of seatIds) {
+    const rejection = seatRejection(db, base.projectId, seatId, env);
+    if (rejection) return failure('reply', base.projectId, rejection, { rejectedSeatId: seatId });
+  }
+  const results = [];
+  for (const seatId of seatIds) {
+    // 逐席位顺序 await：每个席位是独立 intent 与独立派发，失败只收进自己那一行。
+    const one = await dispatchReplyToSeat(db, {
+      projectId: base.projectId, anchor: base.anchor, seatId, source: base.source,
+      input, env, args2, sessionId: base.sessionId,
+    });
+    results.push({
+      seatId, ok: one.ok === true, reason: one.ok === true ? undefined : one.reason,
+      intentId: one.intentId ?? null, dispatchSeq: one.entry?.seq ?? null,
+      attempt: one.entry?.attempt ?? null, existing: one.existing === true,
+      dispatched: one.dispatched === true, state: one.state ?? null,
+    });
+  }
+  const failed = results.filter((row) => !row.ok);
+  return {
+    ok: failed.length === 0, action: 'reply', projectId: base.projectId, multi: true,
+    seatIds, results, created: results.filter((row) => row.ok && !row.existing).length,
+    reason: failed.length === 0
+      ? undefined
+      : `${failed.length}/${results.length} 个席位派发失败：${failed.map((row) => `${row.seatId} ${row.reason}`).join('；')}`,
+  };
+}
+
+/** 单席位派发的唯一实现；单席位 reply 与多席位 reply 都调用它。 */
+async function dispatchReplyToSeat(db, { projectId, anchor, seatId, source, input, env, args2, sessionId }) {
   // 同一讨论同一席位复用任务；每个真实 attempt 各有一条 dispatch/receipt 对。
   // 尚未成功交卷的 open 行只代表投递失败/等待，重试复用它；拒收后重开才追加下一 attempt。
   let entry = (() => {
@@ -137,7 +195,7 @@ async function reply(db, input, env, args2) {
         ].join('\n'),
         projectId,
         callerIsLead: true,
-        callerSessionId: auth.sessionId,
+        callerSessionId: sessionId,
         now: input.now,
       });
       const dispatch = appendDiscussionInTx(db, {
@@ -170,7 +228,7 @@ async function reply(db, input, env, args2) {
   const dispatched = await delegateIntent(db, {
     id: intentId,
     seatId,
-    callerSession: auth.sessionId,
+    callerSession: sessionId,
     callerIsLead: true,
     hasSkills: Boolean(env.get?.('skills')),
     tools: env.get?.('tools'),

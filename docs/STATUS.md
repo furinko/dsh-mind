@@ -159,6 +159,16 @@ b_seats 4（probe-owner 已归档）· b_intents 11（t-9 done；t10/t11 done）
 - 真实 GUI：用户在 6028 发送 `P9-GUI-001` → discussion seq=4；点击指定 art-p1 → t11 dispatch seq=5 → receipt seq=6，正文“已看到 P9-GUI-001”、`submitAuth=session`；刷新持久化通过，t11 已 Lead close done。
 - art-p1 另以 `node:sqlite` readOnly 独立核对：v16、repos 恰有 seq1…6，b_intents=11、b_attempts=10、discussion=6；t10/t11 详情均由生产 `intent show` 读回。详细证据与剩余边界见 `docs/PROJECT-DISCUSSION.md`。
 
+## 一·十九、P9b 多 Peer 只读回复（2026-12-08，t-13，自动化已验证、真实多席位未验证）
+
+- `discussion reply` 新增可选 `seat_ids`：一次把同一条 `discussion` 派给多个本项目 `ready` 席位；与 `seat_id` 互斥。每个席位各自开一个 intent、各写一条 dispatch，互不共享任务；单席位路径仍是原实现，返回形状未变。
+- 派发实现只有一份：`dispatchReplyToSeat()` 是单席位派发的唯一实现，单席位 `reply` 与多席位 `replyMany` 都调用它；席位校验抽为 `seatRejection()` 一处。多席位不是第二套回执权威——receipt 仍由 `submitIntent` 从该席位自己 intent 的 `b_attempts` 投影，`b_project_discussion` 的 receipt 行仍只存游标、`body IS NULL`。
+- 两段语义写死：**先整批校验再逐席位派发**（任一席位不存在/归档/跨项目/非 ready → 整批拒发，不留半批、不先开任务）；**逐席位独立执行**（某席位宿主派发失败只记在自己那一行，其他席位照常派出；整体 `ok=false` 并给出逐席位 `results`，不谎报成功）。
+- 幂等沿用原查询：同一 `seq` + 同一席位重放返回 `existing=true / dispatched=false`，不重复调用宿主 `subagent`、不增 dispatch；重开库后仍幂等。
+- 新回归 `test/discussion-multi-peer.test.js`（3 条，覆盖多席位派发、单席位失败隔离、同席位幂等、重复列出只派一次、整批拒发、`after` 增量看到各席位 receipt、重开库后持久）：先红（`reply 需要 seat_id`，实现前 0/3）后绿。
+- 当前工作树实测：全量 **442/442**（439 基线 + 3 新增）、`SMOKE OK`、安装自检 13 项 `SELFTEST OK`、`node --check src/index.js` 与 `--check src/discussions.js`、`git diff --check` 均 exit 0。
+- **未验证边界**：没有真实多席位子代理回复，也没有 GUI 多选；GUI 与 `/mind-discussion` 命令仍只发单个 `seat_id`，本轮只加了 agent 工具面的 `seat_ids`。不新增造势讨论消息、不重载，因此真实多 Peer 链路与最终 Host 加载都**没验证**。多席位下“同一席位派发失败后重试复用原任务”仍走既有单席位逻辑，只有自动测试覆盖。
+
 ## 二、端到端链路（每一环都有真机证据或生产入口用例）
 
 ```
@@ -204,7 +214,7 @@ b_seats 4（probe-owner 已归档）· b_intents 11（t-9 done；t10/t11 done）
 | 自动提炼与冲突归因 | P5 已有只读体检与可见待办；后台自动提炼、冲突归因和自动处置仍不实现，先让模型看到真实健康问题 |
 | 低信息输入的交接与澄清 | P8b 两类真实新根会话样本已由 t-8 独立复核，专用缺交接场景只问一个关键澄清；仍需积累自然缺交接项目、后续回答与其他措辞样本，不做句式路由 |
 | 记忆可见性的安全边界 | P3 已收口任务动作与席位绑定活性；但 scope 仍是检索过滤，显式 member/projects/ids 不能被当成安全授权 |
-| 项目群聊 | P9 最小讨论切片已由 Lead 验收（t-10 真实工具、t-11 真实 GUI 两条链路均完成 discussion→dispatch→receipt，`c862f3d`）：唯一性、幂等、`after` 增量、重载/刷新持久化全部实测；不冒充完整多人群聊，订阅/多 Peer/窄屏等留待真实新需求再议 |
+| 项目群聊 | P9 最小讨论切片已由 Lead 验收（t-10 真实工具、t-11 真实 GUI 两条链路均完成 discussion→dispatch→receipt，`c862f3d`）：唯一性、幂等、`after` 增量、重载/刷新持久化全部实测；P9b（t-13）补了 agent 工具面的多 Peer 一次派发，仍是自动测试覆盖、无真实多席位回复；订阅、窄屏/双主题、完整多人群聊仍留待真实新需求再议，不冒充完整多人群聊 |
 
 ## 五、组织层：现状与下一条
 
@@ -212,7 +222,7 @@ b_seats 4（probe-owner 已归档）· b_intents 11（t-9 done；t10/t11 done）
 派活带身份卡与判据、交卷带产物、验收能回看全部 attempts。
 
 最小 M2 已有 Project（目标 / owner 席位 / 状态）与 intent.project_id；项目负责人可 owner 交卷，Lead 最终验收。
-**还差的是**：人员需求流转。Project 讨论切片的真实 GUI/真实回复验收已由 t-10/t-11 完成（`c862f3d`）；订阅、多 Peer、窄屏/双主题等后续群聊能力不在最小切片范围内，按真实新需求再议，不冒充平台级完成。
+**还差的是**：人员需求流转。Project 讨论切片的真实 GUI/真实回复验收已由 t-10/t-11 完成（`c862f3d`）；P9b（t-13）在 agent 工具面补了多 Peer 一次派发（每席位独立 intent/dispatch，receipt 仍由 attempts 投影），但只有自动测试覆盖，真实多席位回复与 GUI 多选都没做。订阅、窄屏/双主题等后续群聊能力不在当前范围，按真实新需求再议，不冒充平台级完成。
 
 三条约束（不能越过）：
 1. 子代理创建只能发生在**工具调用**里——装配期同步、零 await 是硬约束

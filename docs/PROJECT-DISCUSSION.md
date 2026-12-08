@@ -1,6 +1,8 @@
 # Project 讨论区：最小真实纵向切片（P9）
 
-Updated: 2026-12-07
+Updated: 2026-12-08
+
+> P9b（多 Peer，2026-12-08，t-13）追加在文末「多 Peer 只读回复」一节；本文前面的“本切片只提供三件事”“不实现多 Peer”等描述是 **P9 当时**的范围，现状以文末一节为准。
 
 ## 范围
 
@@ -89,3 +91,45 @@ guard 放行 `read / read_image / glob / grep`、必要的 `org bind/list`、`in
 - 非 owner 的 LiveShare Peer、多浏览器并发、窄屏/长文、键盘与明暗双主题的视觉检查仍未做真实验证；真实 GUI 已证明的是上述一次最小发送/指定回复/刷新流程，不外推成所有环境。
 - 非 ready、跨项目、未绑定、越权提交其他 intent、guard 安装失败与返工增量已有自动反例/生产入口用例；真实子代理与 GUI 的两次成功链路也已留证。
 - 本切片仍不实现订阅、私窗转发、随机出场或完整多人群聊平台。后续若需要更丰富能力，应先有新真实需求，不把当前验收结果冒充平台级覆盖。
+
+## 多 Peer 只读回复（P9b，2026-12-08，t-13）
+
+### 能力
+
+`discussion reply` 多了一个可选参数 `seat_ids`（string[]）：一次把**同一条** `discussion` 派给多个本项目 `ready` 席位。`seat_id` 与 `seat_ids` 互斥；`seat_ids` 为空、含空值、含重复之外的坏值时明确失败，重复列出的同一席位只算一次。
+
+- 每个席位各自 `openIntent` 一个任务、各写一条 `dispatch`，**不共享 intent**；单席位 `reply` 与多席位都以同一份实现派发，结果形状上单席位保持原样（不新增 `multi / results`）。
+- **先整批校验，再逐席位派发**。任一席位不存在 / 归档 / 跨项目 / 非 ready，整批拒发（`ok=false`），不留下半批，也不先开任务。
+- **逐席位独立执行**：某席位宿主派发失败（子代理未返回可靠成功）只记录在它自己那行，其他席位照常派发；整体 `ok=false`，`reason` 汇总失败项，`results[]` 逐席位给出 `ok / intentId / dispatchSeq / attempt / existing / dispatched / state`。
+- 幂等沿用单席位既有查询：同一 `seq` + 同一席位重放返回 `existing=true / dispatched=false`，不再调用宿主 `subagent`，不新增 dispatch 行；重开数据库后仍成立。
+
+### 与“第二套回执权威”的关系
+
+没有新增。多席位只是多了多个独立 intent，receipt 仍由 `submitIntent` 在该席位自己 intent 的 attempt 上自动投影一次；`b_project_discussion` 的 receipt 行依旧 `body IS NULL`，正文继续由 `b_attempts` 提供。`discussions.js` 里 `dispatchReplyToSeat()` 是单席位派发的唯一实现，`seatRejection()` 是席位校验的唯一实现，`replyMany()` 只是逐席位编排。
+
+### 谁产生 / 谁消费 / 哪条测试
+
+| 字段或行为 | 谁产生 | 谁消费 | 哪条测试证明接上 |
+|---|---|---|---|
+| `seat_ids` 请求参数 | agent 工具的 `discussion reply`（`src/index.js` schema） | `discussions.js` 的 `reply()` → `replyMany()` | `多 Peer：一次指定多个 ready 席位…`（bad-input 用例另有拒绝组合） |
+| `multi / seatIds / results` 结果 | `replyMany()` | agent 工具返回与调用方 | 同上；单席位用例断言 `results` 不存在、`multi` 不出现 |
+| 每席位独立 dispatch | `dispatchReplyToSeat()` → `appendDiscussionInTx()` | `submitIntent` 的 `projectDiscussionReceipt()`、时间线 GUI | 同上：断言 3 条 dispatch / 3 个不同 intent |
+| 同 seq+同席位幂等 | 既有最新 dispatch 查询 | 重放调用方 | 同上与 `坏席位整批拒发…` 用例 |
+
+### 已执行验证（2026-12-08，art-p1）
+
+- 先红：实现前新增 3 条回归全部失败（`reply 需要 seat_id`），0/3。
+- 后绿：`node --test test/discussion-multi-peer.test.js` → 3/3。
+- 全量：`node --test "test/*.test.js"` → **442 pass / 0 fail**（439 基线 + 3 新增，既有用例未改）。
+- `node scripts/smoke.mjs` → `SMOKE OK`。
+- `node scripts/verify-profile-install.mjs --selftest` → `SELFTEST OK（13 个正反例）`。
+- `node --check src/index.js`、`node --check src/discussions.js`、`git diff --check` → exit 0。
+- 执行环境 Node **v24.22.3**（本机 `node` 不在 PATH，用绝对路径）。
+
+### 未覆盖边界（不冒充完整多人群聊）
+
+- **真实多席位回复没验证**：本轮没有创建真实讨论消息、没有派真实子代理、没有重载，因此“多个真实子代理各自回复并投影 receipt”只有自动测试覆盖。
+- **GUI 没有多选**：看板仍是单席位下拉 + 单席位「请求只读回复」，只发 `seat_id`；`/mind-discussion` 命令接受 JSON 所以能透传 `seat_ids`，但没有 GUI 验证。
+- 没有订阅/提醒（delivered/seen/unread 与已读分离）、没有随机出场、没有回复线程化、没有编辑/删除，也没有跨项目多席位。
+- 没有并发保护意义上的调度器：多席位是**顺序**派发（逐席位 await），派发耗时随席位数线性增长；真实多席位下的超时/重试行为未知。
+- 没有“取消整批”能力：某个席位失败后，已派出的席位任务照旧，需要逐个人工处理。
