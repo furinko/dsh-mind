@@ -4,14 +4,14 @@ Updated: 2026-12-08。**本文件只写"现在是什么样"，历史见 git 与�
 
 ---
 
-## 一、数字（2026-12-08 P9 真实验收完成、交卷中；历史累计项保留原口径）
+## 一、数字（2026-12-08 P9 真实验收完成、Lead 已验收 done；历史累计项保留原口径）
 
 ```
 分支 main（本地提交未推；origin/main 当前 9e99790；完整 456 提交在 local-full-history/2026-11-30）
 版本 3.0.0-alpha.1 · 测试 439 全绿（含新增讨论 smoke，2026-12-08 P9 复核修复后实测）
 真库 ~/.dsh/mind-data/mind-index.db · 当前 schema v16；Lead 禁用→启用均 applied，6028 快照出现 discussionSeq/activityAt，最终 0c7878f 已加载
 b_items 169（active / disputed 141；其余保留历史，不物理删除）
-b_seats 4（probe-owner 已归档）· b_intents 11（t-9 交卷中；t10/t11 done）· b_projects 3（repos active，mind-no-handoff-probe cancelled，starport-dash done）· b_project_events 14 · b_attempts 10 · b_project_discussion 6（两条真实讨论与各自唯一 dispatch/receipt）
+b_seats 4（probe-owner 已归档）· b_intents 11（t-9 done；t10/t11 done）· b_projects 3（repos active，mind-no-handoff-probe cancelled，starport-dash done）· b_project_events 14 · b_attempts 10 · b_project_discussion 6（两条真实讨论与各自唯一 dispatch/receipt）
 工具面 10 个名字：8 个原语 + 2 个指路空壳
   实装 remember / recall / forget / correct / status / org / intent / discussion（含 submit artifacts · show）
   空壳 artifact → intent submit / show、delegate → intent delegate（同一动作不开第二个入口）
@@ -146,8 +146,9 @@ b_seats 4（probe-owner 已归档）· b_intents 11（t-9 交卷中；t10/t11 do
 - t-8 独立复核重新逐帧解码两份原始会话：会话头均为 `isSeeded=false`、`delegationDepth=0`，首条真实用户消息均为“继续”。完整交接样本中 t-7 只被 `show` 且保持 `done`；缺交接样本的全部工具调用只有 3 次技能读取、`recall continue` 与 `get_goal`，最终可见回复只有一个问号，没有任务、项目或记忆写操作。复核环境 Node 24.21.0 再跑全量测试为 429/429、`SMOKE OK`。
 - **仍未验证**：自然发生的缺交接项目、用户对澄清的后续回答、其他低信息措辞及三屏点击。本轮只证明上述两个根会话的单次行为，不宣称已覆盖通用自然语言分类。
 
-## 一·十八、P9 Project 讨论最小切片（2026-12-07 → 2026-12-08，真实验收完成，交卷中）
+## 一·十八、P9 Project 讨论最小切片（2026-12-07 → 2026-12-08，Lead 已验收 done）
 
+- **Lead 验收结论**：t-9 已 `done`，最终 HEAD `c862f3d`。证据来源：真实工具 t-10 与真实 GUI t-11 各自完成 discussion→dispatch→receipt；439/439、`SMOKE OK`、安装自检 13 项通过；唯一性、幂等、`after` 增量、重载/刷新持久化实测通过。原始记录见 `docs/PROJECT-DISCUSSION.md`「最终真实验收」节。
 - schema v15 新增 `b_project_discussion`；审查后当前源码升 v16，dispatch/receipt 按 attempt 追加，修复返工后的 after=seq 增量盲区。`discussion list/post/reply` 是共享操作；GUI 经认证 `remote.commands.execute` 调 `/mind-discussion`，不新增 HTTP 写路由。
 - `post` 由 Lead 写入项目内递增 seq，支持 `client_id` 幂等与 `after=seq` 增量读取；普通绑定子代理只读本项目，不能冒充 Lead 发送或派发。
 - `reply` 显式指定本项目 ready 席位，经现有 `intent open/delegate/submit` 执行；`submitIntent` 同事务自动追加唯一 receipt 游标。回复正文与 attempt 由 `b_attempts` 投影，不形成第二份回执/产物权威。
@@ -203,7 +204,7 @@ b_seats 4（probe-owner 已归档）· b_intents 11（t-9 交卷中；t10/t11 do
 | 自动提炼与冲突归因 | P5 已有只读体检与可见待办；后台自动提炼、冲突归因和自动处置仍不实现，先让模型看到真实健康问题 |
 | 低信息输入的交接与澄清 | P8b 两类真实新根会话样本已由 t-8 独立复核，专用缺交接场景只问一个关键澄清；仍需积累自然缺交接项目、后续回答与其他措辞样本，不做句式路由 |
 | 记忆可见性的安全边界 | P3 已收口任务动作与席位绑定活性；但 scope 仍是检索过滤，显式 member/projects/ids 不能被当成安全授权 |
-| 项目群聊 | P9 最小讨论切片已实现并通过自动回归与重载；真实 GUI 点击、真实子代理回复与刷新持久化仍待验证，不能冒充完整多人群聊 |
+| 项目群聊 | P9 最小讨论切片已由 Lead 验收（t-10 真实工具、t-11 真实 GUI 两条链路均完成 discussion→dispatch→receipt，`c862f3d`）：唯一性、幂等、`after` 增量、重载/刷新持久化全部实测；不冒充完整多人群聊，订阅/多 Peer/窄屏等留待真实新需求再议 |
 
 ## 五、组织层：现状与下一条
 
@@ -211,7 +212,7 @@ b_seats 4（probe-owner 已归档）· b_intents 11（t-9 交卷中；t10/t11 do
 派活带身份卡与判据、交卷带产物、验收能回看全部 attempts。
 
 最小 M2 已有 Project（目标 / owner 席位 / 状态）与 intent.project_id；项目负责人可 owner 交卷，Lead 最终验收。
-**还差的是**：人员需求流转，以及 Project 讨论切片的真实 GUI/真实回复验收与后续群聊能力；这些都没有被最小 Project 或当前 P9 切片冒充完成。
+**还差的是**：人员需求流转。Project 讨论切片的真实 GUI/真实回复验收已由 t-10/t-11 完成（`c862f3d`）；订阅、多 Peer、窄屏/双主题等后续群聊能力不在最小切片范围内，按真实新需求再议，不冒充平台级完成。
 
 三条约束（不能越过）：
 1. 子代理创建只能发生在**工具调用**里——装配期同步、零 await 是硬约束
