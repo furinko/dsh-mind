@@ -39,7 +39,7 @@ function seedProject(db, over = {}) {
 test('recordHandoff 写四列并追加事件；get/list 输出完整字段，未记录时为 null', (t) => {
   const db = fresh(t);
   seedProject(db);
-  assert.equal(SCHEMA_VERSION, 15);
+  assert.equal(SCHEMA_VERSION, 16);
   assert.deepEqual(
     ['handoffSummary', 'nextAction', 'handoffSourceRef', 'handoffUpdatedAt']
       .map((key) => getProject(db, PROJECT)[key]),

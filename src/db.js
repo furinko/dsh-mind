@@ -8,9 +8,9 @@
  * @module mind/db
  */
 import { DatabaseSync } from 'node:sqlite';
-import { DDL_DISCUSSION } from './discussion-store.js';
+import { DDL_DISCUSSION, DDL_DISCUSSION_V15 } from './discussion-store.js';
 
-export const SCHEMA_VERSION = 15;
+export const SCHEMA_VERSION = 16;
 
 /** scope 的种类。`org` 全局；`project` 项目内；`seat` 席位私有；`post` 岗位级（跨项目）。 */
 export const SCOPE_KINDS = ['org', 'project', 'seat', 'post'];
@@ -506,6 +506,10 @@ function ensureSchema(db) {
     migrateFrom14(db);
     current = 15;
   }
+  if (current === 15) {
+    migrateFrom15(db);
+    current = 16;
+  }
   if (current === SCHEMA_VERSION) {
     // 版本号**只在梯子走完之后写一次**，各级迁移自己不写：
     // 否则中途抛错会留下"版本已涨、结构没迁"的库，下一次启动直接跳过那一级。
@@ -953,10 +957,52 @@ function migrateFrom13(db) {
   }
 }
 
-/** v14 → v15：新增 Project 讨论时间线。纯补表与索引，不改任何存量行。 */
+/** v14 → v15：新增 Project 讨论时间线。保留该级历史形状，后续由 v15→v16 升级。 */
 function migrateFrom14(db) {
   db.exec('BEGIN IMMEDIATE');
   try {
+    db.exec(DDL_DISCUSSION_V15);
+    db.exec('COMMIT');
+  } catch (e) {
+    try { db.exec('ROLLBACK'); } catch { /* 保留原始异常 */ }
+    throw e;
+  }
+}
+
+/** v15 → v16：dispatch/receipt 按 attempt 追加，消除返工后的 after=seq 增量盲区。 */
+function migrateFrom15(db) {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const hasTable = Boolean(db.prepare(
+      "SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'b_project_discussion'",
+    ).get());
+    if (hasTable) {
+      const cols = db.prepare('PRAGMA table_info(b_project_discussion)').all().map((row) => row.name);
+      if (!cols.includes('attempt')) db.exec('ALTER TABLE b_project_discussion ADD COLUMN attempt INTEGER');
+      // 局部旧库夹具可能没有任务表；没有链接行可核对时跳过，不让纯补表迁移崩掉。
+      const hasIntentHistory = ['b_intents', 'b_attempts'].every((table) => Boolean(db.prepare(
+        "SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = ?",
+      ).get(table)));
+      // v15 的 dispatch 同时代表尚未交卷的 attempt 1，或返工后正在 delegated 的 MAX+1。
+      // receipt 在 v15 展示最新 attempt，所以回填 MAX；无 attempt 的坏链接保持 NULL，不编历史。
+      if (hasIntentHistory) db.exec(`
+        UPDATE b_project_discussion AS d
+           SET attempt = CASE
+             WHEN d.kind = 'dispatch' AND EXISTS (
+               SELECT 1 FROM b_intents i WHERE i.id = d.intent_id AND i.state = 'delegated'
+             ) THEN COALESCE((SELECT MAX(a.attempt) FROM b_attempts a WHERE a.intent_id = d.intent_id), 0) + 1
+             WHEN d.kind = 'dispatch' THEN COALESCE((
+               SELECT MAX(a.attempt) FROM b_attempts a WHERE a.intent_id = d.intent_id
+             ), 1)
+             WHEN d.kind = 'receipt' THEN (
+               SELECT MAX(a.attempt) FROM b_attempts a WHERE a.intent_id = d.intent_id
+             )
+             ELSE d.attempt
+           END
+         WHERE d.attempt IS NULL AND d.intent_id IS NOT NULL
+      `);
+      db.exec('DROP INDEX IF EXISTS b_project_discussion_intent_kind');
+    }
     db.exec(DDL_DISCUSSION);
     db.exec('COMMIT');
   } catch (e) {

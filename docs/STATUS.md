@@ -1,6 +1,6 @@
 # 当前状态（v3）
 
-Updated: 2026-12-07。**本文件只写"现在是什么样"，历史见 git 与本地完整历史标签。**
+Updated: 2026-12-08。**本文件只写"现在是什么样"，历史见 git 与本地完整历史标签。**
 
 ---
 
@@ -8,8 +8,8 @@ Updated: 2026-12-07。**本文件只写"现在是什么样"，历史见 git 与�
 
 ```
 分支 main（本地提交未推；origin/main 当前 9e99790；完整 456 提交在 local-full-history/2026-11-30）
-版本 3.0.0-alpha.1 · 测试 435 全绿（含新增讨论 smoke，2026-12-07 P9 实测）
-真库 ~/.dsh/mind-data/mind-index.db · 当前运行 schema v15；P9 已完成备份、副本预检与插件禁用→启用重载
+版本 3.0.0-alpha.1 · 测试 439 全绿（含新增讨论 smoke，2026-12-08 P9 复核修复后实测）
+真库 ~/.dsh/mind-data/mind-index.db · 当前运行 schema v15（2026-12-07）；当前源码含 v16 审查修复，尚未做 v15→v16 副本预检或重载
 b_items 160（active / disputed 132；其余保留历史，不物理删除）
 b_seats 4（probe-owner 已归档）· b_intents 9（t-9 在办）· b_projects 3（repos active，mind-no-handoff-probe cancelled，starport-dash done）· b_project_events 12 · b_attempts 8 · b_project_discussion 1（根 Lead 真实发送）
 工具面 10 个名字：8 个原语 + 2 个指路空壳
@@ -148,11 +148,12 @@ b_seats 4（probe-owner 已归档）· b_intents 9（t-9 在办）· b_projects 
 
 ## 一·十八、P9 Project 讨论最小切片（2026-12-07，实施中）
 
-- schema v15 新增 `b_project_discussion`；`discussion list/post/reply` 是共享操作。GUI 经认证 `remote.commands.execute` 调 `/mind-discussion`，不新增 HTTP 写路由。
+- schema v15 新增 `b_project_discussion`；审查后当前源码升 v16，dispatch/receipt 按 attempt 追加，修复返工后的 after=seq 增量盲区。`discussion list/post/reply` 是共享操作；GUI 经认证 `remote.commands.execute` 调 `/mind-discussion`，不新增 HTTP 写路由。
 - `post` 由 Lead 写入项目内递增 seq，支持 `client_id` 幂等与 `after=seq` 增量读取；普通绑定子代理只读本项目，不能冒充 Lead 发送或派发。
 - `reply` 显式指定本项目 ready 席位，经现有 `intent open/delegate/submit` 执行；`submitIntent` 同事务自动追加唯一 receipt 游标。回复正文与 attempt 由 `b_attempts` 投影，不形成第二份回执/产物权威。
-- React 看板新增「讨论」页与主题化项目/席位选择、时间线和发送/回复控件；轮询不是订阅，没有私窗转发或随机出场。
-- 新回归先红后绿；全量 **435/435**、讨论 smoke `SMOKE OK`、安装自检 13 项与 `git diff --check` 均通过。真库在线备份、v14→v15 副本预检均 exit 0，插件禁用→启用均 `application=applied`，快照实读 schemaVersion=15。
+- React 看板新增「讨论」页与主题化项目/席位选择、时间线和发送/回复控件；不自动轮询 slash 命令。既有只读快照提供 discussionSeq/activityAt 失效信号，变化时全量对账；含 trailing 与单在途保护，手动刷新仍可立即对账。
+- 讨论 child 由真实 dispatch 关系安装 Agent 级 monotonic guard；submit/bind 限当前 intent。创建/冷恢复/重载扫描共用恢复路径，inbox 安装失败同步撤回消息并复用任务回滚，不依赖宿主会吞掉的 emit 异常。
+- 新回归先红后绿；当前 v16 全量 **439/439**、讨论 smoke `SMOKE OK`、安装自检 13 项与 `git diff --check` 均通过。真库在线备份、v14→v15 副本预检均 exit 0，插件禁用→启用均 `application=applied`，快照实读 schemaVersion=15；这些旧加载证据不冒充 v16 已重载。
 - 根 Lead 已在真库 `repos` 发出唯一讨论 `seq=1`（标记 `P9-LIVE-d2160978-001`）；同 client_id 重发返回 `created=false`。art-p1 随后用 `node:sqlite` 只读打开真库，独立确认 v15 下该项目只有这一条 discussion，未触发迁移或写入。
 - **当前阻断判据⑥**：本执行会话没有浏览器控制工具，真实 Web GUI 点击发送、真实子代理回复、唯一性与页面刷新持久化尚未完成；轻量夹具和 mock 不冒充真机。证据与后续步骤见 `docs/PROJECT-DISCUSSION.md`。
 

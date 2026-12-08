@@ -69,6 +69,24 @@ test('快照：Project、控制面阻塞与活动摘要在，正文仍不外泄'
   db.close();
 });
 
+test('快照：Project 讨论序号与活动时刻驱动 UI 按需对账，不携带讨论正文', () => {
+  const db = openIndex(':memory:');
+  openSeat(db, { seat_id: 'owner', post_id: 'plugin-eng', project_id: 'gameX' });
+  openProject(db, { project_id: 'gameX', goal: '验证讨论失效信号', owner_seat_id: 'owner', now: 1 });
+  const opened = openIntent(db, { title: '只读回复', criteria: '通过', projectId: 'gameX', now: 2 });
+  db.prepare(`INSERT INTO b_project_discussion(project_id,seq,kind,seat_id,intent_id,attempt,created_at)
+    VALUES('gameX',4,'dispatch','owner',?,1,5)`).run(opened.id);
+  const first = boardSnapshot(db).now.projects[0];
+  assert.equal(first.discussionSeq, 4);
+  assert.equal(first.discussionActivityAt, 5);
+  assert.equal('body' in first, false, '失效信号不能携带讨论正文');
+  db.prepare('UPDATE b_intents SET last_activity_at = 20 WHERE id = ?').run(opened.id);
+  const changed = boardSnapshot(db).now.projects[0];
+  assert.equal(changed.discussionSeq, 4);
+  assert.equal(changed.discussionActivityAt, 20, '同 seq 的状态/返工活动也必须使旧快照失效');
+  db.close();
+});
+
 test('只读：快照跑完，库文件 size 与 mtime 都不变', () => {
   const dir = mkdtempSync(join(tmpdir(), 'mind-board-'));
   const file = join(dir, 'idx.db');

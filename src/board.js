@@ -46,6 +46,21 @@ export function boardSnapshot(db, opts = {}) {
   let seats = [];
   try { seats = seatStatus(db, { isSessionLive: opts.isSessionLive }); } catch (e) { notices.push(`读不到席位状态：${e?.message ?? e}`); }
   const projects = listProjects(db, { state: 'all' });
+  // 只读失效信号：正文仍由认证 discussion 命令读取；无活动变化时 UI 不执行命令。
+  const discussionActivity = new Map(db.prepare(`
+    SELECT d.project_id, MAX(d.seq) AS latest_seq,
+           MAX(MAX(COALESCE(i.last_activity_at, 0), d.created_at)) AS activity_at
+      FROM b_project_discussion d
+      LEFT JOIN b_intents i ON i.id = d.intent_id
+     GROUP BY d.project_id
+  `).all().map((row) => [row.project_id, {
+    seq: Number(row.latest_seq ?? 0), activityAt: Number(row.activity_at ?? 0),
+  }]));
+  const projectsWithActivity = projects.map((project) => ({
+    ...project,
+    discussionSeq: discussionActivity.get(project.projectId)?.seq ?? 0,
+    discussionActivityAt: discussionActivity.get(project.projectId)?.activityAt ?? 0,
+  }));
   const tasks = db.prepare(`
     SELECT id, title, seat_id, project_id, state, created_at, delegated_at, last_activity_at,
       closed_at, blocked_reason, blocked_at, last_error, submit_auth
@@ -120,7 +135,7 @@ export function boardSnapshot(db, opts = {}) {
         liveTasks: liveTasks.length,
       },
       staleMs: STALE_DELEGATED_MS,
-      projects,
+      projects: projectsWithActivity,
       seats: seats.map((s) => ({
         seatId: s.seatId, project: s.project, post: s.post, state: s.state,
         bound: Boolean(s.bound), bindingStale: s.bindingStale, bindingLive: s.bindingLive, reasons: s.reasons,

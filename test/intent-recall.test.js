@@ -62,7 +62,17 @@ test('生产入口：确定性续接与受约束 recall，不再注册词面预�
   const rootArgs = { agent: { session: { id: 'root', header: { cwd: 'C:/work/repos' } } } };
   const childArgs = { agent: { session: { id: 'child', header: { cwd: 'C:/work/repos', origin: 'subagent' } } } };
   try {
-    assert.equal(h.handlers.get('agent/inbox/inserted'), undefined, '不再注册原始输入词面预注入');
+    let injected = 0;
+    let guarded = 0;
+    h.handlers.get('agent/inbox/inserted')?.({
+      agent: {
+        id: 'ordinary-child', session: { id: 'ordinary-child', header: { origin: 'subagent' } },
+        inject() { injected++; }, ctx: { tools: { guard() { guarded++; return () => {}; } } },
+      },
+      message: { content: [{ type: 'text', text: '完成项目续接' }] },
+    });
+    assert.equal(injected, 0, '原始输入不再触发词面预注入');
+    assert.equal(guarded, 0, '非讨论任务不安装只读 guard');
     const catalog = h.sections.find((section) => section.name === 'mind:catalog').text(rootArgs);
     assert.match(catalog, /当前上下文/);
     assert.match(catalog, /完成项目续接/);

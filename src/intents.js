@@ -268,7 +268,7 @@ export function submitIntent(db, input = {}) {
       );
       // 讨论回复不是成员手工再发一条消息：交卷状态、attempt 与时间线游标同事务成立。
       // 普通任务没有 dispatch 链接时这是 O(主键/索引) 的 no-op，不改变任何既有语义。
-      projectDiscussionReceipt(db, { intentId: key, now });
+      projectDiscussionReceipt(db, { intentId: key, attempt, now });
       return { ok: true, id: key, state: 'submitted', auth, attempt };
     });
   } catch (e) {
@@ -560,6 +560,19 @@ function pickChildSessionId(value) {
   return { id: null, path: null };
 }
 
+/** 派发失败的唯一回滚实现；讨论只读 guard 接线失败也复用，不能留下 delegated 假在途。 */
+export function rollbackDelegatedIntent(db, input = {}) {
+  const id = String(input.id ?? '').trim();
+  const now = input.now ?? Date.now();
+  const reason = String(input.reason ?? '派发失败').trim() || '派发失败';
+  db.prepare(`
+    UPDATE b_intents SET state = 'open', child_session_id = NULL, submit_token = NULL,
+      delegated_at = NULL, last_error = ?, last_activity_at = ?, blocked_reason = ?, blocked_at = ?
+    WHERE id = ? AND state = 'delegated'
+  `).run(reason, now, input.blockedReason ?? null, input.blockedAt ?? null, id);
+  return { ok: false, id, state: 'open', woken: false, reason };
+}
+
 /**
  * 派活：校验 → 写库（先） → **叫官方 `subagent` 工具**（后）。每一跳都能单独失败、单独报。
  *
@@ -670,11 +683,10 @@ export async function delegateIntent(db, input = {}) {
     try { input.onFail?.(stage, message); } catch { /* 探针不许影响主路径 */ }
     try { input.probeApi?.({}); } catch { /* 探针不许影响主路径 */ }
     try {
-      db.prepare(`
-        UPDATE b_intents SET state = 'open', child_session_id = NULL, submit_token = NULL,
-          delegated_at = NULL, last_error = ?, last_activity_at = ?, blocked_reason = ?, blocked_at = ?
-        WHERE id = ? AND state = 'delegated'
-      `).run(message, now, task.blocked_reason ?? null, task.blocked_at ?? null, key);
+      rollbackDelegatedIntent(db, {
+        id: key, reason: message, now,
+        blockedReason: task.blocked_reason ?? null, blockedAt: task.blocked_at ?? null,
+      });
     } catch { /* 写不进去也照原样返回，不吞掉真实原因 */ }
     return { ok: false, id: key, state: 'open', woken: false, stage, reason: message };
   };
@@ -774,6 +786,14 @@ export async function delegateIntent(db, input = {}) {
    *   回 `open` 会抹掉"有人试过"，重派会第二次投进同一个地方。
    *   **绝不为了主路"看起来可用"去编一个 id**——那会让 `submit_auth` 的统计变成假话。
    */
+  const afterDispatch = db.prepare('SELECT state, last_error FROM b_intents WHERE id = ?').get(key);
+  if (afterDispatch?.state === 'open') {
+    return {
+      ok: false, id: key, state: 'open', woken: false, stage: 'dispatch',
+      reason: afterDispatch.last_error ?? '派发已由安全闸回滚，未继续执行',
+    };
+  }
+
   const childId = picked.id;
   if (childId) {
     db.prepare('UPDATE b_intents SET child_session_id = ?, last_activity_at = ? WHERE id = ?')

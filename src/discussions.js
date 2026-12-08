@@ -98,10 +98,33 @@ async function reply(db, input, env, args2) {
       `席位 ${seatId} 不是 ready（当前 ${readiness?.state ?? '未知'}）：${readiness?.reasons?.join('；') || readiness?.unverifiedReason || '未通过就绪校验'}`);
   }
 
-  const dedupKey = JSON.stringify(['reply', anchor, seatId]);
-  let entry = existingByDedup(db, projectId, 'dispatch', dedupKey);
+  // 同一讨论同一席位复用任务；每个真实 attempt 各有一条 dispatch/receipt 对。
+  // 尚未成功交卷的 open 行只代表投递失败/等待，重试复用它；拒收后重开才追加下一 attempt。
+  let entry = (() => {
+    const latest = db.prepare(`
+      SELECT seq FROM b_project_discussion
+      WHERE project_id = ? AND kind = 'dispatch' AND seat_id = ? AND in_reply_to_seq = ?
+      ORDER BY seq DESC LIMIT 1
+    `).get(projectId, seatId, anchor);
+    return latest ? readDiscussionEntry(db, projectId, latest.seq) : null;
+  })();
   let intentId = entry?.intentId ?? null;
   let created = false;
+  let task = intentId ? db.prepare('SELECT state FROM b_intents WHERE id = ?').get(intentId) : null;
+  if (entry && task?.state === 'open') {
+    const submittedAttempts = Number(db.prepare(
+      'SELECT COALESCE(MAX(attempt), 0) AS n FROM b_attempts WHERE intent_id = ?',
+    ).get(intentId).n);
+    if (Number(entry.attempt) <= submittedAttempts) {
+      const attempt = submittedAttempts + 1;
+      entry = withDiscussionTx(db, () => appendDiscussionInTx(db, {
+        projectId, kind: 'dispatch', body: null, seatId, intentId,
+        inReplyToSeq: anchor, attempt,
+        dedupKey: JSON.stringify(['reply', anchor, seatId, attempt]), now: input.now,
+      }));
+      created = true;
+    }
+  }
   if (!entry) {
     const createdRequest = withDiscussionTx(db, () => {
       const opened = openIntent(db, {
@@ -119,16 +142,18 @@ async function reply(db, input, env, args2) {
       });
       const dispatch = appendDiscussionInTx(db, {
         projectId, kind: 'dispatch', body: null, seatId, intentId: opened.id,
-        inReplyToSeq: anchor, dedupKey, now: input.now,
+        inReplyToSeq: anchor, attempt: 1,
+        dedupKey: JSON.stringify(['reply', anchor, seatId, 1]), now: input.now,
       });
       return { intentId: opened.id, entry: dispatch };
     });
     intentId = createdRequest.intentId;
     entry = createdRequest.entry;
     created = true;
+    task = db.prepare('SELECT state FROM b_intents WHERE id = ?').get(intentId);
   }
 
-  const task = db.prepare('SELECT state FROM b_intents WHERE id = ?').get(intentId);
+  task = task ?? db.prepare('SELECT state FROM b_intents WHERE id = ?').get(intentId);
   if (!task) return failure('reply', projectId, `讨论派发 ${entry.seq} 指向不存在的任务 ${intentId}`);
   if (task.state === 'cancelled') {
     return failure('reply', projectId, `讨论回复任务 ${intentId} 已取消；本切片不自动复活或另派重复任务`, {

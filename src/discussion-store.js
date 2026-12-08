@@ -7,7 +7,8 @@
 
 export const DISCUSSION_KINDS = ['discussion', 'dispatch', 'receipt'];
 
-export const DDL_DISCUSSION = `
+// v15 的历史形状只供原位迁移使用；新库与 v16 迁移使用下面的当前 DDL。
+export const DDL_DISCUSSION_V15 = `
 CREATE TABLE IF NOT EXISTS b_project_discussion (
   project_id       TEXT NOT NULL,
   seq              INTEGER NOT NULL,          -- 项目内从 1 递增；由 BEGIN IMMEDIATE 保护取号
@@ -29,16 +30,39 @@ CREATE UNIQUE INDEX IF NOT EXISTS b_project_discussion_intent_kind
   ON b_project_discussion(intent_id, kind) WHERE intent_id IS NOT NULL;
 `;
 
+/** 当前 v16：dispatch/receipt 按任务 attempt 追加；每个真实提交都有新的 seq。 */
+export const DDL_DISCUSSION = `
+CREATE TABLE IF NOT EXISTS b_project_discussion (
+  project_id       TEXT NOT NULL,
+  seq              INTEGER NOT NULL,
+  kind             TEXT NOT NULL,
+  body             TEXT,
+  actor_session_id TEXT,
+  seat_id          TEXT,
+  intent_id        TEXT,
+  in_reply_to_seq  INTEGER,
+  attempt          INTEGER,                   -- 与 b_attempts.attempt 对齐；NULL 仅 discussion/旧行
+  dedup_key        TEXT,
+  created_at       INTEGER NOT NULL,
+  PRIMARY KEY (project_id, seq)
+);
+CREATE INDEX IF NOT EXISTS b_project_discussion_after
+  ON b_project_discussion(project_id, seq);
+CREATE UNIQUE INDEX IF NOT EXISTS b_project_discussion_dedup
+  ON b_project_discussion(project_id, kind, dedup_key) WHERE dedup_key IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS b_project_discussion_intent_attempt
+  ON b_project_discussion(intent_id, kind, attempt)
+  WHERE intent_id IS NOT NULL AND attempt IS NOT NULL;
+`;
+
 const ENTRY_SELECT = `
   SELECT d.project_id, d.seq, d.kind, d.body, d.actor_session_id, d.seat_id,
-         d.intent_id, d.in_reply_to_seq, d.dedup_key, d.created_at,
+         d.intent_id, d.in_reply_to_seq, d.attempt AS timeline_attempt, d.dedup_key, d.created_at,
          i.state AS intent_state, i.last_error AS intent_last_error,
          (SELECT a.result FROM b_attempts a
-           WHERE a.intent_id = d.intent_id ORDER BY a.attempt DESC LIMIT 1) AS attempt_result,
-         (SELECT a.attempt FROM b_attempts a
-           WHERE a.intent_id = d.intent_id ORDER BY a.attempt DESC LIMIT 1) AS attempt_number,
+           WHERE a.intent_id = d.intent_id AND a.attempt = d.attempt) AS attempt_result,
          (SELECT a.submitted_at FROM b_attempts a
-           WHERE a.intent_id = d.intent_id ORDER BY a.attempt DESC LIMIT 1) AS attempt_submitted_at
+           WHERE a.intent_id = d.intent_id AND a.attempt = d.attempt) AS attempt_submitted_at
     FROM b_project_discussion d
     LEFT JOIN b_intents i ON i.id = d.intent_id
 `;
@@ -56,7 +80,7 @@ function toEntry(row) {
     projectId: row.project_id,
     seq: Number(row.seq),
     kind,
-    // receipt 正文只认最新 attempt；dispatch 文案只认动作与目标，均不回读一份复制正文。
+    // receipt 正文只认本行指向的 attempt；dispatch 文案只认动作与目标，均不复制正文。
     body: kind === 'receipt'
       ? (row.attempt_result ?? '')
       : kind === 'dispatch'
@@ -69,7 +93,7 @@ function toEntry(row) {
     inReplyToSeq: anchor,
     intentState: row.intent_state ?? null,
     intentLastError: row.intent_last_error ?? null,
-    attempt: numberOrNull(row.attempt_number),
+    attempt: numberOrNull(row.timeline_attempt),
     createdAt: Number(row.created_at),
     attemptSubmittedAt: numberOrNull(row.attempt_submitted_at),
   };
@@ -115,12 +139,12 @@ export function appendDiscussionInTx(db, input) {
   db.prepare(`
     INSERT INTO b_project_discussion(
       project_id, seq, kind, body, actor_session_id, seat_id, intent_id,
-      in_reply_to_seq, dedup_key, created_at
-    ) VALUES(?,?,?,?,?,?,?,?,?,?)
+      in_reply_to_seq, attempt, dedup_key, created_at
+    ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
   `).run(
     projectId, seq, kind, input.body ?? null, input.actorSessionId ?? null,
     input.seatId ?? null, input.intentId ?? null, input.inReplyToSeq ?? null,
-    input.dedupKey ?? null, input.now ?? Date.now(),
+    input.attempt ?? null, input.dedupKey ?? null, input.now ?? Date.now(),
   );
   return readDiscussionEntry(db, projectId, seq);
 }
@@ -140,20 +164,21 @@ export function withDiscussionTx(db, fn) {
 }
 
 /**
- * submitIntent 的唯一讨论投影钩子。普通任务无 dispatch 链接时完全不动；
- * 同一 intent 的重复提交/返工只复用已有 receipt 行，新正文由最新 attempt 投影。
+ * submitIntent 的唯一讨论投影钩子。普通任务无 dispatch 链接时完全不动。
+ * 同一 attempt 重放复用已有 receipt；新的真实 attempt 追加新 seq，after=旧seq 也能发现返工。
  */
 export function projectDiscussionReceipt(db, input = {}) {
   const intentId = String(input.intentId ?? '').trim();
-  if (!intentId) return null;
+  const attempt = Number(input.attempt);
+  if (!intentId || !Number.isSafeInteger(attempt) || attempt < 1) return null;
   const dispatch = db.prepare(`
     SELECT project_id, seat_id, in_reply_to_seq FROM b_project_discussion
-    WHERE intent_id = ? AND kind = 'dispatch'
-  `).get(intentId);
+    WHERE intent_id = ? AND kind = 'dispatch' AND attempt = ?
+  `).get(intentId, attempt);
   if (!dispatch) return null;
   const existing = db.prepare(`
-    SELECT seq FROM b_project_discussion WHERE intent_id = ? AND kind = 'receipt'
-  `).get(intentId);
+    SELECT seq FROM b_project_discussion WHERE intent_id = ? AND kind = 'receipt' AND attempt = ?
+  `).get(intentId, attempt);
   if (existing) return readDiscussionEntry(db, dispatch.project_id, existing.seq);
   return appendDiscussionInTx(db, {
     projectId: dispatch.project_id,
@@ -162,6 +187,7 @@ export function projectDiscussionReceipt(db, input = {}) {
     seatId: dispatch.seat_id,
     intentId,
     inReplyToSeq: dispatch.in_reply_to_seq,
+    attempt,
     now: input.now ?? Date.now(),
   });
 }

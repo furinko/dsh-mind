@@ -198,6 +198,85 @@ test('生产入口：discussion 工具与 mind-discussion 命令共用操作，�
     '讨论写入必须走认证命令，不能在现有无鉴权 webServer 上再加 POST 路由');
 });
 
+test('生产入口：讨论子代理首条任务入队即装只读 guard，普通子代理不受影响', async () => {
+  const h = boot();
+  h.services.skills = {};
+  const org = h.tools.get('org');
+  await org.execute({ action: 'open', seat_id: 'reader', post_id: 'plugin-eng', project_id: 'p' }, ROOT_LEAD);
+  await org.execute({ action: 'project_open', project_id: 'p', goal: '验证只读回复', owner_seat_id: 'reader' }, ROOT_LEAD);
+  const calls = [];
+  h.services.tools = { async execute(input) { calls.push(input); return { isError: false, value: {} }; } };
+  const guards = [];
+  const child = {
+    id: 'readonly-child',
+    session: { id: 'readonly-child', header: { origin: 'subagent' } },
+    ctx: {
+      tools: { guard(fn) { guards.push(fn); return () => {}; } },
+      effect(fn) { return fn; },
+    },
+  };
+  const posted = await h.tools.get('discussion').execute({ action: 'post', project_id: 'p', body: '只读讨论正文' }, ROOT_LEAD);
+  const reply = await h.tools.get('discussion').execute({
+    action: 'reply', project_id: 'p', seq: posted.entry.seq, seat_id: 'reader',
+  }, ROOT_LEAD);
+  assert.equal(reply.ok, true, reply.reason);
+  assert.equal(calls.length, 1);
+  const inbox = h.handlers.get('agent/inbox/inserted');
+  assert.ok(inbox, '必须利用宿主已有首条任务入队事件接线');
+  inbox({ agent: child, message: { content: calls[0].arguments.prompt ? [{ type: 'text', text: calls[0].arguments.prompt }] : [] } });
+  assert.equal(guards.length, 1, '只有携带真实 discussion intent 的 child 装 guard');
+  const guard = guards[0];
+  assert.equal(guard({ name: 'read', arguments: {} }), undefined);
+  assert.equal(guard({ name: 'org', arguments: { action: 'bind', id: reply.intentId } }), undefined);
+  assert.equal(guard({ name: 'intent', arguments: { action: 'submit', id: reply.intentId } }), undefined);
+  assert.match(guard({ name: 'intent', arguments: { action: 'submit', id: 'other-intent' } }), /只读/);
+  assert.match(guard({ name: 'write', arguments: {} }), /只读/);
+  assert.match(guard({ name: 'remember', arguments: {} }), /只读/);
+  assert.match(guard({ name: 'intent', arguments: { action: 'close' } }), /只读/);
+  assert.match(guard({ name: 'org', arguments: { action: 'unbind' } }), /只读/);
+  assert.match(guard({ name: 'run_code', arguments: {} }), /只读/);
+
+  // 绑定责任席位时把宿主 child id 写回既有历史字段，供重载/冷恢复重建 guard。
+  const token = /交卷凭据：([^（\s]+)/.exec(calls[0].arguments.prompt)?.[1];
+  assert.ok(token);
+  const restored = {
+    ...child, id: 'restored-child', session: { id: 'restored-child', header: { origin: 'subagent' } },
+  };
+  const bound = await h.tools.get('org').execute({
+    action: 'bind', seat_id: 'reader', id: reply.intentId, token,
+  }, { agent: restored });
+  assert.equal(bound.ok, true, bound.reason);
+  const created = h.handlers.get('agent/created');
+  assert.ok(created, '创建/恢复也必须有 guard 接线，不能只等下一条 inbox');
+  created({ agent: restored, source: 'resume' });
+  assert.equal(guards.length, 2, '持久 child→intent 关系必须恢复 guard');
+
+  // 尚未绑定的冷恢复可从宿主 pending inbox 找回首条任务，不需要伪造会话关系。
+  const cold = {
+    ...child, id: 'cold-child', session: { id: 'cold-child', header: { origin: 'subagent' } },
+    inbox: { nextTurn: [{ content: [{ type: 'text', text: calls[0].arguments.prompt }] }], nextStep: [] },
+  };
+  created({ agent: cold, source: 'resume' });
+  assert.equal(guards.length, 3);
+  let removed = null;
+  const failedAgent = {
+    ...child, id: 'no-guard', session: { id: 'no-guard', header: { origin: 'subagent' } },
+    inbox: { remove(id) { removed = id; return true; } }, ctx: { tools: {} },
+  };
+  inbox({
+    agent: failedAgent,
+    message: { id: 'message-no-guard', content: [{ type: 'text', text: calls[0].arguments.prompt }] },
+  });
+  assert.equal(removed, 'message-no-guard', 'emit 会吞异常；必须在 wake 前撤回不受控讨论消息');
+  const failedTask = await h.tools.get('intent').execute({ action: 'show', id: reply.intentId }, ROOT_LEAD);
+  assert.equal(failedTask.state, 'open', 'guard 安装失败必须复用派发回滚，不能保持 delegated 假在途');
+
+  const beforeOrdinary = guards.length;
+  const ordinary = { ...child, id: 'ordinary-child' };
+  inbox({ agent: ordinary, message: { content: [{ type: 'text', text: '普通任务，不含 discussion intent' }] } });
+  assert.equal(guards.length, beforeOrdinary, '普通子代理不得因另一个讨论任务被误限权');
+});
+
 test('生产入口：recall 工具把 MATURITY_WEIGHT 传下去了（以前它只在优先级测试里被读，从未作用于任何真实路径）', async () => {
   const h = boot();
   const mk = (title, extra = {}) => h.tools.get('remember').execute(single(title, { scope: 'seat:lead', ...extra }), {});
@@ -1846,7 +1925,7 @@ test('【生产入口】org bind / intent submit / intent delegate（共用一�
       assert.ok(!JSON.stringify(list).includes(hostSess), '列表里不许出现完整会话 id');
     });
 
-    await t.test('子代理凭任务绑定席位，随后可跨 root 以 seat 授权交卷', async () => {
+    await t.test('子代理凭任务绑定席位并补齐会话关系，随后可跨 root 交卷', async () => {
       const opened = await intent.execute({ action: 'open', title: '责任席位交卷', criteria: '判据' }, asHost);
       // 走真实 delegate 工具路径生成 delegated 状态和 token；宿主 canonical value 只含 kind/name。
       h.services.tools = {
@@ -1881,13 +1960,16 @@ test('【生产入口】org bind / intent submit / intent delegate（共用一�
       assert.equal(bound.bindAuth, 'token');
       assert.equal(bound.sessionId, 'session-child-after-new-root');
 
-      // 不再带 token：当前绑定责任席位本身就是授权；与原派发 root 无关。
+      // 绑定已把真实 child id 写入任务，主路 session 与责任席位 seat 都指向同一调用方；
+      // 按既有优先级返回 session，不改变权限范围。不再带 token 也不依赖原派发 root。
+      assert.equal(one('SELECT child_session_id FROM b_intents WHERE id = ?', opened.id).child_session_id,
+        'session-child-after-new-root');
       const submitted = await intent.execute(
         { action: 'submit', id: opened.id, result: '新 root 中的责任席位交卷' }, child,
       );
       assert.equal(submitted.ok, true, submitted.reason);
-      assert.equal(submitted.auth, 'seat');
-      assert.equal(one('SELECT submit_auth FROM b_intents WHERE id = ?', opened.id).submit_auth, 'seat');
+      assert.equal(submitted.auth, 'session');
+      assert.equal(one('SELECT submit_auth FROM b_intents WHERE id = ?', opened.id).submit_auth, 'session');
 
       const reuse = await org.execute({ action: 'bind', seat_id: 'art-p2', id: opened.id, token }, child);
       assert.equal(reuse.ok, false, '离开 delegated 后，绑定凭据也随任务状态失效');

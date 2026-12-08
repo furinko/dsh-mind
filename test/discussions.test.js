@@ -11,6 +11,7 @@ import {
   closeIntent, reopenIntent, submitIntent,
 } from '../src/intents.js';
 import { executeDiscussion } from '../src/discussions.js';
+import { DDL_DISCUSSION_V15 } from '../src/discussion-store.js';
 
 const ROOT = { agent: { session: { id: 'root-lead', header: {} } } };
 const MEMBER = { agent: { session: { id: 'member-session', header: { origin: 'subagent' } } } };
@@ -46,12 +47,12 @@ async function post(db, body, extra = {}) {
   }, envWith(undefined), ROOT);
 }
 
-test('schema v15：项目讨论表随新库建立，v14 原位迁移且既有数据不丢', (t) => {
+test('schema v16：项目讨论表随新库建立，v14 原位迁移且既有数据不丢', (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'mind-discussion-v15-'));
   t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 20 }));
   const file = join(dir, 'idx.db');
   let db = openIndex(file);
-  assert.equal(SCHEMA_VERSION, 15);
+  assert.equal(SCHEMA_VERSION, 16);
   project(db);
   db.prepare("INSERT INTO b_items(id,kind,title,body,search_text,owner,scope_kind,scope_id,source_type,trust,evidence,state,created_at,updated_at) VALUES('keep','fact','保留','正文','保留','lead','org','','verified','A','原文','active',1,1)").run();
   db.exec('DROP TABLE b_project_discussion');
@@ -60,7 +61,7 @@ test('schema v15：项目讨论表随新库建立，v14 原位迁移且既有数
 
   db = openIndex(file);
   try {
-    assert.equal(Number(db.prepare('PRAGMA user_version').get().user_version), 15);
+    assert.equal(Number(db.prepare('PRAGMA user_version').get().user_version), 16);
     assert.ok(db.prepare("SELECT 1 AS x FROM sqlite_master WHERE type='table' AND name='b_project_discussion'").get());
     assert.equal(db.prepare("SELECT title FROM b_items WHERE id='keep'").get().title, '保留');
     assert.equal(db.prepare("SELECT goal FROM b_projects WHERE project_id='p'").get().goal, '验证 p 讨论');
@@ -69,8 +70,73 @@ test('schema v15：项目讨论表随新库建立，v14 原位迁移且既有数
   } finally { db.close(); }
   db = openIndex(file);
   try {
-    assert.equal(Number(db.prepare('PRAGMA user_version').get().user_version), 15);
+    assert.equal(Number(db.prepare('PRAGMA user_version').get().user_version), 16);
     assert.equal(db.prepare('SELECT COUNT(*) AS n FROM b_items').get().n, 1);
+  } finally { db.close(); }
+});
+
+test('v15→v16：保留讨论行，补 attempt 并允许同一 intent 的多次真实投影', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'mind-discussion-v16-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 20 }));
+  const file = join(dir, 'idx.db');
+  let db = openIndex(file);
+  db.exec('DROP TABLE b_project_discussion');
+  db.exec(DDL_DISCUSSION_V15);
+  db.prepare("INSERT INTO b_project_discussion(project_id,seq,kind,body,created_at) VALUES('p',1,'discussion','旧讨论',1)").run();
+  db.exec('PRAGMA user_version = 15');
+  db.close();
+
+  db = openIndex(file);
+  try {
+    assert.equal(Number(db.prepare('PRAGMA user_version').get().user_version), 16);
+    assert.ok(db.prepare('PRAGMA table_info(b_project_discussion)').all().some((row) => row.name === 'attempt'));
+    assert.equal(db.prepare('SELECT body FROM b_project_discussion WHERE project_id=\'p\' AND seq=1').get().body, '旧讨论');
+    assert.ok(db.prepare("SELECT 1 AS x FROM sqlite_master WHERE type='index' AND name='b_project_discussion_intent_attempt'").get());
+    assert.equal(db.prepare("SELECT 1 AS x FROM sqlite_master WHERE type='index' AND name='b_project_discussion_intent_kind'").get(), undefined);
+  } finally { db.close(); }
+});
+
+test('v15→v16：旧 dispatch/receipt 回填 attempt，在途提交与旧正文都不丢', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'mind-discussion-v16-links-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 20 }));
+  const file = join(dir, 'idx.db');
+  let db = openIndex(file);
+  project(db);
+  db.exec('DROP TABLE b_project_discussion');
+  db.exec(DDL_DISCUSSION_V15);
+  db.exec(`
+    INSERT INTO b_intents(id,title,criteria,state,result,submit_token,project_id,created_at,last_activity_at)
+    VALUES('t-old','旧回复','判据','submitted','旧回复',NULL,'p',1,2);
+    INSERT INTO b_intents(id,title,criteria,state,result,submit_token,project_id,created_at,last_activity_at)
+    VALUES('t-running','在途返工','判据','delegated','首次回复','tok-running','p',1,3);
+    INSERT INTO b_attempts(intent_id,attempt,result,submitted_at) VALUES('t-old',1,'旧回复第一版',2);
+    INSERT INTO b_attempts(intent_id,attempt,result,submitted_at) VALUES('t-old',2,'旧回复正文',3);
+    INSERT INTO b_attempts(intent_id,attempt,result,submitted_at) VALUES('t-running',1,'首次回复正文',2);
+    INSERT INTO b_project_discussion(project_id,seq,kind,intent_id,created_at) VALUES('p',1,'dispatch','t-old',1);
+    INSERT INTO b_project_discussion(project_id,seq,kind,intent_id,created_at) VALUES('p',2,'receipt','t-old',2);
+    INSERT INTO b_project_discussion(project_id,seq,kind,intent_id,created_at) VALUES('p',3,'dispatch','t-running',3);
+  `);
+  db.exec('PRAGMA user_version = 15');
+  db.close();
+
+  db = openIndex(file);
+  try {
+    let view = await executeDiscussion(db, { action: 'list', project_id: 'p' }, {}, ROOT);
+    const oldReceipt = view.entries.find((entry) => entry.kind === 'receipt');
+    assert.equal(oldReceipt.attempt, 2);
+    assert.equal(oldReceipt.body, '旧回复正文');
+    assert.equal(view.entries.find((entry) => entry.intentId === 't-old' && entry.kind === 'dispatch').attempt, 2,
+      '非 delegated 的旧 dispatch 也必须指向真实最新 attempt，而不是常量 1');
+    assert.equal(view.entries.find((entry) => entry.intentId === 't-running').attempt, 2,
+      '已在返工 delegated 中的旧行要指向正在执行的下一 attempt');
+
+    const submitted = submitIntent(db, { id: 't-running', result: '迁移后的返工回复', token: 'tok-running', now: 10 });
+    assert.equal(submitted.ok, true, submitted.reason);
+    view = await executeDiscussion(db, { action: 'list', project_id: 'p' }, {}, ROOT);
+    const receipts = view.entries.filter((entry) => entry.kind === 'receipt');
+    assert.deepEqual(receipts.map((entry) => [entry.attempt, entry.body]), [
+      [2, '旧回复正文'], [2, '迁移后的返工回复'],
+    ]);
   } finally { db.close(); }
 });
 
@@ -113,7 +179,7 @@ test('讨论消息：项目内 seq 递增、client_id 幂等、after 增量读�
   } finally { db.close(); }
 });
 
-test('指定就绪席位：真实 delegate/submit 路径自动投影一次回复，返工也不复制 receipt', async () => {
+test('指定就绪席位：delegate/submit 自动投影，同一 attempt 幂等且返工产生新 seq', async () => {
   const db = openIndex(':memory:');
   try {
     project(db);
@@ -171,6 +237,8 @@ test('指定就绪席位：真实 delegate/submit 路径自动投影一次回复
     }, env, ROOT);
     assert.equal(rework.ok, true, rework.reason);
     assert.equal(rework.intentId, reply.intentId);
+    assert.equal(rework.entry.kind, 'dispatch');
+    assert.equal(rework.entry.attempt, 2);
     assert.equal(calls.length, 2);
     task = db.prepare('SELECT submit_token FROM b_intents WHERE id = ?').get(reply.intentId);
     assert.equal(submitIntent(db, {
@@ -178,11 +246,17 @@ test('指定就绪席位：真实 delegate/submit 路径自动投影一次回复
     }).ok, true);
     view = await executeDiscussion(db, { action: 'list', project_id: 'p' }, env, ROOT);
     const receipts = view.entries.filter((e) => e.kind === 'receipt');
-    assert.equal(receipts.length, 1);
-    assert.equal(receipts[0].seq, 3);
-    assert.equal(receipts[0].body, '返工后的真实只读回复');
-    assert.equal(receipts[0].attempt, 2);
-    assert.deepEqual((await executeDiscussion(db, { action: 'list', project_id: 'p', after: 3 }, env, ROOT)).entries, []);
+    assert.deepEqual(receipts.map((e) => [e.seq, e.body, e.attempt]), [
+      [3, '第一次真实只读回复', 1], [5, '返工后的真实只读回复', 2],
+    ], '每个真实 attempt 各有一条不可变投影，不把返工改写进旧 seq');
+    assert.deepEqual(view.entries.map((e) => [e.seq, e.kind]), [
+      [1, 'discussion'], [2, 'dispatch'], [3, 'receipt'], [4, 'dispatch'], [5, 'receipt'],
+    ]);
+    const revisedTail = await executeDiscussion(db, { action: 'list', project_id: 'p', after: 3 }, env, ROOT);
+    assert.deepEqual(revisedTail.entries.map((e) => [e.seq, e.kind, e.body]), [
+      [4, 'dispatch', '请求 reader 只读回复讨论 #1'], [5, 'receipt', '返工后的真实只读回复'],
+    ], '读过首次 receipt 的增量客户端也必须发现返工');
+    assert.deepEqual((await executeDiscussion(db, { action: 'list', project_id: 'p', after: 5 }, env, ROOT)).entries, []);
   } finally { db.close(); }
 });
 

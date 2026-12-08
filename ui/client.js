@@ -30,23 +30,34 @@ window.__ModuleLoader__.load({
     const SNAPSHOT_PATH = '/mind-board/snapshot';
     /** 打开后多久刷新一次。 */
     const POLL_MS = 30_000;
-    /** 讨论页只做 after=seq 增量轮询，不实现订阅。 */
-    const DISCUSSION_POLL_MS = 3_000;
+    // 讨论页不自动跑 slash 命令：宿主每次 command/run/done 都写会话日志。
+    // 打开/操作后做 after=seq 增量读取，用户显式刷新时做全量对账。
     let requestCounter = 0;
     const newClientId = () => globalThis.crypto?.randomUUID?.() ?? `mind-${Date.now()}-${++requestCounter}`;
 
     const DISCUSSION_STRINGS = {
       zh: {
-        'tab': '讨论', 'project': '项目', 'readySeat': '就绪席位', 'empty': '这个项目还没有讨论。',
-        'placeholder': '写一条项目讨论…', 'send': '发送讨论', 'sending': '发送中…',
-        'reply': '请求只读回复', 'loading': '读取讨论…', 'noSession': '先打开一个根会话，再发送讨论。',
-        'noSeat': '本项目没有 ready 席位', 'discussion': '讨论', 'dispatch': '派发', 'receipt': '回复',
+        'discussion.tab': '讨论', 'discussion.project': '项目', 'discussion.readySeat': '就绪席位',
+        'discussion.empty': '这个项目还没有讨论。', 'discussion.placeholder': '写一条项目讨论…',
+        'discussion.send': '发送讨论', 'discussion.sending': '发送中…', 'discussion.reply': '请求只读回复',
+        'discussion.replying': '正在请求只读回复…', 'discussion.loading': '读取讨论…',
+        'discussion.noSession': '先打开一个根会话，再读取或发送讨论。',
+        'discussion.noProject': '没有可显示的 Project。', 'discussion.noSeat': '本项目没有 ready 席位',
+        'discussion.discussion': '讨论', 'discussion.dispatch': '派发', 'discussion.receipt': '回复',
+        'discussion.refresh': '刷新并对账', 'discussion.entries': '条', 'discussion.readOnly': '项目已关闭；时间线只读。',
+        'discussion.sent': '讨论已发送。', 'discussion.dispatched': '已派发；活动变化会自动对账，也可手动刷新。',
       },
       en: {
-        'tab': 'Discuss', 'project': 'Project', 'readySeat': 'Ready seat', 'empty': 'No project discussions yet.',
-        'placeholder': 'Write a project discussion…', 'send': 'Send discussion', 'sending': 'Sending…',
-        'reply': 'Request read-only reply', 'loading': 'Loading discussions…', 'noSession': 'Open a root session before posting.',
-        'noSeat': 'No ready seat in this project', 'discussion': 'Discussion', 'dispatch': 'Dispatch', 'receipt': 'Reply',
+        'discussion.tab': 'Discuss', 'discussion.project': 'Project', 'discussion.readySeat': 'Ready seat',
+        'discussion.empty': 'No project discussions yet.', 'discussion.placeholder': 'Write a project discussion…',
+        'discussion.send': 'Send discussion', 'discussion.sending': 'Sending…', 'discussion.reply': 'Request read-only reply',
+        'discussion.replying': 'Requesting a read-only reply…', 'discussion.loading': 'Loading discussions…',
+        'discussion.noSession': 'Open a root session before reading or posting.',
+        'discussion.noProject': 'No Project to display.', 'discussion.noSeat': 'No ready seat in this project',
+        'discussion.discussion': 'Discussion', 'discussion.dispatch': 'Dispatch', 'discussion.receipt': 'Reply',
+        'discussion.refresh': 'Refresh and reconcile', 'discussion.entries': 'entries',
+        'discussion.readOnly': 'This project is closed; its timeline is read-only.',
+        'discussion.sent': 'Discussion sent.', 'discussion.dispatched': 'Dispatched. Activity changes trigger reconciliation; manual refresh is also available.',
       },
     };
 
@@ -293,8 +304,26 @@ window.__ModuleLoader__.load({
     const [busy, setBusy] = React.useState(null);
     const [loading, setLoading] = React.useState(false);
     const [error, setError] = React.useState(null);
+    const [notice, setNotice] = React.useState(null);
     const after = React.useRef(0);
     const generation = React.useRef(0);
+    const inFlight = React.useRef(null);
+    const currentContext = React.useRef({ projectId, sessionId });
+    currentContext.current = { projectId, sessionId };
+    const selectedProject = projects.find((p) => p.projectId === projectId);
+    const canWrite = selectedProject?.state === 'active' && Boolean(sessionId);
+    const activityKey = JSON.stringify([
+      projectId, sessionId, selectedProject?.discussionSeq ?? 0, selectedProject?.discussionActivityAt ?? 0,
+    ]);
+    const observedActivity = React.useRef(null);
+    const pendingActivity = React.useRef(null);
+    const latestActivityKey = React.useRef(activityKey);
+    const reconcileActivityRef = React.useRef(null);
+    latestActivityKey.current = activityKey;
+    reconcileActivityRef.current = () => {
+      pendingActivity.current = activityKey;
+      if (inFlight.current === null && projectId && sessionId) void load(true);
+    };
 
     React.useEffect(() => {
       if (!projects.some((p) => p.projectId === projectId)) setProjectId(projects[0]?.projectId ?? '');
@@ -306,88 +335,144 @@ window.__ModuleLoader__.load({
 
     const accept = React.useCallback((entry) => {
       if (!entry || !Number.isSafeInteger(entry.seq)) return;
-      after.current = Math.max(after.current, entry.seq);
+      // 写回执只插入/去重，不推进读取游标，也不许迟到响应跨项目落进当前视图。
+      if (entry.projectId !== currentContext.current.projectId) return;
       setEntries((current) => [...current.filter((item) => item.seq !== entry.seq), entry]
         .sort((a, b) => a.seq - b.seq));
     }, []);
 
     const load = React.useCallback(async (reset = false) => {
-      if (!projectId || !sessionId || typeof runDiscussion !== 'function') return;
+      if (!projectId || !sessionId || typeof runDiscussion !== 'function') { setLoading(false); return; }
+      // 单在途请求：手动/重复调用不淘汰慢响应；项目切换由 effect 显式换代。
+      if (inFlight.current !== null) return;
       const ticket = ++generation.current;
-      const currentAfter = reset ? 0 : after.current;
-      if (reset) { after.current = 0; setEntries([]); }
+      inFlight.current = ticket;
+      const consumingActivity = reset ? pendingActivity.current : null;
+      let currentAfter = reset ? 0 : after.current;
+      let succeeded = false;
+      if (reset) after.current = 0;
       setLoading(true);
-      let result;
       try {
-        result = await runDiscussion(sessionId, { action: 'list', project_id: projectId, after: currentAfter });
-      } catch (e) {
-        result = { ok: false, reason: String(e?.message ?? e) };
+        while (true) {
+          let result;
+          try {
+            result = await runDiscussion(sessionId, { action: 'list', project_id: projectId, after: currentAfter });
+          } catch (e) {
+            result = { ok: false, reason: String(e?.message ?? e) };
+          }
+          if (generation.current !== ticket) return;
+          if (!result?.ok) { setError(result?.reason ?? '讨论读取失败'); break; }
+          setError(null);
+          for (const entry of result.entries ?? []) accept(entry);
+          const next = Number(result.nextAfter ?? currentAfter);
+          if (Number.isSafeInteger(next) && next >= currentAfter) after.current = Math.max(after.current, next);
+          if (!result.hasMore) { succeeded = true; break; }
+          if (!Number.isSafeInteger(next) || next <= currentAfter) {
+            setError('讨论分页游标没有前进，已停止以避免死循环'); break;
+          }
+          currentAfter = next;
+        }
+        // 只有成功的全量对账才消费当前失效信号；失败保留给手动刷新。
+        if (succeeded && consumingActivity && consumingActivity === latestActivityKey.current) {
+          observedActivity.current = consumingActivity;
+          pendingActivity.current = null;
+        }
+      } finally {
+        if (generation.current === ticket) {
+          inFlight.current = null; setLoading(false);
+          const trailing = pendingActivity.current;
+          const needsTrailing = trailing && trailing !== observedActivity.current
+            && (!reset || trailing !== consumingActivity);
+          if (needsTrailing) queueMicrotask(() => reconcileActivityRef.current?.());
+        }
       }
-      if (generation.current !== ticket) return;
-      setLoading(false);
-      if (!result?.ok) { setError(result?.reason ?? '讨论读取失败'); return; }
-      setError(null);
-      for (const entry of result.entries ?? []) accept(entry);
-      after.current = Math.max(after.current, Number(result.nextAfter ?? currentAfter));
     }, [projectId, sessionId, runDiscussion, accept]);
 
     React.useEffect(() => {
-      load(true);
-      const timer = setInterval(() => load(false), DISCUSSION_POLL_MS);
-      return () => { generation.current++; clearInterval(timer); };
+      generation.current++;
+      inFlight.current = null;
+      after.current = 0;
+      setEntries([]); setError(null); setNotice(null); setBusy(null);
+      pendingActivity.current = activityKey;
+      if (projectId && sessionId) load(true);
+      else setLoading(false);
+      return () => { generation.current++; };
     }, [load]);
 
+    // 复用看板既有 30 秒只读快照：只在 seq/任务活动实际变化时对账，绝不定时写命令日志。
+    React.useEffect(() => {
+      if (observedActivity.current === null) { observedActivity.current = activityKey; return; }
+      if (observedActivity.current === activityKey) return;
+      // 在途时只登记 trailing；由当前请求 finally 或成功的全量对账消费。
+      reconcileActivityRef.current?.();
+    }, [activityKey, load, projectId, sessionId]);
+
     async function send() {
-      if (!draft.trim() || !projectId || !sessionId || busy) return;
-      setBusy('post'); setError(null);
+      if (!draft.trim() || !canWrite || busy) return;
+      const context = { projectId, sessionId };
+      const body = draft;
+      setBusy('post'); setError(null); setNotice(null);
       let result;
       try {
         result = await runDiscussion(sessionId, {
-          action: 'post', project_id: projectId, body: draft, client_id: clientId,
+          action: 'post', project_id: projectId, body, client_id: clientId,
         });
       } catch (e) { result = { ok: false, reason: String(e?.message ?? e) }; }
+      if (currentContext.current.projectId !== context.projectId || currentContext.current.sessionId !== context.sessionId) return;
       setBusy(null);
       if (!result?.ok) { setError(result?.reason ?? '发送失败'); return; }
       accept(result.entry);
       setDraft('');
       setClientId(newClientId());
+      setNotice(t('discussion.sent'));
+      await load(false);
     }
 
     async function requestReply(seq) {
-      if (!seatId || busy || !sessionId) return;
-      setBusy(`reply:${seq}`); setError(null);
+      if (!seatId || busy || !canWrite) return;
+      const context = { projectId, sessionId };
+      setBusy(`reply:${seq}`); setError(null); setNotice(null);
       let result;
       try {
         result = await runDiscussion(sessionId, {
           action: 'reply', project_id: projectId, seq, seat_id: seatId,
         });
       } catch (e) { result = { ok: false, reason: String(e?.message ?? e) }; }
+      if (currentContext.current.projectId !== context.projectId || currentContext.current.sessionId !== context.sessionId) return;
       setBusy(null);
       if (!result?.ok) { setError(result?.reason ?? '派发失败'); return; }
       accept(result.entry);
+      setNotice(t('discussion.dispatched'));
+      await load(false);
     }
 
     const kindLabel = (entry) => `${t(`discussion.${entry.kind}`)}${entry.seatId ? ` · ${entry.seatId}` : ''}${entry.intentState ? ` · ${entry.intentState}` : ''}`;
+    const statusText = busy ? (busy === 'post' ? t('discussion.sending') : t('discussion.replying')) : notice;
     return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 10 } },
       h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' } },
         h('label', { style: { fontSize: 12 } }, t('discussion.project'), ' ',
           h('select', {
             'aria-label': t('discussion.project'), 'data-mind-discussion-project': true,
-            value: projectId, onChange: (e) => setProjectId(e.target.value),
+            value: projectId, onChange: (e) => setProjectId(e.target.value), disabled: Boolean(busy),
             style: { color: 'inherit', background: 'var(--dsw-alias-bg-secondary)', border: '1px solid var(--dsw-alias-border-primary)', borderRadius: 6, padding: 4 },
           }, projects.map((p) => h('option', { key: p.projectId, value: p.projectId }, `${p.projectId} · ${p.state}`)))),
         h('label', { style: { fontSize: 12 } }, t('discussion.readySeat'), ' ',
           h('select', {
             'aria-label': t('discussion.readySeat'), 'data-mind-discussion-seat': true,
-            value: seatId, onChange: (e) => setSeatId(e.target.value), disabled: readySeats.length === 0,
+            value: seatId, onChange: (e) => setSeatId(e.target.value), disabled: readySeats.length === 0 || Boolean(busy),
             style: { color: 'inherit', background: 'var(--dsw-alias-bg-secondary)', border: '1px solid var(--dsw-alias-border-primary)', borderRadius: 6, padding: 4 },
           }, readySeats.length
             ? readySeats.map((s) => h('option', { key: s.seatId, value: s.seatId }, s.seatId))
             : h('option', { value: '' }, t('discussion.noSeat')))),
-        h('button', { type: 'button', onClick: () => load(false), disabled: loading || !projectId }, loading ? t('discussion.loading') : '刷新')),
-      !sessionId ? h('p', { role: 'note', style: { fontSize: 12, opacity: 0.7 } }, t('discussion.noSession')) : null,
+        h('button', {
+          type: 'button', onClick: () => load(true), disabled: loading || !projectId || !sessionId || Boolean(busy),
+          style: { color: 'inherit', background: 'var(--dsw-alias-bg-secondary)', border: '1px solid var(--dsw-alias-border-primary)', borderRadius: 6, padding: '4px 8px' },
+        }, loading ? t('discussion.loading') : t('discussion.refresh'))),
+      !sessionId ? h('p', { role: 'note', style: { fontSize: 12 } }, t('discussion.noSession')) : null,
+      selectedProject && selectedProject.state !== 'active' ? h('p', { role: 'note', style: { fontSize: 12 } }, t('discussion.readOnly')) : null,
+      statusText ? h('div', { role: 'status', 'aria-live': 'polite', style: { fontSize: 12 } }, statusText) : null,
       error ? h('div', { role: 'alert', style: { fontSize: 12, whiteSpace: 'pre-wrap' } }, error) : null,
-      entries.length === 0 ? empty(loading ? t('discussion.loading') : t('discussion.empty')) : h('ol', {
+      entries.length === 0 ? empty(loading ? t('discussion.loading') : !sessionId ? t('discussion.noSession') : !projectId ? t('discussion.noProject') : t('discussion.empty')) : h('ol', {
         'data-mind-discussion-timeline': true,
         style: { margin: 0, padding: 0, listStyle: 'none', display: 'flex', flexDirection: 'column', gap: 8 },
       }, entries.map((entry) => h('li', {
@@ -399,22 +484,22 @@ window.__ModuleLoader__.load({
       entry.intentLastError ? h('div', { style: { fontSize: 11, marginTop: 4 } }, entry.intentLastError) : null,
       entry.kind === 'discussion' ? h('button', {
         type: 'button', 'data-mind-discussion-reply': entry.seq,
-        disabled: !seatId || !sessionId || Boolean(busy), onClick: () => requestReply(entry.seq),
+        disabled: !seatId || !canWrite || Boolean(busy), onClick: () => requestReply(entry.seq),
         style: { marginTop: 7, fontSize: 12, color: 'inherit', background: 'transparent', border: '1px solid var(--dsw-alias-border-primary)', borderRadius: 6, padding: '4px 8px' },
       }, `${t('discussion.reply')}${seatId ? ` · ${seatId}` : ''}`) : null))),
       h('textarea', {
         'aria-label': t('discussion.placeholder'), 'data-mind-discussion-input': true,
-        value: draft, onChange: (e) => setDraft(e.target.value), placeholder: t('discussion.placeholder'),
-        disabled: !sessionId || !projectId || Boolean(busy), rows: 3,
+        value: draft, onChange: (e) => { setDraft(e.target.value); setClientId(newClientId()); }, placeholder: t('discussion.placeholder'),
+        disabled: !canWrite || Boolean(busy), rows: 3,
         style: { resize: 'vertical', color: 'inherit', background: 'var(--dsw-alias-bg-secondary)', border: '1px solid var(--dsw-alias-border-primary)', borderRadius: 8, padding: 10, font: 'inherit' },
       }),
       h('div', { style: { display: 'flex', alignItems: 'center', gap: 8 } },
         h('button', {
           type: 'button', 'data-mind-discussion-send': true, onClick: send,
-          disabled: !draft.trim() || !sessionId || !projectId || Boolean(busy),
+          disabled: !draft.trim() || !canWrite || Boolean(busy),
           style: { color: 'inherit', background: 'var(--dsw-alias-bg-secondary)', border: '1px solid var(--dsw-alias-border-primary)', borderRadius: 6, padding: '5px 10px' },
         }, busy === 'post' ? t('discussion.sending') : t('discussion.send')),
-        h('span', { style: { fontSize: 11, opacity: 0.55 } }, `after=${after.current} · ${entries.length} 条`)));
+        h('span', { style: { fontSize: 11, opacity: 0.65 } }, `after=${after.current} · ${entries.length} ${t('discussion.entries')}`)));
   }
 
   /** 主面板：打开读一次，之后定时刷新。 */
@@ -460,7 +545,7 @@ window.__ModuleLoader__.load({
       .find((row) => (row.retainedBy?.mainView ?? 0) > 0)?.id ?? null);
     const translate = typeof props.t === 'function'
       ? props.t
-      : (key) => DISCUSSION_STRINGS.zh[key.replace(/^discussion\./, '')] ?? key;
+      : (key) => DISCUSSION_STRINGS.zh[key] ?? key;
 
     /** 页签上的计数：有就显示，没有就不占位。 */
     const countOf = (key) => {
@@ -512,15 +597,14 @@ window.__ModuleLoader__.load({
     !data && state.status !== 'error' ? empty('打开后正在读取本机 mind-data…') : null,
 
     // 三个屏：现在 / 记得 / 谁
-    h('nav', { role: 'tablist', style: { display: 'flex', gap: 4, borderBottom: '1px solid var(--dsw-alias-border-primary, rgba(127,127,127,0.2))' } },
+    h('nav', { 'aria-label': '心智看板', style: { display: 'flex', gap: 4, borderBottom: '1px solid var(--dsw-alias-border-primary, rgba(127,127,127,0.2))' } },
       TABS.map(([key, label]) => {
         const on = tab === key;
         const n = countOf(key);
         return h('button', {
           key,
           type: 'button',
-          role: 'tab',
-          'aria-selected': on,
+          'aria-current': on ? 'page' : undefined,
           onClick: () => setTab(key),
           style: {
             fontSize: 12, padding: '6px 10px', cursor: 'pointer', background: 'transparent',

@@ -21,7 +21,7 @@ import { replaySession } from './replay.js';
 import { sessionBlock, markAllSkillRefsStale, refreshSkillRefs, noteSkillsSeen,
   openSeat, archiveSeat, bindSeat, unbindSeat, clearSeatBinding, setSkillRefs, seatStatus } from './org.js';
 import { openIntent, submitIntent, closeIntent, reopenIntent, setIntentBlocked,
-  getIntent, listIntents, delegateIntent, authorizeIntentRead, INTENT_STATES } from './intents.js';
+  getIntent, listIntents, delegateIntent, authorizeIntentRead, rollbackDelegatedIntent, INTENT_STATES } from './intents.js';
 import { openProject, listProjects, closeProject, reopenProject, listProjectEvents, recordHandoff } from './projects.js';
 import { linkIntentTeam, listIntentTeamLinks } from './team-links.js';
 import { indexPosts } from './posts.js';
@@ -29,6 +29,9 @@ import { memoryHealth } from './health.js';
 import { continuationContext } from './continuation.js';
 import { callerIsRoot, callerSessionId } from './caller.js';
 import { executeDiscussion } from './discussions.js';
+import {
+  discussionIntentFromMessage, discussionIntentFromPendingInbox, discussionReadOnlyGuard,
+} from './discussion-readonly.js';
 
 export const name = 'dsh-mind';
 /**
@@ -620,11 +623,20 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
             }
           }
           try {
-            return {
-              ok: true, action: 'bind', bindAuth: lead ? 'lead' : 'token',
-              ...bindSeat(db, { seat_id: a.seat_id, sessionId }),
-            };
+            db.exec('BEGIN IMMEDIATE');
+            const bound = bindSeat(db, { seat_id: a.seat_id, sessionId });
+            if (!lead) {
+              // 官方 subagent 回执不含 child id；成功绑定时由宿主真实会话补齐历史关系。
+              // 讨论 guard 的重载/冷恢复也复用这条关系，不另建一张映射表。
+              db.prepare(`
+                UPDATE b_intents SET child_session_id = ?
+                WHERE id = ? AND seat_id = ? AND state = 'delegated'
+              `).run(sessionId, a.id, a.seat_id);
+            }
+            db.exec('COMMIT');
+            return { ok: true, action: 'bind', bindAuth: lead ? 'lead' : 'token', ...bound };
           } catch (e) {
+            try { db.exec('ROLLBACK'); } catch { /* 保留绑定异常 */ }
             return { ok: false, action: 'bind', seat_id: a.seat_id, reason: e.message };
           }
         }
@@ -1380,11 +1392,84 @@ export function apply(ctx) {
     });
   }
 
+  // 讨论子代理的同一套只读接线：首条 inbox、创建/恢复、插件重载后的 live 扫描。
+  // 只认真实 dispatch 链接；不使用时间窗口，不误伤同根下的其他并发子代理。
+  const readOnlyGuards = new Map();
+  function installDiscussionGuard(agent, intentId) {
+    const sessionId = agent?.session?.id ?? agent?.id ?? null;
+    if (!intentId || !sessionId || readOnlyGuards.has(sessionId)) return;
+    const linked = db.prepare(
+      "SELECT 1 AS x FROM b_project_discussion WHERE intent_id = ? AND kind = 'dispatch' LIMIT 1",
+    ).get(intentId);
+    if (!linked) return;
+    const guard = agent?.ctx?.tools?.guard;
+    if (typeof guard !== 'function') throw new Error(`讨论子代理 ${sessionId} 没有 Agent 级 tools.guard`);
+    const dispose = guard.call(agent.ctx.tools, discussionReadOnlyGuard(intentId));
+    readOnlyGuards.set(sessionId, dispose);
+    const release = () => {
+      if (readOnlyGuards.get(sessionId) !== dispose) return;
+      readOnlyGuards.delete(sessionId);
+      dispose();
+    };
+    // 两个所有者都能拆：Agent 销毁或本插件卸载都不留权限副作用。
+    agent.ctx.effect?.(() => release, 'mind-discussion-readonly');
+    ctx.effect(() => release, 'mind-discussion-readonly');
+    ctx.logger?.info?.(`[mind] 讨论子代理只读 guard 已接线：${intentId}`);
+  }
+  function restoreDiscussionGuard(agent) {
+    const sessionId = agent?.session?.id ?? agent?.id ?? null;
+    if (!sessionId || readOnlyGuards.has(sessionId)) return;
+    const persisted = db.prepare(`
+      SELECT d.intent_id FROM b_project_discussion d
+      JOIN b_intents i ON i.id = d.intent_id
+      WHERE i.child_session_id = ? AND d.kind = 'dispatch' ORDER BY d.seq DESC LIMIT 1
+    `).get(sessionId);
+    const intentId = persisted?.intent_id ?? discussionIntentFromPendingInbox(agent);
+    if (intentId) installDiscussionGuard(agent, intentId);
+  }
+  ctx.on('agent/inbox/inserted', (payload) => {
+    let intentId = null;
+    try {
+      intentId = discussionIntentFromMessage(payload?.message);
+      installDiscussionGuard(payload?.agent, intentId);
+    } catch (e) {
+      const reason = `讨论只读 guard 安装失败：${e?.message ?? e}`;
+      ctx.logger?.warn?.(`[mind] ${reason}`);
+      if (intentId) rollbackDelegatedIntent(db, { id: intentId, reason });
+      // emit 会吞 listener 异常，不能靠 throw；宿主在 emit 后仍 wakeDriver()。
+      // 必须在同一同步窗口撤回消息；remove 未命中时用宿主 clear 清掉待执行项。
+      try {
+        const inbox = payload?.agent?.inbox;
+        const removed = inbox?.remove?.(payload?.message?.id);
+        if (!removed && typeof inbox?.clear === 'function') inbox.clear();
+      } catch (removeError) {
+        ctx.logger?.warn?.(`[mind] 讨论消息撤回失败：${removeError?.message ?? removeError}`);
+      }
+    }
+  });
+  ctx.on('agent/created', (payload) => {
+    try {
+      restoreDiscussionGuard(payload?.agent);
+    } catch (e) {
+      ctx.logger?.warn?.(`[mind] 讨论子代理恢复只读 guard 失败：${e?.message ?? e}`);
+      throw e; // agent/created 串行闸会阻止创建/恢复发布
+    }
+  });
+  // 插件重载不会给现存 Agent 再发 created；依赖激活时扫描一次真实注册表。
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['agents'], () => {
+      const agents = env.get('agents');
+      for (const agent of agents?.list?.() ?? []) restoreDiscussionGuard(agent);
+    });
+  }
+
   // 活指针与生命周期绑定：agent 销毁时只清理该会话持有的活跃席位绑定。
   // 归档席位和任务保持原样；无法取到会话 id 时不清，避免误伤别人的绑定。
   ctx.on('agent/disposed', (payload) => {
     try {
       const id = payload?.agent?.session?.id ?? payload?.agent?.id ?? null;
+      const dispose = readOnlyGuards.get(id);
+      if (dispose) { readOnlyGuards.delete(id); dispose(); }
       const result = clearSeatBinding(db, id);
       if (result.cleared) {
         ctx.logger?.info?.(`[mind] agent/disposed → 清理 ${result.cleared} 个席位绑定：${result.seatIds.join(', ')}`);

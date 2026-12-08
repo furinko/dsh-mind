@@ -55,7 +55,17 @@ test('生产入口：项目交接由结构化状态进入目录与 continue，�
     const after = h.sections.find((section) => section.name === 'mind:catalog').text(rootArgs);
     assert.match(after, /P6 已完成/);
     assert.match(after, /实现项目交接结构/);
-    assert.equal(h.handlers.get('agent/inbox/inserted'), undefined, '交接展示不依赖用户句式或词面监听器');
+    let injected = 0;
+    let guarded = 0;
+    h.handlers.get('agent/inbox/inserted')?.({
+      agent: {
+        id: 'ordinary-child', session: { id: 'ordinary-child', header: { origin: 'subagent' } },
+        inject() { injected++; }, ctx: { tools: { guard() { guarded++; return () => {}; } } },
+      },
+      message: { content: [{ type: 'text', text: '继续' }] },
+    });
+    assert.equal(injected, 0, '交接展示不依赖用户句式或原始输入词面预注入');
+    assert.equal(guarded, 0, '普通子代理也不能被讨论只读 guard 误伤');
 
     const context = await h.tools.get('recall').execute({ mode: 'continue' }, rootArgs);
     assert.equal(context.project.handoffSummary, 'P6 已完成');

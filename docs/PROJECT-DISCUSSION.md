@@ -10,7 +10,7 @@ Updated: 2026-12-07
 2. Lead/当前用户可对一个 `discussion` 消息显式指定本项目 `ready` 席位，经现有 `intent open → delegate → submit` 产生真实只读回复。用户不选择 receipt 类型，系统不随机挑人。
 3. 时间线统一显示 `discussion / dispatch / receipt`，其中派发与回执的当前状态来自既有 `b_intents.state`。
 
-**不实现**：订阅推送、私窗转发、随机出场、完整多人群聊平台、消息编辑/删除、第二套 receipt 或 artifact 权威。本页以 3 秒轮询调用 `after=seq`，不是订阅。
+**不实现**：订阅推送、私窗转发、随机出场、完整多人群聊平台、消息编辑/删除、第二套 receipt 或 artifact 权威。页面打开与操作成功后以 `after=seq` 增量读取；用户点击“刷新并对账”做全量读取。没有自动 slash 命令轮询——宿主每个命令都会持久化 `command/run/done`，不能拿它当无成本订阅。
 
 ## 单一操作与权限
 
@@ -22,17 +22,23 @@ Updated: 2026-12-07
 
 ## 数据与状态权威
 
-`b_project_discussion`（schema v15）以 `(project_id, seq)` 为主键。取号只有一个实现，在 `BEGIN IMMEDIATE` 事务内读取 `MAX(seq)+1`；不同项目各自从 1 开始。
+`b_project_discussion`（当前源码 schema v16）以 `(project_id, seq)` 为主键。取号只有一个实现，在 `BEGIN IMMEDIATE` 事务内读取 `MAX(seq)+1`；不同项目各自从 1 开始。v15 只保存过初始讨论；v16 增加 `attempt`，让 dispatch/receipt 按真实任务尝试追加，而不是原地改写旧 seq。
 
 | 行类型 | 谁产生 | 谁消费 | 哪条测试证明接上 |
 |---|---|---|---|
 | `discussion` | Lead 的 `post`；正文存本表；可选 `client_id` 生成结构化幂等键 | GUI/工具的统一时间线 | `讨论消息：项目内 seq 递增、client_id 幂等、after 增量读取且重开库仍在` |
-| `dispatch` | Lead 的 `reply`；保存 `intent_id / seat_id / in_reply_to_seq`，状态不另存 | GUI 显示任务状态；`submitIntent` 找到投影目标 | `指定就绪席位：真实 delegate/submit 路径自动投影一次回复，返工也不复制 receipt` |
-| `receipt` | `submitIntent` 在同一事务中自动追加一次；同 intent 幂等 | GUI 显示真实回复 | 同上；并检查原始行 `body IS NULL` |
+| `dispatch` | Lead 的 `reply`；保存 `intent_id / seat_id / in_reply_to_seq / attempt`，状态不另存 | GUI 显示任务状态；`submitIntent` 找到同 attempt 投影目标 | `指定就绪席位：delegate/submit 自动投影，同一 attempt 幂等且返工产生新 seq` |
+| `receipt` | `submitIntent` 在同一事务中为该 attempt 自动追加一次；同 intent+attempt 幂等 | GUI 显示真实回复 | 同上；检查原始行 `body IS NULL`，并验证 after=首次 receipt seq 仍能读到返工 |
 
-`dispatch` 的说明文字由动作与目标派生；`receipt` 的 `body / attempt` 从现有 `b_attempts` 投影。时间线不复制交卷正文，也不复制 artifacts。重复请求同一讨论、同一席位会复用原任务；合法拒收返工沿用同一 receipt 游标并展示最新 attempt，**已经读过旧 seq 的增量客户端不会另收到一条“正文已更新”事件**，这是本切片未解决的修订通知边界。
+`dispatch` 的说明文字由动作与目标派生；`receipt` 的 `body / attempt` 从其指向的现有 `b_attempts` 行投影。时间线不复制交卷正文，也不复制 artifacts。重复请求同一讨论、同一席位会复用原任务；同一 attempt 重放不增行，合法拒收后的新 attempt 追加新的 dispatch/receipt 对，因此增量客户端不会漏掉返工。
 
-新增 `intentState / intentLastError / attempt` 均为读取时投影：生产者是现有 `b_intents / b_attempts`，消费者是时间线 UI 与工具返回；上述回复测试同时断言状态、attempt 与唯一性。
+新增 `intentState / intentLastError / attempt` 均为读取时投影：生产者是现有 `b_intents / b_attempts`，消费者是时间线 UI 与工具返回；上述回复测试同时断言状态、attempt 与唯一性。`discussionSeq / discussionActivityAt` 由 `boardSnapshot` 从讨论行和 intent 活动时刻派生，UI 用它触发按需全量对账；`test/board.test.js` 的“讨论序号与活动时刻”用例证明两字段接上且不携带正文。
+
+### Agent 级只读约束
+
+官方 `subagent` 工具不接受 toolFilter，因此不能只靠 criteria 宣称只读。`agent/inbox/inserted` 在首条任务入队时提供确切 `agent + message`；插件从正式首联文本取得 intent id，并核对真实 dispatch 链接后，只给该 child 安装 monotonic `tools.guard()`。
+
+guard 放行 `read / read_image / glob / grep`、必要的 `org bind/list`、`intent submit/show/list/team_links` 和 `discussion list`；其余工具（含 `write / edit / remember / pwsh / run_code`）均拒绝。`org`/`intent` 的既有身份与状态机仍是第二道权限校验。普通子代理不匹配 dispatch，不安装 guard。生产入口用例覆盖首条任务接线、允许/拒绝矩阵与普通 child 反例；P6 兼容用例另证明普通输入不会恢复词面预注入。
 
 ## 已执行验证
 
@@ -45,13 +51,14 @@ Updated: 2026-12-07
 - `test/board.test.js`：1 个失败（没有认证 commands 通道与 after 游标）。
 - `test/backup.test.js`：3 个失败（`b_project_discussion` 缺表）。
 
-另将 `null` 输入加入共享操作回归，先实测 `TypeError` / exit 1，再修为结构化失败。没有把这些失败写成通过。
+另将 `null` 输入加入共享操作回归，先实测 `TypeError` / exit 1，再修为结构化失败。两路只读审查后，receipt 返工增量用例先红（旧实现只有 1 条 receipt），guard 生产用例先红（没有 inbox 接线），活动信号用例先红（字段 undefined）；修复后聚焦回归转绿。没有把这些失败写成通过。
 
-### 全量与静态验证（2026-12-07）
+### 全量与静态验证（2026-12-07 → 2026-12-08）
 
 使用指定 Node **v24.21.0**：
 
-- `node --test "test/*.test.js"` → **435 pass / 0 fail**，exit 0。
+- 当前 v16 工作树（2026-12-08）：`node --test "test/*.test.js"` → **439 pass / 0 fail**，exit 0。
+- 先前 v15 HEAD `6a6c04f`（2026-12-07）曾实测 435/435；审查新增用例后不能把该数字当成当前版本结果。
 - `node scripts/smoke.mjs` → 新增 Project 讨论 seq/幂等/增量段后输出 **SMOKE OK**，exit 0。
 - `node scripts/verify-profile-install.mjs --selftest` → **13 个正反例，SELFTEST OK**，exit 0。
 - `node --check ui/client.js`、`node --check src/index.js` → exit 0。
@@ -65,7 +72,7 @@ Updated: 2026-12-07
 - 备份时源库为 v14；源库与备份均 `integrity_check=ok`；160 条 `b_items` 及既有权威表逐项相等；`b_project_discussion` 在旧库中明确为“不适用（缺表）”，不是伪报 0 行。
 - `scripts/preflight-migrate.mjs` 只打开系统临时目录中的副本，v14 → v15 为 `pass` / exit 0；160/160 条记忆 id、多重集 hash 与 vocab 均一致，源库未改。
 - desktop profile 的 `node_modules/dsh-mind` 已核实为 Junction，目标 `C:\Users\kuro\.dsh\repos\dsh-mind`。
-- `include:dsh-mind` 禁用与启用均返回 `application=applied`、`warnings=[]`；没有重启整机。
+- `include:dsh-mind` 禁用与启用均返回 `application=applied`、`warnings=[]`；没有重启整机。上述加载证据只对应 v15；**v16 审查修复尚未做真库备份/副本预检，也尚未重载**。
 - 重载后读取现有 Web GUI 同一地址的 `/mind-board/snapshot`，HTTP 200，`schemaVersion=15`，既有任务/席位/项目仍可见。
 - 根 Lead 随后通过真实 `discussion post` 在 `repos` 写入 `seq=1`，正文含唯一标记 `P9-LIVE-d2160978-001`；以同一 `client_id=p9-live-d2160978-001` 重发返回 `created=false` 且仍为 `seq=1`。art-p1 另用 `node:sqlite` **readOnly** 打开真库，实读 `user_version=15`、`repos` 仅 1 行，kind=discussion，dedup_key=`["client","p9-live-d2160978-001"]`；只读查询 exit 0，没有调用 `openIndex()`。这是真实工具发送与持久化证据，仍不是 GUI 点击证据。
 
