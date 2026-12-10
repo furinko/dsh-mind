@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { openIndex, catalog, stats, watermark, advanceWatermark, bigrams } from '../src/db.js';
+import { openIndex, catalog, stats, watermark, advanceWatermark, bigrams, queryTerms, selectQueryTerms } from '../src/db.js';
 import { write } from '../src/memory.js';
 
 const fresh = () => openIndex(':memory:');
@@ -18,6 +18,24 @@ test('建表成功：v2 的六张表都在，计数从零开始', () => {
   }
   assert.deepEqual(stats(db), { items: 0, active: 0, edges: 0, vocab: 0, intents: 0, sessions: 0 });
   db.close();
+});
+
+test('queryTerms：标点单字不生成无引号前缀项（P10 真实查询崩溃的根因）', () => {
+  // 根因不在「~」这个字符本身，在单字分支：t.length===1 时输出 `${t}*` 不带引号进 MATCH，
+  // 而 ~ % @ - / 不是 FTS5 词元 → `fts5: syntax error near "~"`，整条 recall 死亡。
+  // 「现在应该做什么~」经 selectQueryTerms 只剩 [做*, ~*]，撤销本修复必红（抛错即红）。
+  assert.deepEqual(queryTerms('~'), [], '纯标点单字应被丢弃，不许生成 ~*');
+  assert.deepEqual(queryTerms('%'), []);
+  assert.deepEqual(queryTerms('@'), []);
+  assert.deepEqual(queryTerms('-'), []);
+  assert.deepEqual(queryTerms('/'), []);
+  assert.deepEqual(selectQueryTerms('现在应该做什么~'), ['做*'], '真实查询：只剩汉字单字前缀，标点尾巴不许进 MATCH');
+  // 反证：合法单字前缀必须保留（CJK 与 ASCII 字母/数字/下划线）
+  assert.deepEqual(queryTerms('召'), ['召*']);
+  assert.deepEqual(queryTerms('a'), ['a*']);
+  assert.deepEqual(queryTerms('_'), ['_*'], '下划线是词元字符（实测 _* 不抛错），与标点不同');
+  // 多字标点 bigram 走引号路径，本来就不抛错（"o~" 实测 OK），修复不该误伤
+  assert.ok(queryTerms('gogogo~').includes('"o~"'), '多字尾缀标点仍走引号 bigram');
 });
 
 test('catalog 按 scope 数存量，只算 active / disputed', () => {

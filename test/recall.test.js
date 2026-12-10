@@ -95,6 +95,20 @@ test('按 query 检索（中文 bigram 生效）', () => {
   db.close();
 });
 
+test('生产入口：带标点尾巴的真实查询不许让 recall 抛 FTS 语法错（P10 基线实测崩溃）', () => {
+  // 「现在应该做什么~」是 P10 从真实会话挖到的原话：selectQueryTerms 清洗后只剩 [做*, ~*]，
+  // ~* 不是合法 MATCH 片段 → byQuery 直接抛错（recall 这一路没有 catch 兜底）。
+  // 函数级测试测不到这条——必须从 recall() 进。撤销 db.js queryTerms 的单字过滤必红。
+  const db = fresh();
+  add(db, { title: '做什么之前先看交接记录' });
+  const viewer = { member: 'lead', projects: [] };
+  for (const q of ['现在应该做什么~', '~', '继续~', '100%~', 'a~b~']) {
+    const r = recall(db, { query: q, viewer });
+    assert.ok(Array.isArray(r.items), `查询 ${JSON.stringify(q)} 应返回数组而不是抛错`);
+  }
+  db.close();
+});
+
 test('工具过期只标 stale，不降成熟度 —— 两件事不能混', () => {
   const db = fresh();
   const fresh0 = add(db, {

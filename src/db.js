@@ -397,7 +397,14 @@ export function queryTerms(text) {
   for (const w of raw) {
     const t = w.replace(/\s+/g, '');
     if (!t) continue;
-    if (t.length === 1) { out.push(`${t.replace(/"/g, '""')}*`); continue; }
+    if (t.length === 1) {
+      // 单字前缀项是**不带引号**进 FTS5 MATCH 的：标点单字（~ % @ - /）不是词元，
+      // 直接抛 `fts5: syntax error`，整条 recall 跟着死。P10 真实查询「现在应该做什么~」
+      // 经 selectQueryTerms 只剩 [做*, ~*]，实测整条崩溃。标点单字本来也切不出 bigram、
+      // 索引里没有，丢弃是对的；只有字母/数字/下划线能当词元前缀。
+      if (!/[\p{L}\p{N}_]/u.test(t)) continue;
+      out.push(`${t.replace(/"/g, '""')}*`); continue;
+    }
     for (let i = 0; i < t.length - 1; i++) {
       const bi = t.slice(i, i + 2);
       out.push(`"${bi.replace(/"/g, '""')}"`);
