@@ -29,4 +29,5 @@
 | 文档 | 内容 |
 |---|---|
 | [DESIGN-REVIEW-FULL.md](DESIGN-REVIEW-FULL.md) | 2026-12-10 全层设计审查：目的→记忆→组织→工作流→工程，含 7 条按严重度排序的缺陷。 |
+| [CROSS-REVIEW-2026-12-10.md](CROSS-REVIEW-2026-12-10.md) | 2026-12-10 交叉评审（外部视角）：设计方向 / 方案可行性 / 代码与文档规范，附 5 件可执行事项与逐条证据行号。 |
 | [spec-risk.md](spec-risk.md) | memory-spec 的实现风险清单（5 处阻断、6 处需定口径）。 |
