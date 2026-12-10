@@ -54,27 +54,18 @@ test('新库：b_attempts 有验收主体三列，全部可空', () => {
 
 // ───────────────────────── v11 → v12 ─────────────────────────
 
-/** 造一个 v11 库：b_attempts 是 v11 的形状（没有三列），带真实行。 */
+/**
+ * 造一个 v11 库：先拿到当前完整结构，再把 `b_attempts` 回退成 v11 的形状（没有三列），带真实行。
+ *
+ * 不手写整套 DDL：手写的"老库"会缺一整批无关的表，`openIndex()` 的结构证明会把缺项
+ * 如实报出来（那正是它该做的事），于是测的就不再是 v11→v12 了。
+ */
 const craftV11 = (path) => {
+  openIndex(path).close();
   const db = new DatabaseSync(path);
   db.exec('PRAGMA journal_mode = WAL');
+  db.exec('DROP TABLE b_attempts');
   db.exec(`
-    CREATE TABLE b_items (id TEXT PRIMARY KEY, kind TEXT NOT NULL, title TEXT NOT NULL,
-      body TEXT NOT NULL, search_text TEXT NOT NULL, owner TEXT NOT NULL,
-      scope_kind TEXT NOT NULL, scope_id TEXT NOT NULL DEFAULT '', source_type TEXT NOT NULL,
-      trust TEXT NOT NULL, evidence TEXT NOT NULL, source_ref TEXT, state TEXT NOT NULL,
-      pinned INTEGER NOT NULL DEFAULT 0, supports TEXT NOT NULL DEFAULT '[]',
-      derived_from TEXT NOT NULL DEFAULT '[]', outcome TEXT, if_wrong TEXT,
-      precondition TEXT, exception TEXT, steps TEXT, tool_version TEXT, tool_verify_at INTEGER,
-      hit_count INTEGER NOT NULL DEFAULT 0, last_hit_at INTEGER,
-      created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
-
-    CREATE TABLE b_intents (id TEXT PRIMARY KEY, title TEXT NOT NULL, criteria TEXT NOT NULL,
-      seat_id TEXT, state TEXT NOT NULL, result TEXT, artifacts TEXT NOT NULL DEFAULT '[]',
-      child_session_id TEXT, last_error TEXT, submit_token TEXT, submit_auth TEXT,
-      project_id TEXT, delegated_at INTEGER, last_activity_at INTEGER,
-      blocked_reason TEXT, blocked_at INTEGER, created_at INTEGER NOT NULL, closed_at INTEGER);
-
     CREATE TABLE b_attempts (
       intent_id TEXT NOT NULL, attempt INTEGER NOT NULL, result TEXT NOT NULL,
       artifacts TEXT NOT NULL DEFAULT '[]', submit_auth TEXT, verdict TEXT, note TEXT,
@@ -186,7 +177,7 @@ test('重复升级是幂等的：v11 → v12 走两遍不会重复加列', async
   await withTempDb(t, (path) => {
     craftV11(path);
     openIndex(path).close();
-    // 再开一次：此时已是 v12，ensureSchema 第一句就 return，不会进 migrateFrom11
+    // 再开一次：此时已是当前版本，ensureSchema 只做结构证明就 return，不会进 migrateFrom11
     const db = openIndex(path);
     assert.equal(db.prepare('PRAGMA user_version').get().user_version, SCHEMA_VERSION);
     const names = attemptCols(db).map((c) => c.name);

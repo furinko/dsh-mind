@@ -463,12 +463,66 @@ export function openIndex(path) {
 }
 
 /**
+ * **结构证明**：`user_version` 是版本号，不是结构本身。
+ *
+ * 半途迁移（版本号还没写、结构已经动过）或外部工具改过的库，可以做到
+ * 「版本号 = 16，但缺表 / 缺索引 / 缺触发器」。这种库以前能打开，第一次用到时才炸：
+ * `catalog()` 的 `INDEXED BY b_items_live` 报 `no such index`、`memoryHealth()` 报
+ * `no such table`——错误离「库是坏的」很远，还发生在写入途中。
+ *
+ * 所以 `openIndex()` 返回前逐项核对；缺任何一项就**拒绝打开，不删、不重建**。
+ * 判据同下面「撞不认识的版本就停下」：没有证据证明这些库是空的，默认永远不是重建。
+ * 清单与新建库的实际结构对齐（`test/db.test.js` 有逐项自检，加了表/索引却忘了这里会红）。
+ */
+export const REQUIRED_SCHEMA_OBJECTS = [
+  // 表（`b_fts` 是虚拟表，`sqlite_master.type` 仍是 table；它的 shadow 表由 FTS5 自建，不列）
+  'table:b_items', 'table:b_vocab', 'table:b_edges', 'table:b_watermark', 'table:b_evolve',
+  'table:b_fts',
+  'table:b_intents', 'table:b_intent_team_links', 'table:b_attempts', 'table:b_projects',
+  'table:b_project_events', 'table:b_project_discussion',
+  'table:b_seats', 'table:b_skill_refs', 'table:b_posts', 'table:b_orphan_scope',
+  // 索引（`b_items_live` 被 `catalog()` 的 INDEXED BY 点名，缺了必炸）
+  'index:b_items_scope', 'index:b_items_live', 'index:b_items_pinned', 'index:b_items_cold',
+  'index:b_edges_to', 'index:b_intents_state', 'index:b_intents_project',
+  'index:b_intent_team_links_intent', 'index:b_projects_state', 'index:b_project_events_project',
+  'index:b_project_discussion_after', 'index:b_project_discussion_dedup',
+  'index:b_project_discussion_intent_attempt',
+  'index:b_seats_project', 'index:b_seats_post', 'index:b_skill_refs_seat',
+  // 触发器：FTS 同步靠它们；缺了不报错，但检索会静默停在旧内容
+  'trigger:b_items_ai', 'trigger:b_items_ad', 'trigger:b_items_au',
+];
+
+/**
+ * @param {DatabaseSync} db
+ * @throws 结构缺项时抛错：消息列出缺什么，且已拒绝在该库上继续
+ */
+function assertStructure(db) {
+  const present = new Set(
+    db.prepare("SELECT type, name FROM sqlite_master WHERE name NOT LIKE 'sqlite!_%' ESCAPE '!'")
+      .all().map((r) => `${r.type}:${r.name}`),
+  );
+  const missing = REQUIRED_SCHEMA_OBJECTS.filter((entry) => !present.has(entry));
+  if (missing.length === 0) return;
+  throw new Error(
+    `[mind] 索引库版本是 ${SCHEMA_VERSION}，但缺少 ${missing.length} 项结构：`
+    + `${missing.slice(0, 8).join(', ')}${missing.length > 8 ? ' …' : ''}`
+    + '——版本号相同不代表结构完整（半途迁移或外部改动）。'
+    + '已拒绝在该库上继续（没有重建、没有清空数据）。请先备份 idx.db，'
+    + '再用与库结构匹配的插件版本打开，或人工补齐结构后再试。',
+  );
+}
+
+/**
  * @param {DatabaseSync} db
  */
 function ensureSchema(db) {
   const row = db.prepare('PRAGMA user_version').get();
   let current = Number(row?.user_version ?? 0);
-  if (current === SCHEMA_VERSION) return;
+  if (current === SCHEMA_VERSION) {
+    // 版本号只是版本号：先证明结构，再放行。
+    assertStructure(db);
+    return;
+  }
   if (current === 2) {
     migrateFrom2(db);
     current = 3;                       // 迁移梯子：2 → 3 → 4，一级一级走
@@ -529,6 +583,9 @@ function ensureSchema(db) {
     // 版本号**只在梯子走完之后写一次**，各级迁移自己不写：
     // 否则中途抛错会留下"版本已涨、结构没迁"的库，下一次启动直接跳过那一级。
     db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+    // 这里**不**做结构证明：迁移梯子只补增量，老库可能本来就没有后来才引入的对象
+    // （`b_fts` / 触发器 / 部分索引），而 `rebuildOrphans` 那条注释已经承认"迁移半途表可能缺席"。
+    // 放行后下一次 open 会走上面版本相同那条分支做证明——缺项在那里停下，不用等到某个查询。
     return;
   }
 
@@ -568,6 +625,8 @@ function ensureSchema(db) {
   db.exec(DDL_PROJECT_EVENTS);
   db.exec(DDL_DISCUSSION);
   db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+  // 新建库也验一遍：清单漏项/DDL 漂移在第一次 open 就暴露，而不是等到某个查询。
+  assertStructure(db);
 }
 
 /**

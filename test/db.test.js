@@ -1,6 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { openIndex, catalog, stats, watermark, advanceWatermark, bigrams, queryTerms, selectQueryTerms } from '../src/db.js';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { openIndex, catalog, stats, watermark, advanceWatermark, bigrams, queryTerms, selectQueryTerms, SCHEMA_VERSION, REQUIRED_SCHEMA_OBJECTS } from '../src/db.js';
 import { write } from '../src/memory.js';
 
 const fresh = () => openIndex(':memory:');
@@ -98,4 +102,53 @@ test('v5 → v6：补出 b_items_live 部分索引（老库也要有）', () => 
   const idx = db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name='b_items_live'").get();
   assert.ok(idx, 'b_items_live 必须存在，否则 catalog() 的 INDEXED BY 会直接报错');
   db.close();
+});
+
+test('结构证明：清单与新建库逐项一致（加表/索引/触发器必须同步清单）', () => {
+  const db = fresh();
+  const actual = db.prepare("SELECT type, name FROM sqlite_master WHERE name NOT LIKE 'sqlite!_%' ESCAPE '!'").all()
+    .filter((r) => !r.name.startsWith('b_fts_'))   // FTS5 的 shadow 表由扩展自建，不是我们声明的
+    .map((r) => `${r.type}:${r.name}`)
+    .sort();
+  db.close();
+  assert.deepEqual(actual, [...REQUIRED_SCHEMA_OBJECTS].sort(),
+    '清单与新建库不一致：多出的对象补进 REQUIRED_SCHEMA_OBJECTS，写错的从清单删掉');
+});
+
+test('结构证明：版本号正确但缺索引 → openIndex 拒绝，不等 catalog() 才炸', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'mind-struct-index-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 20 }));
+  const file = join(dir, 'idx.db');
+  let db = openIndex(file);
+  seed(db, '缺索引前写的一条');
+  // 半途迁移的典型形态：版本号已经是 16，但这一步的索引没建出来。
+  db.exec('DROP INDEX b_items_live');
+  db.close();
+
+  assert.throws(() => openIndex(file), /缺少 1 项结构：index:b_items_live/);
+
+  // 拒绝打开 ≠ 动过数据：行还在，人工补回结构后照样能开。
+  const raw = new DatabaseSync(file);
+  try {
+    assert.equal(raw.prepare('SELECT COUNT(*) AS n FROM b_items').get().n, 1);
+    raw.exec("CREATE INDEX b_items_live ON b_items(scope_kind, scope_id) WHERE state IN ('active','disputed')");
+  } finally { raw.close(); }
+  db = openIndex(file);
+  assert.equal(Number(db.prepare('PRAGMA user_version').get().user_version), SCHEMA_VERSION);
+  db.close();
+});
+
+test('结构证明：缺表或缺触发器同样拒绝，消息点名缺项', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'mind-struct-table-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 20 }));
+  const file = join(dir, 'idx.db');
+  const db = openIndex(file);
+  db.exec('DROP TABLE b_evolve');
+  db.exec('DROP TRIGGER b_items_ai');
+  db.close();
+
+  assert.throws(() => openIndex(file), (e) =>
+    /缺少 2 项结构/.test(e.message)
+    && e.message.includes('table:b_evolve')
+    && e.message.includes('trigger:b_items_ai'));
 });
