@@ -11,7 +11,7 @@
  *
  * @module mind/org
  */
-import { catalog, orphans, scopeKey, viewerScopes } from './db.js';
+import { catalog, orphans, postsUsable, scopeKey, viewerScopes } from './db.js';
 import { duplicateMemoryGroups } from './health.js';
 /** 席位状态枚举。 */
 export const SEAT_STATES = ['active', 'archived'];
@@ -573,17 +573,21 @@ export function renderPending(db) {
   //     b_posts 空 ≠ 岗位不存在，那时报 orphan 全是假警报。
   //   · `seat:` 不看 b_posts，看 `b_seats` 里到底有没有席位：席位表空 = 还没开过席位，同样不报。
   //   假警报比不报更糟：它会训练人忽略整个「## 待处理」段。
-  const posts = loadPosts(db);
-  const postsUsable = posts.scanned && !posts.dirMissing;
+  //   判据本身只有一份：post: 用 db.js 的 postsUsable（写侧与重算共用），这里不再自己算一遍——
+  //   目录层自己判、DB 层另判，就是这条假警报曾经两次漏网的原因（DB 侧照记、这里照揭）。
+  let postsOk = false;
+  try { postsOk = postsUsable(db); } catch { postsOk = false; }
   let seatsKnown = false;
   try { seatsKnown = Number(db.prepare('SELECT COUNT(*) AS n FROM b_seats').get().n) > 0; } catch { seatsKnown = false; }
 
-  const list = orphans(db).filter((x) => (x.kind === 'post' ? postsUsable : seatsKnown));
+  const list = orphans(db).filter((x) => (x.kind === 'post' ? postsOk : seatsKnown));
   const byKind = {
     post: list.filter((x) => x.kind === 'post'),
     seat: list.filter((x) => x.kind === 'seat'),
   };
-  // 两行两份文案：处置动作不同（去补岗位卡 / 去开席位或改 scope），合并成一个数就没法照着做
+  // 两行两份文案：处置动作不同（去补岗位卡 / 去开席位或改 scope），合并成一个数就没法照着做。
+  // post: 的 id **就是岗位卡名**（卡文件 id / 文件名），真要补的是卡而不是同名座席位——
+  // 真库现场 art-p1 既是 b_seats 里的席位、又是无主 post: 的 id，只报 id 会被照着建错东西。
   for (const [kind, text] of [
     ['post', '条经验挂在未登记的岗位上'],
     ['seat', '条记忆挂在未开的席位上'],
@@ -591,7 +595,7 @@ export function renderPending(db) {
     const rows = byKind[kind];
     if (!rows.length) continue;
     const total = rows.reduce((a, x) => a + x.n, 0);
-    const names = rows.slice(0, 2).map((x) => x.id);
+    const names = rows.slice(0, 2).map((x) => (kind === 'post' ? `岗位卡 ${x.id}` : x.id));
     const more = rows.length > 2 ? ` 等 ${rows.length} 个` : '';
     lines.push(`⚠️ ${total} ${text}（${names.join('、')}${more}）`);
   }

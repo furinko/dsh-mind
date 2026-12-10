@@ -448,10 +448,18 @@ export function selectQueryTerms(text, limit = 6) {
  */
 export function openIndex(path) {
   const db = new DatabaseSync(path);
-  db.exec('PRAGMA journal_mode = WAL');
-  db.exec('PRAGMA synchronous = NORMAL');
-  ensureSchema(db);
-  return db;
+  // **迁移失败必须自己把连接关掉再抛**：`migrateFrom8` 拒绝改动非空 b_intents 是设计内的
+  // "中止"，但以前连接一直开着，Windows 上文件锁跟着进程走——调用方（测试 / 恢复脚本）
+  // 拿到的是一个删不掉、也重开不了的 idx.db。语义不变：照样抛，只是不泄漏句柄。
+  try {
+    db.exec('PRAGMA journal_mode = WAL');
+    db.exec('PRAGMA synchronous = NORMAL');
+    ensureSchema(db);
+    return db;
+  } catch (e) {
+    try { db.close(); } catch { /* 关不掉也别盖掉原始异常 */ }
+    throw e;
+  }
 }
 
 /**
@@ -1036,6 +1044,28 @@ export function seatIdOf(scopeId) {
 }
 
 /**
+ * 岗位投影（`b_posts`）此时是否可信——**`post:` 无主判定的唯一前提**。
+ * 它只是扫岗位目录得出的投影：还没扫过（`posts.scanned` 缺席）或目录不存在
+ * （`posts.dir_missing`）时表就是空的，**空 ≠ 岗位不存在**，那时所有 post: 经验都会被误判无主。
+ * 两个方向都要用这一份：`rebuildOrphans` / `bumpOrphanIfUnknown`（写侧）与目录层提醒。
+ *
+ * **调用期可能在迁移中**：`openIndex()` 建表后走到 `rebuildOrphans` 时，`b_evolve`
+ * 可能还没随迁移补齐（v2 → … → 当前 的那几条迁移就在半途调它）。表缺席 ≠ 扫过，
+ * 因此这里按"不可信"返回，而不是让 `no such table` 把整次迁移打断。
+ * @param {DatabaseSync} db
+ * @returns {boolean}
+ */
+export function postsUsable(db) {
+  const mark = (key) => {
+    let r;
+    try { r = db.prepare('SELECT value FROM b_evolve WHERE key = ?').get(key); }
+    catch { return 0; }                     // 迁移途中没有 b_evolve：判不出 = 不可信
+    return r ? Number(r.value) : 0;
+  };
+  return mark('posts.scanned') > 0 && mark('posts.dir_missing') === 0;
+}
+
+/**
  * 从 `b_items` 重算 `b_orphan_scope`（派生投影，随时可重建）。
  * **只在迁移/诊断里调**；写路径用的是 O(1) 的 `bumpOrphan`，不做反连接。
  *
@@ -1046,6 +1076,8 @@ export function seatIdOf(scopeId) {
  *   这是比"挂在未登记岗位"更隐蔽的一种洞。
  *
  * `seat:` 还没扫描过（席位表空）时**不报**：空表 ≠ 位置不存在，假警报会训练人忽略整段。
+ * `post:` 同理看扫描标记：`b_posts` 只是扫目录的投影，**从没扫过 / 目录不存在**时它是空的，
+ * 那时把每条岗位级经验都判成无主，正是注释警告过的假警报。判据与写路径共用 `postsUsable`。
  * @param {DatabaseSync} db
  */
 export function rebuildOrphans(db) {
@@ -1055,12 +1087,14 @@ export function rebuildOrphans(db) {
     SELECT i.scope_kind, i.scope_id, COUNT(*), MIN(i.created_at)
     FROM b_items i
     WHERE i.scope_kind = 'post'
+      AND ? = 1
       AND NOT EXISTS (SELECT 1 FROM b_posts p WHERE p.post_id = i.scope_id)
     GROUP BY i.scope_kind, i.scope_id
-  `).run();
+  `).run(postsUsable(db) ? 1 : 0);
   // 席位身份层：只有**确实存在过席位**（哪怕已归档）才算"席位表可信"，
-  // 空表说明还没开过席位，那时一条 seat: 记忆也判不出对错。
-  const seatsKnown = Number(db.prepare('SELECT COUNT(*) AS n FROM b_seats').get().n) > 0;
+  // 空表说明还没开过席位，那时一条 seat: 记忆也判不出对错。迁移途中表可能还没补齐 → 不可信。
+  let seatsKnown = false;
+  try { seatsKnown = Number(db.prepare('SELECT COUNT(*) AS n FROM b_seats').get().n) > 0; } catch { seatsKnown = false; }
   const seatIds = new Set(seatsKnown
     ? db.prepare('SELECT seat_id FROM b_seats').all().map((r) => r.seat_id)
     : []);
@@ -1094,6 +1128,8 @@ export function bumpOrphanIfUnknown(db, scope, now) {
   `).run(scope.kind, scope.id, now);
 
   if (scope.kind === 'post') {
+    // 岗位投影不可信时判不出对错，不记（与 rebuildOrphans、目录层同口径）
+    if (!postsUsable(db)) return;
     if (!db.prepare('SELECT 1 AS x FROM b_posts WHERE post_id = ?').get(scope.id)) rec();
     return;
   }

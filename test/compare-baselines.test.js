@@ -11,6 +11,10 @@ const ITEMS = [
   { id: 'i3', title: '用 draw 出图', state: 'active', scopeKind: 'org', scopeId: '', updatedAt: '3', kind: 'tool', toolVersion: 'draw@2' },
 ];
 
+// v3/v8 基线里 `b_evolve` 只记两条标量，且 v2 库那时还没有 b_evolve 表。
+// 迁移梯子中途就会调 `rebuildOrphans`（→ `postsUsable`），那里查不到 b_evolve 时必须
+// 判成"岗位投影不可信"并返回，不能顺手建表写标量——否则迁移出来的库会比出厂基线多行，
+// "迁移后"与"新建"两条路的数据形态就分叉了（postsUsable 的 catch 注释写的就是这条口径）。
 const V3_TABLES = ['b_evolve', 'b_items', 'b_posts', 'b_vocab', 'b_watermark'];
 const V8_TABLES = [...V3_TABLES, 'b_orphan_scope'].sort();
 const V3_COUNTS = { b_items: 3, b_vocab: 4, b_watermark: 1, b_posts: 0, b_evolve: 2 };

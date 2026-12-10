@@ -1,16 +1,16 @@
 # 当前状态（v3）
 
-Updated: 2026-12-08。**本文件只写"现在是什么样"，历史见 git 与本地完整历史标签。**
+Updated: 2026-12-10。**本文件只写"现在是什么样"，历史见 git 与本地完整历史标签。**
 
 ---
 
-## 一、数字（2026-12-08 P9 真实验收完成、Lead 已验收 done；历史累计项保留原口径）
+## 一、数字（2026-12-10 P10/P11 与 Lead 复验之后；历史累计项保留原口径）
 
 ```
-分支 main（本地提交未推；origin/main 当前 9e99790；完整 456 提交在 local-full-history/2026-11-30）
-版本 3.0.0-alpha.1 · 测试 439 全绿（含新增讨论 smoke，2026-12-08 P9 复核修复后实测）
-真库 ~/.dsh/mind-data/mind-index.db · 当前 schema v16；Lead 禁用→启用均 applied，6028 快照出现 discussionSeq/activityAt，最终 0c7878f 已加载
-b_items 169（active / disputed 141；其余保留历史，不物理删除）
+分支 main（本地提交未推；origin/main 当前 9e99790；领先数随每次本地提交变化，引用前重跑 git rev-list --count origin/main..HEAD）
+版本 3.0.0-alpha.1 · 测试 455 全绿（含 P10 两条 FTS 回归与 openIndex 解锁回归，2026-12-10 实测）
+真库 ~/.dsh/mind-data/mind-index.db · 当前 schema v16；运行中的插件仍是 6738470 的旧客户端，未重载
+b_items 187（active 150；superseded 33 / retired 4，历史保留不物理删除）
 b_seats 4（probe-owner 已归档）· b_intents 11（t-9 done；t10/t11 done）· b_projects 3（repos active，mind-no-handoff-probe cancelled，starport-dash done）· b_project_events 14 · b_attempts 10 · b_project_discussion 6（两条真实讨论与各自唯一 dispatch/receipt）
 工具面 10 个名字：8 个原语 + 2 个指路空壳
   实装 remember / recall / forget / correct / status / org / intent / discussion（含 submit artifacts · show）
@@ -204,6 +204,17 @@ b_seats 4（probe-owner 已归档）· b_intents 11（t-9 done；t10/t11 done）
 - **分支状态时点事实**：4 条旧记录（153/156 提交未推、已同步、远端单提交出厂版）经 2026-12-10 git 实测均为过期表述——当前为只有 `main`、远端 `9e99790` 共 36 个提交、本地领先 **18** 个。新建一条现状事实（`i_bcee7a8f`，`verified`，证据与计数命令定位齐全），4 条旧事实全部标记被它取代。
 - **新建结论**：`i_e0fd713d`「本机自动化须用绝对路径 node，PATH 里没有 node」method，证据为保留的 node 事实 + 席位侧一条独立事实（跨 scope，极性 supports），并带 2 步操作——成熟度直达 **actionable**（本库第一条可执行级条目）。现场的另一条同文重复事实未作第二证据留用（避免用同一句记录充两个独立证据），第二证据取席位侧的独立记录。
 - **写入与复核**：写前在线备份 `mind-index-2026-12-10T03-54-31-230Z-c78f1bb84f8c.db`（八表对齐、双边 ok）。单事务执行：坏边 0、有效边 21 → 23、结论级仍 8、可执行级 0 → 1、重复组 0；条目 184 → 186（+2 新建），active 155 → 150（−7 取代 +2 新建），superseded 25 → 32。写后新副本重跑评测：真实组仍 **72%（18/25）**、释义组 60%、crash 0，无回归。记录提交见 git log。
+
+## 一·二十四、Lead 复验 P10/P11 + 修 post: 无主假警报与迁移泄漏（2026-12-10，全量 455/455）
+
+- **先复验上一会话的结论，逐条落到证据**：全量 452/452、`SMOKE OK`、安装自检 13/13；真库 `user_version 16`、items 186、active 150 / superseded 32 / retired 4；`health` 无效边 0、有效边 23、可执行 1（`i_e0fd713d`）、重复组 0；两份 P11 备份文件在盘；评测器对真库重跑得 72% / 60% / crash 0。**唯一与记录不符的是分支时点事实**：`i_bcee7a8f` 记「领先 18 个提交」，但写下它的那次提交（`849deca`）本身就把计数推到 19，我这次复测也是 19——同一天的时点事实写进库即过期。
+- **真库更正（已写）**：先在线备份 `mind-index-2026-12-10T07-19-43-301Z-supersede18.db`（items 186、integrity ok），再单事务取代：`i_bcee7a8f` → `i_9676cb44`（「领先 origin/main 19 个提交」，证据与计数命令定位齐全，`supersedes` 图边），旧条正文一字不动。写后 `health` 无效边 0、有效边 23 不变，条目 186 → 187、superseded 32 → 33，评测无回归。
+- **修 1：`post:` 无主判定在岗位投影不可信时照样记（假警报）。** 真库「## 待处理 ⚠️ 3 条经验挂在未登记的岗位上（art-p1）」是**假警报**：`art-p1` 是 `b_seats` 里的**席位**，那 3 条记忆的 `scope_kind='post'` 指向一张不存在的岗位卡；而 `b_posts` 只是扫目录的投影，没扫过 / 目录不存在时它是空的。上一版只在**目录层**拦（`org.js`），`rebuildOrphans` 与写侧 `bumpOrphanIfUnknown` 照记，所以内部接口与 `health` 仍把这 3 条算成异常。现在判据只有一份 `db.js postsUsable()`（未扫过 / 目录不存在 / 迁移途中 `b_evolve` 缺席 一律判"不可信"），重算、写侧、目录层三处同一口径；`org.js` 不再自己算。目录层那一行同时写明「岗位卡 art-p1」，免得人去建同名座席位——建了照样不消警。
+- **修 2：`openIndex` 迁移中止时泄漏连接（Windows 文件锁）。** `ensureSchema` 抛错时（如 `migrateFrom8` 拒绝 DROP 非空 `b_intents`）连接被一路带着往上抛，句柄锁着 `idx.db`：调用方拿到的是**删不掉、也重开不了**的库。副作用是测试收尾 `rmSync` 抛 EPERM，**把真正的断言失败盖掉**，并在 `%TEMP%` 漏目录（本次实测漏过 4766 个 `mind-*`）。现在 `openIndex` 失败路径先 `close()` 再抛，语义不变。同批把 4 条迁移用例改成"错误路径也先关库、删不掉只警告"，断言失败不再被 EPERM 遮蔽。
+- **修 3（顺手的口径陷阱）**：`rebuildOrphans` 在 v2→v3→…→v16 的迁移半途被调用，那时 `b_evolve` / `b_seats` 可能还没建；`postsUsable` 与席位判据都改成"表缺席 = 判不出 = 不可信"，并且**不**顺手建表写标量——否则迁移出来的库会比出厂基线多行（`compare-baselines` 的 v3/v8 基线对不上）。
+- **回归与变异校准**：新增 `test/unlock.test.js`（独立子进程里开坏库再删目录，判据落在文件而非管道）+ `test/org.test.js` 两条（重算同口径、岗位卡文案）。5 处修复逐条撤回，**5/5 咬红**：撤 `rebuildOrphans` 前提 → 重建用例红；撤写侧前提 → truncate/dir_missing 用例红；撤「岗位卡」前缀 → 5 条红（含新增那条）；撤 `close()` → `LOCKED:EPERM:idx.db,idx.db-shm,idx.db-wal`；撤「未扫过=不可信」→ 2 条红。还原后全绿。
+- **当前实测**：全量 **455/455**、`SMOKE OK`、安装自检 13 项 `SELFTEST OK`、`git diff --check` 通过；整跑后 `%TEMP%` 只剩历史遗留目录（`mind-mig*` 已归零）。
+- **未做 / 未验证**：**未重载**（GUI 仍跑 6738470 的旧客户端，`~` 查询崩溃修复与这些改动都要禁用→启用才生效）；**未推送**；`art-p1` 那 3 条 `post:` 经验的**归属**没动——它们是 sessionBlock 里「⛔ 我的席位 repos/art-p1（岗位 art-p1 不存在）」那条陈旧记录的产物，改成 `seat:` 得先知道当时是给谁写的，属于判断而非机械修正，等有人拍板。`index.test.js` / `preflight.test.js` 另有 32 个临时目录在整跑时删不掉（同样是不关就 `rmSync` 的老毛病，清理代码本身不失败），未逐个改。
 
 ## 二、端到端链路（每一环都有真机证据或生产入口用例）
 

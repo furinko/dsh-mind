@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { indexPosts } from '../src/posts.js';
-import { openIndex, parseScope, scopeKey, SCHEMA_VERSION, orphans, truncate } from '../src/db.js';
+import { openIndex, parseScope, rebuildOrphans, scopeKey, SCHEMA_VERSION, orphans, truncate } from '../src/db.js';
+import { memoryHealth } from '../src/health.js';
 import { write } from '../src/memory.js';
 import { openSeat, archiveSeat, setSkillRefs, seatStatus, renderSeats, sessionBlock,
   markAllSkillRefsStale, refreshSkillRefs, noteSkillsSeen, SEAT_STATE_RANK, stateOf } from '../src/org.js';
@@ -48,9 +49,22 @@ test('写入两种 scope：org / project 各自落到正确两列', () => {
   db.close();
 });
 
+/**
+ * 迁移用例的收尾保全：**先关库再删目录**，且删不掉不许覆盖原始断言失败。
+ * Windows 上没关的 sqlite 文件锁会让 rmSync 抛 EPERM——原来的写法在断言失败时
+ * 恰好跳过 db.close()，于是人看到的是 EPERM 而不是真正的错，还在 %TEMP% 漏一个目录。
+ */
+function safeClose(db) { try { db?.close(); } catch { /* 已关或未打开 */ } }
+
+function bestEffortRm(dir, label) {
+  try { rmSync(dir, { recursive: true, force: true }); }
+  catch (e) { console.warn(`[cleanup] 删不掉 ${label} 临时目录：${e?.code ?? e}`); }
+}
+
 test('v2 → v3 就地迁移：org 与 project 两种 scope 拆对，且不丢行', () => {
   const dir = mkdtempSync(join(tmpdir(), 'mind-mig-'));
   const file = join(dir, 'idx.db');
+  let db;
   try {
     // 造一个 v2 形态的库（只有 scope 单列 + user_version = 2）
     const v2 = new DatabaseSync(file);
@@ -75,7 +89,7 @@ test('v2 → v3 就地迁移：org 与 project 两种 scope 拆对，且不丢�
     `);
     v2.close();
 
-    const db = openIndex(file);                          // 触发迁移
+    db = openIndex(file);                                // 触发迁移
     assert.equal(Number(db.prepare('PRAGMA user_version').get().user_version), SCHEMA_VERSION);
     assert.equal(db.prepare('SELECT COUNT(*) AS n FROM b_items').get().n, 3, '迁移不许丢行');
 
@@ -90,9 +104,9 @@ test('v2 → v3 就地迁移：org 与 project 两种 scope 拆对，且不丢�
     // 两张组织表也要补上
     const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((r) => r.name);
     assert.ok(tables.includes('b_seats') && tables.includes('b_skill_refs'), '迁移要补建组织表');
-    db.close();
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    safeClose(db);
+    bestEffortRm(dir, 'mind-mig-');
   }
 });
 
@@ -102,6 +116,7 @@ test('v2 → v3 就地迁移：无法解析的 scope 归 org 但必须留痕', (
   const warns = [];
   const origWarn = console.warn;
   console.warn = (...a) => warns.push(a.join(' '));
+  let db;
   try {
     const v2 = new DatabaseSync(file);
     v2.exec(`
@@ -122,16 +137,16 @@ test('v2 → v3 就地迁移：无法解析的 scope 归 org 但必须留痕', (
     `);
     v2.close();
 
-    const db = openIndex(file);
+    db = openIndex(file);
     const row = db.prepare("SELECT scope_kind, scope_id FROM b_items WHERE id='i_bad'").get();
     assert.deepEqual({ ...row }, { scope_kind: 'org', scope_id: '' }, '无法解析时按 org 兜底');
     assert.equal(warns.length, 1, '必须 warn，不能静默归 org');
     assert.match(warns[0], /1 条 scope 无法解析/);
     assert.match(warns[0], /group:mystery/, '警告要能定位到具体值');
-    db.close();
   } finally {
+    safeClose(db);
     console.warn = origWarn;
-    rmSync(dir, { recursive: true, force: true });
+    bestEffortRm(dir, 'mind-mig2-');
   }
 });
 
@@ -521,6 +536,7 @@ test('四态重叠时的优先级：岗位缺失 > 无 skills 服务 > 缺技能
 test('v3 → v4 就地迁移：补 if_wrong 列，旧行留 NULL，不丢行', () => {
   const dir = mkdtempSync(join(tmpdir(), 'mind-mig4-'));
   const file = join(dir, 'idx.db');
+  let db;
   try {
     const v3 = new DatabaseSync(file);
     v3.exec(`
@@ -542,7 +558,7 @@ test('v3 → v4 就地迁移：补 if_wrong 列，旧行留 NULL，不丢行', (
     `);
     v3.close();
 
-    const db = openIndex(file);
+    db = openIndex(file);
     assert.equal(Number(db.prepare('PRAGMA user_version').get().user_version), SCHEMA_VERSION,
       'v3 库要一路迁到当前版本（3 → 4 → 5）');
     const cols = db.prepare('PRAGMA table_info(b_items)').all().map((r) => r.name);
@@ -550,15 +566,16 @@ test('v3 → v4 就地迁移：补 if_wrong 列，旧行留 NULL，不丢行', (
     const row = db.prepare("SELECT if_wrong FROM b_items WHERE id='i_old'").get();
     assert.equal(row.if_wrong, null, '旧行不编造反事实，留 NULL');
     assert.equal(db.prepare('SELECT COUNT(*) AS n FROM b_items').get().n, 1, '不丢行');
-    db.close();
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    safeClose(db);
+    bestEffortRm(dir, 'mind-mig4-');
   }
 });
 
 test('v6 → v7：b_vocab 拆两列并从 b_items 重算，逐 scope 计数不变', () => {
   const dir = mkdtempSync(join(tmpdir(), 'mind-mig7-'));
   const file = join(dir, 'idx.db');
+  let db;
   try {
     const v6 = new DatabaseSync(file);
     v6.exec(`
@@ -586,7 +603,7 @@ test('v6 → v7：b_vocab 拆两列并从 b_items 重算，逐 scope 计数不�
     `);
     v6.close();
 
-    const db = openIndex(file);
+    db = openIndex(file);
     const cols = db.prepare('PRAGMA table_info(b_vocab)').all().map((r) => r.name);
     assert.ok(cols.includes('scope_kind') && cols.includes('scope_id'), 'v7 必须拆两列');
     assert.ok(!cols.includes('scope'), '旧单列必须消失');
@@ -596,9 +613,9 @@ test('v6 → v7：b_vocab 拆两列并从 b_items 重算，逐 scope 计数不�
       ['post', 'art-lead', 'lesson', 2],       // 含 retired，行数与迁移前一致
       ['project', 'gameX', 'method', 1],
     ]);
-    db.close();
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    safeClose(db);
+    bestEffortRm(dir, 'mind-mig7-');
   }
 });
 
@@ -618,7 +635,7 @@ test('无主 scope：写进去照样成功，但目录层「## 待处理」必�
 
     const block = sessionBlock(db, { knownPosts: new Set() });
     assert.match(block, /## 待处理/, '非空时必须有这一段');
-    assert.match(block, /⚠️ 1 条经验挂在未登记的岗位上（art-laed）/);
+    assert.match(block, /⚠️ 1 条经验挂在未登记的岗位上（岗位卡 art-laed）/);
     assert.deepEqual(orphans(db), [{ kind: 'post', id: 'art-laed', n: 1 }]);
   } finally {
     rmSync(empty, { recursive: true, force: true });
@@ -640,7 +657,7 @@ test('## 待处理：待验收与无主岗位**各自独立成行**（处置动�
 
     const block = sessionBlock(db, { knownPosts: new Set() });
     assert.match(block, /⏳ 1 条已交卷待验收（t-9）/, '待验收要自己一行');
-    assert.match(block, /⚠️ 1 条经验挂在未登记的岗位上（art-laed）/, 'orphan 要自己一行');
+    assert.match(block, /⚠️ 1 条经验挂在未登记的岗位上（岗位卡 art-laed）/, 'orphan 要自己一行');
     const lines = block.split('\n').filter((l) => l.startsWith('⏳') || l.startsWith('⚠️'));
     assert.equal(lines.length, 2, '两行必须分开——一个去验收、一个去补岗位卡');
   } finally {
@@ -663,7 +680,7 @@ test('无主 scope：同一岗位写 3 条显示 3（不是 3 行）；扫到卡
     }
     const block = sessionBlock(db);
     assert.equal((block.match(/## 待处理/g) ?? []).length, 1, '只渲染一段，不是三条');
-    assert.match(block, /⚠️ 3 条经验挂在未登记的岗位上（ghost）/);
+    assert.match(block, /⚠️ 3 条经验挂在未登记的岗位上（岗位卡 ghost）/);
 
     // 建卡并重扫 → 权威重算，该行消失
     writeFileSync(join(dir, 'ghost.md'), [
@@ -716,6 +733,12 @@ test('扫描状态不可信时不发 orphan 告警：truncate 之后 / dir_missi
     assert.equal(db.prepare('SELECT COUNT(*) AS n FROM b_items').get().n, 1, 'b_items 仍有那条 lesson');
     assert.ok(!sessionBlock(db).includes('## 待处理'),
       'truncate 清掉了扫描标记 → b_posts 不可信 → 不许报 orphan');
+    // **光栅栏不算**：目录层与体检不再展示，但写侧还在往 b_orphan_scope 记账的话，
+    // 下一个读到这张内部接口的人 / 报表会把"3 条挂在 art-p1"当真（真库就是这么攒出 3 条的）。
+    assert.deepEqual(orphans(db), [], '扫描标记不在 → 内部接口也不许编出无主岗位');
+    const h = memoryHealth(db);
+    assert.equal(h.summary.orphans, 0, '体检同样不许把不可信投影算成异常');
+    assert.notEqual(h.summary.status, 'attention', '没有别的异常时，不该因为不可信投影挂 attention');
   } finally {
     rmSync(dir, { recursive: true, force: true });
     db.close();
@@ -730,10 +753,56 @@ test('扫描状态不可信时不发 orphan 告警：truncate 之后 / dir_missi
       kind: 'lesson', title: '目录不存在时写的岗位经验', sourceType: 'verified',
       evidence: '核对过', supports: [], ifWrong: '行为会不同', scope: 'post:ghost2',
     });
-    assert.deepEqual(orphans(db2), [{ kind: 'post', id: 'ghost2', n: 1 }], '记账照常累计');
-    assert.ok(!sessionBlock(db2).includes('## 待处理'), '但目录层不显示（等真扫到再决定）');
+    assert.deepEqual(orphans(db2), [], '目录不存在 → 岗位是否存在判不出，不许记账');
+    assert.ok(!sessionBlock(db2).includes('## 待处理'), '目录层同样不显示（等真扫到再决定）');
   } finally {
     db2.close();
+  }
+});
+
+test('扫描状态不可信时：重建也不许把 post: 经验判成无主；可信后才判（两份实现同一口径）', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'mind-orphan-rebuild-'));
+  try {
+    // 从未扫过：新库先写了几条岗位级经验，岗位目录还没扫
+    const db = fresh();
+    write(db, {
+      kind: 'lesson', title: '还没扫过岗位目录时的经验', sourceType: 'verified',
+      evidence: '核对过', supports: [], ifWrong: '行为会不同', scope: 'post:art-p1',
+    });
+    assert.deepEqual(orphans(db), [], '没扫过就不判');
+
+    rebuildOrphans(db);
+    assert.deepEqual(orphans(db), [], '重算与增量同判据：未扫过时一条都不许判无主');
+
+    // 真扫过一次（空目录）→ 仍然是真无主，**不能**把"可信时的正常判定"一起挡掉
+    await indexPosts(db, { dir, skills: { get: async () => undefined } });
+    rebuildOrphans(db);
+    const row = orphans(db).find((o) => o.id === 'art-p1');
+    assert.ok(row, '扫过之后仍然是真无主 → 必须判出来');
+    assert.equal(row.n, 1);
+    assert.match(sessionBlock(db), /⚠️ 1 条经验挂在未登记的岗位上（岗位卡 art-p1）/);
+    db.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('## 待处理：无主岗位那一行写明补的是**岗位卡**，不是去建同名座席位', async () => {
+  const db = fresh();
+  const empty = mkdtempSync(join(tmpdir(), 'mind-empty-card-'));
+  try {
+    await indexPosts(db, { dir: empty, skills: { get: async () => undefined } });
+    // 真库现场：art-p1 是 b_seats 里的**席位**，b_posts 里没有这张卡。
+    // 只报 id 会被照着去建/改座席位，建了照样不消警。
+    write(db, {
+      kind: 'lesson', title: '挂在 art-p1 岗位上的经验', sourceType: 'verified',
+      evidence: '核对过', supports: [], ifWrong: '行为会不同', scope: 'post:art-p1',
+    });
+    assert.match(sessionBlock(db), /⚠️ 1 条经验挂在未登记的岗位上（岗位卡 art-p1）/,
+      '要让人一眼知道该补哪张卡');
+  } finally {
+    rmSync(empty, { recursive: true, force: true });
+    db.close();
   }
 });
 
@@ -812,6 +881,10 @@ test('v8 → v9 校准：b_intents 非空时必须抛错中止，且版本号不
     const file = makeV8(dir, { intents: [{ id: 't-1', goal: '旧目标', project: 'gameX' }] });
     assert.throws(() => openIndex(file), /b_intents 非空（1 行）/, '非空要中止，不许 DROP 别人的任务');
 
+    // **中止也要放掉句柄**：openIndex 在 ensureSchema 抛错时若直接往上抛、没关连接，
+    // Windows 上这把文件锁跟着进程走——调用方拿到的是一个删不掉、也重开不了的库。
+    // 以前这条用例在 finally 里吞掉 EPERM、只在 %TEMP% 漏一个目录，没人看见。
+    // 回归断言放在 unlock.test.js（独立进程里开一个坏库再删目录），这里保持原判据不变。
     const side = new DatabaseSync(file);
     try {
       assert.equal(Number(side.prepare('PRAGMA user_version').get().user_version), 8,
@@ -820,6 +893,6 @@ test('v8 → v9 校准：b_intents 非空时必须抛错中止，且版本号不
       assert.equal(side.prepare("SELECT goal FROM b_intents WHERE id = 't-1'").get().goal, '旧目标');
     } finally { side.close(); }
   } finally {
-    try { rmSync(dir, { recursive: true, force: true }); } catch { /* 连接还开着 */ }
+    try { rmSync(dir, { recursive: true, force: true }); } catch { /* 兜底 */ }
   }
 });
