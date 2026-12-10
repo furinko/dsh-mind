@@ -10,7 +10,7 @@ Updated: 2026-12-10。**本文件只写"现在是什么样"，历史见 git 与�
 分支 main（本地提交未推；origin/main 当前 9e99790；领先数随每次本地提交变化，引用前重跑 git rev-list --count origin/main..HEAD）
 版本 3.0.0-alpha.1 · 测试 455 全绿（含 P10 两条 FTS 回归与 openIndex 解锁回归，2026-12-10 实测）
 真库 ~/.dsh/mind-data/mind-index.db · 当前 schema v16；运行中的插件仍是 6738470 的旧客户端，未重载
-b_items 187（active 150；superseded 33 / retired 4，历史保留不物理删除）
+b_items 192（active 152；superseded 36 / retired 4，历史保留不物理删除）· health status=ok、orphans 0、无效边 0、重复组 0
 b_seats 4（probe-owner 已归档）· b_intents 11（t-9 done；t10/t11 done）· b_projects 3（repos active，mind-no-handoff-probe cancelled，starport-dash done）· b_project_events 14 · b_attempts 10 · b_project_discussion 6（两条真实讨论与各自唯一 dispatch/receipt）
 工具面 10 个名字：8 个原语 + 2 个指路空壳
   实装 remember / recall / forget / correct / status / org / intent / discussion（含 submit artifacts · show）
@@ -215,6 +215,14 @@ b_seats 4（probe-owner 已归档）· b_intents 11（t-9 done；t10/t11 done）
 - **回归与变异校准**：新增 `test/unlock.test.js`（独立子进程里开坏库再删目录，判据落在文件而非管道）+ `test/org.test.js` 两条（重算同口径、岗位卡文案）。5 处修复逐条撤回，**5/5 咬红**：撤 `rebuildOrphans` 前提 → 重建用例红；撤写侧前提 → truncate/dir_missing 用例红；撤「岗位卡」前缀 → 5 条红（含新增那条）；撤 `close()` → `LOCKED:EPERM:idx.db,idx.db-shm,idx.db-wal`；撤「未扫过=不可信」→ 2 条红。还原后全绿。
 - **当前实测**：全量 **455/455**、`SMOKE OK`、安装自检 13 项 `SELFTEST OK`、`git diff --check` 通过；整跑后 `%TEMP%` 只剩历史遗留目录（`mind-mig*` 已归零）。
 - **未做 / 未验证**：**未重载**（GUI 仍跑 6738470 的旧客户端，`~` 查询崩溃修复与这些改动都要禁用→启用才生效）；**未推送**；`art-p1` 那 3 条 `post:` 经验的**归属**没动——它们是 sessionBlock 里「⛔ 我的席位 repos/art-p1（岗位 art-p1 不存在）」那条陈旧记录的产物，改成 `seat:` 得先知道当时是给谁写的，属于判断而非机械修正，等有人拍板。`index.test.js` / `preflight.test.js` 另有 32 个临时目录在整跑时删不掉（同样是不关就 `rmSync` 的老毛病，清理代码本身不失败），未逐个改。
+
+### 追加：art-p1 三条经验改挂席位 + 无主计数只数 live（2026-12-10 晚）
+
+- **拍板与执行**：三条误挂 `post:art-p1` 的经验（PowerShell 中文乱码、linkedom 做 UI 测试、改 UI 后变异验证）核实为**插件工程经验**，用户拍板改挂 `seat:repos/art-p1`——该席位 `post_id=plugin-eng`，与这三条的内容同源。写前在线备份 `mind-index-2026-12-10T07-24-40-150Z-rescope-artp1.db`，dry-run 预估重复组 0 后才动手。三条各走 supersede（旧行 superseded 留痕、`supersedes` 图边）：`i_4c082879→i_4f45afff`、`i_9919eeb9→i_b9c5bbf5`、`i_597163d4→i_85432eaa`；正文/证据/ifWrong 一字不改。
+- **执行中发现真 bug（已修）**：改挂后 `rebuildOrphans` 清掉了旧组再按库存**重新算出「3 条挂在 art-p1」**——它数的是 `b_items` 里**所有状态**的行，取代后留在原 scope 的历史行也算。于是：改完了、人也在别处了，告警却永不消失（真库现场 `orphan_scope` 的确仍显示 3）。修复：重建**只数 live（active/disputed）**，席位侧同一口径；口径与 `catalog()` 的 live 一致——写进库但不可检索的条目才值得报警。
+- **复核**：真库 `health status=ok`、orphans 0、无效边 0、重复组 0；`post:art-p1` 只剩 3 条 superseded，`seat:repos/art-p1` live 7 条。全量 **456/456**（新增 1 条 live-only 回归）、`SMOKE OK`、自检 13/13。评测重跑仍 72% / 60% / crash 0。
+- **仍未做**：未重载、未推送；`index.test.js` / `preflight.test.js` 那 32 个临时目录未逐个改。
+
 
 ## 二、端到端链路（每一环都有真机证据或生产入口用例）
 

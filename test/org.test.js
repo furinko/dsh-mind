@@ -7,7 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { indexPosts } from '../src/posts.js';
 import { openIndex, parseScope, rebuildOrphans, scopeKey, SCHEMA_VERSION, orphans, truncate } from '../src/db.js';
 import { memoryHealth } from '../src/health.js';
-import { write } from '../src/memory.js';
+import { write, setState } from '../src/memory.js';
 import { openSeat, archiveSeat, setSkillRefs, seatStatus, renderSeats, sessionBlock,
   markAllSkillRefsStale, refreshSkillRefs, noteSkillsSeen, SEAT_STATE_RANK, stateOf } from '../src/org.js';
 
@@ -800,6 +800,39 @@ test('## 待处理：无主岗位那一行写明补的是**岗位卡**，不是�
     });
     assert.match(sessionBlock(db), /⚠️ 1 条经验挂在未登记的岗位上（岗位卡 art-p1）/,
       '要让人一眼知道该补哪张卡');
+  } finally {
+    rmSync(empty, { recursive: true, force: true });
+    db.close();
+  }
+});
+
+test('无主岗位只数 live：取代掉的历史行不许让序号停在旧值（真库 art-p1 就是这么卡住的）', async () => {
+  const db = fresh();
+  const empty = mkdtempSync(join(tmpdir(), 'mind-empty-live-'));
+  try {
+    await indexPosts(db, { dir: empty, skills: { get: async () => undefined } });
+    for (let i = 1; i <= 3; i++) {
+      write(db, {
+        kind: 'lesson', title: `将被取代的第 ${i} 条`, sourceType: 'verified',
+        evidence: '核对过', supports: [], ifWrong: '行为会不同', scope: 'post:art-p1',
+      });
+    }
+    assert.match(sessionBlock(db), /⚠️ 3 条经验挂在未登记的岗位上（岗位卡 art-p1）/, '三条 live 时照报');
+
+    // 把三条都"改挂别处"：旧行 superseded、新行进席位 scope（模拟 rescope）
+    const ids = db.prepare("SELECT id FROM b_items WHERE scope_id = 'art-p1' AND state = 'active' ORDER BY id").all().map((r) => r.id);
+    for (const id of ids) {
+      setState(db, id, 'superseded');
+      write(db, {
+        kind: 'lesson', title: `已改挂的第 ${id} 条`, sourceType: 'verified',
+        evidence: '核对过', supports: [], ifWrong: '行为会不同', scope: 'seat:repos/art-p1',
+      });
+    }
+
+    rebuildOrphans(db);
+    assert.deepEqual(orphans(db), [], '死行不算无主——没有人需要去补一张卡给它们');
+    assert.ok(!sessionBlock(db).includes('挂在未登记的岗位上'), '目录层也不再报');
+    assert.equal(memoryHealth(db).summary.orphans, 0, '体检同理');
   } finally {
     rmSync(empty, { recursive: true, force: true });
     db.close();

@@ -1078,6 +1078,11 @@ export function postsUsable(db) {
  * `seat:` 还没扫描过（席位表空）时**不报**：空表 ≠ 位置不存在，假警报会训练人忽略整段。
  * `post:` 同理看扫描标记：`b_posts` 只是扫目录的投影，**从没扫过 / 目录不存在**时它是空的，
  * 那时把每条岗位级经验都判成无主，正是注释警告过的假警报。判据与写路径共用 `postsUsable`。
+ *
+ * ⚠ **只数 live（active/disputed）的条目**：取代后留在同一 scope 的历史行（superseded/retired）
+ * 不需要有人去补岗位卡——它们的后人已经在别处了。把死行也算进去，序号「N 条」会永远停在旧值，
+ * 真库现场就是清完之后 orphan 表仍显示「3 条挂在 art-p1」。
+ * 计数口径与 `catalog()` 的 live 一致：写进库但不可检索的条目，才值得报警。
  * @param {DatabaseSync} db
  */
 export function rebuildOrphans(db) {
@@ -1087,6 +1092,7 @@ export function rebuildOrphans(db) {
     SELECT i.scope_kind, i.scope_id, COUNT(*), MIN(i.created_at)
     FROM b_items i
     WHERE i.scope_kind = 'post'
+      AND i.state IN ('active', 'disputed')
       AND ? = 1
       AND NOT EXISTS (SELECT 1 FROM b_posts p WHERE p.post_id = i.scope_id)
     GROUP BY i.scope_kind, i.scope_id
@@ -1101,7 +1107,7 @@ export function rebuildOrphans(db) {
   const seatRows = seatsKnown
     ? db.prepare(`
       SELECT scope_id, COUNT(*) AS n, MIN(created_at) AS first
-      FROM b_items WHERE scope_kind = 'seat' GROUP BY scope_id
+      FROM b_items WHERE scope_kind = 'seat' AND state IN ('active', 'disputed') GROUP BY scope_id
     `).all()
     : [];
   const ins = db.prepare('INSERT INTO b_orphan_scope(scope_kind, scope_id, n, first_seen) VALUES(?,?,?,?)');
