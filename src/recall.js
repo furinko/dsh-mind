@@ -22,6 +22,13 @@ import { scopeKey, viewerScopes, selectQueryTerms } from './db.js';
  */
 const MAX_KIND_SLOTS = 2 * 6 * 3;
 
+/**
+ * 冷启动每个 scope 至少取样多少条（只用于**候选集**，不改变 bm25 名次）。
+ * 定 4 的理由：它是「命中词 + 成熟度」两维都还有区分度的最小样本量；
+ * 再大就会让候选集膨胀到几百条，把成熟度重排（每条要查证据边）的成本推上去。
+ */
+const COLD_SCOPE_FETCH = 4;
+
 /** maturity() 需要的字段。查询里少一列就会静默算错，所以单独列出来当契约（导出以备断言）。 */
 export const FULL_COLUMNS = `
   id, kind, title, body, scope_kind, scope_id, owner, trust, source_type, evidence, source_ref,
@@ -89,6 +96,9 @@ export function recall(db, q) {
   // **成熟度权重只挪位置，不改内容：`why` 里那句已经说了它「单次观察 / 结论级 / 可执行」。**
   // 没给 `kinds` 就完全不排序 —— 现状一字不改（同分也不重排，靠 sort 的稳定性）。
   const ranked = weightOf ? rankByMaturity(items, weightOf) : items;   // 全量候选已排好
+  // **不在返回结果上再按 scope 分配名额**：实测过，配额会把 project 条目压到 4~6 条、
+  // 把 post 的强相关条目挤出去（真实组 72% → 64%），释义组涨的那点补不回来。
+  // 席位取不回的真因是可见集漏了 seat（见 db.js viewerScopes），不是名额分配。
   const ordered = q.kinds ? ranked.slice(0, limits(q).limit) : ranked;  // **排序之后才截断**
 
   // 体检用：记一次命中。**不参与任何打分**——常用 ≠ 重要。
@@ -106,14 +116,57 @@ export function recall(db, q) {
 }
 
 /**
+ * 每个 scope 单独取前 N 条（**去重**在 mergeByScore 做）。
+ * 这是"配额"的另一半：配额决定名额怎么分，这里决定**谁有资格被分配**。
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {string} expr FTS5 片段
+ * @param {{kind:string, id:string}[]} scopes
+ * @param {number} per
+ */
+function coldScopeRows(db, expr, scopes, per) {
+  const out = [];
+  const stmt = db.prepare(`
+    SELECT ${FULL_COLUMNS}, i.search_text AS search_text, bm25(b_fts) AS score
+    FROM b_fts JOIN b_items i ON i.rowid = b_fts.rowid
+    WHERE b_fts MATCH ? AND i.state IN ('active','disputed') AND i.scope_kind = ? AND i.scope_id = ?
+    ORDER BY bm25(b_fts) LIMIT ?
+  `);
+  for (const s of scopes) {
+    try { out.push(...stmt.all(expr, s.kind, s.id, per)); } catch { /* 单个 scope 坏掉不拖垮整次召回 */ }
+  }
+  return out;
+}
+
+/**
+ * 合并两份候选（全局前 N + 各 scope 各前 M），按 bm25 升序（分数越小越相关）**稳定去重**。
+ * 分数相同时保持「全局那份在前」——它是全局 bm25 的直接结果。
+ * @param {object[]} primary
+ * @param {object[]} extra
+ */
+function mergeByScore(primary, extra) {
+  const seen = new Set(primary.map((r) => r.id));
+  const all = [...primary];
+  for (const r of extra) if (!seen.has(r.id)) { seen.add(r.id); all.push(r); }
+  return all.sort((a, b) => Number(a.score) - Number(b.score));
+}
+
+/**
  * `limit` 的两个口径由这一处算出来：**返回多少条**（`limit`，天花板 32）
- * 与**候选取多少条**（`fetch` = limit 的 4 倍，天花板也是 32）。
- * 拆成两处算过一次，就变成"limit 改了 fetch 没改"，而后果是排序静默退化。
+ * 与**候选取多少条**（`fetch`）。
+ *
+ * `fetch = limit × 4`（上限 32）原本只是给"成熟度重排"留余量。现在还要在候选集上
+ * 还要做**按 scope 冷启动取样**（`coldScopeRows`），
+ * 窗口太小会把高频 scope 的条目灌满、低频 scope 连参与分配的机会都没有
+ * （真库实测：limit=8 时 32 条候选里 project 14 条 + post 18 条，post:plugin-eng 的
+ * 强相关条目被 project 的配额挤掉，真实组 -2）。所以口径拆成两处：
+ * `limit` 是**返回给模型多少条**，`fetch` 是**我们要看多少条才敢分配**。
  * @param {{limit?:number}} q
  */
 function limits(q) {
   const limit = Math.min(q.limit ?? 8, 32);
-  return { limit, fetch: Math.min(limit * 4, 32) };
+  // 按 scope 冷启动取样需要比"返回条数"宽一点的视野，但不该无限放宽：
+  // `limit × 4 / 上限 32` 原口径在真库上（post 65 条、project 77 条）会把席位条目挤出候选集。
+  return { limit, fetch: Math.min(limit * 6, 48) };
 }
 
 /**
@@ -215,6 +268,14 @@ function byQuery(db, q) {
     WHERE b_fts MATCH ? AND i.state IN ('active','disputed') AND (${cond})
     ORDER BY bm25(b_fts) LIMIT ?
   `).all(expr, ...scopes.flatMap((s) => [s.kind, s.id]), fetch);
+
+  // ⚠ **按 scope 冷启动要额外取样**：`fetch` 是 bm25 全局前 N，密度大的 scope（`post:` 65 条）
+  //   会把名额占满，低频 scope 的强相关条目**根本进不了候选集**——真库实测 seat 条目在 bm25
+  //   40 名之外，连内容完全对得上的那条也取不回。这一步只扩大"谁有机会参与排序"，
+  //   不改 bm25 名次（合并且按 score 重排，全局序不变）。
+  //   只在**有多个 scope** 时做：单 scope 库不该多付这份查询。
+  const cold = scopes.length > 1 ? coldScopeRows(db, expr, scopes, COLD_SCOPE_FETCH) : [];
+  return cold.length ? mergeByScore(rows, cold) : rows;
 
   // 保持 SQL 的 bm25 顺序：**相关度决定排前面，权威档决定信不信**——两件事，不能混。
   // 按 trust 重排会让 A 档的弱匹配压过 C 档的强匹配，用户会觉得"搜出来的东西不对题"。

@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { openIndex, viewerScopes, orphans, rebuildOrphans, seatIdOf, selectQueryTerms } from '../src/db.js';
 import { openSeat } from '../src/org.js';
 import { write } from '../src/memory.js';
+import { recall } from '../src/recall.js';
 
 /**
  * 「构造可见 scope 集合」这件事只能有一处。
@@ -60,6 +61,25 @@ test('viewerScopes 的行为：org + 各项目 + 本席位 + 本席位所属岗�
     { kind: 'org', id: '' },
     { kind: 'seat', id: 'ghost' },
   ]);
+  db.close();
+});
+
+test('根会话 Lead 可见集必须含 seat：席位私有经验对 Lead 按 query 与按 ids 都要取得到', () => {
+  const db = openIndex(':memory:');
+  openSeat(db, { seat_id: 'art-p1', post_id: 'plugin-eng', project_id: 'repos' });
+  const scopes = viewerScopes(db, { member: 'lead', lead: true });
+  assert.ok(scopes.some((x) => x.kind === 'seat' && x.id === 'repos/art-p1'),
+    'Lead 是组织级身份，recall 的 ids 闸门注释就写着「包含其他席位的私有条目」');
+  assert.ok(scopes.some((x) => x.kind === 'seat' && x.id === 'art-p1'), '旧短形式也要收（旧条目用的它）');
+
+  // 行为级：真写一条席位私有经验，Lead 按 query 必须取得到
+  write(db, {
+    kind: 'lesson', title: '席位私有经验必须能被 Lead 检索到', sourceType: 'verified',
+    evidence: '核对过', supports: [], ifWrong: '席位私有经验会写了却取不回',
+    scope: 'seat:repos/art-p1',
+  });
+  const hit = recall(db, { query: '席位私有经验', viewer: { member: 'lead', lead: true }, limit: 8 });
+  assert.ok(hit.items.some((x) => x.scope === 'seat:repos/art-p1'), '按 query 取不到 = 写了却取不回');
   db.close();
 });
 

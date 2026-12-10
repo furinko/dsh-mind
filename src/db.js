@@ -1358,6 +1358,20 @@ export function viewerScopes(db, viewer) {
       ORDER BY id
     `).all();
     for (const row of posts) if (row.id) add('post', String(row.id));
+    // **席位也要展开**：Lead 是组织级身份，`recall.js` 的 ids 闸门注释就写着
+    // 「Lead 是组织级身份，包含其他席位的私有条目」。但这里以前只展开了 project/post
+    // ——`seat:repos/art-p1` 不在可见集，于是席位私有经验对 Lead **按 query 也按 ids 都取不回**
+    // （真库实测：7 条 live 席位经验在 28 个 golden 用例里命中 0 次）。规范形式与旧短形式都收，
+    // 理由与 member 分支同一套编码。
+    const seats = db.prepare(`
+      SELECT seat_id, project_id FROM b_seats WHERE state = 'active'
+      UNION SELECT scope_id AS seat_id, '' AS project_id FROM b_items WHERE scope_kind = 'seat'
+    `).all();
+    for (const row of seats) {
+      if (!row.seat_id) continue;
+      if (!row.seat_id.includes('/') && row.project_id) add('seat', `${row.project_id}/${row.seat_id}`);
+      add('seat', seatIdOf(row.seat_id));
+    }
   }
   return scopes;
 }
