@@ -8,7 +8,7 @@ Updated: 2026-12-10。**本文件只写"现在是什么样"，历史见 git 与�
 
 ```
 分支 main（本地提交未推；origin/main 当前 9e99790；领先数随每次本地提交变化，引用前重跑 git rev-list --count origin/main..HEAD）
-版本 3.0.0-alpha.1 · 测试 455 全绿（含 P10 两条 FTS 回归与 openIndex 解锁回归，2026-12-10 实测）
+版本 3.0.0-alpha.1 · 测试 460 全绿（含 P10 两条 FTS 回归、Lead 席位作用域与 openIndex 结构证明回归，2026-12-10 实测）
 真库 ~/.dsh/mind-data/mind-index.db · 当前 schema v16；运行中的插件仍是 6738470 的旧客户端，未重载
 b_items 192（active 152；superseded 36 / retired 4，历史保留不物理删除）· health status=ok、orphans 0、无效边 0、重复组 0
 b_seats 4（probe-owner 已归档）· b_intents 11（t-9 done；t10/t11 done）· b_projects 3（repos active，mind-no-handoff-probe cancelled，starport-dash done）· b_project_events 14 · b_attempts 10 · b_project_discussion 6（两条真实讨论与各自唯一 dispatch/receipt）

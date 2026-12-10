@@ -37,7 +37,7 @@ export const name = 'dsh-mind';
 /**
  * 依赖的服务。
  *
- * ⚠ **`webServer` 必须在这里声明**：看板那条 `/mind-board/snapshot` 路由要経过它。
+ * ⚠ **`webServer` 必须在这里声明**：看板那条 `/mind-board/snapshot` 路由要经过它。
  * 宿主对**未 inject 的服务** `ctx.get()` 拿不到东西（这个项目栽过一次：`ctx.agent` 硬访问
  * 直接抛 `cannot get property … without inject`），所以不写 `inject` 就等于"看板永远挂不上"，
  * 而且不报错——只会静默地走 `registerBoardRoute` 的"宿主无 webServer"分支。

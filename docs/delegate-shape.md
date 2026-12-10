@@ -2,17 +2,19 @@
 
 > **设计稿，不是实现契约**。以真机事实为准（第七节是实测，`t-2` 已跑完一次完整闭环）。
 >
-> **P1b 现行口径（2026-12-02）**：可执行真源是 `src/db.js` schema v13 与 `src/intents.js`。状态为 open/delegated/submitted/rejected/done/cancelled；attempts 保存每轮交卷、验收与验收主体，rejected 可 reopen，cancelled 与拒收分离。项目 owner 可审本项目成员提交但不能自审；owner 综合交卷只能由 Lead 最终验收。Lead 是组织级单一身份，根会话是其工作窗口。Team 只存一对多身份引用。下文保留 abandoned 的段落是迁移前历史。
-## 一、状态机 5 态
+> **P1b 现行口径（2026-12-02）**：可执行真源是 `src/db.js` schema v16 与 `src/intents.js`。状态为 open/delegated/submitted/rejected/done/cancelled；attempts 保存每轮交卷、验收与验收主体，rejected 可 reopen，cancelled 与拒收分离。项目 owner 可审本项目成员提交但不能自审；owner 综合交卷只能由 Lead 最终验收。Lead 是组织级单一身份，根会话是其工作窗口。Team 只存一对多身份引用。`abandoned` 只存在于迁移前的历史数据（v10→v11 已按"交没交过卷"拆成 rejected / cancelled），不是新出口。
+## 一、状态机 6 态
 
 | 状态 | 入口 → 出口 | 谁有权写 |
 |---|---|---|
-| `open` | 新建（Lead 写 title+criteria）→ `delegated` / `abandoned` | Lead |
-| `delegated` | delegate 投递成功 → `submitted` / `abandoned` | **只有该次派发的子会话**（见三） |
-| `submitted` | 子代理交卷 → `done` / `abandoned` | Lead（`intent close`） |
-| `done` / `abandoned` | 终态 | Lead |
+| `open` | 新建（Lead 写 title+criteria）→ `delegated` / `cancelled` | Lead |
+| `delegated` | delegate 投递成功 → `submitted`；投递失败回退 → `open`；→ `cancelled` | 该次派发的子会话提交；Lead 取消 |
+| `submitted` | 子代理交卷 → `done` / `rejected`；→ `cancelled` | Lead（`intent close`） |
+| `rejected` | 验收打回 → `open`（`reopen`，note 写清怎样才算改好）；→ `cancelled` | Lead |
+| `done` / `cancelled` | 终态 | Lead |
 
-**每个非终态都必须有出边**——已写成枚举断言（构造 5 个状态，断言每个都能被某个动作推走）。这条比任何单点修复值钱：它今天拦下过两次死锁，两次都是靠人眼发现的。
+**每个非终态都必须有出边**——已写成枚举断言（`INTENT_STATES` 的 6 个状态逐个断言能被某个动作推走）。这条比任何单点修复值钱：它今天拦下过两次死锁，两次都是靠人眼发现的。
+`done` 只能从 `submitted` 来；`cancelled` 可从任何非终态来（Lead 关单）。
 ## 二、`b_intents` 列
 业务列 8 + `id` + 两个时间戳 + `submit_auth` = 12 物理列（按"业务列"数是 8）。
 
@@ -20,7 +22,7 @@
 CREATE TABLE b_intents (
   id TEXT PRIMARY KEY, title TEXT NOT NULL, criteria TEXT NOT NULL,
   seat_id TEXT,                 -- NULL=未派；指向 b_seats.seat_id
-  state TEXT NOT NULL,          -- open|delegated|submitted|done|abandoned
+  state TEXT NOT NULL,          -- open|delegated|submitted|rejected|done|cancelled（abandoned 仅历史数据）
   result TEXT,                  -- 交卷时写（产物引用/结论）；close 不许覆盖
   child_session_id TEXT,        -- **历史**：会话死了仍为真，永不判死
   last_error TEXT,              -- 最近一次投递失败原因（不是状态）
@@ -29,7 +31,7 @@ CREATE TABLE b_intents (
   created_at INTEGER NOT NULL, closed_at INTEGER);
 ```
 **命名纪律**：`b_seats.session_id` 是**活指针**（要判死）；`child_session_id` 是**历史**（永不判死）。`submit_auth` 必须落库——只放返回值就"事后分不清"，正是 `checked_at` 只写不读那条路。
-**"未结"只有一处定义**：`state NOT IN ('done','abandoned')`（归档闸、我的任务两处同写）。枚举写法在加 `submitted` 那一刻就漏过一次。
+**"未结"用补集写**：`state NOT IN ('done','cancelled')`（`org.js` 的归档闸多带一个 `'abandoned'`，只为兼容迁移前的历史行）。枚举写法在加 `submitted` 那一刻就漏过一次。
 ## 三、授权：主路 + 责任席位 + 备路（P0 后）
 
 | | 授权 | 来源 | 失效表现 |
@@ -48,9 +50,9 @@ CREATE TABLE b_intents (
 |---|---|---|---|
 | 无 `tools.execute` / `execute` 抛错 | 回 `open` | `派发失败：<msg>` | 无 |
 | 回执 `isError !== false` / 形状不可靠 | 回 `open` | `宿主 subagent 工具未返回可靠成功` | 无（无本地资源） |
-| 子代理跑失败 / 不回 | **停在 `delegated`** | 不写 | 无；靠 `close abandoned` 收 |
+| 子代理跑失败 / 不回 | **停在 `delegated`** | 不写 | 无；靠 `close` + `cancelled` 收 |
 
-第三条不许回 `open`——那会抹掉"有人试过"，重派会第二次投进同一个死会话。**它的出口是 `close abandoned`**（`done` 只从 `submitted` 来）。所有 `close` 都只接受当前根会话 Lead；子代理与无会话身份的调用一律拒绝。
+第三条不许回 `open`——那会抹掉"有人试过"，重派会第二次投进同一个死会话。**它的出口是 `close` + `cancelled`**（`done` 只从 `submitted` 来）。所有 `close` 都只接受当前根会话 Lead；子代理与无会话身份的调用一律拒绝。
 ## 五、注入首条消息（照抄）
 
 ```

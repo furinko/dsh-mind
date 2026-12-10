@@ -17,6 +17,8 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
+    # 刻意把工作目录设成「中文 + 空格」：安装、恢复与真机验收都在中文路径下发生，
+    # compat 必须覆盖这个组合。下面的 checkout `path` 与 working-directory 必须保持一致。
     defaults:
       run:
         working-directory: workspace-中文 空格
