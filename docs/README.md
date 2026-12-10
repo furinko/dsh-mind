@@ -1,21 +1,32 @@
 # dsh-mind 文档索引
 
-> 只列随仓库发布的文档。运行状态以 `docs/STATUS.md` 为准。
+> 只列随仓库发布的文档。运行状态以 `STATUS.md` 为准，表结构与派生列以 `src/db.js` 为准。
+
+## 现行（有读者，需要维护）
 
 | 主题 | 文档 |
 |---|---|
-| 当前实现状态、工程纪律 | [STATUS.md](STATUS.md) |
+| 当前实现状态 | [STATUS.md](STATUS.md) |
 | 备份、迁移预检、部署与恢复判据 | [DEPLOY-PRECHECK.md](DEPLOY-PRECHECK.md) |
-| 已延期 / 已接受事项与重开条件 | [DEFERRED.md](DEFERRED.md) |
-| 派活形状：状态机、表列、授权主备路 | [delegate-shape.md](delegate-shape.md) |
-| Project 讨论最小切片、证据与未验证边界 | [PROJECT-DISCUSSION.md](PROJECT-DISCUSSION.md) |
-| 记忆模块定稿 | [memory-spec.md](memory-spec.md) |
-| 记忆模块实现风险 | [spec-risk.md](spec-risk.md) |
-| 提炼管线 | [extract-pipeline.md](extract-pipeline.md) |
-| 自进化算法 | [evolve.md](evolve.md) |
-| 组织模块设计骨架 | [org-skeleton.md](org-skeleton.md) |
-| 目录层形状 | [seat-catalog.md](seat-catalog.md) |
-| 已考虑并否掉的方案 | [REJECTED-IDEAS.md](REJECTED-IDEAS.md) |
-| 设计来源脑图（文本大纲） | [xmind-tree.txt](xmind-tree.txt) |
+| 开发、验证命令与发布边界 | [DEVELOPMENT.md](DEVELOPMENT.md) |
+| 派活状态机与授权 | [delegate-shape.md](delegate-shape.md) |
+| Project 讨论切片 | [PROJECT-DISCUSSION.md](PROJECT-DISCUSSION.md) |
+| 已延期事项与重开条件 | [DEFERRED.md](DEFERRED.md) |
 
-`src/db.js` 是表结构与派生列的真源；文档与代码不一致时以代码为准。
+## 历史（设计稿，不再维护）
+
+> 这些记录**当时的设计意图**，不代表现在的做法。与代码不一致时以代码为准，不要照抄。
+
+| 文档 | 状态 |
+|---|---|
+| [memory-spec.md](memory-spec.md) | 记忆层设计定稿 v2。已被 `spec-risk.md` 判定"不能直接照着实现"，且其中"每轮注入标题 top-20"的做法已被 P6 反转。 |
+| [org-skeleton.md](org-skeleton.md) | 组织层设计骨架。三个岔路至今没有全部拍板；`doesNot`/`selfCheck`/红线/共识均未实现。 |
+| [seat-catalog.md](seat-catalog.md) | 目录层形状。变化计数一节已结案不做。 |
+| [REJECTED-IDEAS.md](REJECTED-IDEAS.md) | 已否掉方案的判定与重开条件。 |
+
+## 评审记录（按日期）
+
+| 文档 | 内容 |
+|---|---|
+| [DESIGN-REVIEW-FULL.md](DESIGN-REVIEW-FULL.md) | 2026-12-10 全层设计审查：目的→记忆→组织→工作流→工程，含 7 条按严重度排序的缺陷。 |
+| [spec-risk.md](spec-risk.md) | memory-spec 的实现风险清单（5 处阻断、6 处需定口径）。 |

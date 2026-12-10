@@ -91,7 +91,7 @@ export function parseCard(text) {
  * @param {string} src 卡片全文
  * @returns {{identity:string, rules:string}|null} 两段都缺时返回 null
  */
-export function cardBody(src) {
+function cardBody(src) {
   const text = String(src ?? '');
   const grab = (heading) => {
     const i = text.indexOf(heading);
@@ -197,7 +197,7 @@ export function savePostBodies(db, cards, now = Date.now()) {
 const POST_BODIES_KEY = 'post.bodies';
 
 /** 文本 → `b_evolve.value`（REAL）能装下的数字串；`unpackText` 是它唯一的逆。 */
-export function packText(text) {
+function packText(text) {
   // b_evolve.value 是 REAL：**顶层必须是数字数组**（`JSON.stringify('abc')` 会给字符串，读不回来）
   return JSON.stringify(Array.from(String(text), (ch) => ch.codePointAt(0)));
 }
@@ -209,7 +209,7 @@ export function packText(text) {
  * ⚠ `b_evolve.value` 的类型是 REAL：SQLite 读回来的可能是**字符串**（`node:sqlite` 的绑定里
  * 常见 `'["{","\\"",…]'`），所以先接受字符串、再兜底当数组——两种形状都要能吃。
  */
-export function unpackText(value) {
+function unpackText(value) {
   let arr;
   try {
     arr = typeof value === 'string' ? JSON.parse(value) : value;

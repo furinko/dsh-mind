@@ -379,7 +379,7 @@ export function vocabScopes(scope, project) {
  * @param {string} [owner]
  * @returns {string|null}
  */
-export function projectOfOwner(owner) {
+function projectOfOwner(owner) {
   const m = /^project:(.+)$/.exec(String(owner ?? '').trim());
   return m ? m[1] : null;
 }

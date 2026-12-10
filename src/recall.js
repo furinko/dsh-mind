@@ -1,9 +1,12 @@
 /**
  * 正文层 —— 模型主动取详情。
  *
- * 与标题层的分工：
- * - headlines 每轮自动跑，只给标题，宁多勿精
- * - recall 由模型发起，给正文，要准
+ * 与标题层的分工（⚠ 标题层**当前不在生产路径上**，见下）：
+ * - headlines 设计上每轮自动跑、只给标题；实际 `headlines()` 只被测试与 smoke 调用，
+ *   `index.js` 仅 import + re-export，`systemPrompt` 的两段是 `mind:catalog` 与 `mind:extract`。
+ *   P6 把宽泛词面预注入移出了主链，但这个决定**从未定论**（见 `docs/DESIGN-REVIEW-FULL.md` 第二节）。
+ *   在定论之前不要按"它在跑"来推理，也不要直接删——删掉等于单方面替那条决定投票。
+ * - recall 由模型发起，给正文，要准；**这条才是生产路径**。
  *
  * ⚠ 实现约束（工程师报的阻断 4）：**本文件所有查询必须 SELECT 全字段**。
  * 上次只查了 title/state，导致 maturity 拿到 undefined，全部判成 observed——

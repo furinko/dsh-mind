@@ -141,7 +141,7 @@ export function openIntent(db, input = {}) {
  * @param {unknown} list
  * @returns {string|null|undefined} 规范化后的 JSON；非法返回 null；未提供返回 undefined
  */
-export function normalizeArtifacts(list) {
+function normalizeArtifacts(list) {
   if (list === undefined) return undefined;
   if (!Array.isArray(list) || list.length === 0) return null;
   const out = [];

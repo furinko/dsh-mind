@@ -277,7 +277,7 @@ export async function refreshSkillRefs(db, skills, now = Date.now()) {
  * @param {import('node:sqlite').DatabaseSync} db
  * @returns {{posts:Map<string,{status:string, reason:string|null, skills:string[]}>, scanned:boolean, dirMissing:boolean}}
  */
-export function loadPosts(db) {
+function loadPosts(db) {
   const rows = db.prepare('SELECT post_id, status, reason, skills FROM b_posts').all();
   const skillsOf = (raw) => {
     // **读不出来 ≠ 没有**：坏 JSON / 不是数组一律返回 null（fail closed），
@@ -553,7 +553,7 @@ function renderMyTasks(db, seatIds) {
  * @param {import('node:sqlite').DatabaseSync} db
  * @returns {string}
  */
-export function renderPending(db) {
+function renderPending(db) {
   const lines = [];
 
   // ① 已交卷待验收（不依赖 b_posts 是否扫过——它跟岗位卡没关系）
