@@ -734,10 +734,24 @@ test('非 mind/* 事件不产生索引，也不抛错', () => {
 test('索引库打不开时抛错，不静默退到内存库', () => {
   // 静默降级的代价：一个路径 bug 藏了三轮，插件照常加载、工具照常注册，
   // 但所有记忆重启后归零。这里钉住"响亮失败"。
-  process.env.MIND_INDEX_DB = 'Z:/nonexistent-dir-xyz/mind.db';
-  const h = fakeHost();
-  assert.throws(() => apply(h.ctx), /索引库无法打开/);
-  assert.equal(h.tools.size, 0, '失败时不该注册任何工具');
+  //
+  // 路径要**跨平台都打不开**：以前用 'Z:/...' 在 Windows 上是坏盘符，
+  // 在 Linux 上只是个可创建的相对目录（`Z:` 是合法文件名），于是 Linux 永远绿、Windows 才红。
+  // 改成"把一个普通文件当目录用"——两边都必然 ENOTDIR。
+  const dir = mkdtempSync(join(tmpdir(), 'mind-bad-'));
+  const blocker = join(dir, 'blocker');
+  writeFileSync(blocker, 'x');
+  const prev = process.env.MIND_INDEX_DB;
+  process.env.MIND_INDEX_DB = join(blocker, 'mind.db');
+  try {
+    const h = fakeHost();
+    assert.throws(() => apply(h.ctx), /索引库无法打开/);
+    assert.equal(h.tools.size, 0, '失败时不该注册任何工具');
+  } finally {
+    if (prev === undefined) delete process.env.MIND_INDEX_DB;
+    else process.env.MIND_INDEX_DB = prev;
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('apply 结束时注册了清理（关闭数据库）', () => {
