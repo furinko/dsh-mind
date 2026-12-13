@@ -76,12 +76,16 @@ export function draftSkill(db, { itemId, now = Date.now() } = {}) {
 
   const name = skillName(item);
   const steps = safeSteps(item.steps);
+  // 没有步骤也没有前置条件 = 这更像"一条结论"，不是"一条怎么做"。
+  // 照样生成，但要在正文头顶写清，别让它被当成能照做的技能导出去。
+  const thin = steps.length === 0 && !item.precondition;
   const lines = [
     '---',
     `name: ${name}`,
     `description: ${item.title}`,
     '---',
     '',
+    ...(thin ? ['> ⚠️ 这条没有步骤也没有「什么时候用」，目前只是结论。导出前建议补 steps / precondition。', ''] : []),
     `# ${item.title}`,
     '',
   ];
@@ -99,14 +103,14 @@ export function draftSkill(db, { itemId, now = Date.now() } = {}) {
   if (existing) {
     db.prepare('UPDATE b_skill_drafts SET description = ?, content = ?, source_items = ?, updated_at = ? WHERE id = ?')
       .run(item.title, content, JSON.stringify([item.id]), now, existing.id);
-    return { ok: true, id: existing.id, name, action: 'updated' };
+    return { ok: true, id: existing.id, name, action: 'updated', quality: thin ? 'thin' : 'ok' };
   }
   const id = `sd_${randomUUID().slice(0, 8)}`;
   db.prepare(`
     INSERT INTO b_skill_drafts (id, name, description, content, source_items, status, created_at, updated_at)
     VALUES (?,?,?,?,?,'draft',?,?)
   `).run(id, name, item.title, content, JSON.stringify([item.id]), now, now);
-  return { ok: true, id, name, action: 'added' };
+  return { ok: true, id, name, action: 'added', quality: thin ? 'thin' : 'ok' };
 }
 
 /** 列出草稿（默认只看 draft）。 */
@@ -129,6 +133,9 @@ export function listDrafts(db, { status = 'draft', limit = 20 } = {}) {
 export function exportDraft(db, { id, force = false, now = Date.now() } = {}) {
   const row = db.prepare('SELECT * FROM b_skill_drafts WHERE id = ?').get(id);
   if (!row) return { ok: false, reason: `草稿不存在：${id}` };
+  if (row.content.includes('> ⚠️ 这条没有步骤') && !force) {
+    return { ok: false, reason: '这是「薄草稿」（没有步骤/前提），补完再导；确实要导就传 force=true' };
+  }
   const home = process.env.DSH_HOME || join(homedir(), '.dsh');
   const dir = join(home, 'skills', row.name);
   const file = join(dir, 'SKILL.md');

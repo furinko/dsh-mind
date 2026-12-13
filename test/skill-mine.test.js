@@ -59,7 +59,7 @@ test('导出：写到 DSH_HOME/skills/<name>/SKILL.md，已存在则拒绝', () 
   process.env.DSH_HOME = home;
   try {
     const db = openIndex(':memory:');
-    const a = write(db, base({}));
+    const a = write(db, base({ steps: ['先看锁文件', '再跑 frozen-lockfile'], precondition: '装依赖之前' }));
     const d = draftSkill(db, { itemId: a.id });
     const r = exportDraft(db, { id: d.id });
     assert.equal(r.ok, true, r.reason);
@@ -82,7 +82,7 @@ test('草稿列表：导出后状态转 accepted', () => {
   process.env.DSH_HOME = home;
   try {
     const db = openIndex(':memory:');
-    const d = draftSkill(db, { itemId: write(db, base({})).id });
+    const d = draftSkill(db, { itemId: write(db, base({ steps: ['先看锁文件'], precondition: '装依赖之前' })).id });
     assert.equal(listDrafts(db, { status: 'draft' }).length, 1);
     exportDraft(db, { id: d.id });
     assert.equal(listDrafts(db, { status: 'draft' }).length, 0);
@@ -92,4 +92,34 @@ test('草稿列表：导出后状态转 accepted', () => {
     process.env.DSH_HOME = prev;
     rmSync(home, { recursive: true, force: true });
   }
+});
+
+test('薄草稿：没有步骤/前提要标 thin，且默认不许导出', () => {
+  const home = mkdtempSync(join(tmpdir(), 'mind-home3-'));
+  const prev = process.env.DSH_HOME;
+  process.env.DSH_HOME = home;
+  try {
+    const db = openIndex(':memory:');
+    // 只有正文、没有 steps / precondition
+    const a = write(db, base({ title: '一个没有步骤的经验', body: '只记了结论，没有可照做的步骤，够长但不成流程' }));
+    const d = draftSkill(db, { itemId: a.id });
+    assert.equal(d.quality, 'thin');
+
+    const blocked = exportDraft(db, { id: d.id });
+    assert.equal(blocked.ok, false);
+    assert.match(blocked.reason, /薄草稿/);
+    assert.equal(exportDraft(db, { id: d.id, force: true }).ok, true);
+    db.close();
+  } finally {
+    process.env.DSH_HOME = prev;
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('有步骤的草稿 quality=ok', () => {
+  const db = openIndex(':memory:');
+  const a = write(db, base({ steps: ['先看锁文件', '再跑 frozen-lockfile'], precondition: '装依赖之前' }));
+  const d = draftSkill(db, { itemId: a.id });
+  assert.equal(d.quality, 'ok');
+  db.close();
 });
