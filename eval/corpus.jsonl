@@ -1,0 +1,18 @@
+{"key":"gx-physics","kind":"decision","title":"gameX 物理用自研，不用 PhysX","body":"刚体和 CCD 自己写，PhysX 打包体积不可接受","evidence":"2026-03 立项会定的","ifWrong":"我会引入 PhysX 依赖并重排构建","supports":[],"scope":"project:gameX","sourceType":"verified"}
+{"key":"gx-pool","kind":"decision","title":"gameX 对象池统一走 PoolService","body":"子弹和特效都必须从池里取，禁止运行时 Instantiate","evidence":"性能回归报告","ifWrong":"我会直接 Instantiate 造成卡顿","supports":[],"scope":"project:gameX","sourceType":"verified"}
+{"key":"gx-addr","kind":"lesson","title":"Unity 2022.3 Addressables 在 Editor 下重复加载资源","body":"升级到 2022.3 后复现，打包后不复现","evidence":"实测两次加载","ifWrong":"我会按单次加载去算内存","supports":[],"scope":"post:art","sourceType":"verified"}
+{"key":"gx-frame","kind":"fact","title":"gameX 单帧 CPU 预算 8 毫秒","body":"目标 60fps，主线程留 8ms","evidence":"性能目标文档","ifWrong":"我会按 16ms 排期","supports":[],"scope":"project:gameX","sourceType":"verified"}
+{"key":"gx-sprint","kind":"fact","title":"冲刺速度当前是 6.5","body":"2026-11 调参后从 5.8 提到 6.5","evidence":"配置表 v12","ifWrong":"我会按 5.8 做平衡","supports":[],"scope":"project:gameX","sourceType":"observed"}
+{"key":"gx-art","kind":"fact","title":"美术资源统一放 assets/art 下按模块分子目录","body":"禁止在模块目录里散放贴图","evidence":"美术规范 3.2","ifWrong":"我会把资源放到模块目录","supports":[],"scope":"project:gameX","sourceType":"user-stated"}
+{"key":"gx-save","kind":"decision","title":"gameX 存档格式用 protobuf 不用 JSON","body":"版本兼容靠字段号","evidence":"存档方案评审","ifWrong":"我会去改 JSON 兼容逻辑","supports":[],"scope":"project:gameX","sourceType":"verified"}
+{"key":"gx-toon","kind":"fact","title":"主角立绘已完成三渲二","body":"11 月 18 日交付","evidence":"美术交付记录","ifWrong":"我会重复排产","supports":[],"scope":"project:gameX","sourceType":"observed"}
+{"key":"md-dup","kind":"lesson","title":"mind 判重要给数值和拉丁词加保护","body":"参数改值会被字面相似度误判成同一条","evidence":"真实误合并一次","ifWrong":"改参数的新事实会被吞掉","supports":[],"scope":"project:dsh-mind","sourceType":"verified"}
+{"key":"md-fts","kind":"fact","title":"mind 中文 FTS5 bigram 在 5000 条时 P99 12.7 毫秒","body":"1 万条未验","evidence":"bench 实测","ifWrong":"我会以为一万条也够快","supports":[],"scope":"project:dsh-mind","sourceType":"verified"}
+{"key":"md-scope","kind":"decision","title":"mind 的 scope 分 org project seat post 四档","body":"字符串只做入口，库里存两列","evidence":"memory-spec 定稿","ifWrong":"我会用字符串前缀过滤","supports":[],"scope":"project:dsh-mind","sourceType":"verified"}
+{"key":"md-noforget","kind":"decision","title":"mind 不做按时间遗忘，只做状态机和体检","body":"被用上和做完了两个信号都拿不到","evidence":"memory-spec v2","ifWrong":"我会加上衰减曲线","supports":[],"scope":"project:dsh-mind","sourceType":"verified"}
+{"key":"md-replay","kind":"fact","title":"mind 的事件重放必须幂等且可整库重建","body":"清空后从零重放要和增量一致","evidence":"CI 不变量","ifWrong":"我会允许重放产生重复条目","supports":[],"scope":"project:dsh-mind","sourceType":"verified"}
+{"key":"ops-pm2","kind":"decision","title":"本机 DSH 用 pm2 托管，不再用 systemd","body":"2026-06 换的，systemd 已弃用","evidence":"用户 6 月原话","ifWrong":"我会去写 systemd unit","supports":[],"scope":"project:ops","sourceType":"user-stated"}
+{"key":"ops-sysd","kind":"decision","title":"本机 DSH 曾用 systemd 托管","body":"2026-03 到 2026-06 之间的方案","evidence":"历史决定","ifWrong":"我会以为它还在用","supports":[],"scope":"project:ops","sourceType":"user-stated","state":"superseded"}
+{"key":"ops-port","kind":"fact","title":"本地 embedding 服务监听 11436","body":"OpenAI 兼容，bge-small-zh 512 维","evidence":"服务自检","ifWrong":"我会连错端口","supports":[],"scope":"project:ops","sourceType":"verified"}
+{"key":"pref-concl","kind":"preference","title":"回答先给结论再给理由","body":"不要铺垫","evidence":"用户多次说过","ifWrong":"我会先写背景","supports":[],"scope":"org","sourceType":"user-stated"}
+{"key":"pref-clean","kind":"preference","title":"仓库只保留一条 main，不建额外分支","body":"要留旧形态用 tag","evidence":"用户明确要求","ifWrong":"我会开 feature 分支","supports":[],"scope":"org","sourceType":"user-stated"}

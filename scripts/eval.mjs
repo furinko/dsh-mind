@@ -1,0 +1,106 @@
+/**
+ * 记忆召回评测：种子语料 → 查询 → 三个数。
+ *
+ * 为什么要先有它：mind 有 432 个测试，但没有一个数字回答
+ * 「用户问的时候，它到底想不想得起来」。
+ *
+ * 用法：
+ *   node scripts/eval.mjs                 # 临时库，跑完即清
+ *   node scripts/eval.mjs --json          # 只输出 JSON
+ *
+ * 口径：
+ *   Recall@5  金标在返回前 5 条的查询占比（只算有金标的）
+ *   MRR@10    金标首次出现的排名倒数的均值
+ *   误召回    负例查询（库里没有）返回了 ≥1 条的比例
+ *   串项目    查询命中的条目里，scope 与金标不同项目的比例（负例不计）
+ */
+import { cp, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const SRC = pathToFileURL(join(HERE, '..', 'src') + '/').href;
+const { openIndex } = await import(SRC + 'db.js');
+const { write, setState } = await import(SRC + 'memory.js');
+const { recall } = await import(SRC + 'recall.js');
+
+const jsonOnly = process.argv.includes('--json');
+const read = (f) => readFileSync(join(HERE, '..', 'eval', f), 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
+
+const corpus = read('corpus.jsonl');
+const queries = read('queries.jsonl');
+
+/** 评测用的观察者：Lead，能看到全部项目——否则召回只返回 org 级条目，数字会全是 0。 */
+const viewer = { member: 'lead', projects: ['gameX', 'dsh-mind', 'ops'], lead: true };
+
+const dir = mkdtempSync(join(tmpdir(), 'mind-eval-'));
+const db = openIndex(join(dir, 'eval.db'));
+
+/** key → 写入后的真实 id；不建这层映射，金标永远对不上。 */
+const idOf = new Map();
+const scopeOf = new Map();
+try {
+  for (const item of corpus) {
+    const { key, state, ...input } = item;
+    const r = write(db, input);
+    if (!r.ok) throw new Error(`种子 ${key} 写入失败：${r.reason}`);
+    if (state) setState(db, r.id, state);
+    idOf.set(key, r.id);
+    scopeOf.set(key, input.scope.split(':')[1] ?? 'org');
+  }
+
+  const buckets = {};
+  let hit5 = 0, scored = 0, mrrSum = 0, negTotal = 0, negFalse = 0, crossTotal = 0, crossBad = 0;
+  const detail = [];
+
+  for (const item of queries) {
+    const goldIds = new Set((item.gold ?? []).map((k) => idOf.get(k)));
+    const r = recall(db, { query: item.q, limit: 10, viewer });
+    const ids = r.items.map((x) => x.id);
+    const top5 = ids.slice(0, 5);
+    const rank = ids.findIndex((id) => goldIds.has(id));
+    const b = (buckets[item.bucket] ??= { n: 0, hit5: 0 });
+    b.n += 1;
+    if (goldIds.size === 0) {
+      negTotal += 1;
+      if (ids.length > 0) negFalse += 1;
+      detail.push({ id: item.id, bucket: item.bucket, returned: ids.length, hit: null });
+      continue;
+    }
+    scored += 1;
+    const ok = top5.some((id) => goldIds.has(id));
+    if (ok) { hit5 += 1; b.hit5 += 1; }
+    if (rank >= 0) mrrSum += 1 / (rank + 1);
+    // 串项目：返回里出现、但不属于金标 scope 的条目
+    const goldScope = scopeOf.get(item.gold[0]);
+    for (const x of r.items) {
+      if (goldIds.has(x.id)) continue;
+      crossTotal += 1;
+      if ((x.scope.split(':')[1] ?? 'org') !== goldScope) crossBad += 1;
+    }
+    detail.push({ id: item.id, bucket: item.bucket, rank, returned: ids.length, hit: ok });
+  }
+
+  const summary = {
+    corpus: corpus.length,
+    queries: queries.length,
+    recall_at_5: scored ? Number((hit5 / scored).toFixed(3)) : 0,
+    mrr_at_10: scored ? Number((mrrSum / scored).toFixed(3)) : 0,
+    false_recall: negTotal ? Number((negFalse / negTotal).toFixed(3)) : 0,
+    cross_project_rate: crossTotal ? Number((crossBad / crossTotal).toFixed(3)) : 0,
+    buckets: Object.fromEntries(Object.entries(buckets).map(([k, v]) => [k, `${v.hit5}/${v.n}`])),
+  };
+
+  if (jsonOnly) {
+    console.log(JSON.stringify(summary, null, 2));
+  } else {
+    console.log('— 评测基线 —');
+    console.log(JSON.stringify(summary, null, 2));
+    console.log('\n逐条：');
+    for (const d of detail) console.log(`  ${d.id.padEnd(4)} ${d.bucket.padEnd(10)} rank=${d.rank < 0 ? 'miss' : d.rank + 1} 返回=${d.returned}`);
+  }
+} finally {
+  db.close();
+  rmSync(dir, { recursive: true, force: true });
+}
