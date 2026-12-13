@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { openIndex } from '../src/db.js';
 import { write } from '../src/memory.js';
 import {
-  promote, rollbackPromotion, markNotApplicable, notApplicableReport, checkAuthority,
+  promote, rollbackPromotion, markNotApplicable, notApplicableReport, checkAuthority, reviewCandidates,
 } from '../src/promote.js';
 
 const base = (over = {}) => ({
@@ -89,5 +89,49 @@ test('不适用：两个席位标同一类问题 → 进体检报告', () => {
   const report = notApplicableReport(db, { minSeats: 2 });
   assert.equal(report.length, 1);
   assert.equal(report[0].seats, 2);
+  db.close();
+});
+
+function seedSeat(db, seatId, post, project) {
+  const now = Date.now();
+  db.prepare(`
+    INSERT INTO b_seats (seat_id, post_id, project_id, roles, state, created_at, updated_at)
+    VALUES (?,?,?,'[]','active',?,?)
+  `).run(seatId, post, project, now, now);
+}
+
+test('候选：同项目不同席位 → project 目标，只有 owner 看得到', () => {
+  const db = openIndex(':memory:');
+  seedSeat(db, 'art-1', 'art', 'gameX');
+  seedSeat(db, 'srv-1', 'srv', 'gameX');
+  write(db, base({ title: '存档用 protobuf 格式', scope: 'seat:art-1' }));
+  write(db, base({ title: '存档用 protobuf 存储', scope: 'seat:srv-1' }));
+
+  const ownerView = reviewCandidates(db, {
+    actor: { seats: [{ seat_id: 'art-0', post_id: 'art', project_id: 'gameX', is_owner: 1 }], lead: false },
+  });
+  assert.equal(ownerView.length, 1);
+  assert.equal(ownerView[0].target, 'project:gameX');
+  assert.equal(ownerView[0].items.length, 2);
+
+  const memberView = reviewCandidates(db, {
+    actor: { seats: [{ seat_id: 'art-1', post_id: 'art', project_id: 'gameX', is_owner: 0 }], lead: false },
+  });
+  assert.equal(memberView.length, 0, '普通成员看不到项目级候选');
+  db.close();
+});
+
+test('候选：同岗位不同项目 → post 目标，成员自己看得到', () => {
+  const db = openIndex(':memory:');
+  seedSeat(db, 'art-1', 'art', 'gameX');
+  seedSeat(db, 'art-2', 'art', 'gameY');
+  write(db, base({ title: '贴图统一放 assets/art', scope: 'seat:art-1' }));
+  write(db, base({ title: '贴图统一放 assets/art 下', scope: 'seat:art-2' }));
+
+  const view = reviewCandidates(db, {
+    actor: { seats: [{ seat_id: 'art-1', post_id: 'art', project_id: 'gameX', is_owner: 0 }], lead: false },
+  });
+  assert.equal(view.length, 1);
+  assert.equal(view[0].target, 'post:art');
   db.close();
 });

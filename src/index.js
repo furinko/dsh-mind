@@ -27,7 +27,7 @@ import { openIntent, submitIntent, closeIntent, reopenIntent, setIntentBlocked,
 import { openProject, listProjects, closeProject, reopenProject, listProjectEvents, recordHandoff } from './projects.js';
 import { writeDoc, searchDocs, getDoc, docCount } from './docs.js';
 import { createDocTracker, proposeCandidate, listCandidates, markSessionDocumented } from './doc-candidates.js';
-import { actorOf, promote, rollbackPromotion, markNotApplicable } from './promote.js';
+import { actorOf, promote, rollbackPromotion, markNotApplicable, reviewCandidates } from './promote.js';
 import { linkIntentTeam, listIntentTeamLinks } from './team-links.js';
 import { indexPosts } from './posts.js';
 import { memoryHealth } from './health.js';
@@ -422,7 +422,7 @@ function promoteTool(db) {
     parameters: {
       type: 'object',
       properties: {
-        op: { type: 'string', enum: ['promote', 'rollback', 'not_applicable'] },
+        op: { type: 'string', enum: ['promote', 'rollback', 'not_applicable', 'review'] },
         ids: { type: 'array', items: { type: 'string' }, description: 'promote：要升级的条目' },
         target: { type: 'string', description: 'promote：post:<岗位> | project:<id> | org' },
         reason: { type: 'string', description: 'promote：为什么通用；not_applicable：为什么不适用的具体场景' },
@@ -441,6 +441,7 @@ function promoteTool(db) {
     async execute(args, args2) {
       const actor = actorOf(db, callerSessionId(args2));
       try {
+        if (args.op === 'review') return { ok: true, candidates: reviewCandidates(db, { actor }) };
         if (args.op === 'rollback') return rollbackPromotion(db, { id: args.id, reason: args.reason });
         if (args.op === 'not_applicable') {
           const seatId = actor.seats[0]?.seat_id ?? null;

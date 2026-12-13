@@ -11,7 +11,7 @@
  * @module mind/promote
  */
 import { randomUUID } from 'node:crypto';
-import { parseScope, scopeKey } from './db.js';
+import { bigrams, parseScope, scopeKey } from './db.js';
 import { write } from './memory.js';
 
 /**
@@ -156,4 +156,87 @@ export function notApplicableReport(db, { minSeats = 2, limit = 20 } = {}) {
     SELECT item_id, COUNT(*) AS seats, GROUP_CONCAT(seat_id, ',') AS who
     FROM b_not_applicable GROUP BY item_id HAVING seats >= ? ORDER BY seats DESC LIMIT ?
   `).all(minSeats, limit).map((r) => ({ itemId: r.item_id, seats: Number(r.seats), who: String(r.who).split(',') }));
+}
+
+/** 标题 bigram 集合；与召回同一套切法。 */
+const grams = (text) => new Set(bigrams(String(text ?? '')).split(' ').filter(Boolean));
+
+function similarity(a, b) {
+  if (a.size === 0 || b.size === 0) return 0;
+  let inter = 0;
+  for (const x of a) if (b.has(x)) inter += 1;
+  return inter / (a.size + b.size - inter);
+}
+
+/**
+ * 升级候选：**跨 scope** 的近似条目。
+ *
+ * 与 `findMergeCandidates` 的差别：那个在 scope 内找重复（合并），
+ * 这个跨 scope 找"同一件事被两个地方各自记了"（提升）。
+ *
+ * 目标怎么定：
+ *   - 同岗位、不同项目 → `post:<岗位>`（成员自决）
+ *   - 同项目、不同席位 → `project:<项目>`（owner 决定）
+ * 两类都以 `b_seats` 为准，不从 scope 字符串猜。
+ *
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {{actor:object, minSim?:number, limit?:number}} opts
+ */
+export function reviewCandidates(db, { actor, minSim = 0.5, limit = 10 } = {}) {
+  const rows = db.prepare(`
+    SELECT id, title, kind, scope_kind, scope_id
+    FROM b_items
+    WHERE state = 'active' AND (derived_from = '[]' OR derived_from IS NULL)
+      AND scope_kind IN ('seat','project','post')
+  `).all();
+
+  const seatInfo = new Map();
+  try {
+    for (const s of db.prepare('SELECT seat_id, post_id, project_id FROM b_seats WHERE state = ?').all('active')) {
+      seatInfo.set(s.seat_id, { post: s.post_id, project: s.project_id });
+    }
+  } catch { /* 没有席位表就当无候选 */ }
+
+  const sets = rows.map((r) => grams(r.title));
+  const used = new Set();
+  const out = [];
+  for (let i = 0; i < rows.length; i += 1) {
+    if (used.has(i)) continue;
+    used.add(i);
+    const cluster = [i];
+    for (let j = i + 1; j < rows.length; j += 1) {
+      if (used.has(j)) continue;
+      if (rows[j].kind !== rows[i].kind) continue;
+      if (rows[j].scope_kind !== rows[i].scope_kind) continue;
+      if (similarity(sets[i], sets[j]) < minSim) continue;
+      used.add(j);
+      cluster.push(j);
+    }
+    if (cluster.length < 2) continue;
+
+    const items = cluster.map((k) => rows[k]);
+    const scopes = new Set(items.map((x) => scopeKey(x.scope_kind, x.scope_id)));
+    if (scopes.size < 2) continue;                    // 同一个 scope 的重复是"合并"，不是"提升"
+
+    let target = null;
+    if (items.every((x) => x.scope_kind === 'seat')) {
+      const seats = items.map((x) => seatInfo.get(x.scope_id)).filter(Boolean);
+      if (seats.length === items.length) {
+        const posts = new Set(seats.map((s) => s.post));
+        const projects = new Set(seats.map((s) => s.project));
+        if (posts.size === 1 && projects.size > 1) target = { kind: 'post', id: [...posts][0] };
+        else if (projects.size === 1 && scopes.size > 1) target = { kind: 'project', id: [...projects][0] };
+      }
+    }
+    if (!target) continue;
+    if (checkAuthority(actor, target) !== null) continue;   // 看不到自己没权升的候选
+
+    out.push({
+      target: scopeKey(target.kind, target.id),
+      kind: items[0].kind,
+      items: items.map((x) => ({ id: x.id, title: x.title, scope: scopeKey(x.scope_kind, x.scope_id) })),
+    });
+    if (out.length >= limit) break;
+  }
+  return out;
 }
