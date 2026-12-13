@@ -28,6 +28,7 @@ const { createEmbedder, embedMissing } = await import(SRC + 'embed.js');
 
 const jsonOnly = process.argv.includes('--json');
 const useVector = process.argv.includes('--vector');
+const minRecall = Number((process.argv.find((a) => a.startsWith('--min-recall=')) ?? '').split('=')[1]) || 0;
 const vectorMin = Number((process.argv.find((a) => a.startsWith('--vector-min=')) ?? '').split('=')[1]) || 0;
 const read = (f) => readFileSync(join(HERE, '..', 'eval', f), 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
 
@@ -120,6 +121,12 @@ try {
     console.log(JSON.stringify(summary, null, 2));
     console.log('\n逐条：');
     for (const d of detail) console.log(`  ${d.id.padEnd(4)} ${d.bucket.padEnd(10)} rank=${d.rank < 0 ? 'miss' : d.rank + 1} 返回=${d.returned}`);
+  }
+
+  // CI 闸：低于基线就红，避免"改了召回，没人发现它变差了"。
+  if (minRecall && summary.recall_at_5 < minRecall) {
+    console.error(`Recall@5 ${summary.recall_at_5} 低于门槛 ${minRecall}`);
+    process.exitCode = 1;
   }
 } finally {
   db.close();

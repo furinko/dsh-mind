@@ -17,6 +17,7 @@ import { registerMindSkills } from './skills.js';
 import { registerBoardRoute, BOARD_PATH } from './board.js';
 import { write, setState, supersede, KINDS, SOURCE_TYPES } from './memory.js';
 import { createEmbedder, configureEmbedder, embedMissing, getEmbedder } from './embed.js';
+import { runMaintain, summarize } from './maintain.js';
 import { headlines, renderHeadlines } from './headlines.js';
 import { replaySession } from './replay.js';
 import { sessionBlock, markAllSkillRefsStale, refreshSkillRefs, noteSkillsSeen,
@@ -1030,6 +1031,16 @@ export function apply(ctx) {
     } else {
       ctx.logger?.info?.('[mind] 语义通道未配置（MIND_EMBED_ENDPOINT/MODEL 为空），召回走词面');
     }
+  }
+
+  // ── 巩固体检：装配时跑一次，**只报告不改库**（见 src/maintain.js）──
+  // 真正的周期执行在 `scripts/maintain.mjs`（挂系统计划任务）；这里只是让"有没有积压"
+  // 在每次启动时可见——否则一个只在脚本里存在的机制，等于没有调用点。
+  try {
+    const report = runMaintain(db);
+    if (report.summary.total > 0) ctx.logger?.info?.(`[mind] ${summarize(report)}`);
+  } catch (e) {
+    ctx.logger?.warn?.(`[mind] 巩固体检失败：${e?.message ?? e}`);
   }
 
   // [会话内、可丢] 拒绝计数：供 dropped[].attempt 用。重启归零是设计（见 bumpReject 注释）。
