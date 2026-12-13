@@ -104,6 +104,21 @@ export function boardSnapshot(db, opts = {}) {
     FROM b_intents WHERE state = 'submitted' ORDER BY created_at ASC
   `).all();
 
+  // 每个席位沉淀了多少：记忆（active/disputed）+ 文档。
+  // 只看**自己席位 scope 下**的，不把项目级/岗位级算进某个人头上——
+  // 否则"谁的贡献大"就变成"谁项目多"，那就滑向绩效表了。
+  const memoryBySeat = new Map();
+  const docsBySeat = new Map();
+  try {
+    for (const r of db.prepare(`
+      SELECT scope_id, COUNT(*) AS n FROM b_items
+      WHERE scope_kind = 'seat' AND state IN ('active','disputed') GROUP BY scope_id
+    `).all()) memoryBySeat.set(r.scope_id, Number(r.n));
+    for (const r of db.prepare(`
+      SELECT scope_id, COUNT(*) AS n FROM b_docs WHERE scope_kind = 'seat' GROUP BY scope_id
+    `).all()) docsBySeat.set(r.scope_id, Number(r.n));
+  } catch { /* 老库没有文档层：计数为 0，不报错 */ }
+
   return {
     ok: true,
     at: now,
@@ -124,6 +139,8 @@ export function boardSnapshot(db, opts = {}) {
       seats: seats.map((s) => ({
         seatId: s.seatId, project: s.project, post: s.post, state: s.state,
         bound: Boolean(s.bound), bindingStale: s.bindingStale, bindingLive: s.bindingLive, reasons: s.reasons,
+        memory: memoryBySeat.get(s.seatId) ?? 0,
+        docs: docsBySeat.get(s.seatId) ?? 0,
       })),
       submitted: submittedFull.map((t) => {
         let count = 0;
@@ -230,4 +247,3 @@ export function registerBoardRoute(ctx, db, opts = {}) {
     return { registered: false, reason: `注册失败：${e?.message ?? e}` };
   }
 }
-
