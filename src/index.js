@@ -29,6 +29,7 @@ import { writeDoc, searchDocs, getDoc, docCount } from './docs.js';
 import { createDocTracker, proposeCandidate, listCandidates, markSessionDocumented } from './doc-candidates.js';
 import { actorOf, promote, rollbackPromotion, markNotApplicable, reviewCandidates } from './promote.js';
 import { turnHeadlines } from './turn-context.js';
+import { logAccess, accessReport } from './access-log.js';
 import { textOfEvent } from './doc-candidates.js';
 import { linkIntentTeam, listIntentTeamLinks } from './team-links.js';
 import { indexPosts } from './posts.js';
@@ -490,6 +491,8 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
           limit: { type: 'number', description: '默认 8，上限 32' },
           member: { type: 'string', description: '根 Lead 可指定其他成员视角；普通子代理不可换身份' },
           projects: { type: 'array', items: { type: 'string' }, description: '可选项目子集；普通子代理不能越过席位与 cwd 范围' },
+          cross_seat: { type: 'boolean', description: '跨席位/跨项目查一次（越界要理由，会留痕）' },
+          reason: { type: 'string', description: 'cross_seat 必填：为什么需要越界' },
         },
       },
       output: out({
@@ -530,15 +533,32 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
         // 失败返回 null ⇒ 这次召回退回词面，不报错、不重试。
         const embedder = getEmbedder();
         const queryVector = embedder && args.query ? await embedder.embedOne(args.query) : null;
+        // 跨席位：越界不是禁止，但要理由、要留痕。授权面不因它放宽——只是把可见集扩到全部。
+        let scopedViewer = viewer;
+        if (args.cross_seat) {
+          if (!String(args.reason ?? '').trim()) {
+            return { ok: false, reason: 'cross_seat 需要 reason：为什么必须越界查' };
+          }
+          scopedViewer = { ...viewer, lead: true, projects: [] };
+        }
         const result = recall(db, {
           ids: args.ids,
           query: args.query,
           limit: args.limit,
-          viewer,
+          viewer: scopedViewer,
           enforceScope: true,
           kinds,
           ...(queryVector ? { queryVector } : {}),
         });
+        // 台账：只记真正命中的条目；跨席位单列 via，供审计。
+        if (result?.items?.length) {
+          logAccess(db, {
+            itemIds: result.items.map((x) => x.id),
+            seatId: viewer.member ?? null,
+            sessionId: callerSessionId(args2),
+            via: args.cross_seat ? 'cross-seat' : 'recall',
+          });
+        }
         return {
           ok: true, mode: 'search', ...result,
           ...(args.reason ? { reason: args.reason } : {}),
@@ -674,6 +694,8 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
         return {
           ok: true, ...stats(db), catalog: catalog(db), db: indexPath, callerSession,
           health: memoryHealth(db),
+          // 访问台账：被多个席位看过的条目，是升级/降级最硬的证据
+          access: accessReport(db),
         };
       },
     },

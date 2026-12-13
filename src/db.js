@@ -9,7 +9,7 @@
  */
 import { DatabaseSync } from 'node:sqlite';
 
-export const SCHEMA_VERSION = 19;
+export const SCHEMA_VERSION = 20;
 
 /**
  * 文档层（v17）：长文知识，与 `b_items` 分开存。
@@ -80,6 +80,26 @@ CREATE TABLE IF NOT EXISTS b_not_applicable (
   at      INTEGER NOT NULL,
   PRIMARY KEY (item_id, seat_id)
 );
+`;
+
+/**
+ * 访问台账（v20）：谁在什么席位上看过哪条。
+ *
+ * 只记召回命中的条目，不记"搜了但没命中"——后者由 `hit_count` 已经覆盖不了，
+ * 但它是另一个问题（检索坏了还是没记忆），不该混进这张表。
+ *
+ * 同一 (item, session) 一分钟内只记一次：召回是高频动作，不节流会把库写爆。
+ */
+const DDL_ACCESS_LOG = `
+CREATE TABLE IF NOT EXISTS b_access_log (
+  item_id    TEXT NOT NULL,
+  seat_id    TEXT,
+  session_id TEXT,
+  via        TEXT NOT NULL DEFAULT 'recall',
+  at         INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS b_access_item ON b_access_log(item_id, at);
+CREATE INDEX IF NOT EXISTS b_access_seat ON b_access_log(seat_id, at);
 `;
 
 /** scope 的种类。`org` 全局；`project` 项目内；`seat` 席位私有；`post` 岗位级（跨项目）。 */
@@ -519,6 +539,7 @@ export function openIndex(path) {
   db.exec(DDL_DOCS);
   db.exec(DDL_DOC_CANDIDATES);
   db.exec(DDL_NOT_APPLICABLE);
+  db.exec(DDL_ACCESS_LOG);
   return db;
 }
 
@@ -596,6 +617,10 @@ function ensureSchema(db) {
   if (current === 18) {
     // v19 的负信号表同理。
     current = 19;
+  }
+  if (current === 19) {
+    // v20 的访问台账同理。
+    current = 20;
   }
   if (current === SCHEMA_VERSION) {
     // 版本号**只在梯子走完之后写一次**，各级迁移自己不写：
