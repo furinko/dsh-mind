@@ -9,7 +9,7 @@
  */
 import { DatabaseSync } from 'node:sqlite';
 
-export const SCHEMA_VERSION = 18;
+export const SCHEMA_VERSION = 19;
 
 /**
  * 文档层（v17）：长文知识，与 `b_items` 分开存。
@@ -64,6 +64,22 @@ CREATE TABLE IF NOT EXISTS b_doc_candidates (
   created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS b_doc_candidates_open ON b_doc_candidates(status, created_at);
+`;
+
+/**
+ * 「这条不适用于我这个席位」的负信号（v19）。
+ *
+ * 它不改条目状态、不发评论——只是记一笔"我踩到了不适用"。
+ * 升级靠作者交证据，降级靠消费方踩到，两个方向都不依赖自觉。
+ */
+const DDL_NOT_APPLICABLE = `
+CREATE TABLE IF NOT EXISTS b_not_applicable (
+  item_id TEXT NOT NULL,
+  seat_id TEXT NOT NULL,
+  reason  TEXT,
+  at      INTEGER NOT NULL,
+  PRIMARY KEY (item_id, seat_id)
+);
 `;
 
 /** scope 的种类。`org` 全局；`project` 项目内；`seat` 席位私有；`post` 岗位级（跨项目）。 */
@@ -502,6 +518,7 @@ export function openIndex(path) {
   ensureSchema(db);
   db.exec(DDL_DOCS);
   db.exec(DDL_DOC_CANDIDATES);
+  db.exec(DDL_NOT_APPLICABLE);
   return db;
 }
 
@@ -575,6 +592,10 @@ function ensureSchema(db) {
   if (current === 17) {
     // v18 的候选表同理，由 `DDL_DOC_CANDIDATES` 建。
     current = 18;
+  }
+  if (current === 18) {
+    // v19 的负信号表同理。
+    current = 19;
   }
   if (current === SCHEMA_VERSION) {
     // 版本号**只在梯子走完之后写一次**，各级迁移自己不写：

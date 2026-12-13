@@ -121,14 +121,14 @@ function assertLosslessJson(value, path = '$') {
 
 test('apply 注册 9 个原语，且都带 output {schema, render}', () => {
   const h = boot();
-  assert.equal(h.tools.size, 10, '工具面含 document');
+  assert.equal(h.tools.size, 11, '工具面含 document/promote');
   for (const [n, def] of h.tools) {
     assert.equal(typeof def.output.render, 'function', `${n} 缺 render`);
     assert.ok(def.output.schema, `${n} 缺 schema`);
     assert.ok(def.parameters, `${n} 缺 parameters`);
   }
   assert.deepEqual([...h.tools.keys()].sort(), [
-    'artifact', 'correct', 'delegate', 'document', 'forget', 'intent', 'org', 'recall', 'remember', 'status',
+    'artifact', 'correct', 'delegate', 'document', 'forget', 'intent', 'org', 'promote', 'recall', 'remember', 'status',
   ]);
 });
 
@@ -265,7 +265,7 @@ test('未 inject 的服务必须用 ctx.get() 软取 —— 硬访问会抛 cann
   const h2 = fakeHost();
   delete h2.services.systemPrompt;
   assert.doesNotThrow(() => apply(h2.ctx), '缺 systemPrompt 不该让插件加载失败');
-  assert.equal(h2.tools.size, 10, '工具照常注册');
+  assert.equal(h2.tools.size, 11, '工具照常注册');
 });
 
 test('记住 → 召回 走工具面能跑通', async () => {

@@ -27,6 +27,7 @@ import { openIntent, submitIntent, closeIntent, reopenIntent, setIntentBlocked,
 import { openProject, listProjects, closeProject, reopenProject, listProjectEvents, recordHandoff } from './projects.js';
 import { writeDoc, searchDocs, getDoc, docCount } from './docs.js';
 import { createDocTracker, proposeCandidate, listCandidates, markSessionDocumented } from './doc-candidates.js';
+import { actorOf, promote, rollbackPromotion, markNotApplicable } from './promote.js';
 import { linkIntentTeam, listIntentTeamLinks } from './team-links.js';
 import { indexPosts } from './posts.js';
 import { memoryHealth } from './health.js';
@@ -400,6 +401,59 @@ function documentTool(db) {
           return doc ? { ok: true, doc } : { ok: false, reason: '没有这篇文档，或当前视角不可见' };
         }
         return { ok: true, ...searchDocs(db, { query: args.query ?? '', viewer, limit: args.limit }) };
+      } catch (e) {
+        return { ok: false, reason: e?.message ?? String(e) };
+      }
+    },
+  };
+}
+
+/**
+ * 升级 / 撤回 / 不适用。
+ *
+ * 三个动作合一个工具，因为它们都是"让知识在 scope 间移动或标记"，
+ * 分开会让工具面膨胀而语义是同一件事。
+ */
+function promoteTool(db) {
+  return {
+    name: 'promote',
+    description: '把若干条提升到更宽的 scope（post 由成员自己定，project 由 owner 定，org 只有 Lead），'
+      + '或撤回一次提升，或标记「这条不适用于我这个席位」。升级必须给 reason（它为什么在目标范围内通用）。',
+    parameters: {
+      type: 'object',
+      properties: {
+        op: { type: 'string', enum: ['promote', 'rollback', 'not_applicable'] },
+        ids: { type: 'array', items: { type: 'string' }, description: 'promote：要升级的条目' },
+        target: { type: 'string', description: 'promote：post:<岗位> | project:<id> | org' },
+        reason: { type: 'string', description: 'promote：为什么通用；not_applicable：为什么不适用的具体场景' },
+        kind: { type: 'string', enum: KINDS },
+        title: { type: 'string' },
+        body: { type: 'string' },
+        sourceType: { type: 'string', enum: SOURCE_TYPES },
+        evidence: { type: 'string' },
+        sourceRef: { type: 'string' },
+        id: { type: 'string', description: 'rollback：要撤回的提升条目' },
+        itemId: { type: 'string', description: 'not_applicable：哪条不适用于我' },
+      },
+      required: ['op'],
+    },
+    output: out({ type: 'object' }),
+    async execute(args, args2) {
+      const actor = actorOf(db, callerSessionId(args2));
+      try {
+        if (args.op === 'rollback') return rollbackPromotion(db, { id: args.id, reason: args.reason });
+        if (args.op === 'not_applicable') {
+          const seatId = actor.seats[0]?.seat_id ?? null;
+          if (!seatId) return { ok: false, reason: '未绑定席位的会话不能标「不适用」——它是席位级信号' };
+          return markNotApplicable(db, { itemId: args.itemId, seatId, reason: args.reason });
+        }
+        return promote(db, {
+          ids: args.ids, target: args.target, reason: args.reason, actor,
+          patch: {
+            kind: args.kind, title: args.title, body: args.body,
+            sourceType: args.sourceType, evidence: args.evidence, sourceRef: args.sourceRef,
+          },
+        });
       } catch (e) {
         return { ok: false, reason: e?.message ?? String(e) };
       }
@@ -1347,6 +1401,7 @@ export function apply(ctx) {
   };
   for (const tool of buildTools(db, rejectMemory, hasSkills, indexPath, probeCaller, env)) ctx.tools.register(tool);
   ctx.tools.register(documentTool(db));
+  ctx.tools.register(promoteTool(db));
   import('@deepseek-ai/dsh-llm').then((m) => {
     probe.llm = 'ok';
     probe.createUserMessage = typeof m.createUserMessage;
