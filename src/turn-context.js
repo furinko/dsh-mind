@@ -1,0 +1,40 @@
+/**
+ * 每轮标题层：把「这一问可能相关的标题」拼进目录段。
+ *
+ * 为什么需要：目录只给计数（`gameX(47)`），模型知道"有 47 条"，但不知道是哪几条。
+ * 于是它要么不查、要么乱查——标题层补的就是这一步。
+ *
+ * 为什么**不**全库取：Lead 会把别的项目的标题也拉进来，每轮 20 条纯噪声。
+ * 有当前项目就只取「当前项目 + org」，没有才用 Lead 全视角。
+ *
+ * @module mind/turn-context
+ */
+import { headlines, renderHeadlines } from './headlines.js';
+
+/** 标题层每轮最多几条。目录段本来就只有 ~100 字，标题再多就把预算吃掉了。 */
+export const TURN_TITLE_LIMIT = 8;
+
+/**
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {{query?:string, projectHint?:string|null, isRoot?:boolean, limit?:number}} opts
+ * @returns {string} 空串表示这一轮没有可展示的标题
+ */
+export function turnHeadlines(db, { query, projectHint = null, isRoot = false, limit = TURN_TITLE_LIMIT } = {}) {
+  const text = String(query ?? '').trim();
+  if (!text) return '';                       // 没有查询词 → 不给"按时间排的 20 条"
+  // 既没有项目线索、又不是根会话：没有可查的范围，不给（也不泄露别的项目的分布）
+  if (!projectHint && !isRoot) return '';
+
+  // 有当前项目：收窄到「项目 + org」；没有：只有根会话才给全视角。
+  const viewer = projectHint
+    ? { member: 'lead', projects: [projectHint], lead: false }
+    : { member: 'lead', projects: [], lead: Boolean(isRoot) };
+
+  try {
+    const r = headlines(db, { query: text, viewer, limit });
+    return renderHeadlines(r);
+  } catch (e) {
+    // 每轮都跑，抛一次就把用户整轮弄崩——降级成空串，但要说实话
+    return `⚠️ 标题层暂不可用：${e?.message ?? e}`;
+  }
+}

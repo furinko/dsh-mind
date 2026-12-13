@@ -28,6 +28,8 @@ import { openProject, listProjects, closeProject, reopenProject, listProjectEven
 import { writeDoc, searchDocs, getDoc, docCount } from './docs.js';
 import { createDocTracker, proposeCandidate, listCandidates, markSessionDocumented } from './doc-candidates.js';
 import { actorOf, promote, rollbackPromotion, markNotApplicable, reviewCandidates } from './promote.js';
+import { turnHeadlines } from './turn-context.js';
+import { textOfEvent } from './doc-candidates.js';
 import { linkIntentTeam, listIntentTeamLinks } from './team-links.js';
 import { indexPosts } from './posts.js';
 import { memoryHealth } from './health.js';
@@ -1178,6 +1180,8 @@ export function apply(ctx) {
   const rejectMemory = new Map();
   // 文档候选的会话级计数器（内存；持久的是 b_doc_candidates 表）
   const docTracker = createDocTracker();
+  // 每条会话最后一句用户原话：标题层要用它当查询词（宿主不给"当前用户消息"）
+  const lastUserText = new Map();
   // 探一次「宿主有没有 skills 服务」：工具面 list 与目录层都要用它（取不到不是错误）。
   const hasSkills = Boolean(typeof ctx.get === 'function' ? ctx.get('skills') : undefined);
   // ── host-probe（临时探针）：只报事实，不注册工具、不碰 b_*、不做任何降级判断 ──
@@ -1505,11 +1509,17 @@ export function apply(ctx) {
           const live = Boolean(typeof ctx.get === 'function' ? ctx.get('skills') : undefined);
           const header = context?.agent?.session?.header;
           const isRoot = Boolean(sessionId && header && header.origin !== 'subagent');
-          return sessionBlock(db, {
-            hasSkills: live, sessionId, isRoot,
-            projectHint: projectOfCwd(header?.cwd),
+          const projectHint = projectOfCwd(header?.cwd);
+          const base = sessionBlock(db, {
+            hasSkills: live, sessionId, isRoot, projectHint,
             isSessionLive: (id) => sessionLiveOf(env, id),
           });
+          // 标题层：只在这一轮有用户原话时给，且收窄到「当前项目 + org」。
+          const titles = turnHeadlines(db, {
+            query: sessionId ? lastUserText.get(sessionId) : null,
+            projectHint, isRoot,
+          });
+          return titles ? `${base}\n\n${titles}` : base;
         } catch (e) {
           return `⚠️ 目录层暂不可用：${e?.message ?? e}`;
         }
@@ -1552,6 +1562,10 @@ export function apply(ctx) {
       const candidateSid = session?.header?.id ?? session?.id;
       if (candidateSid) {
         docTracker.note(candidateSid, event);
+        if (event?.type === 'user/message') {
+          const said = textOfEvent(event);
+          if (said) lastUserText.set(candidateSid, said.slice(0, 300));
+        }
         if (event?.type === 'turn/end' && docTracker.shouldPropose(candidateSid)) {
           proposeCandidate(db, {
             sessionId: candidateSid,
