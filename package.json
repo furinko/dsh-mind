@@ -25,7 +25,7 @@
     }
   },
   "scripts": {
-    "test": "node --test \"test/*.test.js\"",
+    "test": "node --test \"test/*.test.js\" && node scripts/eval.mjs --min-recall=0.85",
     "smoke": "node scripts/smoke.mjs",
     "eval": "node scripts/eval.mjs",
     "maintain": "node scripts/maintain.mjs",
