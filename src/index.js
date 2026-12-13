@@ -31,6 +31,7 @@ import { actorOf, promote, rollbackPromotion, markNotApplicable, reviewCandidate
 import { turnHeadlines, visibleUserText } from './turn-context.js';
 import { logAccess, accessReport, shapeCrossSeat, CROSS_SEAT_LIMIT } from './access-log.js';
 import { nodeReport, pendingDecisions, NODES } from './report.js';
+import { skillCandidates, draftSkill, listDrafts, exportDraft } from './skill-mine.js';
 import { textOfEvent } from './doc-candidates.js';
 import { linkIntentTeam, listIntentTeamLinks } from './team-links.js';
 import { indexPosts } from './posts.js';
@@ -417,6 +418,39 @@ function documentTool(db) {
           return doc ? { ok: true, doc } : { ok: false, reason: '没有这篇文档，或当前视角不可见' };
         }
         return { ok: true, ...searchDocs(db, { query: args.query ?? '', viewer, limit: args.limit }) };
+      } catch (e) {
+        return { ok: false, reason: e?.message ?? String(e) };
+      }
+    },
+  };
+}
+
+/**
+ * 技能沉淀：lesson/method → SKILL.md 草稿 → 确认后写入技能目录。
+ */
+function skillTool(db) {
+  return {
+    name: 'skill',
+    description: '技能沉淀。op=candidates 列出可沉淀的 lesson/method；op=draft 生成 SKILL.md 草稿（不写文件）；'
+      + 'op=list 看草稿；op=export 确认后写入 ~/.dsh/skills/<name>/SKILL.md（已存在则拒绝覆盖）。',
+    parameters: {
+      type: 'object',
+      properties: {
+        op: { type: 'string', enum: ['candidates', 'draft', 'list', 'export'] },
+        itemId: { type: 'string', description: 'draft：从哪条 lesson/method 生成' },
+        id: { type: 'string', description: 'export：草稿 id' },
+        status: { type: 'string', description: 'list：draft | accepted | rejected，默认 draft' },
+        force: { type: 'boolean', description: 'export：覆盖已存在的文件' },
+      },
+      required: ['op'],
+    },
+    output: out({ type: 'object' }),
+    async execute(args) {
+      try {
+        if (args.op === 'candidates') return { ok: true, candidates: skillCandidates(db) };
+        if (args.op === 'draft') return draftSkill(db, { itemId: args.itemId });
+        if (args.op === 'export') return exportDraft(db, { id: args.id, force: args.force === true });
+        return { ok: true, drafts: listDrafts(db, { status: args.status }) };
       } catch (e) {
         return { ok: false, reason: e?.message ?? String(e) };
       }
@@ -1481,6 +1515,7 @@ export function apply(ctx) {
   ctx.tools.register(documentTool(db));
   ctx.tools.register(promoteTool(db));
   ctx.tools.register(reportTool(db));
+  ctx.tools.register(skillTool(db));
   import('@deepseek-ai/dsh-llm').then((m) => {
     probe.llm = 'ok';
     probe.createUserMessage = typeof m.createUserMessage;

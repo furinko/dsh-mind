@@ -9,7 +9,7 @@
  */
 import { DatabaseSync } from 'node:sqlite';
 
-export const SCHEMA_VERSION = 20;
+export const SCHEMA_VERSION = 21;
 
 /**
  * 文档层（v17）：长文知识，与 `b_items` 分开存。
@@ -100,6 +100,26 @@ CREATE TABLE IF NOT EXISTS b_access_log (
 );
 CREATE INDEX IF NOT EXISTS b_access_item ON b_access_log(item_id, at);
 CREATE INDEX IF NOT EXISTS b_access_seat ON b_access_log(seat_id, at);
+`;
+
+/**
+ * 技能草稿（v21）：lesson / method 沉淀成 SKILL.md 的中间态。
+ *
+ * 不直接写 `~/.dsh/skills/`：那是宿主的地盘，且写错一个 name 就会污染技能目录。
+ * 草稿先落库，人确认后再 `export` 成文件——中间留了一步。
+ */
+const DDL_SKILL_DRAFTS = `
+CREATE TABLE IF NOT EXISTS b_skill_drafts (
+  id           TEXT PRIMARY KEY,
+  name         TEXT NOT NULL,
+  description  TEXT NOT NULL,
+  content      TEXT NOT NULL,
+  source_items TEXT NOT NULL DEFAULT '[]',
+  status       TEXT NOT NULL DEFAULT 'draft',   -- draft | accepted | rejected
+  created_at   INTEGER NOT NULL,
+  updated_at   INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS b_skill_drafts_name ON b_skill_drafts(name);
 `;
 
 /** scope 的种类。`org` 全局；`project` 项目内；`seat` 席位私有；`post` 岗位级（跨项目）。 */
@@ -540,6 +560,7 @@ export function openIndex(path) {
   db.exec(DDL_DOC_CANDIDATES);
   db.exec(DDL_NOT_APPLICABLE);
   db.exec(DDL_ACCESS_LOG);
+  db.exec(DDL_SKILL_DRAFTS);
   return db;
 }
 
@@ -621,6 +642,10 @@ function ensureSchema(db) {
   if (current === 19) {
     // v20 的访问台账同理。
     current = 20;
+  }
+  if (current === 20) {
+    // v21 的技能草稿同理。
+    current = 21;
   }
   if (current === SCHEMA_VERSION) {
     // 版本号**只在梯子走完之后写一次**，各级迁移自己不写：
