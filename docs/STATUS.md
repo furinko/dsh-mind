@@ -8,7 +8,7 @@ Updated: 2026-12-03。**本文件只写"现在是什么样"，历史见 git 与�
 
 ```
 分支 main（远端只有单提交 817eea1；完整 456 提交在 local-full-history/2026-11-30）
-版本 3.0.0-alpha.1 · 测试 429 全绿（node --test "test/*.test.js"，2026-12-04 P7 后）
+版本 3.0.0-alpha.1 · 测试 432 全绿（node --test "test/*.test.js"，2026-12-13 判重保护后）
 真库 ~/.dsh/mind-data/mind-index.db · 当前运行 schema v14；P2 / P2.1 / P3 / P4 / P5 / P6 / P7 均已重载
 b_items 130（active / disputed 104；其余保留历史，不物理删除）· 清理 20 条重复或过期 active 记录，另用 supersede 更新 1 条 owner 决策
 b_seats 3 · b_intents 6（含已验收 t-6）· b_projects 2（repos active / starport-dash done）· b_project_events 5 · b_attempts 6
