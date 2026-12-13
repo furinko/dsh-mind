@@ -26,6 +26,7 @@ import { openIntent, submitIntent, closeIntent, reopenIntent, setIntentBlocked,
   getIntent, listIntents, delegateIntent, authorizeIntentRead, INTENT_STATES } from './intents.js';
 import { openProject, listProjects, closeProject, reopenProject, listProjectEvents, recordHandoff } from './projects.js';
 import { writeDoc, searchDocs, getDoc, docCount } from './docs.js';
+import { createDocTracker, proposeCandidate, listCandidates, markSessionDocumented } from './doc-candidates.js';
 import { linkIntentTeam, listIntentTeamLinks } from './team-links.js';
 import { indexPosts } from './posts.js';
 import { memoryHealth } from './health.js';
@@ -140,6 +141,15 @@ const EXTRACT_HINT = [
   '· 结论的 `evidence` 仍是**逐字原文**：写你翻转的那条观察，或用户的原话',
   '· 一次失败就是负证据：观察上记 `outcome: "failure"`，指向它的结论会**自动降回**单次观察',
   '· 升级不是删除证据：支持结论的观察保持 active；只有同义重复才合并，事实被推翻时才 correct / forget。',
+  '',
+  '## 何时归档文档',
+  '',
+  '出现下列任一情况，用 `document`（op=write）存一篇：',
+  '· 本轮把某个方案 / 设计 / 流程**定稿**了',
+  '· 用户说「整理成文档」「写个纪要」',
+  '· 目录层出现「待归档文档」提示（会话候选，用 op=candidates 看）',
+  '',
+  '文档放整篇正文；**不要把长文塞进 remember**。结论仍用 remember 记一条，标题指回文档。',
   '',
   '任务收尾时输出一行：`记忆：N 条（一句话原因）`——N 为 0 也要写。',
 ].join('\n');
@@ -358,7 +368,7 @@ function documentTool(db) {
     parameters: {
       type: 'object',
       properties: {
-        op: { type: 'string', enum: ['write', 'search', 'read'] },
+        op: { type: 'string', enum: ['write', 'search', 'read', 'candidates'] },
         title: { type: 'string', description: 'write：文档标题（同 scope 下同名即覆盖）' },
         body: { type: 'string', description: 'write：正文（Markdown）' },
         scope: { type: 'string', description: 'write：org | project:<id> | seat:<id> | post:<id>，默认 org' },
@@ -375,9 +385,15 @@ function documentTool(db) {
       if (viewer.error) return { ok: false, reason: viewer.error };
       try {
         if (args.op === 'write') {
-          return { ok: true, ...writeDoc(db, {
+          const written = writeDoc(db, {
             title: args.title, body: args.body, scope: args.scope, sourceRef: args.source_ref,
-          }) };
+          });
+          // 写了文档 → 本会话的候选自动收口，避免下一轮又被提醒。
+          markSessionDocumented(db, callerSessionId(args2));
+          return { ok: true, ...written };
+        }
+        if (args.op === 'candidates') {
+          return { ok: true, candidates: listCandidates(db, { limit: args.limit }) };
         }
         if (args.op === 'read') {
           const doc = getDoc(db, { id: args.id, viewer });
@@ -1105,6 +1121,8 @@ export function apply(ctx) {
 
   // [会话内、可丢] 拒绝计数：供 dropped[].attempt 用。重启归零是设计（见 bumpReject 注释）。
   const rejectMemory = new Map();
+  // 文档候选的会话级计数器（内存；持久的是 b_doc_candidates 表）
+  const docTracker = createDocTracker();
   // 探一次「宿主有没有 skills 服务」：工具面 list 与目录层都要用它（取不到不是错误）。
   const hasSkills = Boolean(typeof ctx.get === 'function' ? ctx.get('skills') : undefined);
   // ── host-probe（临时探针）：只报事实，不注册工具、不碰 b_*、不做任何降级判断 ──
@@ -1472,6 +1490,21 @@ export function apply(ctx) {
 
   // 订阅会话事件流，增量折叠进索引。只认 mind/* 类型。
   ctx.on('session/event', (session, event) => {
+    // 文档候选：只做轻量计数，**不生成、不写库**（写库只在 turn/end 且命中阈值时一次）。
+    // 整段裹 try：候选只是提醒，任何异常都不许影响会话主路径。
+    try {
+      const candidateSid = session?.header?.id ?? session?.id;
+      if (candidateSid) {
+        docTracker.note(candidateSid, event);
+        if (event?.type === 'turn/end' && docTracker.shouldPropose(candidateSid)) {
+          proposeCandidate(db, {
+            sessionId: candidateSid,
+            reason: '本会话像是一篇定稿 / 方案（关键词或篇幅命中）',
+          });
+          docTracker.forget(candidateSid);
+        }
+      }
+    } catch { /* 候选只是提醒，不许影响主路径 */ }
     // v3 追加：只记「见过哪几个会话 / 哪些事件类型」——eventShape 必然有值（我们自己的 replay 一直在跑、
     // watermark 一直在涨），第一次收到的一定是**当前会话**的事件，所以它答不了「子代理的事件是否流经我们的
     // hook」。判读：sessionsSeen 只有 1 个 id（派活之后仍是 1 个）→ 不流经；出现第 2 个 id → 流经。

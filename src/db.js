@@ -9,7 +9,7 @@
  */
 import { DatabaseSync } from 'node:sqlite';
 
-export const SCHEMA_VERSION = 17;
+export const SCHEMA_VERSION = 18;
 
 /**
  * 文档层（v17）：长文知识，与 `b_items` 分开存。
@@ -47,6 +47,23 @@ CREATE TRIGGER IF NOT EXISTS b_docs_au AFTER UPDATE OF search_text ON b_docs BEG
   INSERT INTO b_docs_fts(b_docs_fts, rowid, search_text) VALUES('delete', old.rowid, old.search_text);
   INSERT INTO b_docs_fts(rowid, search_text) VALUES (new.rowid, new.search_text);
 END;
+`;
+
+/**
+ * 文档候选（v18）：会话结束时留下的"这篇可能值得归档"。
+ *
+ * 它不是文档、也不生成文档——只是一个**提醒**。生成仍要人/模型决定写什么，
+ * 因为"哪段该进文档"这件事，启发式判断不了。
+ */
+const DDL_DOC_CANDIDATES = `
+CREATE TABLE IF NOT EXISTS b_doc_candidates (
+  id         TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  reason     TEXT NOT NULL,
+  status     TEXT NOT NULL DEFAULT 'open',   -- open | done | dismissed
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS b_doc_candidates_open ON b_doc_candidates(status, created_at);
 `;
 
 /** scope 的种类。`org` 全局；`project` 项目内；`seat` 席位私有；`post` 岗位级（跨项目）。 */
@@ -484,6 +501,7 @@ export function openIndex(path) {
   db.exec('PRAGMA synchronous = NORMAL');
   ensureSchema(db);
   db.exec(DDL_DOCS);
+  db.exec(DDL_DOC_CANDIDATES);
   return db;
 }
 
@@ -553,6 +571,10 @@ function ensureSchema(db) {
   if (current === 16) {
     // v17 的文档层由 `openIndex` 里的 `DDL_DOCS` 建（幂等），这里只负责把版本推上去。
     current = 17;
+  }
+  if (current === 17) {
+    // v18 的候选表同理，由 `DDL_DOC_CANDIDATES` 建。
+    current = 18;
   }
   if (current === SCHEMA_VERSION) {
     // 版本号**只在梯子走完之后写一次**，各级迁移自己不写：
