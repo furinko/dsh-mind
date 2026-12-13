@@ -87,3 +87,21 @@ export function crossSeatQueries(db, { limit = 20 } = {}) {
     return [];
   }
 }
+
+/** 跨席位查询的结果上限：能发现，但不淹没。 */
+export const CROSS_SEAT_LIMIT = 5;
+
+/**
+ * 跨席位结果只回标题——正文要看，按 id 再 recall 一次。
+ *
+ * 理由：越界查询的价值在"发现"，不在"读全文"。一次拉 20 条正文进上下文，
+ * 就把注意力预算花在了别处；而只看标题，成本是 1/10。
+ *
+ * @param {Array<object>} items
+ * @returns {Array<{id:string,title:string,scope:string,kind:string,stage?:string}>}
+ */
+export function shapeCrossSeat(items) {
+  return (items ?? []).slice(0, CROSS_SEAT_LIMIT).map((x) => ({
+    id: x.id, title: x.title, scope: x.scope, kind: x.kind, ...(x.stage ? { stage: x.stage } : {}),
+  }));
+}

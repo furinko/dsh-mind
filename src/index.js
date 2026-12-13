@@ -29,7 +29,7 @@ import { writeDoc, searchDocs, getDoc, docCount } from './docs.js';
 import { createDocTracker, proposeCandidate, listCandidates, markSessionDocumented } from './doc-candidates.js';
 import { actorOf, promote, rollbackPromotion, markNotApplicable, reviewCandidates } from './promote.js';
 import { turnHeadlines } from './turn-context.js';
-import { logAccess, accessReport } from './access-log.js';
+import { logAccess, accessReport, shapeCrossSeat, CROSS_SEAT_LIMIT } from './access-log.js';
 import { textOfEvent } from './doc-candidates.js';
 import { linkIntentTeam, listIntentTeamLinks } from './team-links.js';
 import { indexPosts } from './posts.js';
@@ -544,7 +544,8 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
         const result = recall(db, {
           ids: args.ids,
           query: args.query,
-          limit: args.limit,
+          // 跨席位只取 5 条：能发现，不淹没
+          limit: args.cross_seat ? Math.min(Number(args.limit) || CROSS_SEAT_LIMIT, CROSS_SEAT_LIMIT) : args.limit,
           viewer: scopedViewer,
           enforceScope: true,
           kinds,
@@ -561,6 +562,11 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
         }
         return {
           ok: true, mode: 'search', ...result,
+          // 跨席位只回标题：正文要看得按 id 再取一次
+          ...(args.cross_seat ? {
+            items: shapeCrossSeat(result.items),
+            note: '跨席位查询只回标题；正文请按 id 再 recall',
+          } : {}),
           ...(args.reason ? { reason: args.reason } : {}),
         };
       },

@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { openIndex } from '../src/db.js';
-import { logAccess, seatsOf, accessReport, crossSeatQueries } from '../src/access-log.js';
+import { logAccess, seatsOf, accessReport, crossSeatQueries, shapeCrossSeat, CROSS_SEAT_LIMIT } from '../src/access-log.js';
 
 test('台账：同会话一分钟内重复访问只记一次', () => {
   const db = openIndex(':memory:');
@@ -42,4 +42,15 @@ test('台账：跨席位查询单独留痕', () => {
   assert.equal(rows.length, 1);
   assert.equal(rows[0].sessionId, 's1');
   db.close();
+});
+
+test('跨席位：结果只回标题，且最多 5 条', () => {
+  const many = Array.from({ length: 9 }, (_, i) => ({
+    id: `i_${i}`, title: `标题${i}`, scope: 'project:x', kind: 'fact', body: '正文', evidence: '出处',
+  }));
+  const shaped = shapeCrossSeat(many);
+  assert.equal(shaped.length, CROSS_SEAT_LIMIT);
+  assert.equal('body' in shaped[0], false, '跨席位不返回正文');
+  assert.equal('evidence' in shaped[0], false);
+  assert.equal(shaped[0].id, 'i_0');
 });
