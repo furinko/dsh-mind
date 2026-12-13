@@ -430,7 +430,7 @@ function documentTool(db) {
  */
 function skillTool(db) {
   return {
-    name: 'skill',
+    name: 'skill_mine',
     description: '技能沉淀。op=candidates 列出可沉淀的 lesson/method；op=draft 生成 SKILL.md 草稿（不写文件）；'
       + 'op=list 看草稿；op=export 确认后写入 ~/.dsh/skills/<name>/SKILL.md（已存在则拒绝覆盖）。',
     parameters: {

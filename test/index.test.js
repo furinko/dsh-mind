@@ -128,7 +128,7 @@ test('apply 注册 9 个原语，且都带 output {schema, render}', () => {
     assert.ok(def.parameters, `${n} 缺 parameters`);
   }
   assert.deepEqual([...h.tools.keys()].sort(), [
-    'artifact', 'correct', 'delegate', 'document', 'forget', 'intent', 'org', 'promote', 'recall', 'remember', 'report', 'skill', 'status',
+    'artifact', 'correct', 'delegate', 'document', 'forget', 'intent', 'org', 'promote', 'recall', 'remember', 'report', 'skill_mine', 'status',
   ]);
 });
 
