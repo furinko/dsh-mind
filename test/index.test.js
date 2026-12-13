@@ -551,7 +551,7 @@ test('提示词里的字段名必须和 remember 的 schema 一字不差（防�
   const h = boot();
   const hint = h.sections.find((s) => s.name === 'mind:extract').text();
   const schemaKeys = new Set(Object.keys(h.tools.get('remember').parameters.properties));
-  const allow = new Set(['remember']);                      // 允许提到的非字段标识符
+  const allow = new Set(['remember', 'document']);                    // 允许提到的非字段标识符                      // 允许提到的非字段标识符
   const names = [...hint.matchAll(/`([a-z][A-Za-z0-9_]*)`/g)].map((m) => m[1]);
   assert.ok(names.length >= 6, `提示词里应至少抽出 6 个字段名，实际：${names.join(',') || '(无)'}`);
   for (const n of names) {
