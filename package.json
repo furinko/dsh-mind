@@ -27,7 +27,9 @@
   "scripts": {
     "test": "node --test \"test/*.test.js\"",
     "smoke": "node scripts/smoke.mjs",
-    "eval": "node scripts/eval.mjs"
+    "eval": "node scripts/eval.mjs",
+    "maintain": "node scripts/maintain.mjs",
+    "consolidate": "node scripts/consolidate.mjs"
   },
   "license": "MIT"
 }

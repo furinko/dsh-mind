@@ -33,6 +33,9 @@ try {
     for (const x of report.disputed) console.log(`  冲突超期  ${x.id}  ${x.title}`);
     for (const x of report.cold) console.log(`  零命中    ${x.id}  ${x.title}`);
     for (const x of report.tools) console.log(`  工具过期  ${x.id}  ${x.title}`);
+    for (const c of report.candidates) {
+      console.log(`  可归纳    ${c.key} → ${c.size} 条：${c.items.map((i) => i.title).join(' / ')}`);
+    }
   }
 } finally {
   db.close();

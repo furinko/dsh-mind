@@ -531,3 +531,55 @@ export function supersede(db, oldId, patch) {
     throw e;
   }
 }
+
+
+/**
+ * 把 N 条旧条收敛成 1 条新条（巩固的落点）。
+ *
+ * 与 `supersede` 的差别：`supersede` 是"一条换一条"，这里是"多条归纳成一条"。
+ * 新条的 `derived_from` 记的是**证据来源**（这几条），`b_edges` 记的是**取代关系**——
+ * 两者不混，否则体检会把"被取代"误判成"证据失效"。
+ *
+ * 不做自动裁决：调用方必须先确认这几条说的是同一件事（见 `findMergeCandidates`）。
+ *
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {{ids:string[]} & WriteInput} spec
+ * @returns {{ok:boolean, id?:string, superseded?:string[], reason?:string}}
+ */
+export function consolidate(db, { ids, ...patch }) {
+  if (!Array.isArray(ids) || ids.length === 0) return { ok: false, reason: '至少给一条 ids' };
+  const olds = ids.map((id) => db.prepare('SELECT * FROM b_items WHERE id = ?').get(id));
+  const missing = ids.filter((id, i) => !olds[i]);
+  if (missing.length) return { ok: false, reason: `条目不存在：${missing.join(', ')}` };
+  const first = olds[0];
+
+  db.exec('BEGIN');
+  try {
+    const res = write(db, {
+      ...patch,
+      // 归纳必须生成新 id：否则同标题会被合并回旧行，再把唯一一行标成 superseded。
+      skipDedup: true,
+      scope: patch.scope ?? scopeKey(first.scope_kind, first.scope_id),
+      owner: patch.owner ?? first.owner,
+      derivedFrom: ids,
+    });
+    if (!res.ok) {
+      db.exec('ROLLBACK');
+      return res;
+    }
+    const mark = db.prepare("UPDATE b_items SET state = 'superseded', updated_at = ? WHERE id = ?");
+    const edge = db.prepare(`
+      INSERT INTO b_edges(from_id, to_id, kind, weight) VALUES(?,?,'supersedes',1.0)
+      ON CONFLICT(from_id, to_id, kind) DO UPDATE SET weight = 1.0
+    `);
+    const now = Date.now();
+    for (const id of ids) {
+      mark.run(now, id);
+      edge.run(id, res.id);
+    }
+    db.exec('COMMIT');
+    return { ok: true, id: res.id, superseded: ids };
+  } catch (e) {
+    try { db.exec('ROLLBACK'); } catch { /* 保留原始异常 */ }
+    throw e;
+  }}
