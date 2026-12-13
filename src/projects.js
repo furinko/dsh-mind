@@ -114,6 +114,7 @@ export function listProjects(db, input = {}) {
   return db.prepare(`
     SELECT p.project_id, p.goal, p.owner_seat_id, p.state, p.created_at, p.closed_at,
            p.handoff_summary, p.next_action, p.handoff_source_ref, p.handoff_updated_at,
+           p.handoff_contract,
            ${OPEN_TASK_COUNT('p.project_id')} AS open_tasks
       FROM b_projects p
       ${where}
@@ -130,7 +131,19 @@ export function listProjects(db, input = {}) {
     nextAction: r.next_action ?? null,
     handoffSourceRef: r.handoff_source_ref ?? null,
     handoffUpdatedAt: r.handoff_updated_at == null ? null : Number(r.handoff_updated_at),
+    ...(parseContract(r.handoff_contract) ? { contract: parseContract(r.handoff_contract) } : {}),
   }));
+}
+
+/** 读回交接契约；坏 JSON 当没有（不抛——一条脏数据不该让整个项目列表打不开）。 */
+function parseContract(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  try {
+    const value = JSON.parse(raw);
+    return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -159,6 +172,8 @@ function OPEN_TASK_COUNT(projectExpr) {
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {{projectId?:string, summary?:string, nextAction?:string,
  *   sourceRef?:string|null, actorSessionId?:string|null, now?:number,
+ *   contract?:{decision?:string, assumptions?:string[], openQuestions?:string[],
+ *     risks?:string[], impactScope?:string},
  *   callerIsLead?:boolean}} input
  * @returns {{ok:true, projectId:string, handoffSummary:string, nextAction:string,
  *   sourceRef:string|null, updatedAt:number}}
@@ -167,6 +182,7 @@ export function recordHandoff(db, input = {}) {
   const projectId = String(input.projectId ?? '').trim();
   const summary = String(input.summary ?? '').trim();
   const nextAction = String(input.nextAction ?? '').trim();
+  const contract = normalizeContract(input.contract);
   const sourceRef = input.sourceRef == null ? null : String(input.sourceRef).trim() || null;
   const actor = input.actorSessionId == null ? null : String(input.actorSessionId).trim() || null;
   const now = input.now ?? Date.now();
@@ -197,17 +213,44 @@ export function recordHandoff(db, input = {}) {
   return withTx(db, () => {
     const result = db.prepare(`
       UPDATE b_projects
-         SET handoff_summary = ?, next_action = ?, handoff_source_ref = ?, handoff_updated_at = ?
+         SET handoff_summary = ?, next_action = ?, handoff_source_ref = ?, handoff_updated_at = ?,
+             handoff_contract = ?
        WHERE project_id = ? AND state = 'active'
-    `).run(summary, nextAction, sourceRef, now, projectId);
+    `).run(summary, nextAction, sourceRef, now, contract ? JSON.stringify(contract) : null, projectId);
     if (!result.changes) {
       throw new Error(`项目 ${projectId} 的状态在判定与写入之间被改了，本次交接未写入`);
     }
     appendEvent(db, {
       projectId, action: 'handoff', verdict: null, note: summary, actorSessionId: actor, now,
     });
-    return { ok: true, projectId, handoffSummary: summary, nextAction, sourceRef, updatedAt: now };
+    return { ok: true, projectId, handoffSummary: summary, nextAction, sourceRef, ...(contract ? { contract } : {}), updatedAt: now };
   });
+}
+
+/**
+ * 规范化交接契约：五段可选，给哪段存哪段；空串/空数组视为没给。
+ *
+ * 为什么允许"部分给"：刚开工的项目往往只有决策和未决，硬要求五段会把
+ * 交接变成一次填表——那正是本项目反对的"用工时换安全感"。
+ *
+ * @param {object|undefined|null} raw
+ * @returns {{decision?:string, assumptions?:string[], openQuestions?:string[],
+ *   risks?:string[], impactScope?:string}|null}
+ */
+export function normalizeContract(raw) {
+  if (raw == null || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const text = (v) => (typeof v === 'string' ? v.trim() : '');
+  const list = (v) => (Array.isArray(v) ? v.map(text).filter(Boolean) : []);
+  const out = {};
+  const decision = text(raw.decision);
+  if (decision) out.decision = decision;
+  const impactScope = text(raw.impactScope);
+  if (impactScope) out.impactScope = impactScope;
+  for (const [key, field] of [['assumptions', 'assumptions'], ['openQuestions', 'openQuestions'], ['risks', 'risks']]) {
+    const items = list(raw[key]);
+    if (items.length) out[field] = items;
+  }
+  return Object.keys(out).length ? out : null;
 }
 
 /**

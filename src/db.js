@@ -9,7 +9,7 @@
  */
 import { DatabaseSync } from 'node:sqlite';
 
-export const SCHEMA_VERSION = 15;
+export const SCHEMA_VERSION = 16;
 
 /** scope 的种类。`org` 全局；`project` 项目内；`seat` 席位私有；`post` 岗位级（跨项目）。 */
 export const SCOPE_KINDS = ['org', 'project', 'seat', 'post'];
@@ -167,7 +167,8 @@ CREATE TABLE IF NOT EXISTS b_projects (
   handoff_summary    TEXT,
   next_action        TEXT,
   handoff_source_ref TEXT,
-  handoff_updated_at INTEGER
+  handoff_updated_at INTEGER,
+  handoff_contract   TEXT                              -- JSON：决策/假设/未决/风险/影响面（v16）
 );
 CREATE INDEX IF NOT EXISTS b_projects_state ON b_projects(state);
 `;
@@ -505,6 +506,10 @@ function ensureSchema(db) {
   if (current === 14) {
     migrateFrom14(db);
     current = 15;
+  }
+  if (current === 15) {
+    migrateFrom15(db);
+    current = 16;
   }
   if (current === SCHEMA_VERSION) {
     // 版本号**只在梯子走完之后写一次**，各级迁移自己不写：
@@ -925,6 +930,33 @@ function migrateFrom12(db) {
  * 每列独立判重，半途迁移与人为重跑都不会重复 ALTER；四列与同事务一起提交。
  * @param {DatabaseSync} db
  */
+/**
+ * v15 → v16：交接契约一列（JSON）。
+ *
+ * 五段（决策/假设/未决/风险/影响面）存一份 JSON 而不是五列：它们是**一起写、一起读**的，
+ * 拆列只会让"少写一段"变成合法状态；JSON 里缺哪段由 `recordHandoff` 校验。
+ */
+function migrateFrom15(db) {
+  db.exec('BEGIN');
+  try {
+    const hasProjects = Boolean(db.prepare(
+      "SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'b_projects'",
+    ).get());
+    if (!hasProjects) {
+      db.exec('COMMIT');
+      return;
+    }
+    const cols = db.prepare('PRAGMA table_info(b_projects)').all().map((r) => r.name);
+    if (!cols.includes('handoff_contract')) {
+      db.exec('ALTER TABLE b_projects ADD COLUMN handoff_contract TEXT');
+    }
+    db.exec('COMMIT');
+  } catch (e) {
+    try { db.exec('ROLLBACK'); } catch { /* 回滚失败也要把原来的异常抛出去 */ }
+    throw e;
+  }
+}
+
 /**
  * v14 → v15：语义通道的两列。
  *

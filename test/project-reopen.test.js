@@ -302,7 +302,7 @@ test('v12 存量项目升级 v14：opened/closed 回填，actor 未知保持 NUL
 
   const db = openIndex(path);
   try {
-    assert.equal(SCHEMA_VERSION, 15);
+    assert.equal(SCHEMA_VERSION, 16);
     assert.equal(db.prepare('PRAGMA user_version').get().user_version, SCHEMA_VERSION);
     assert.deepEqual(listProjectEvents(db, 'doneGame').map((e) => [e.action, e.createdAt]), [
       ['opened', 100], ['closed', 200],
