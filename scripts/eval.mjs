@@ -31,9 +31,6 @@ const read = (f) => readFileSync(join(HERE, '..', 'eval', f), 'utf8').trim().spl
 const corpus = read('corpus.jsonl');
 const queries = read('queries.jsonl');
 
-/** 评测用的观察者：Lead，能看到全部项目——否则召回只返回 org 级条目，数字会全是 0。 */
-const viewer = { member: 'lead', projects: ['gameX', 'dsh-mind', 'ops'], lead: true };
-
 const dir = mkdtempSync(join(tmpdir(), 'mind-eval-'));
 const db = openIndex(join(dir, 'eval.db'));
 
@@ -47,7 +44,7 @@ try {
     if (!r.ok) throw new Error(`种子 ${key} 写入失败：${r.reason}`);
     if (state) setState(db, r.id, state);
     idOf.set(key, r.id);
-    scopeOf.set(key, input.scope.split(':')[1] ?? 'org');
+    scopeOf.set(key, input.scope);
   }
 
   const buckets = {};
@@ -56,6 +53,9 @@ try {
 
   for (const item of queries) {
     const goldIds = new Set((item.gold ?? []).map((k) => idOf.get(k)));
+    // 观察者按查询所属项目构造：生产里 Lead 的可见范围就是席位项目 ∪ cwd 项目，
+    // 不是「全部项目」——用全见的 viewer 量出来的串项目率是假数。
+    const viewer = { member: 'lead', projects: item.project ? [item.project] : [], lead: false };
     const r = recall(db, { query: item.q, limit: 10, viewer });
     const ids = r.items.map((x) => x.id);
     const top5 = ids.slice(0, 5);
@@ -72,12 +72,15 @@ try {
     const ok = top5.some((id) => goldIds.has(id));
     if (ok) { hit5 += 1; b.hit5 += 1; }
     if (rank >= 0) mrrSum += 1 / (rank + 1);
-    // 串项目：返回里出现、但不属于金标 scope 的条目
-    const goldScope = scopeOf.get(item.gold[0]);
+    // 串项目：只比 project 级作用域。
+    // org 是所有项目共享的；post/seat 是岗位与席位（跨项目），三者都不是「串项目」。
+    const [goldKind, goldId] = (scopeOf.get(item.gold[0]) ?? '').split(':');
     for (const x of r.items) {
       if (goldIds.has(x.id)) continue;
+      const [kind, id] = String(x.scope).split(':');
+      if (kind !== 'project' || goldKind !== 'project') continue;
       crossTotal += 1;
-      if ((x.scope.split(':')[1] ?? 'org') !== goldScope) crossBad += 1;
+      if (id !== goldId) crossBad += 1;
     }
     detail.push({ id: item.id, bucket: item.bucket, rank, returned: ids.length, hit: ok });
   }
