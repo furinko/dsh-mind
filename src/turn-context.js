@@ -22,6 +22,8 @@ export const TURN_TITLE_LIMIT = 8;
 export function turnHeadlines(db, { query, projectHint = null, isRoot = false, limit = TURN_TITLE_LIMIT } = {}) {
   const text = String(query ?? '').trim();
   if (!text) return '';                       // 没有查询词 → 不给"按时间排的 20 条"
+  // 太短的查询没有判别力（"好"/"可以"），按它去检索只会得到噪声。
+  if (text.length < 4) return '';
   // 既没有项目线索、又不是根会话：没有可查的范围，不给（也不泄露别的项目的分布）
   if (!projectHint && !isRoot) return '';
 
@@ -32,6 +34,9 @@ export function turnHeadlines(db, { query, projectHint = null, isRoot = false, l
 
   try {
     const r = headlines(db, { query: text, viewer, limit });
+    // 零命中时 `headlines` 会退回坐标系模式（"我的记忆分布"）。
+    // 那是**主动浏览**时该看的东西，不是每轮都该塞进上下文的——所以这里只取标题模式。
+    if (r.mode !== 'titles') return '';
     return renderHeadlines(r);
   } catch (e) {
     // 每轮都跑，抛一次就把用户整轮弄崩——降级成空串，但要说实话

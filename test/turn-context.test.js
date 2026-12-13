@@ -42,3 +42,19 @@ test('标题层：没有查询词就不注入（不给按时间排列的标题�
   assert.equal(turnHeadlines(db, { query: '', projectHint: 'gameX' }), '');
   db.close();
 });
+
+test('标题层：太短的查询不注入（"好"/"可以"没有判别力）', () => {
+  const db = openIndex(':memory:');
+  write(db, base({ title: '随便一条', scope: 'org' }));
+  assert.equal(turnHeadlines(db, { query: '好', projectHint: 'gameX' }), '');
+  assert.equal(turnHeadlines(db, { query: '可以', projectHint: 'gameX' }), '');
+  db.close();
+});
+
+test('标题层：零命中不注入"记忆分布"（那是主动浏览时才看的）', () => {
+  const db = openIndex(':memory:');
+  write(db, base({ title: '存档用 protobuf', scope: 'project:gameX' }));
+  const text = turnHeadlines(db, { query: '完全不相干的查询词', projectHint: 'gameX' });
+  assert.equal(text, '');
+  db.close();
+});
