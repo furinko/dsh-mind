@@ -30,6 +30,7 @@ import { createDocTracker, proposeCandidate, listCandidates, markSessionDocument
 import { actorOf, promote, rollbackPromotion, markNotApplicable, reviewCandidates } from './promote.js';
 import { turnHeadlines, visibleUserText } from './turn-context.js';
 import { logAccess, accessReport, shapeCrossSeat, CROSS_SEAT_LIMIT } from './access-log.js';
+import { nodeReport, pendingDecisions, NODES } from './report.js';
 import { textOfEvent } from './doc-candidates.js';
 import { linkIntentTeam, listIntentTeamLinks } from './team-links.js';
 import { indexPosts } from './posts.js';
@@ -409,6 +410,38 @@ function documentTool(db) {
           return doc ? { ok: true, doc } : { ok: false, reason: '没有这篇文档，或当前视角不可见' };
         }
         return { ok: true, ...searchDocs(db, { query: args.query ?? '', viewer, limit: args.limit }) };
+      } catch (e) {
+        return { ok: false, reason: e?.message ?? String(e) };
+      }
+    },
+  };
+}
+
+/**
+ * 节点汇报：按节点，不按时间。
+ *
+ * 只给 Lead 用——它是把一堆事实收成"你现在该知道什么"的那一步。
+ */
+function reportTool(db) {
+  return {
+    name: 'report',
+    description: '按节点汇报：op=node（opened/design/submitted/accepted/blocked/closed）组装该节点的进展与产出；'
+      + 'op=pending 列出需要人拍板的事。不做日报——没有节点就不汇报。',
+    parameters: {
+      type: 'object',
+      properties: {
+        op: { type: 'string', enum: ['node', 'pending'] },
+        project: { type: 'string', description: '项目 id（op=node 必填）' },
+        node: { type: 'string', enum: NODES },
+        limit: { type: 'number' },
+      },
+      required: ['op'],
+    },
+    output: out({ type: 'object' }),
+    async execute(args) {
+      try {
+        if (args.op === 'pending') return { ok: true, pending: pendingDecisions(db, { limit: args.limit }) };
+        return nodeReport(db, { projectId: args.project, node: args.node, limit: args.limit });
       } catch (e) {
         return { ok: false, reason: e?.message ?? String(e) };
       }
@@ -1440,6 +1473,7 @@ export function apply(ctx) {
   for (const tool of buildTools(db, rejectMemory, hasSkills, indexPath, probeCaller, env)) ctx.tools.register(tool);
   ctx.tools.register(documentTool(db));
   ctx.tools.register(promoteTool(db));
+  ctx.tools.register(reportTool(db));
   import('@deepseek-ai/dsh-llm').then((m) => {
     probe.llm = 'ok';
     probe.createUserMessage = typeof m.createUserMessage;
