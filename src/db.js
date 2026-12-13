@@ -9,7 +9,45 @@
  */
 import { DatabaseSync } from 'node:sqlite';
 
-export const SCHEMA_VERSION = 16;
+export const SCHEMA_VERSION = 17;
+
+/**
+ * 文档层（v17）：长文知识，与 `b_items` 分开存。
+ *
+ * 为什么不复用 b_items：那里的每条是"一句断言"，有 title≤60、evidence≤50、trust；
+ * 文档是整篇 PRD / 方案 / 会议纪要，塞进去会把校验全部变成障碍，也会污染召回与统计。
+ *
+ * 表用 `IF NOT EXISTS`，每次打开都执行一遍——它是幂等的，代价只有几条空操作的 DDL。
+ */
+const DDL_DOCS = `
+CREATE TABLE IF NOT EXISTS b_docs (
+  id          TEXT PRIMARY KEY,
+  title       TEXT NOT NULL,
+  body        TEXT NOT NULL,
+  search_text TEXT NOT NULL,
+  owner       TEXT NOT NULL,
+  scope_kind  TEXT NOT NULL,
+  scope_id    TEXT NOT NULL DEFAULT '',
+  source_ref  TEXT,
+  created_at  INTEGER NOT NULL,
+  updated_at  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS b_docs_scope ON b_docs(scope_kind, scope_id, updated_at);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS b_docs_fts USING fts5(
+  search_text, content='b_docs', content_rowid='rowid', tokenize='unicode61'
+);
+CREATE TRIGGER IF NOT EXISTS b_docs_ai AFTER INSERT ON b_docs BEGIN
+  INSERT INTO b_docs_fts(rowid, search_text) VALUES (new.rowid, new.search_text);
+END;
+CREATE TRIGGER IF NOT EXISTS b_docs_ad AFTER DELETE ON b_docs BEGIN
+  INSERT INTO b_docs_fts(b_docs_fts, rowid, search_text) VALUES('delete', old.rowid, old.search_text);
+END;
+CREATE TRIGGER IF NOT EXISTS b_docs_au AFTER UPDATE OF search_text ON b_docs BEGIN
+  INSERT INTO b_docs_fts(b_docs_fts, rowid, search_text) VALUES('delete', old.rowid, old.search_text);
+  INSERT INTO b_docs_fts(rowid, search_text) VALUES (new.rowid, new.search_text);
+END;
+`;
 
 /** scope 的种类。`org` 全局；`project` 项目内；`seat` 席位私有；`post` 岗位级（跨项目）。 */
 export const SCOPE_KINDS = ['org', 'project', 'seat', 'post'];
@@ -445,6 +483,7 @@ export function openIndex(path) {
   db.exec('PRAGMA journal_mode = WAL');
   db.exec('PRAGMA synchronous = NORMAL');
   ensureSchema(db);
+  db.exec(DDL_DOCS);
   return db;
 }
 
@@ -510,6 +549,10 @@ function ensureSchema(db) {
   if (current === 15) {
     migrateFrom15(db);
     current = 16;
+  }
+  if (current === 16) {
+    // v17 的文档层由 `openIndex` 里的 `DDL_DOCS` 建（幂等），这里只负责把版本推上去。
+    current = 17;
   }
   if (current === SCHEMA_VERSION) {
     // 版本号**只在梯子走完之后写一次**，各级迁移自己不写：

@@ -25,6 +25,7 @@ import { sessionBlock, markAllSkillRefsStale, refreshSkillRefs, noteSkillsSeen,
 import { openIntent, submitIntent, closeIntent, reopenIntent, setIntentBlocked,
   getIntent, listIntents, delegateIntent, authorizeIntentRead, INTENT_STATES } from './intents.js';
 import { openProject, listProjects, closeProject, reopenProject, listProjectEvents, recordHandoff } from './projects.js';
+import { writeDoc, searchDocs, getDoc, docCount } from './docs.js';
 import { linkIntentTeam, listIntentTeamLinks } from './team-links.js';
 import { indexPosts } from './posts.js';
 import { memoryHealth } from './health.js';
@@ -343,6 +344,53 @@ function viewerOf(db, args2, args = {}) {
  * @param {{get?:(n:string)=>any, log?:(m:string)=>void, probeDelegate?:(s:string, m:string)=>void}} [env]
  * @returns {object[]}
  */
+/**
+ * 文档工具：整篇 PRD / 方案 / 纪要。
+ *
+ * 单独一个工具而不是塞进 `remember`：文档和断言是两种东西，
+ * 塞进去会让"写一条记忆"和"存一篇文档"共用一套参数，两边都别扭。
+ */
+function documentTool(db) {
+  return {
+    name: 'document',
+    description: '文档层：整篇 PRD / 方案 / 会议纪要。op=write 写入或覆盖（同 scope 同名是覆盖，不堆副本）；'
+      + 'op=search 检索（空 query = 最近文档）；op=read 按 id 读全文。可见性规则与记忆相同。',
+    parameters: {
+      type: 'object',
+      properties: {
+        op: { type: 'string', enum: ['write', 'search', 'read'] },
+        title: { type: 'string', description: 'write：文档标题（同 scope 下同名即覆盖）' },
+        body: { type: 'string', description: 'write：正文（Markdown）' },
+        scope: { type: 'string', description: 'write：org | project:<id> | seat:<id> | post:<id>，默认 org' },
+        source_ref: { type: 'string', description: 'write：原文位置（仓库路径 / 链接）' },
+        id: { type: 'string', description: 'read：文档 id' },
+        query: { type: 'string', description: 'search：查询词' },
+        limit: { type: 'number', description: 'search：返回条数，默认 5，上限 20' },
+      },
+      required: ['op'],
+    },
+    output: out({ type: 'object' }),
+    async execute(args, args2) {
+      const viewer = viewerOf(db, args2, args);
+      if (viewer.error) return { ok: false, reason: viewer.error };
+      try {
+        if (args.op === 'write') {
+          return { ok: true, ...writeDoc(db, {
+            title: args.title, body: args.body, scope: args.scope, sourceRef: args.source_ref,
+          }) };
+        }
+        if (args.op === 'read') {
+          const doc = getDoc(db, { id: args.id, viewer });
+          return doc ? { ok: true, doc } : { ok: false, reason: '没有这篇文档，或当前视角不可见' };
+        }
+        return { ok: true, ...searchDocs(db, { query: args.query ?? '', viewer, limit: args.limit }) };
+      } catch (e) {
+        return { ok: false, reason: e?.message ?? String(e) };
+      }
+    },
+  };
+}
+
 function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
   probeCaller = () => ({ callerSession: null }), env = {}) {
   return [
@@ -1280,6 +1328,7 @@ export function apply(ctx) {
     },
   };
   for (const tool of buildTools(db, rejectMemory, hasSkills, indexPath, probeCaller, env)) ctx.tools.register(tool);
+  ctx.tools.register(documentTool(db));
   import('@deepseek-ai/dsh-llm').then((m) => {
     probe.llm = 'ok';
     probe.createUserMessage = typeof m.createUserMessage;

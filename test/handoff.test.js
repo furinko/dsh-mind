@@ -39,7 +39,7 @@ function seedProject(db, over = {}) {
 test('recordHandoff 写四列并追加事件；get/list 输出完整字段，未记录时为 null', (t) => {
   const db = fresh(t);
   seedProject(db);
-  assert.equal(SCHEMA_VERSION, 16);
+  assert.ok(SCHEMA_VERSION >= 16, '该用例需要 v16 的交接契约列');
   assert.deepEqual(
     ['handoffSummary', 'nextAction', 'handoffSourceRef', 'handoffUpdatedAt']
       .map((key) => getProject(db, PROJECT)[key]),
@@ -219,7 +219,7 @@ test('v13→v14 保留旧项目/席位/任务/事件，重入不重复加列也�
   ];
   {
     const db = openIndex(path);
-    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 16);
+    assert.equal(db.prepare('PRAGMA user_version').get().user_version, SCHEMA_VERSION);
     assert.deepEqual(db.prepare(`
       SELECT project_id, goal, owner_seat_id, state, created_at, closed_at
         FROM b_projects ORDER BY project_id
