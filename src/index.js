@@ -16,6 +16,7 @@ import { MATURITY_WEIGHT } from './maturity.js';
 import { registerMindSkills } from './skills.js';
 import { registerBoardRoute, BOARD_PATH } from './board.js';
 import { write, setState, supersede, KINDS, SOURCE_TYPES } from './memory.js';
+import { createEmbedder, configureEmbedder, embedMissing, getEmbedder } from './embed.js';
 import { headlines, renderHeadlines } from './headlines.js';
 import { replaySession } from './replay.js';
 import { sessionBlock, markAllSkillRefsStale, refreshSkillRefs, noteSkillsSeen,
@@ -398,6 +399,10 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
         // **权重的另一维在 `kinds` 的名字里**：每一项必须带 `kind`，否则 `weightTable` 整批作废。
         const kinds = KINDS.flatMap((kind) => Object.entries(MATURITY_WEIGHT)
           .map(([stage, weight]) => ({ kind, stage, weight })));
+        // 语义通道：只有在配了 provider **且**这次是查询（不是按 id 取）时才算向量。
+        // 失败返回 null ⇒ 这次召回退回词面，不报错、不重试。
+        const embedder = getEmbedder();
+        const queryVector = embedder && args.query ? await embedder.embedOne(args.query) : null;
         const result = recall(db, {
           ids: args.ids,
           query: args.query,
@@ -405,6 +410,7 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
           viewer,
           enforceScope: true,
           kinds,
+          ...(queryVector ? { queryVector } : {}),
         });
         return {
           ok: true, mode: 'search', ...result,
@@ -1001,6 +1007,29 @@ export function apply(ctx) {
   } catch (e) {
     // 响亮地失败：宿主会把这个插件标成异常，而不是让它带病运行
     throw new Error(`[mind] 索引库无法打开（${indexPath}）：${e?.message ?? e}`);
+  }
+
+  // ── 语义通道：可选。没配 provider 就整段空转，召回退回词面（见 src/embed.js）──
+  // 端点/模型由环境变量给；**不写死任何第三方服务地址**，也不在这里做网络探测：
+  // 探测失败会让装配路径有超时，而装配失败比"没有语义通道"严重得多。
+  {
+    const embedder = createEmbedder({
+      endpoint: process.env.MIND_EMBED_ENDPOINT,
+      model: process.env.MIND_EMBED_MODEL,
+      apiKey: process.env.MIND_EMBED_KEY,
+    });
+    configureEmbedder(embedder);
+    if (embedder) {
+      ctx.logger?.info?.(`[mind] 语义通道已启用（model=${embedder.model}），开始补向量`);
+      // 后台补，不阻塞装配；失败只记一行，不影响任何工具可用性。
+      embedMissing(db, embedder, { limit: 500 }).then((r) => {
+        ctx.logger?.info?.(`[mind] 向量补齐：${r.embedded} 条，失败 ${r.failed}，剩余 ${r.remaining}`);
+      }).catch((e) => {
+        ctx.logger?.warn?.(`[mind] 向量补齐失败：${e?.message ?? e}`);
+      });
+    } else {
+      ctx.logger?.info?.('[mind] 语义通道未配置（MIND_EMBED_ENDPOINT/MODEL 为空），召回走词面');
+    }
   }
 
   // [会话内、可丢] 拒绝计数：供 dropped[].attempt 用。重启归零是设计（见 bumpReject 注释）。

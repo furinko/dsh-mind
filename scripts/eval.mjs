@@ -24,8 +24,11 @@ const SRC = pathToFileURL(join(HERE, '..', 'src') + '/').href;
 const { openIndex } = await import(SRC + 'db.js');
 const { write, setState } = await import(SRC + 'memory.js');
 const { recall } = await import(SRC + 'recall.js');
+const { createEmbedder, embedMissing } = await import(SRC + 'embed.js');
 
 const jsonOnly = process.argv.includes('--json');
+const useVector = process.argv.includes('--vector');
+const vectorMin = Number((process.argv.find((a) => a.startsWith('--vector-min=')) ?? '').split('=')[1]) || 0;
 const read = (f) => readFileSync(join(HERE, '..', 'eval', f), 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
 
 const corpus = read('corpus.jsonl');
@@ -47,6 +50,20 @@ try {
     scopeOf.set(key, input.scope);
   }
 
+  // --vector：只有 MIND_EMBED_ENDPOINT/MODEL 都给了才生效；缺一个就如实报错，
+  // 不静默降级——否则"跑了向量版"和"跑了词面版"会得到同一个数还被当成结论。
+  let embedder = null;
+  if (useVector) {
+    embedder = createEmbedder({
+      endpoint: process.env.MIND_EMBED_ENDPOINT,
+      model: process.env.MIND_EMBED_MODEL,
+      apiKey: process.env.MIND_EMBED_KEY,
+    });
+    if (!embedder) throw new Error('--vector 需要 MIND_EMBED_ENDPOINT 与 MIND_EMBED_MODEL');
+    const r = await embedMissing(db, embedder, { limit: corpus.length });
+    if (r.remaining > 0) throw new Error(`向量没补齐：剩余 ${r.remaining}`);
+  }
+
   const buckets = {};
   let hit5 = 0, scored = 0, mrrSum = 0, negTotal = 0, negFalse = 0, crossTotal = 0, crossBad = 0;
   const detail = [];
@@ -56,7 +73,8 @@ try {
     // 观察者按查询所属项目构造：生产里 Lead 的可见范围就是席位项目 ∪ cwd 项目，
     // 不是「全部项目」——用全见的 viewer 量出来的串项目率是假数。
     const viewer = { member: 'lead', projects: item.project ? [item.project] : [], lead: false };
-    const r = recall(db, { query: item.q, limit: 10, viewer });
+    const queryVector = embedder ? await embedder.embedOne(item.q) : null;
+    const r = recall(db, { query: item.q, limit: 10, viewer, ...(queryVector ? { queryVector } : {}), ...(vectorMin ? { vectorMin } : {}) });
     const ids = r.items.map((x) => x.id);
     const top5 = ids.slice(0, 5);
     const rank = ids.findIndex((id) => goldIds.has(id));

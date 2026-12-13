@@ -9,7 +9,7 @@
  */
 import { DatabaseSync } from 'node:sqlite';
 
-export const SCHEMA_VERSION = 14;
+export const SCHEMA_VERSION = 15;
 
 /** scope 的种类。`org` 全局；`project` 项目内；`seat` 席位私有；`post` 岗位级（跨项目）。 */
 export const SCOPE_KINDS = ['org', 'project', 'seat', 'post'];
@@ -237,6 +237,9 @@ CREATE TABLE b_items (
 
   hit_count    INTEGER NOT NULL DEFAULT 0,
   last_hit_at  INTEGER,
+
+  embedding    BLOB,                        -- Float32 向量；没配 provider 时整列 NULL（v15）
+  embed_model  TEXT,                        -- 产生该向量的模型名；换模型即整批重算（v15）
 
   created_at   INTEGER NOT NULL,
   updated_at   INTEGER NOT NULL
@@ -498,6 +501,10 @@ function ensureSchema(db) {
   if (current === 13) {
     migrateFrom13(db);
     current = 14;
+  }
+  if (current === 14) {
+    migrateFrom14(db);
+    current = 15;
   }
   if (current === SCHEMA_VERSION) {
     // 版本号**只在梯子走完之后写一次**，各级迁移自己不写：
@@ -918,6 +925,32 @@ function migrateFrom12(db) {
  * 每列独立判重，半途迁移与人为重跑都不会重复 ALTER；四列与同事务一起提交。
  * @param {DatabaseSync} db
  */
+/**
+ * v14 → v15：语义通道的两列。
+ *
+ * `embedding` 可空：**没配 provider 的库整列是 NULL，召回完全不受影响**。
+ * `embed_model` 记模型名——换模型等于换维度，靠它判断"哪些行需要重算"。
+ */
+function migrateFrom14(db) {
+  db.exec('BEGIN');
+  try {
+    const hasItems = Boolean(db.prepare(
+      "SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'b_items'",
+    ).get());
+    if (!hasItems) {
+      db.exec('COMMIT');
+      return;
+    }
+    const cols = db.prepare('PRAGMA table_info(b_items)').all().map((r) => r.name);
+    if (!cols.includes('embedding')) db.exec('ALTER TABLE b_items ADD COLUMN embedding BLOB');
+    if (!cols.includes('embed_model')) db.exec('ALTER TABLE b_items ADD COLUMN embed_model TEXT');
+    db.exec('COMMIT');
+  } catch (e) {
+    try { db.exec('ROLLBACK'); } catch { /* 回滚失败也要把原来的异常抛出去 */ }
+    throw e;
+  }
+}
+
 function migrateFrom13(db) {
   db.exec('BEGIN');
   try {

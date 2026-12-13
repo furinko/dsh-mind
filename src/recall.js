@@ -13,6 +13,7 @@
  */
 import { maturity } from './maturity.js';
 import { scopeKey, viewerScopes, selectQueryTerms } from './db.js';
+import { cosine, deserialize } from './embed.js';
 
 /**
  * `kinds` 一个名字最多对应多少条×多少阶段的权重项。
@@ -209,17 +210,73 @@ function byQuery(db, q) {
   //   直接抛 "no such column: state"——而这里被一个 `catch` 兜成空数组，于是**召回永远返回 0 条**，
   //   不报错、不告警。这一处 2026-11-30 靠调试脚本才翻出来（`recall(ids)` 是好的，所以没人发现）。
   //   `recall(ids)` 那条路读的正是 `state`（退役条目也要能按 id 取回），少了它会直接抛。
-  const rows = db.prepare(`
+  let rows = db.prepare(`
     SELECT ${FULL_COLUMNS}, i.search_text AS search_text, bm25(b_fts) AS score
     FROM b_fts JOIN b_items i ON i.rowid = b_fts.rowid
     WHERE b_fts MATCH ? AND i.state IN ('active','disputed') AND (${cond})
     ORDER BY bm25(b_fts) LIMIT ?
   `).all(expr, ...scopes.flatMap((s) => [s.kind, s.id]), fetch);
 
+  // 语义通道：只在调用方给了查询向量时启用（没配 provider 就没有向量，这里整段空转）。
+  // `queryVector` 由上层算好再传进来——`recall` 保持同步，不在读路径上等网络。
+  if (q.queryVector) rows = fuseVector(db, rows, q.queryVector, scopes, q.vectorMin ?? 0.5);
+
   // 保持 SQL 的 bm25 顺序：**相关度决定排前面，权威档决定信不信**——两件事，不能混。
   // 按 trust 重排会让 A 档的弱匹配压过 C 档的强匹配，用户会觉得"搜出来的东西不对题"。
   // 成熟度权重若启用，由 `rankByMaturity` 在这批候选上做**稳定**重排；截断在它之后。
   return rows;
+}
+
+/**
+ * 词面与语义的 RRF 融合（k=60，业界常用常数）。
+ *
+ * **不做加权求和**：bm25 是无上界的负值、余弦在 [-1,1]，两者的量纲永远对不齐；
+ * RRF 只用名次，正好绕开这件事。代价是丢掉分数差距，但召回要的是"该进前 N 的进了"。
+ *
+ * 向量候选上限 20 条：它只负责把"词面完全对不上"的漏网之鱼捞进候选，
+ * 不是要重新排整个列表。
+ *
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {Array<object>} rows 词面命中的行
+ * @param {Float32Array} queryVector
+ * @param {Array<{kind:string, id:string}>} scopes 当前观察者可见的 scope
+ */
+function fuseVector(db, rows, queryVector, scopes, minScore) {
+  const cond = scopes.map(() => '(scope_kind = ? AND scope_id = ?)').join(' OR ');
+  const candidates = db.prepare(`
+    SELECT id, embedding FROM b_items
+    WHERE embedding IS NOT NULL AND state IN ('active','disputed') AND (${cond})
+  `).all(...scopes.flatMap((s) => [s.kind, s.id]));
+
+  const scored = [];
+  for (const row of candidates) {
+    const vec = deserialize(row.embedding);
+    if (!vec || vec.length !== queryVector.length) continue;   // 维度不同 = 换了模型，跳过
+    const sim = cosine(queryVector, vec);
+    if (sim >= minScore) scored.push([row.id, sim]);
+  }
+  scored.sort((a, b) => b[1] - a[1]);
+  const vectorTop = scored.slice(0, 20).map(([id]) => id);
+  if (vectorTop.length === 0) return rows;
+
+  const K = 60;
+  const rankFts = new Map(rows.map((r, i) => [r.id, i]));
+  const rankVec = new Map(vectorTop.map((id, i) => [id, i]));
+  const fused = [...new Set([...rankFts.keys(), ...rankVec.keys()])]
+    .map((id) => ({
+      id,
+      score: (rankFts.has(id) ? 1 / (K + rankFts.get(id)) : 0)
+           + (rankVec.has(id) ? 1 / (K + rankVec.get(id)) : 0),
+    }))
+    .sort((a, b) => b.score - a.score)
+    .map((x) => x.id);
+
+  const missing = fused.filter((id) => !rankFts.has(id));
+  const extra = missing.length
+    ? db.prepare(`SELECT ${FULL_COLUMNS} FROM b_items WHERE id IN (${missing.map(() => '?').join(',')})`).all(...missing)
+    : [];
+  const byId = new Map([...rows, ...extra].map((r) => [r.id, r]));
+  return fused.map((id) => byId.get(id)).filter(Boolean);
 }
 
 /**
