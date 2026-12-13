@@ -28,7 +28,7 @@ import { openProject, listProjects, closeProject, reopenProject, listProjectEven
 import { writeDoc, searchDocs, getDoc, docCount } from './docs.js';
 import { createDocTracker, proposeCandidate, listCandidates, markSessionDocumented } from './doc-candidates.js';
 import { actorOf, promote, rollbackPromotion, markNotApplicable, reviewCandidates } from './promote.js';
-import { turnHeadlines } from './turn-context.js';
+import { turnHeadlines, visibleUserText } from './turn-context.js';
 import { logAccess, accessReport, shapeCrossSeat, CROSS_SEAT_LIMIT } from './access-log.js';
 import { textOfEvent } from './doc-candidates.js';
 import { linkIntentTeam, listIntentTeamLinks } from './team-links.js';
@@ -1596,8 +1596,8 @@ export function apply(ctx) {
       if (candidateSid) {
         docTracker.note(candidateSid, event);
         if (event?.type === 'user/message') {
-          const said = textOfEvent(event);
-          if (said) lastUserText.set(candidateSid, said.slice(0, 300));
+          const said = visibleUserText(textOfEvent(event));
+          if (said) lastUserText.set(candidateSid, said);
         }
         if (event?.type === 'turn/end' && docTracker.shouldPropose(candidateSid)) {
           proposeCandidate(db, {

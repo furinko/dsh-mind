@@ -15,6 +15,31 @@ import { headlines, renderHeadlines } from './headlines.js';
 export const TURN_TITLE_LIMIT = 8;
 
 /**
+ * 从一条 `user/message` 里取出**用户真正说的话**。
+ *
+ * 宿主会把注入内容也塞进同一条消息（`<system-reminder>`、记忆快照、"The following replaces…"）。
+ * 直接拿全文当查询词，就会把 "to"/"in" 这类英文碎片当命中词——标题层显示成 `[to]`，
+ * 而且会误召回（"desktop" 里正好含 "to"）。
+ *
+ * @param {string} raw
+ * @returns {string} 空串表示这条不是"人说的话"
+ */
+export function visibleUserText(raw) {
+  const stripped = String(raw ?? '').replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, ' ').trim();
+  if (!stripped) return '';
+  // 注入段和用户原话常在同一条消息里，中间用空行分隔：逐段判断，只留人写的那段。
+  const paragraphs = stripped.split(/\n{2,}/).map((p) => p.trim()).filter(Boolean);
+  const injected = (p) => p.startsWith('The following replaces')
+    || p.startsWith('## ')            // 目录层快照
+    || p.startsWith('[pinned')        // 固定记忆
+    || p.startsWith('MNEMON');        // 记忆注入
+  const kept = paragraphs.filter((p) => !injected(p));
+  const text = (kept[kept.length - 1] ?? '').trim();
+  if (!text) return '';
+  return text.slice(0, 300);
+}
+
+/**
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {{query?:string, projectHint?:string|null, isRoot?:boolean, limit?:number}} opts
  * @returns {string} 空串表示这一轮没有可展示的标题
