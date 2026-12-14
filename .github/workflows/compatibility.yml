@@ -29,5 +29,9 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
+      # UI 渲染回归（test/discussion-multi-select-ui.test.js）要 import devDependency `linkedom`；
+      # CI 不装依赖时该文件直接 ERR_MODULE_NOT_FOUND，7 条用例被计成 1 条失败。
+      # 不用 pnpm/action-setup：这里只需要一个 devDependency，npm 自带、端口更少。
+      - run: npm install --no-audit --no-fund
       - run: node scripts/verify-profile-install.mjs --selftest
       - run: npm test

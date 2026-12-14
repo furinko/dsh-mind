@@ -199,9 +199,14 @@ test('生产入口：discussion 工具与 mind-discussion 命令共用操作，�
     '讨论写入必须走认证命令，不能在现有无鉴权 webServer 上再加 POST 路由');
 });
 
-test('生产入口：讨论子代理首条任务入队即装只读 guard，普通子代理不受影响', async () => {
-  const h = boot();
+test('生产入口：讨论子代理首条任务入队即装只读 guard，普通子代理不受影响', async (t) => {
+  // 席位 ready 依赖岗位卡：必须自带 posts 目录，不能靠本机 ~/.dsh/mind-data/posts
+  // （CI 上没有那份目录，席位会落成 unverified，reply 直接被拒）。
+  const postsDir = mkPostsDir([{ id: 'plugin-eng', skills: [] }]);
+  t.after(() => { try { rmSync(postsDir, { recursive: true, force: true }); } catch { /* 占用中 */ } });
+  const h = boot({ postsDir });
   h.services.skills = {};
+  await settle();                                             // 等异步扫描落下 b_posts
   const org = h.tools.get('org');
   await org.execute({ action: 'open', seat_id: 'reader', post_id: 'plugin-eng', project_id: 'p' }, ROOT_LEAD);
   await org.execute({ action: 'project_open', project_id: 'p', goal: '验证只读回复', owner_seat_id: 'reader' }, ROOT_LEAD);
