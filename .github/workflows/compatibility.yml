@@ -23,14 +23,16 @@ jobs:
       run:
         working-directory: workspace-中文 空格
     steps:
-      - uses: actions/checkout@v4
+      # v5 起两个官方 action 都跑在 Node 24 上（v4 的 Node 20 已被 GitHub 弃用并强制升级）。
+      # 前提到 checkout v5 的发布说明：runner ≥ 2.327.1；托管 runner 早已满足。
+      - uses: actions/checkout@v7
         with:
           path: workspace-中文 空格
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: '24'
       # UI 渲染回归（test/discussion-multi-select-ui.test.js）要 import devDependency `linkedom`；
-      # CI 不装依赖时该文件直接 ERR_MODULE_NOT_FOUND，7 条用例被计成 1 条失败。
+      # CI 不装依赖时该文件直接 ERR_MODULE_NOT_FOUND，8 条用例被计成 1 条失败。
       # 不用 pnpm/action-setup：这里只需要一个 devDependency，npm 自带、端口更少。
       - run: npm install --no-audit --no-fund
       - run: node scripts/verify-profile-install.mjs --selftest
