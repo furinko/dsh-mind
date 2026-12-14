@@ -52,7 +52,7 @@ test('schema v16：项目讨论表随新库建立，v14 原位迁移且既有数
   t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 20 }));
   const file = join(dir, 'idx.db');
   let db = openIndex(file);
-  assert.equal(SCHEMA_VERSION, 16);
+  assert.ok(SCHEMA_VERSION >= 16, '该用例需要 v16 起的讨论 attempt 列');
   project(db);
   db.prepare("INSERT INTO b_items(id,kind,title,body,search_text,owner,scope_kind,scope_id,source_type,trust,evidence,state,created_at,updated_at) VALUES('keep','fact','保留','正文','保留','lead','org','','verified','A','原文','active',1,1)").run();
   db.exec('DROP TABLE b_project_discussion');
@@ -61,7 +61,7 @@ test('schema v16：项目讨论表随新库建立，v14 原位迁移且既有数
 
   db = openIndex(file);
   try {
-    assert.equal(Number(db.prepare('PRAGMA user_version').get().user_version), 16);
+    assert.equal(Number(db.prepare('PRAGMA user_version').get().user_version), SCHEMA_VERSION);
     assert.ok(db.prepare("SELECT 1 AS x FROM sqlite_master WHERE type='table' AND name='b_project_discussion'").get());
     assert.equal(db.prepare("SELECT title FROM b_items WHERE id='keep'").get().title, '保留');
     assert.equal(db.prepare("SELECT goal FROM b_projects WHERE project_id='p'").get().goal, '验证 p 讨论');
@@ -70,7 +70,7 @@ test('schema v16：项目讨论表随新库建立，v14 原位迁移且既有数
   } finally { db.close(); }
   db = openIndex(file);
   try {
-    assert.equal(Number(db.prepare('PRAGMA user_version').get().user_version), 16);
+    assert.equal(Number(db.prepare('PRAGMA user_version').get().user_version), SCHEMA_VERSION);
     assert.equal(db.prepare('SELECT COUNT(*) AS n FROM b_items').get().n, 1);
   } finally { db.close(); }
 });
@@ -88,7 +88,7 @@ test('v15→v16：保留讨论行，补 attempt 并允许同一 intent 的多次
 
   db = openIndex(file);
   try {
-    assert.equal(Number(db.prepare('PRAGMA user_version').get().user_version), 16);
+    assert.equal(Number(db.prepare('PRAGMA user_version').get().user_version), SCHEMA_VERSION);
     assert.ok(db.prepare('PRAGMA table_info(b_project_discussion)').all().some((row) => row.name === 'attempt'));
     assert.equal(db.prepare('SELECT body FROM b_project_discussion WHERE project_id=\'p\' AND seq=1').get().body, '旧讨论');
     assert.ok(db.prepare("SELECT 1 AS x FROM sqlite_master WHERE type='index' AND name='b_project_discussion_intent_attempt'").get());

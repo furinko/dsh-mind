@@ -19,12 +19,18 @@
     "client": {
       "platform": "web",
       "immediately": true,
-      "inject": ["@deepseek-ai/dsh-client-ui-sidebar"]
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-sidebar"
+      ]
     }
   },
   "scripts": {
-    "test": "node --test \"test/*.test.js\" && node scripts/smoke.mjs",
-    "smoke": "node scripts/smoke.mjs"
+    "test": "node --test \"test/*.test.js\" && node scripts/eval.mjs --min-recall=0.85 && node scripts/smoke.mjs",
+    "smoke": "node scripts/smoke.mjs",
+    "eval": "node scripts/eval.mjs",
+    "eval:recall": "node scripts/eval-recall.mjs",
+    "maintain": "node scripts/maintain.mjs",
+    "consolidate": "node scripts/consolidate.mjs"
   },
   "license": "MIT",
   "devDependencies": {

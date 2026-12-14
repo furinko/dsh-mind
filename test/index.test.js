@@ -119,16 +119,17 @@ function assertLosslessJson(value, path = '$') {
   assert.deepEqual(JSON.parse(JSON.stringify(value)), value, `${path} JSON 往返后发生值丢失或篡改`);
 }
 
-test('apply 注册 10 个原语，且都带 output {schema, render}', () => {
+test('apply 注册 14 个原语，且都带 output {schema, render}', () => {
   const h = boot();
-  assert.equal(h.tools.size, 10);
+  assert.equal(h.tools.size, 14, '工具面含 discussion/document/promote/report/skill_mine');
   for (const [n, def] of h.tools) {
     assert.equal(typeof def.output.render, 'function', `${n} 缺 render`);
     assert.ok(def.output.schema, `${n} 缺 schema`);
     assert.ok(def.parameters, `${n} 缺 parameters`);
   }
   assert.deepEqual([...h.tools.keys()].sort(), [
-    'artifact', 'correct', 'delegate', 'discussion', 'forget', 'intent', 'org', 'recall', 'remember', 'status',
+    'artifact', 'correct', 'delegate', 'discussion', 'document', 'forget', 'intent', 'org',
+    'promote', 'recall', 'remember', 'report', 'skill_mine', 'status',
   ]);
 });
 
@@ -401,7 +402,7 @@ test('未 inject 的服务必须用 ctx.get() 软取 —— 硬访问会抛 cann
   const h2 = fakeHost();
   delete h2.services.systemPrompt;
   assert.doesNotThrow(() => apply(h2.ctx), '缺 systemPrompt 不该让插件加载失败');
-  assert.equal(h2.tools.size, 10, '工具照常注册');
+  assert.equal(h2.tools.size, 14, '工具照常注册');
 });
 
 test('记住 → 召回 走工具面能跑通', async () => {
@@ -687,7 +688,7 @@ test('提示词里的字段名必须和 remember 的 schema 一字不差（防�
   const h = boot();
   const hint = h.sections.find((s) => s.name === 'mind:extract').text();
   const schemaKeys = new Set(Object.keys(h.tools.get('remember').parameters.properties));
-  const allow = new Set(['remember']);                      // 允许提到的非字段标识符
+  const allow = new Set(['remember', 'document']);           // 允许提到的非字段标识符
   const names = [...hint.matchAll(/`([a-z][A-Za-z0-9_]*)`/g)].map((m) => m[1]);
   assert.ok(names.length >= 6, `提示词里应至少抽出 6 个字段名，实际：${names.join(',') || '(无)'}`);
   for (const n of names) {
@@ -870,10 +871,24 @@ test('非 mind/* 事件不产生索引，也不抛错', () => {
 test('索引库打不开时抛错，不静默退到内存库', () => {
   // 静默降级的代价：一个路径 bug 藏了三轮，插件照常加载、工具照常注册，
   // 但所有记忆重启后归零。这里钉住"响亮失败"。
-  process.env.MIND_INDEX_DB = 'Z:/nonexistent-dir-xyz/mind.db';
-  const h = fakeHost();
-  assert.throws(() => apply(h.ctx), /索引库无法打开/);
-  assert.equal(h.tools.size, 0, '失败时不该注册任何工具');
+  //
+  // 路径要**跨平台都打不开**：以前用 'Z:/...' 在 Windows 上是坏盘符，
+  // 在 Linux 上只是个可创建的相对目录（`Z:` 是合法文件名），于是 Linux 永远绿、Windows 才红。
+  // 改成"把一个普通文件当目录用"——两边都必然 ENOTDIR。
+  const dir = mkdtempSync(join(tmpdir(), 'mind-bad-'));
+  const blocker = join(dir, 'blocker');
+  writeFileSync(blocker, 'x');
+  const prev = process.env.MIND_INDEX_DB;
+  process.env.MIND_INDEX_DB = join(blocker, 'mind.db');
+  try {
+    const h = fakeHost();
+    assert.throws(() => apply(h.ctx), /索引库无法打开/);
+    assert.equal(h.tools.size, 0, '失败时不该注册任何工具');
+  } finally {
+    if (prev === undefined) delete process.env.MIND_INDEX_DB;
+    else process.env.MIND_INDEX_DB = prev;
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('apply 结束时注册了清理（关闭数据库）', () => {

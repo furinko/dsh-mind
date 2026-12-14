@@ -24,7 +24,7 @@ Updated: 2026-12-08
 
 ## 数据与状态权威
 
-`b_project_discussion`（当前源码 schema v16）以 `(project_id, seq)` 为主键。取号只有一个实现，在 `BEGIN IMMEDIATE` 事务内读取 `MAX(seq)+1`；不同项目各自从 1 开始。v15 只保存过初始讨论；v16 增加 `attempt`，让 dispatch/receipt 按真实任务尝试追加，而不是原地改写旧 seq。
+`b_project_discussion`（建立于 schema v15/v16；2026-12-14 合并后总版本号为 v23，这两级的形状未变）以 `(project_id, seq)` 为主键。取号只有一个实现，在 `BEGIN IMMEDIATE` 事务内读取 `MAX(seq)+1`；不同项目各自从 1 开始。v15 只保存过初始讨论；v16 增加 `attempt`，让 dispatch/receipt 按真实任务尝试追加，而不是原地改写旧 seq。
 
 | 行类型 | 谁产生 | 谁消费 | 哪条测试证明接上 |
 |---|---|---|---|

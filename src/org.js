@@ -734,5 +734,48 @@ export function sessionBlock(db, opts = {}) {
   }
 
   const pending = renderPending(db);
-  return [current, memory, seatText, taskText, pending].filter(Boolean).join('\n\n');
+  const prefs = renderPreferences(db, opts);
+  const docPending = renderDocCandidates(db);
+  return [current, prefs, memory, seatText, taskText, pending, docPending].filter(Boolean).join('\n\n');
+}
+
+/**
+ * 待归档文档：只报数量，不列内容。
+ *
+ * 报内容会把目录层变成一屏清单；数量足够让模型想起来"该归档了"。
+ */
+function renderDocCandidates(db) {
+  try {
+    const n = Number(db.prepare(
+      "SELECT COUNT(*) AS n FROM b_doc_candidates WHERE status = 'open'",
+    ).get().n);
+    if (!n) return '';
+    return `## 待归档文档\n${n} 篇候选（\`document\` op=candidates 查看，op=write 归档）`;
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * 偏好段：**直接列出来，不等召回**。
+ *
+ * 为什么偏好要单独成段：召回是"想到了才查"，而偏好是"每轮都该生效"的——
+ * 用户说"先给结论再给理由"之后，不该靠模型想起去 recall 一次才照做。
+ * 这一段的预算很小（≤8 条标题），但它把"像协作者"和"像档案柜"分开了。
+ *
+ * 只取 org 级 + 当前项目的偏好：别的项目的偏好不该在本项目里执行。
+ */
+function renderPreferences(db, opts = {}) {
+  try {
+    const rows = db.prepare(`
+      SELECT title FROM b_items
+      WHERE state = 'active' AND kind = 'preference'
+        AND (scope_kind = 'org' OR (scope_kind = 'project' AND scope_id = ?))
+      ORDER BY pinned DESC, updated_at DESC LIMIT 8
+    `).all(opts.projectHint ?? '');
+    if (!rows.length) return '';
+    return ['## 你的偏好', ...rows.map((r) => `- ${r.title}`)].join('\n');
+  } catch {
+    return '';
+  }
 }

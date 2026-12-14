@@ -2,7 +2,7 @@
 
 > **设计稿，不是实现契约**。以真机事实为准（第七节是实测，`t-2` 已跑完一次完整闭环）。
 >
-> **P1b 现行口径（2026-12-02）**：可执行真源是 `src/db.js` schema v16 与 `src/intents.js`。状态为 open/delegated/submitted/rejected/done/cancelled；attempts 保存每轮交卷、验收与验收主体，rejected 可 reopen，cancelled 与拒收分离。项目 owner 可审本项目成员提交但不能自审；owner 综合交卷只能由 Lead 最终验收。Lead 是组织级单一身份，根会话是其工作窗口。Team 只存一对多身份引用。`abandoned` 只存在于迁移前的历史数据（v10→v11 已按"交没交过卷"拆成 rejected / cancelled），不是新出口。
+> **P1b 现行口径（2026-12-02）**：可执行真源是 `src/db.js`（2026-12-14 合并后 schema v23；讨论时间线仍是 v15/v16 那两级，未改动）与 `src/intents.js`。状态为 open/delegated/submitted/rejected/done/cancelled；attempts 保存每轮交卷、验收与验收主体，rejected 可 reopen，cancelled 与拒收分离。项目 owner 可审本项目成员提交但不能自审；owner 综合交卷只能由 Lead 最终验收。Lead 是组织级单一身份，根会话是其工作窗口。Team 只存一对多身份引用。`abandoned` 只存在于迁移前的历史数据（v10→v11 已按"交没交过卷"拆成 rejected / cancelled），不是新出口。
 ## 一、状态机 6 态
 
 | 状态 | 入口 → 出口 | 谁有权写 |

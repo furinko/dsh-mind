@@ -10,7 +10,143 @@
 import { DatabaseSync } from 'node:sqlite';
 import { DDL_DISCUSSION, DDL_DISCUSSION_V15 } from './discussion-store.js';
 
-export const SCHEMA_VERSION = 16;
+/**
+ * 当前 schema 版本。**合并后重排过梯子**：
+ *
+ * - 15 / 16 是 Project 讨论时间线（本地线，真库已迁到这里）
+ * - 17 语义通道两列、18 交接契约列（远端线，原为 15 / 16）
+ * - 19–23 文档层 / 档案候选 / 不适用的负信号 / 访问台账 / 技能草稿（远端线，原为 17–21）
+ *
+ * 为什么远端那几级整体后移两级：真库已经是 16 且带讨论表、没有 embedding 列；
+ * 若把 embedding 留在 15，16 的库会认为"已迁完"而永远拿不到这两列。
+ */
+export const SCHEMA_VERSION = 23;
+
+/**
+ * 文档层（v19）：长文知识，与 `b_items` 分开存。
+ *
+ * 为什么不复用 b_items：那里的每条是"一句断言"，有 title≤60、evidence≤50、trust；
+ * 文档是整篇 PRD / 方案 / 会议纪要，塞进去会把校验全部变成障碍，也会污染召回与统计。
+ *
+ * 表用 `IF NOT EXISTS`，每次打开都执行一遍——它是幂等的，代价只有几条空操作的 DDL。
+ */
+const DDL_DOCS = `
+CREATE TABLE IF NOT EXISTS b_docs (
+  id          TEXT PRIMARY KEY,
+  title       TEXT NOT NULL,
+  body        TEXT NOT NULL,
+  search_text TEXT NOT NULL,
+  owner       TEXT NOT NULL,
+  scope_kind  TEXT NOT NULL,
+  scope_id    TEXT NOT NULL DEFAULT '',
+  source_ref  TEXT,
+  created_at  INTEGER NOT NULL,
+  updated_at  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS b_docs_scope ON b_docs(scope_kind, scope_id, updated_at);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS b_docs_fts USING fts5(
+  search_text, content='b_docs', content_rowid='rowid', tokenize='unicode61'
+);
+CREATE TRIGGER IF NOT EXISTS b_docs_ai AFTER INSERT ON b_docs BEGIN
+  INSERT INTO b_docs_fts(rowid, search_text) VALUES (new.rowid, new.search_text);
+END;
+CREATE TRIGGER IF NOT EXISTS b_docs_ad AFTER DELETE ON b_docs BEGIN
+  INSERT INTO b_docs_fts(b_docs_fts, rowid, search_text) VALUES('delete', old.rowid, old.search_text);
+END;
+CREATE TRIGGER IF NOT EXISTS b_docs_au AFTER UPDATE OF search_text ON b_docs BEGIN
+  INSERT INTO b_docs_fts(b_docs_fts, rowid, search_text) VALUES('delete', old.rowid, old.search_text);
+  INSERT INTO b_docs_fts(rowid, search_text) VALUES (new.rowid, new.search_text);
+END;
+`;
+
+/**
+ * 文档候选（v20）：会话结束时留下的"这篇可能值得归档"。
+ *
+ * 它不是文档、也不生成文档——只是一个**提醒**。生成仍要人/模型决定写什么，
+ * 因为"哪段该进文档"这件事，启发式判断不了。
+ */
+const DDL_DOC_CANDIDATES = `
+CREATE TABLE IF NOT EXISTS b_doc_candidates (
+  id         TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  reason     TEXT NOT NULL,
+  status     TEXT NOT NULL DEFAULT 'open',   -- open | done | dismissed
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS b_doc_candidates_open ON b_doc_candidates(status, created_at);
+`;
+
+/**
+ * 「这条不适用于我这个席位」的负信号（v21）。
+ *
+ * 它不改条目状态、不发评论——只是记一笔"我踩到了不适用"。
+ * 升级靠作者交证据，降级靠消费方踩到，两个方向都不依赖自觉。
+ */
+const DDL_NOT_APPLICABLE = `
+CREATE TABLE IF NOT EXISTS b_not_applicable (
+  item_id TEXT NOT NULL,
+  seat_id TEXT NOT NULL,
+  reason  TEXT,
+  at      INTEGER NOT NULL,
+  PRIMARY KEY (item_id, seat_id)
+);
+`;
+
+/**
+ * 访问台账（v22）：谁在什么席位上看过哪条。
+ *
+ * 只记召回命中的条目，不记"搜了但没命中"——后者由 `hit_count` 已经覆盖不了，
+ * 但它是另一个问题（检索坏了还是没记忆），不该混进这张表。
+ *
+ * 同一 (item, session) 一分钟内只记一次：召回是高频动作，不节流会把库写爆。
+ */
+const DDL_ACCESS_LOG = `
+CREATE TABLE IF NOT EXISTS b_access_log (
+  item_id    TEXT NOT NULL,
+  seat_id    TEXT,
+  session_id TEXT,
+  via        TEXT NOT NULL DEFAULT 'recall',
+  at         INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS b_access_item ON b_access_log(item_id, at);
+CREATE INDEX IF NOT EXISTS b_access_seat ON b_access_log(seat_id, at);
+`;
+
+/**
+ * 技能草稿（v23）：lesson / method 沉淀成 SKILL.md 的中间态。
+ *
+ * 不直接写 `~/.dsh/skills/`：那是宿主的地盘，且写错一个 name 就会污染技能目录。
+ * 草稿先落库，人确认后再 `export` 成文件——中间留了一步。
+ */
+const DDL_SKILL_DRAFTS = `
+CREATE TABLE IF NOT EXISTS b_skill_drafts (
+  id           TEXT PRIMARY KEY,
+  name         TEXT NOT NULL,
+  description  TEXT NOT NULL,
+  content      TEXT NOT NULL,
+  source_items TEXT NOT NULL DEFAULT '[]',
+  status       TEXT NOT NULL DEFAULT 'draft',   -- draft | accepted | rejected
+  created_at   INTEGER NOT NULL,
+  updated_at   INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS b_skill_drafts_name ON b_skill_drafts(name);
+`;
+
+/**
+ * 建"只靠 DDL、不走迁移梯子"的几张表。
+ *
+ * 为什么单独抽一个函数：这几张用 `IF NOT EXISTS`，每次打开重跑是幂等的（代价几条空操作
+ * DDL）；但它们**不能在"空库判据"之前建**——那会让 `current === 0` 的库被误判成
+ * "版本是 0 却已有表"，从而拒绝打开。所以只在"确定要写版本号"与"版本号已匹配"两处调用。
+ */
+function ensureExtraTables(db) {
+  db.exec(DDL_DOCS);
+  db.exec(DDL_DOC_CANDIDATES);
+  db.exec(DDL_NOT_APPLICABLE);
+  db.exec(DDL_ACCESS_LOG);
+  db.exec(DDL_SKILL_DRAFTS);
+}
 
 /** scope 的种类。`org` 全局；`project` 项目内；`seat` 席位私有；`post` 岗位级（跨项目）。 */
 export const SCOPE_KINDS = ['org', 'project', 'seat', 'post'];
@@ -168,7 +304,8 @@ CREATE TABLE IF NOT EXISTS b_projects (
   handoff_summary    TEXT,
   next_action        TEXT,
   handoff_source_ref TEXT,
-  handoff_updated_at INTEGER
+  handoff_updated_at INTEGER,
+  handoff_contract   TEXT                              -- JSON：决策/假设/未决/风险/影响面（v18）
 );
 CREATE INDEX IF NOT EXISTS b_projects_state ON b_projects(state);
 `;
@@ -238,6 +375,9 @@ CREATE TABLE b_items (
 
   hit_count    INTEGER NOT NULL DEFAULT 0,
   last_hit_at  INTEGER,
+
+  embedding    BLOB,                        -- Float32 向量；没配 provider 时整列 NULL（v17）
+  embed_model  TEXT,                        -- 产生该向量的模型名；换模型即整批重算（v17）
 
   created_at   INTEGER NOT NULL,
   updated_at   INTEGER NOT NULL
@@ -358,6 +498,8 @@ const ALL_TABLES = [
   'b_project_events',
   // v15：Project 讨论时间线；回复正文仍由 b_attempts 权威提供
   'b_project_discussion',
+  // v19–v23：文档层、档案候选、负信号、访问台账、技能草稿（v17/v18 只是加列，不新增表）
+  'b_docs', 'b_docs_fts', 'b_doc_candidates', 'b_not_applicable', 'b_access_log', 'b_skill_drafts',
 ];
 
 /**
@@ -466,7 +608,7 @@ export function openIndex(path) {
  * **结构证明**：`user_version` 是版本号，不是结构本身。
  *
  * 半途迁移（版本号还没写、结构已经动过）或外部工具改过的库，可以做到
- * 「版本号 = 16，但缺表 / 缺索引 / 缺触发器」。这种库以前能打开，第一次用到时才炸：
+ * 「版本号 = 当前值，但缺表 / 缺索引 / 缺触发器」。这种库以前能打开，第一次用到时才炸：
  * `catalog()` 的 `INDEXED BY b_items_live` 报 `no such index`、`memoryHealth()` 报
  * `no such table`——错误离「库是坏的」很远，还发生在写入途中。
  *
@@ -481,6 +623,9 @@ export const REQUIRED_SCHEMA_OBJECTS = [
   'table:b_intents', 'table:b_intent_team_links', 'table:b_attempts', 'table:b_projects',
   'table:b_project_events', 'table:b_project_discussion',
   'table:b_seats', 'table:b_skill_refs', 'table:b_posts', 'table:b_orphan_scope',
+  // v19–v23 的文档层与负信号（`b_docs_fts` 同样是虚拟表，shadow 表不列）
+  'table:b_docs', 'table:b_docs_fts', 'table:b_doc_candidates', 'table:b_not_applicable',
+  'table:b_access_log', 'table:b_skill_drafts',
   // 索引（`b_items_live` 被 `catalog()` 的 INDEXED BY 点名，缺了必炸）
   'index:b_items_scope', 'index:b_items_live', 'index:b_items_pinned', 'index:b_items_cold',
   'index:b_edges_to', 'index:b_intents_state', 'index:b_intents_project',
@@ -488,8 +633,11 @@ export const REQUIRED_SCHEMA_OBJECTS = [
   'index:b_project_discussion_after', 'index:b_project_discussion_dedup',
   'index:b_project_discussion_intent_attempt',
   'index:b_seats_project', 'index:b_seats_post', 'index:b_skill_refs_seat',
+  'index:b_docs_scope', 'index:b_doc_candidates_open',
+  'index:b_access_item', 'index:b_access_seat', 'index:b_skill_drafts_name',
   // 触发器：FTS 同步靠它们；缺了不报错，但检索会静默停在旧内容
   'trigger:b_items_ai', 'trigger:b_items_ad', 'trigger:b_items_au',
+  'trigger:b_docs_ai', 'trigger:b_docs_ad', 'trigger:b_docs_au',
 ];
 
 /**
@@ -519,6 +667,8 @@ function ensureSchema(db) {
   const row = db.prepare('PRAGMA user_version').get();
   let current = Number(row?.user_version ?? 0);
   if (current === SCHEMA_VERSION) {
+    // 幂等补表：这几张不靠 ALTER，缺了就在验证结构之前补上（老库升级到本版本时也一样）。
+    ensureExtraTables(db);
     // 版本号只是版本号：先证明结构，再放行。
     assertStructure(db);
     return;
@@ -572,16 +722,45 @@ function ensureSchema(db) {
     current = 14;
   }
   if (current === 14) {
-    migrateFrom14(db);
+    migrateFrom14(db);                 // 讨论时间线（本地线，v14 → v15）
     current = 15;
   }
   if (current === 15) {
-    migrateFrom15(db);
+    migrateFrom15(db);                 // dispatch/receipt 的 attempt 列（本地线，v15 → v16）
     current = 16;
+  }
+  if (current === 16) {
+    migrateFrom16(db);                 // 语义通道两列（远端线原 v14 → v15，重排为 v16 → v17）
+    current = 17;
+  }
+  if (current === 17) {
+    migrateFrom17(db);                 // 交接契约列（远端线原 v15 → v16，重排为 v17 → v18）
+    current = 18;
+  }
+  if (current === 18) {
+    // v19 的文档层由上面的 `DDL_DOCS` 建（幂等），这里只负责把版本推上去。
+    current = 19;
+  }
+  if (current === 19) {
+    // v20 的候选表同理，由 `DDL_DOC_CANDIDATES` 建。
+    current = 20;
+  }
+  if (current === 20) {
+    // v21 的负信号表同理。
+    current = 21;
+  }
+  if (current === 21) {
+    // v22 的访问台账同理。
+    current = 22;
+  }
+  if (current === 22) {
+    // v23 的技能草稿同理。
+    current = 23;
   }
   if (current === SCHEMA_VERSION) {
     // 版本号**只在梯子走完之后写一次**，各级迁移自己不写：
     // 否则中途抛错会留下"版本已涨、结构没迁"的库，下一次启动直接跳过那一级。
+    ensureExtraTables(db);             // 先补"只靠 DDL 建"的几张表，再写版本号
     db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
     // 这里**不**做结构证明：迁移梯子只补增量，老库可能本来就没有后来才引入的对象
     // （`b_fts` / 触发器 / 部分索引），而 `rebuildOrphans` 那条注释已经承认"迁移半途表可能缺席"。
@@ -624,6 +803,7 @@ function ensureSchema(db) {
   db.exec(DDL_TEAM_LINKS);
   db.exec(DDL_PROJECT_EVENTS);
   db.exec(DDL_DISCUSSION);
+  ensureExtraTables(db);
   db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
   // 新建库也验一遍：清单漏项/DDL 漂移在第一次 open 就暴露，而不是等到某个查询。
   assertStructure(db);
@@ -1000,6 +1180,59 @@ function migrateFrom12(db) {
 }
 
 /**
+ * v17 → v18：交接契约一列（JSON）。
+ *
+ * 五段（决策/假设/未决/风险/影响面）存一份 JSON 而不是五列：它们是**一起写、一起读**的，
+ * 拆列只会让"少写一段"变成合法状态；JSON 里缺哪段由 `recordHandoff` 校验。
+ */
+function migrateFrom17(db) {
+  db.exec('BEGIN');
+  try {
+    const hasProjects = Boolean(db.prepare(
+      "SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'b_projects'",
+    ).get());
+    if (!hasProjects) {
+      db.exec('COMMIT');
+      return;
+    }
+    const cols = db.prepare('PRAGMA table_info(b_projects)').all().map((r) => r.name);
+    if (!cols.includes('handoff_contract')) {
+      db.exec('ALTER TABLE b_projects ADD COLUMN handoff_contract TEXT');
+    }
+    db.exec('COMMIT');
+  } catch (e) {
+    try { db.exec('ROLLBACK'); } catch { /* 回滚失败也要把原来的异常抛出去 */ }
+    throw e;
+  }
+}
+
+/**
+ * v16 → v17：语义通道的两列。
+ *
+ * `embedding` 可空：**没配 provider 的库整列是 NULL，召回完全不受影响**。
+ * `embed_model` 记模型名——换模型等于换维度，靠它判断"哪些行需要重算"。
+ */
+function migrateFrom16(db) {
+  db.exec('BEGIN');
+  try {
+    const hasItems = Boolean(db.prepare(
+      "SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'b_items'",
+    ).get());
+    if (!hasItems) {
+      db.exec('COMMIT');
+      return;
+    }
+    const cols = db.prepare('PRAGMA table_info(b_items)').all().map((r) => r.name);
+    if (!cols.includes('embedding')) db.exec('ALTER TABLE b_items ADD COLUMN embedding BLOB');
+    if (!cols.includes('embed_model')) db.exec('ALTER TABLE b_items ADD COLUMN embed_model TEXT');
+    db.exec('COMMIT');
+  } catch (e) {
+    try { db.exec('ROLLBACK'); } catch { /* 回滚失败也要把原来的异常抛出去 */ }
+    throw e;
+  }
+}
+
+/**
  * v13 → v14：项目增加四列结构化交接。只加可空列，不改旧项目，也不改事件史。
  * 每列独立判重，半途迁移与人为重跑都不会重复 ALTER；四列与同事务一起提交。
  * @param {DatabaseSync} db
@@ -1323,10 +1556,12 @@ export function reset(db) {
  */
 export function truncate(db) {
   for (const t of [...ALL_TABLES].reverse()) {
-    if (t === 'b_fts') continue;
+    // 两个 FTS 虚拟表没有行可删，清空内容表后统一 rebuild
+    if (t === 'b_fts' || t === 'b_docs_fts') continue;
     db.exec(`DELETE FROM ${t}`);
   }
   db.exec("INSERT INTO b_fts(b_fts) VALUES('rebuild')");
+  db.exec("INSERT INTO b_docs_fts(b_docs_fts) VALUES('rebuild')");
 }
 
 /**

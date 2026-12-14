@@ -198,7 +198,9 @@ function hitWords(title, query) {
   const found = [];
   for (let i = 0; i < title.length - 1 && found.length < 3; i++) {
     const bi = title.slice(i, i + 2).toLowerCase();
-    if (q.has(bi) && !found.includes(bi)) found.push(bi);
+    // 只回退到 CJK 双字：英文双字大多是标识符碎片（"in"、"sh"），
+    // 显示出来是噪声，读的人会以为命中了什么。
+    if (/[\u4e00-\u9fff]/.test(bi) && q.has(bi) && !found.includes(bi)) found.push(bi);
   }
   return found;
 }

@@ -107,7 +107,8 @@ test('v5 → v6：补出 b_items_live 部分索引（老库也要有）', () => 
 test('结构证明：清单与新建库逐项一致（加表/索引/触发器必须同步清单）', () => {
   const db = fresh();
   const actual = db.prepare("SELECT type, name FROM sqlite_master WHERE name NOT LIKE 'sqlite!_%' ESCAPE '!'").all()
-    .filter((r) => !r.name.startsWith('b_fts_'))   // FTS5 的 shadow 表由扩展自建，不是我们声明的
+    // FTS5 的 shadow 表由扩展自建，不是我们声明的（两个 FTS 表各一组）
+    .filter((r) => !r.name.startsWith('b_fts_') && !r.name.startsWith('b_docs_fts_'))
     .map((r) => `${r.type}:${r.name}`)
     .sort();
   db.close();

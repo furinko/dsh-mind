@@ -42,6 +42,7 @@ export function continuationContext(db, input = {}) {
   const projectRow = db.prepare(`
     SELECT goal, state, owner_seat_id,
            handoff_summary, next_action, handoff_source_ref, handoff_updated_at
+           , handoff_contract
       FROM b_projects
      WHERE project_id = ?
   `).get(projectId);
@@ -53,6 +54,7 @@ export function continuationContext(db, input = {}) {
     nextAction: projectRow.next_action ?? null,
     sourceRef: projectRow.handoff_source_ref ?? null,
     updatedAt: projectRow.handoff_updated_at == null ? null : Number(projectRow.handoff_updated_at),
+    ...(parseContract(projectRow.handoff_contract) ? { contract: parseContract(projectRow.handoff_contract) } : {}),
   } : null;
 
   // 缺口只报告结构中实际缺少的字段，不评分，也不从任务或记忆猜下一步。
@@ -103,4 +105,15 @@ export function continuationContext(db, input = {}) {
   }));
 
   return { ok: true, projectId, project, tasks, memory, gaps };
+}
+
+/** 读回交接契约；坏 JSON 当没有（一条脏数据不该让续接整段打不开）。 */
+function parseContract(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  try {
+    const value = JSON.parse(raw);
+    return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
+  } catch {
+    return null;
+  }
 }

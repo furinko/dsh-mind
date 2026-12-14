@@ -202,9 +202,33 @@ function validate(input) {
  * @param {string} kind
  * @param {{kind:string, id:string}} scope
  */
+/**
+ * 判重保护用的词面提取：数字与拉丁词。
+ *
+ * 为什么要有这两道：字面相似度会把「同一个参数被改了值」判成同一条事实。
+ * "订单超时 8000 毫秒" 与 "订单超时 12000 毫秒" 的 bigram 重合度很高（共享前缀够长），
+ * 单看 ≥0.9 会走合并；而合并的语义是"同一件事补证据"，不是"新值取代旧值"。
+ * 数值/拉丁词不同 ⇒ 这是两条会同时为真的不同断言（旧值与新值），该由 supersede 处理。
+ */
+const NUMBER_RE = /\d+(?:\.\d+)?/g;
+const LATIN_RE = /[a-z][a-z0-9_.+-]*/g;
+
+/**
+ * @param {string} text
+ * @returns {{numbers: string, latin: string}}
+ */
+function tokensOf(text) {
+  const s = String(text).toLowerCase();
+  return {
+    numbers: [...new Set(s.match(NUMBER_RE) ?? [])].sort().join(','),
+    latin: [...new Set(s.match(LATIN_RE) ?? [])].sort().join(','),
+  };
+}
+
 function findDuplicate(db, title, kind, scope) {
   const target = new Set(bigrams(title).split(' ').filter(Boolean));
   if (target.size === 0) return null;
+  const mine = tokensOf(title);
   const probe = [...target].slice(0, 4).map((b) => `"${b}"`).join(' OR ');
   let rows;
   try {
@@ -219,6 +243,11 @@ function findDuplicate(db, title, kind, scope) {
     return null;
   }
   for (const r of rows) {
+    // 保护：数值不同（两边都有）⇒ 不同断言，不合并。
+    const theirs = tokensOf(r.title);
+    if (mine.numbers && theirs.numbers && mine.numbers !== theirs.numbers) continue;
+    // 保护：拉丁词不同（两边都有）⇒ 不同断言（systemd 换成 pm2 / gameX 换成 gameY）。
+    if (mine.latin && theirs.latin && mine.latin !== theirs.latin) continue;
     // 查重比较的是标题；search_text 还含正文，把正文长短混进标题相似度会漏掉同标题结论。
     const other = new Set(bigrams(r.title).split(' ').filter(Boolean));
     if (jaccard(target, other) >= 0.9) return r;
@@ -502,3 +531,55 @@ export function supersede(db, oldId, patch) {
     throw e;
   }
 }
+
+
+/**
+ * 把 N 条旧条收敛成 1 条新条（巩固的落点）。
+ *
+ * 与 `supersede` 的差别：`supersede` 是"一条换一条"，这里是"多条归纳成一条"。
+ * 新条的 `derived_from` 记的是**证据来源**（这几条），`b_edges` 记的是**取代关系**——
+ * 两者不混，否则体检会把"被取代"误判成"证据失效"。
+ *
+ * 不做自动裁决：调用方必须先确认这几条说的是同一件事（见 `findMergeCandidates`）。
+ *
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {{ids:string[]} & WriteInput} spec
+ * @returns {{ok:boolean, id?:string, superseded?:string[], reason?:string}}
+ */
+export function consolidate(db, { ids, ...patch }) {
+  if (!Array.isArray(ids) || ids.length === 0) return { ok: false, reason: '至少给一条 ids' };
+  const olds = ids.map((id) => db.prepare('SELECT * FROM b_items WHERE id = ?').get(id));
+  const missing = ids.filter((id, i) => !olds[i]);
+  if (missing.length) return { ok: false, reason: `条目不存在：${missing.join(', ')}` };
+  const first = olds[0];
+
+  db.exec('BEGIN');
+  try {
+    const res = write(db, {
+      ...patch,
+      // 归纳必须生成新 id：否则同标题会被合并回旧行，再把唯一一行标成 superseded。
+      skipDedup: true,
+      scope: patch.scope ?? scopeKey(first.scope_kind, first.scope_id),
+      owner: patch.owner ?? first.owner,
+      derivedFrom: ids,
+    });
+    if (!res.ok) {
+      db.exec('ROLLBACK');
+      return res;
+    }
+    const mark = db.prepare("UPDATE b_items SET state = 'superseded', updated_at = ? WHERE id = ?");
+    const edge = db.prepare(`
+      INSERT INTO b_edges(from_id, to_id, kind, weight) VALUES(?,?,'supersedes',1.0)
+      ON CONFLICT(from_id, to_id, kind) DO UPDATE SET weight = 1.0
+    `);
+    const now = Date.now();
+    for (const id of ids) {
+      mark.run(now, id);
+      edge.run(id, res.id);
+    }
+    db.exec('COMMIT');
+    return { ok: true, id: res.id, superseded: ids };
+  } catch (e) {
+    try { db.exec('ROLLBACK'); } catch { /* 保留原始异常 */ }
+    throw e;
+  }}

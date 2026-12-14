@@ -330,7 +330,9 @@ function selftest() {
       writeFileSync(f.patchPath, '');
     });
     expectRed('补丁缺 insert 必红', '有效行应恰好为 3', (f) => {
-      const text = readFileSync(f.patchPath, 'utf8').replace('- insert:\n', '');
+      // 行尾随检出平台变化（CRLF/LF）：只匹配 - insert: 后面的行尾，别把 \n 写死。
+      const text = readFileSync(f.patchPath, 'utf8').replace(/- insert:\r?\n/, '');
+      if (text === readFileSync(f.patchPath, 'utf8')) throw new Error('变异没生效：补丁里没找到 - insert: 行');
       writeFileSync(f.patchPath, text);
     });
     expectRed('profile 未挂 bundle 必红', 'dsh.profile.bundles 缺 dsh-mind', (f) => {

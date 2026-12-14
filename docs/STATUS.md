@@ -1,19 +1,19 @@
 # 当前状态（v3）
 
-Updated: 2026-12-10。**本文件只写"现在是什么样"，历史见 git 与本地完整历史标签。**
+Updated: 2026-12-14（合并 `origin/main` 之后）。**本文件只写"现在是什么样"，历史见 git 与本地完整历史标签。**
 
 ---
 
 ## 一、数字（2026-12-10 P10/P11 与 Lead 复验之后；历史累计项保留原口径）
 
 ```
-分支 main（本地提交未推；origin/main 当前 9e99790；领先数随每次本地提交变化，引用前重跑 git rev-list --count origin/main..HEAD）
-版本 3.0.0-alpha.1 · 测试 460 全绿（含 P10 两条 FTS 回归、Lead 席位作用域与 openIndex 结构证明回归，2026-12-10 实测）
-真库 ~/.dsh/mind-data/mind-index.db · 当前 schema v16；运行中的插件仍是 6738470 的旧客户端，未重载
-b_items 192（active 152；superseded 36 / retired 4，历史保留不物理删除）· health status=ok、orphans 0、无效边 0、重复组 0
+分支 main（本地提交未推；origin/main 83fe2a1 已合入；领先/落后数随每次本地提交变化，引用前重跑 git rev-list --left-right --count main...origin/main）
+版本 3.0.0-alpha.1 · 测试 532 全绿（含 P10 两条 FTS 回归、Lead 席位作用域、openIndex 结构证明与远端 33 提交的合并回归，2026-12-14 实测）
+真库 ~/.dsh/mind-data/mind-index.db · 合并后 schema v23（库仍是 v16，下次打开自动沿梯子迁到 23）；运行中的插件仍是 6738470 的旧客户端，未重载
+b_items 198（active 152；superseded / retired 历史保留不物理删除）· health status=ok、orphans 0、无效边 0、重复组 0
 b_seats 4（probe-owner 已归档）· b_intents 11（t-9 done；t10/t11 done）· b_projects 3（repos active，mind-no-handoff-probe cancelled，starport-dash done）· b_project_events 14 · b_attempts 10 · b_project_discussion 6（两条真实讨论与各自唯一 dispatch/receipt）
-工具面 10 个名字：8 个原语 + 2 个指路空壳
-  实装 remember / recall / forget / correct / status / org / intent / discussion（含 submit artifacts · show）
+工具面 14 个名字：12 个实装 + 2 个指路空壳
+  实装 remember / recall / forget / correct / status / org / intent / discussion / document / promote / report / skill_mine
   空壳 artifact → intent submit / show、delegate → intent delegate（同一动作不开第二个入口）
 装配：2 段固定文本（目录层 mind:catalog · 提炼指令 mind:extract）+ **3 张自产技能**
   mind-memory（记忆怎么用）· mind-org（席位与派活）· mind-workflow（接需求走的标准流程）
@@ -31,12 +31,27 @@ b_seats 4（probe-owner 已归档）· b_intents 11（t-9 done；t10/t11 done）
 | P3 组织权限 | 席位四态有序列（`SEAT_STATE_RANK`）；子代理不能用 `member`/`projects` 换身份 |
 | P4 召回基线 | bigram 词面 + 成熟度重排；通用时间/问话词不单独构成查询；先剥 `<system-reminder>` 再算命中 |
 | P5 体检 | `health` 只诊断不动作；零命中是诊断信号，不是遗忘判据 |
-| **P6 反转预注入** | 宽泛词面预注入已移出主链。**但该决定至今没有定论**：`headlines` 仍在仓库、有测试、无调用点——见 `DESIGN-REVIEW-FULL.md` §二。本节旧文曾写「旧预注入模块及测试移除」，与现状不符。 |
+| **P6 反转预注入** | 旧的宽泛词面预注入没有回来。2026-12-14 合并后 `turn-context.js` 接的是一条**收窄**的标题层：只有用户原话才给、只当前项目 + org、太短或零命中不注入（见 §一·五「每轮标题层」）。`headlines` 因此重新有生产调用点，和 memory-spec §六 的「top-20 每轮注入」不是同一件事；`DESIGN-REVIEW-FULL.md` §二 的判据仍成立。 |
 | P7 项目交接 | `handoff_summary`/`next_action` 由 Lead 或 owner 写；目录层与 `continue` 同源展示 |
 | P8 低信息输入 | 缺交接时只问**一个**关键澄清；不按用户句式硬路由 |
 | P9 讨论区 | 单一时间线 `(project_id, seq)`；receipt 由 `b_attempts` 投影，不存第二份正文 |
-| P10 召回评测 | `scripts/eval-recall.mjs`，golden 不入仓；真实组 **80%** / 释义组 **70%** / crash 0（2026-12-10） |
+| P10 召回评测 | 两套：`scripts/eval.mjs` 用仓内 18 条种子 + 20 条查询，Recall@5 **0.882**、误召回 0.333、串项目 0，已并入 `npm test` 当闸（<0.85 红）；`scripts/eval-recall.mjs` 打本机 golden（不入仓），真实组 **80%** / 释义组 **70%** / crash 0（2026-12-10） |
 | P11 真库维护 | 补证据边、去重、分支时点事实更正；首条 actionable 条目 `i_e0fd713d` |
+
+以下为 2026-12-14 合并 `origin/main`（33 提交）后新进主链的切片：
+
+| 切片 | 现在仍起作用的结论 |
+|---|---|
+| 文档层（v19） | `b_docs` + `b_docs_fts` 与断言分开存；`document` 工具 op=write/search/read/candidates；可见性沿用 `viewerScopes` |
+| 档案候选（v20） | 会话结束按关键词/篇幅留一条"待归档"提示；只是提醒，不生成文档 |
+| 技能沉淀（v23） | `skill_mine`：lesson/method → SKILL.md 草稿 → 确认后才写 `~/.dsh/skills/`，已存在拒绝覆盖 |
+| 跨 scope 升级（v21） | `promote` 三动作（升级/撤回/不适用）；post 由成员定、project 由 owner、org 仅 Lead；"不适用"是席位级负信号 |
+| 语义通道（v17） | `embed.js` 可选：只认 `MIND_EMBED_ENDPOINT/MODEL`，缺省完全走词面；命中与 bm25 用 RRF(k=60) 融合，不配 provider 时零开销 |
+| 访问台账（v22） | 召回命中留痕（同 item+session 一分钟一次）；`status` 报被多席位看过的条目；`recall cross_seat` 要 reason、只回标题、上限 5 |
+| 每轮标题层 | `turn-context.js` 只在**有用户原话**时给标题，收窄到当前项目 + org，太短或零命中不注入——与 memory-spec §六「top-20 每轮注入」不是同一件事 |
+| 节点汇报 / 巩固体检 | `report` 只按节点（立项/方案/交卷/验收/阻塞/结项）与待拍板清单，不做日报；`maintain` 装配时只读体检，`scripts/maintain.mjs` 管周期 |
+| 交接契约（v18） | `project_handoff` 可带五段 JSON（决策/假设/未决/风险/影响面），续接读回；同一 `b_projects` 行，不加五列 |
+| 判重保护 | 标题里数值或拉丁词不同 ⇒ 判为两条断言，不合并（参数被改值不再被吞） |
 
 > **不要在这个文件里追加新的流水节。** 每次施工的完整过程写在提交 message 里；
 > 这里只保留"现在是什么样"。要看某次为什么这么决定，用 `git log -S` 或 `git show`。
@@ -55,6 +70,8 @@ b_seats 4（probe-owner 已归档）· b_intents 11（t-9 done；t10/t11 done）
 交付  artifacts 一条交付物一行，ref 要能直接打开；**不登记 ≠ 没有产物**（artifactsRegistered 分开报）
 记忆  remember（ifWrong 必填 · 证据边 · pinned）→ recall（by id / by query，先排后截断）→ correct / forget
 沉淀  mind:extract 教"两条观察 → 一条结论"；证据观察保持 active，重复证据边稳定并集
+文档  断言与长文分开：document(op=write) 进 `b_docs`；结论仍用 remember 记一条并指回文档
+技能  lesson/method → skill_mine(draft) → 人确认 → export 成 `~/.dsh/skills/<name>/SKILL.md`（已存在拒绝覆盖）
 ```
 
 ## 三、召回与排序的现状（真机验过）
@@ -82,11 +99,12 @@ b_seats 4（probe-owner 已归档）· b_intents 11（t-9 done；t10/t11 done）
 | 缺口 | 现在为什么不做 |
 |---|---|
 | **工具库的「用法卡」这半边** | `tools/` 下的脚本还没有一张把它们写成可复用做法的卡；三张技能卡管的是记忆 / 组织 / 流程的**规矩**，不是脚本用法 |
-| **知识库的形态没定义** | 蓝图只说"知识库"三个字，没定义它存什么（对应 `b_items` 的哪一类？还是另开表？）。当前 148 条也不证明需要另拆 schema |
-| 召回语义（只有词面 bigram） | P6 已有按需 search/continue 与确定性上下文，向量/语义召回仍没有；继续积累误召回与漏召回样本 |
+| **知识库的形态没定义** | 已由 v19 文档层回答：整篇 PRD/方案/纪要走 `b_docs`（独立 FTS），一条断言仍走 `b_items`。**仍未做的**是"哪段该进文档"的判定——候选只按关键词/篇幅提醒，不自动成文 |
+| 召回语义（只有词面 bigram） | 语义通道已落地（v17，`embed.js`）但**默认关闭**：不配 `MIND_EMBED_ENDPOINT/MODEL` 就完全走词面。缺的是真实 provider 上的增益与成本数据，不是代码骨架 |
 | 自动提炼与冲突归因 | P5 已有只读体检与可见待办；后台自动提炼、冲突归因和自动处置仍不实现，先让模型看到真实健康问题 |
 | 低信息输入的交接与澄清 | P8b 两类真实新根会话样本已由 t-8 独立复核，专用缺交接场景只问一个关键澄清；仍需积累自然缺交接项目、后续回答与其他措辞样本，不做句式路由 |
 | 记忆可见性的安全边界 | P3 已收口任务动作与席位绑定活性；但 scope 仍是检索过滤，显式 member/projects/ids 不能被当成安全授权 |
+| 备份对账未覆盖新表 | `scripts/backup-mind.mjs` 的 `AUTHORITY_TABLES` 仍是八张核心表；v19–v23 的 `b_docs` / `b_doc_candidates` / `b_not_applicable` / `b_access_log` / `b_skill_drafts` 在快照里（整库 `VACUUM INTO`）但不在逐项计数核对里。补法：把新表加进清单并同步 `test/backup.test.js` |
 | 项目群聊 | P9 最小讨论切片已由 Lead 验收（t-10 真实工具、t-11 真实 GUI 两条链路均完成 discussion→dispatch→receipt，`c862f3d`）：唯一性、幂等、`after` 增量、重载/刷新持久化全部实测；P9b（t-13）补了 agent 工具面的多 Peer 一次派发；P9c（t-14）补了看板讨论页的 GUI 多选并统一走 `seat_ids`，有 linkedom 渲染级回归但未在真实 GUI 点过、无真实多席位回复；订阅、窄屏/双主题、完整多人群聊仍留待真实新需求再议，不冒充完整多人群聊 |
 
 ## 五、组织层：现状与下一条
@@ -126,4 +144,3 @@ b_seats 4（probe-owner 已归档）· b_intents 11（t-9 done；t10/t11 done）
 | 组织模块骨架 | `docs/org-skeleton.md` |
 | 已考虑并否掉的方案（含重开条件） | `docs/REJECTED-IDEAS.md` |
 | 工具跑法 | `scripts/`（采 / 比 / 算 / 预检 都有测试） |
-

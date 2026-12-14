@@ -16,6 +16,8 @@ import { MATURITY_WEIGHT } from './maturity.js';
 import { registerMindSkills } from './skills.js';
 import { registerBoardRoute, BOARD_PATH } from './board.js';
 import { write, setState, supersede, KINDS, SOURCE_TYPES } from './memory.js';
+import { createEmbedder, configureEmbedder, embedMissing, getEmbedder } from './embed.js';
+import { runMaintain, summarize } from './maintain.js';
 import { headlines, renderHeadlines } from './headlines.js';
 import { replaySession } from './replay.js';
 import { sessionBlock, markAllSkillRefsStale, refreshSkillRefs, noteSkillsSeen,
@@ -23,6 +25,14 @@ import { sessionBlock, markAllSkillRefsStale, refreshSkillRefs, noteSkillsSeen,
 import { openIntent, submitIntent, closeIntent, reopenIntent, setIntentBlocked,
   getIntent, listIntents, delegateIntent, authorizeIntentRead, rollbackDelegatedIntent, INTENT_STATES } from './intents.js';
 import { openProject, listProjects, closeProject, reopenProject, listProjectEvents, recordHandoff } from './projects.js';
+import { writeDoc, searchDocs, getDoc, docCount } from './docs.js';
+import { createDocTracker, proposeCandidate, listCandidates, markSessionDocumented } from './doc-candidates.js';
+import { actorOf, promote, rollbackPromotion, markNotApplicable, reviewCandidates } from './promote.js';
+import { turnHeadlines, visibleUserText } from './turn-context.js';
+import { logAccess, accessReport, shapeCrossSeat, CROSS_SEAT_LIMIT } from './access-log.js';
+import { nodeReport, pendingDecisions, NODES } from './report.js';
+import { skillCandidates, draftSkill, listDrafts, exportDraft } from './skill-mine.js';
+import { textOfEvent } from './doc-candidates.js';
 import { linkIntentTeam, listIntentTeamLinks } from './team-links.js';
 import { indexPosts } from './posts.js';
 import { memoryHealth } from './health.js';
@@ -123,6 +133,7 @@ const EXTRACT_HINT = [
   '· `ifWrong`：如果这条是错的，哪个**具体行为**会不同',
   '· `supports`：这次服务于哪些任务；不确定就给空数组（= 不服务任何任务）',
   '· `scope`：岗位级写 post:<岗位 id>；本会话私有写 seat:<项目>/<席位>',
+  '· 若这条是做法（lesson / method）：尽量给 steps（步骤数组）和 precondition（什么时候用）——没有步骤的经验沉淀不出技能，只能当结论存着',
   '',
   // 总括句必须和新条目同口径：原来写"用户没表态的，都不记"，正好把上面那条
   // 「不必等用户确认」否掉（同一件事的正反两面），而总括句覆盖全部、最会被服从。
@@ -142,6 +153,27 @@ const EXTRACT_HINT = [
   '· 结论的 `evidence` 仍是**逐字原文**：写你翻转的那条观察，或用户的原话',
   '· 一次失败就是负证据：观察上记 `outcome: "failure"`，指向它的结论会**自动降回**单次观察',
   '· 升级不是删除证据：支持结论的观察保持 active；只有同义重复才合并，事实被推翻时才 correct / forget。',
+  '',
+  '## 何时归档文档',
+  '',
+  '出现下列任一情况，用 `document`（op=write）存一篇：',
+  '· 本轮把某个方案 / 设计 / 流程**定稿**了',
+  '· 用户说「整理成文档」「写个纪要」',
+  '· 目录层出现「待归档文档」提示（会话候选，用 op=candidates 看）',
+  '',
+  '文档放整篇正文；**不要把长文塞进 remember**。结论仍用 remember 记一条，标题指回文档。',
+  '',
+  '## 标题层怎么用',
+  '',
+  '目录段里「可能相关」每行末尾的 [i_xxx] 就是条目 id：要看正文就用 recall 的 ids 参数取，不要凭标题猜内容。',
+  '标题旁的方括号是命中词——它说明这条为什么被选中，判断该不该打开时先看它。',
+  '',
+  '## 什么时候汇报',
+  '',
+  '按节点汇报，不做日报——时间到了但什么都没发生，日报就是噪声。',
+  '节点：立项 / 方案定稿 / 交卷 / 验收 / 阻塞 / 结项。到节点就用 report（op=node）组装事实，把 markdown 交给用户。',
+  '需要用户拍板的事（争议条目、阻塞任务）另用 report（op=pending）列出来，同样不按时间。',
+  '汇报只答三件事：到哪一步、产出了什么、下一步要谁做什么。不写评价，不写计划。',
   '',
   '任务收尾时输出一行：`记忆：N 条（一句话原因）`——N 为 0 也要写。',
 ].join('\n');
@@ -312,6 +344,178 @@ function viewerOf(db, args2, args = {}) {
  * @param {{get?:(n:string)=>any, log?:(m:string)=>void, probeDelegate?:(s:string, m:string)=>void}} [env]
  * @returns {object[]}
  */
+/**
+ * 文档工具：整篇 PRD / 方案 / 纪要。
+ *
+ * 单独一个工具而不是塞进 `remember`：文档和断言是两种东西，
+ * 塞进去会让"写一条记忆"和"存一篇文档"共用一套参数，两边都别扭。
+ */
+function documentTool(db) {
+  return {
+    name: 'document',
+    description: '文档层：整篇 PRD / 方案 / 会议纪要。op=write 写入或覆盖（同 scope 同名是覆盖，不堆副本）；'
+      + 'op=search 检索（空 query = 最近文档）；op=read 按 id 读全文。可见性规则与记忆相同。',
+    parameters: {
+      type: 'object',
+      properties: {
+        op: { type: 'string', enum: ['write', 'search', 'read', 'candidates'] },
+        title: { type: 'string', description: 'write：文档标题（同 scope 下同名即覆盖）' },
+        body: { type: 'string', description: 'write：正文（Markdown）' },
+        scope: { type: 'string', description: 'write：org | project:<id> | seat:<id> | post:<id>，默认 org' },
+        source_ref: { type: 'string', description: 'write：原文位置（仓库路径 / 链接）' },
+        id: { type: 'string', description: 'read：文档 id' },
+        query: { type: 'string', description: 'search：查询词' },
+        limit: { type: 'number', description: 'search：返回条数，默认 5，上限 20' },
+      },
+      required: ['op'],
+    },
+    output: out({ type: 'object' }),
+    async execute(args, args2) {
+      const viewer = viewerOf(db, args2, args);
+      if (viewer.error) return { ok: false, reason: viewer.error };
+      try {
+        if (args.op === 'write') {
+          const written = writeDoc(db, {
+            title: args.title, body: args.body, scope: args.scope, sourceRef: args.source_ref,
+          });
+          // 写了文档 → 本会话的候选自动收口，避免下一轮又被提醒。
+          markSessionDocumented(db, callerSessionId(args2));
+          return { ok: true, ...written };
+        }
+        if (args.op === 'candidates') {
+          return { ok: true, candidates: listCandidates(db, { limit: args.limit }) };
+        }
+        if (args.op === 'read') {
+          const doc = getDoc(db, { id: args.id, viewer });
+          return doc ? { ok: true, doc } : { ok: false, reason: '没有这篇文档，或当前视角不可见' };
+        }
+        return { ok: true, ...searchDocs(db, { query: args.query ?? '', viewer, limit: args.limit }) };
+      } catch (e) {
+        return { ok: false, reason: e?.message ?? String(e) };
+      }
+    },
+  };
+}
+
+/**
+ * 技能沉淀：lesson/method → SKILL.md 草稿 → 确认后写入技能目录。
+ */
+function skillTool(db) {
+  return {
+    name: 'skill_mine',
+    description: '技能沉淀。op=candidates 列出可沉淀的 lesson/method；op=draft 生成 SKILL.md 草稿（不写文件）；'
+      + 'op=list 看草稿；op=export 确认后写入 ~/.dsh/skills/<name>/SKILL.md（已存在则拒绝覆盖）。',
+    parameters: {
+      type: 'object',
+      properties: {
+        op: { type: 'string', enum: ['candidates', 'draft', 'list', 'export'] },
+        itemId: { type: 'string', description: 'draft：从哪条 lesson/method 生成' },
+        id: { type: 'string', description: 'export：草稿 id' },
+        status: { type: 'string', description: 'list：draft | accepted | rejected，默认 draft' },
+        force: { type: 'boolean', description: 'export：覆盖已存在的文件' },
+      },
+      required: ['op'],
+    },
+    output: out({ type: 'object' }),
+    async execute(args) {
+      try {
+        if (args.op === 'candidates') return { ok: true, candidates: skillCandidates(db) };
+        if (args.op === 'draft') return draftSkill(db, { itemId: args.itemId });
+        if (args.op === 'export') return exportDraft(db, { id: args.id, force: args.force === true });
+        return { ok: true, drafts: listDrafts(db, { status: args.status }) };
+      } catch (e) {
+        return { ok: false, reason: e?.message ?? String(e) };
+      }
+    },
+  };
+}
+
+/**
+ * 节点汇报：按节点，不按时间。
+ *
+ * 只给 Lead 用——它是把一堆事实收成"你现在该知道什么"的那一步。
+ */
+function reportTool(db) {
+  return {
+    name: 'report',
+    description: '按节点汇报：op=node（opened/design/submitted/accepted/blocked/closed）组装该节点的进展与产出；'
+      + 'op=pending 列出需要人拍板的事。不做日报——没有节点就不汇报。',
+    parameters: {
+      type: 'object',
+      properties: {
+        op: { type: 'string', enum: ['node', 'pending'] },
+        project: { type: 'string', description: '项目 id（op=node 必填）' },
+        node: { type: 'string', enum: NODES },
+        limit: { type: 'number' },
+      },
+      required: ['op'],
+    },
+    output: out({ type: 'object' }),
+    async execute(args) {
+      try {
+        if (args.op === 'pending') return { ok: true, pending: pendingDecisions(db, { limit: args.limit }) };
+        return nodeReport(db, { projectId: args.project, node: args.node, limit: args.limit });
+      } catch (e) {
+        return { ok: false, reason: e?.message ?? String(e) };
+      }
+    },
+  };
+}
+
+/**
+ * 升级 / 撤回 / 不适用。
+ *
+ * 三个动作合一个工具，因为它们都是"让知识在 scope 间移动或标记"，
+ * 分开会让工具面膨胀而语义是同一件事。
+ */
+function promoteTool(db) {
+  return {
+    name: 'promote',
+    description: '把若干条提升到更宽的 scope（post 由成员自己定，project 由 owner 定，org 只有 Lead），'
+      + '或撤回一次提升，或标记「这条不适用于我这个席位」。升级必须给 reason（它为什么在目标范围内通用）。',
+    parameters: {
+      type: 'object',
+      properties: {
+        op: { type: 'string', enum: ['promote', 'rollback', 'not_applicable', 'review'] },
+        ids: { type: 'array', items: { type: 'string' }, description: 'promote：要升级的条目' },
+        target: { type: 'string', description: 'promote：post:<岗位> | project:<id> | org' },
+        reason: { type: 'string', description: 'promote：为什么通用；not_applicable：为什么不适用的具体场景' },
+        kind: { type: 'string', enum: KINDS },
+        title: { type: 'string' },
+        body: { type: 'string' },
+        sourceType: { type: 'string', enum: SOURCE_TYPES },
+        evidence: { type: 'string' },
+        sourceRef: { type: 'string' },
+        id: { type: 'string', description: 'rollback：要撤回的提升条目' },
+        itemId: { type: 'string', description: 'not_applicable：哪条不适用于我' },
+      },
+      required: ['op'],
+    },
+    output: out({ type: 'object' }),
+    async execute(args, args2) {
+      const actor = actorOf(db, callerSessionId(args2));
+      try {
+        if (args.op === 'review') return { ok: true, candidates: reviewCandidates(db, { actor }) };
+        if (args.op === 'rollback') return rollbackPromotion(db, { id: args.id, reason: args.reason });
+        if (args.op === 'not_applicable') {
+          const seatId = actor.seats[0]?.seat_id ?? null;
+          if (!seatId) return { ok: false, reason: '未绑定席位的会话不能标「不适用」——它是席位级信号' };
+          return markNotApplicable(db, { itemId: args.itemId, seatId, reason: args.reason });
+        }
+        return promote(db, {
+          ids: args.ids, target: args.target, reason: args.reason, actor,
+          patch: {
+            kind: args.kind, title: args.title, body: args.body,
+            sourceType: args.sourceType, evidence: args.evidence, sourceRef: args.sourceRef,
+          },
+        });
+      } catch (e) {
+        return { ok: false, reason: e?.message ?? String(e) };
+      }
+    },
+  };
+}
+
 function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
   probeCaller = () => ({ callerSession: null }), env = {}) {
   return [
@@ -333,6 +537,8 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
           limit: { type: 'number', description: '默认 8，上限 32' },
           member: { type: 'string', description: '根 Lead 可指定其他成员视角；普通子代理不可换身份' },
           projects: { type: 'array', items: { type: 'string' }, description: '可选项目子集；普通子代理不能越过席位与 cwd 范围' },
+          cross_seat: { type: 'boolean', description: '跨席位/跨项目查一次（越界要理由，会留痕）' },
+          reason: { type: 'string', description: 'cross_seat 必填：为什么需要越界' },
         },
       },
       output: out({
@@ -369,16 +575,44 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
         // **权重的另一维在 `kinds` 的名字里**：每一项必须带 `kind`，否则 `weightTable` 整批作废。
         const kinds = KINDS.flatMap((kind) => Object.entries(MATURITY_WEIGHT)
           .map(([stage, weight]) => ({ kind, stage, weight })));
+        // 语义通道：只有在配了 provider **且**这次是查询（不是按 id 取）时才算向量。
+        // 失败返回 null ⇒ 这次召回退回词面，不报错、不重试。
+        const embedder = getEmbedder();
+        const queryVector = embedder && args.query ? await embedder.embedOne(args.query) : null;
+        // 跨席位：越界不是禁止，但要理由、要留痕。授权面不因它放宽——只是把可见集扩到全部。
+        let scopedViewer = viewer;
+        if (args.cross_seat) {
+          if (!String(args.reason ?? '').trim()) {
+            return { ok: false, reason: 'cross_seat 需要 reason：为什么必须越界查' };
+          }
+          scopedViewer = { ...viewer, lead: true, projects: [] };
+        }
         const result = recall(db, {
           ids: args.ids,
           query: args.query,
-          limit: args.limit,
-          viewer,
+          // 跨席位只取 5 条：能发现，不淹没
+          limit: args.cross_seat ? Math.min(Number(args.limit) || CROSS_SEAT_LIMIT, CROSS_SEAT_LIMIT) : args.limit,
+          viewer: scopedViewer,
           enforceScope: true,
           kinds,
+          ...(queryVector ? { queryVector } : {}),
         });
+        // 台账：只记真正命中的条目；跨席位单列 via，供审计。
+        if (result?.items?.length) {
+          logAccess(db, {
+            itemIds: result.items.map((x) => x.id),
+            seatId: viewer.member ?? null,
+            sessionId: callerSessionId(args2),
+            via: args.cross_seat ? 'cross-seat' : 'recall',
+          });
+        }
         return {
           ok: true, mode: 'search', ...result,
+          // 跨席位只回标题：正文要看得按 id 再取一次
+          ...(args.cross_seat ? {
+            items: shapeCrossSeat(result.items),
+            note: '跨席位查询只回标题；正文请按 id 再 recall',
+          } : {}),
           ...(args.reason ? { reason: args.reason } : {}),
         };
       },
@@ -512,6 +746,8 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
         return {
           ok: true, ...stats(db), catalog: catalog(db), db: indexPath, callerSession,
           health: memoryHealth(db),
+          // 访问台账：被多个席位看过的条目，是升级/降级最硬的证据
+          access: accessReport(db),
         };
       },
     },
@@ -586,6 +822,17 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
           summary: { type: 'string', description: 'project_handoff 用：当前完成状态与已验证结论' },
           next_action: { type: 'string', description: 'project_handoff 用：下一次续接可直接推进的动作' },
           source_ref: { type: 'string', description: 'project_handoff 用：交接对应的提交/文件/命令定位' },
+          contract: {
+            type: 'object',
+            description: 'project_handoff 用：五段交接契约（给哪段存哪段，全空等于没给）',
+            properties: {
+              decision: { type: 'string', description: '这一棒定下来的关键决策' },
+              assumptions: { type: 'array', items: { type: 'string' }, description: '依赖的假设' },
+              openQuestions: { type: 'array', items: { type: 'string' }, description: '还没定的问题' },
+              risks: { type: 'array', items: { type: 'string' }, description: '风险与缓解' },
+              impactScope: { type: 'string', description: '影响面：模块/接口/数据/用户' },
+            },
+          },
           roles: { type: 'array', items: { type: 'string' } },
         },
         required: ['action'],
@@ -680,6 +927,7 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
               summary: a.summary,
               nextAction: a.next_action,
               sourceRef: a.source_ref,
+              contract: a.contract,
               callerIsLead: callerIsRoot(args2),
               actorSessionId: callerSessionId(args2),
             });
@@ -1022,8 +1270,45 @@ export function apply(ctx) {
     throw new Error(`[mind] 索引库无法打开（${indexPath}）：${e?.message ?? e}`);
   }
 
+  // ── 语义通道：可选。没配 provider 就整段空转，召回退回词面（见 src/embed.js）──
+  // 端点/模型由环境变量给；**不写死任何第三方服务地址**，也不在这里做网络探测：
+  // 探测失败会让装配路径有超时，而装配失败比"没有语义通道"严重得多。
+  {
+    const embedder = createEmbedder({
+      endpoint: process.env.MIND_EMBED_ENDPOINT,
+      model: process.env.MIND_EMBED_MODEL,
+      apiKey: process.env.MIND_EMBED_KEY,
+    });
+    configureEmbedder(embedder);
+    if (embedder) {
+      ctx.logger?.info?.(`[mind] 语义通道已启用（model=${embedder.model}），开始补向量`);
+      // 后台补，不阻塞装配；失败只记一行，不影响任何工具可用性。
+      embedMissing(db, embedder, { limit: 500 }).then((r) => {
+        ctx.logger?.info?.(`[mind] 向量补齐：${r.embedded} 条，失败 ${r.failed}，剩余 ${r.remaining}`);
+      }).catch((e) => {
+        ctx.logger?.warn?.(`[mind] 向量补齐失败：${e?.message ?? e}`);
+      });
+    } else {
+      ctx.logger?.info?.('[mind] 语义通道未配置（MIND_EMBED_ENDPOINT/MODEL 为空），召回走词面');
+    }
+  }
+
+  // ── 巩固体检：装配时跑一次，**只报告不改库**（见 src/maintain.js）──
+  // 真正的周期执行在 `scripts/maintain.mjs`（挂系统计划任务）；这里只是让"有没有积压"
+  // 在每次启动时可见——否则一个只在脚本里存在的机制，等于没有调用点。
+  try {
+    const report = runMaintain(db);
+    if (report.summary.total > 0) ctx.logger?.info?.(`[mind] ${summarize(report)}`);
+  } catch (e) {
+    ctx.logger?.warn?.(`[mind] 巩固体检失败：${e?.message ?? e}`);
+  }
+
   // [会话内、可丢] 拒绝计数：供 dropped[].attempt 用。重启归零是设计（见 bumpReject 注释）。
   const rejectMemory = new Map();
+  // 文档候选的会话级计数器（内存；持久的是 b_doc_candidates 表）
+  const docTracker = createDocTracker();
+  // 每条会话最后一句用户原话：标题层要用它当查询词（宿主不给"当前用户消息"）
+  const lastUserText = new Map();
   // 探一次「宿主有没有 skills 服务」：工具面 list 与目录层都要用它（取不到不是错误）。
   const hasSkills = Boolean(typeof ctx.get === 'function' ? ctx.get('skills') : undefined);
   // ── host-probe（临时探针）：只报事实，不注册工具、不碰 b_*、不做任何降级判断 ──
@@ -1247,6 +1532,10 @@ export function apply(ctx) {
     },
   };
   for (const tool of buildTools(db, rejectMemory, hasSkills, indexPath, probeCaller, env)) ctx.tools.register(tool);
+  ctx.tools.register(documentTool(db));
+  ctx.tools.register(promoteTool(db));
+  ctx.tools.register(reportTool(db));
+  ctx.tools.register(skillTool(db));
 
   // UI 写操作走宿主认证 commands Remote，与 agent discussion 工具共用 executeDiscussion。
   // 不在现有无鉴权 /mind-board/snapshot 旁再开任何 POST 路由。
@@ -1376,11 +1665,17 @@ export function apply(ctx) {
           const live = Boolean(typeof ctx.get === 'function' ? ctx.get('skills') : undefined);
           const header = context?.agent?.session?.header;
           const isRoot = Boolean(sessionId && header && header.origin !== 'subagent');
-          return sessionBlock(db, {
-            hasSkills: live, sessionId, isRoot,
-            projectHint: projectOfCwd(header?.cwd),
+          const projectHint = projectOfCwd(header?.cwd);
+          const base = sessionBlock(db, {
+            hasSkills: live, sessionId, isRoot, projectHint,
             isSessionLive: (id) => sessionLiveOf(env, id),
           });
+          // 标题层：只在这一轮有用户原话时给，且收窄到「当前项目 + org」。
+          const titles = turnHeadlines(db, {
+            query: sessionId ? lastUserText.get(sessionId) : null,
+            projectHint, isRoot,
+          });
+          return titles ? `${base}\n\n${titles}` : base;
         } catch (e) {
           return `⚠️ 目录层暂不可用：${e?.message ?? e}`;
         }
@@ -1490,6 +1785,25 @@ export function apply(ctx) {
 
   // 订阅会话事件流，增量折叠进索引。只认 mind/* 类型。
   ctx.on('session/event', (session, event) => {
+    // 文档候选：只做轻量计数，**不生成、不写库**（写库只在 turn/end 且命中阈值时一次）。
+    // 整段裹 try：候选只是提醒，任何异常都不许影响会话主路径。
+    try {
+      const candidateSid = session?.header?.id ?? session?.id;
+      if (candidateSid) {
+        docTracker.note(candidateSid, event);
+        if (event?.type === 'user/message') {
+          const said = visibleUserText(textOfEvent(event));
+          if (said) lastUserText.set(candidateSid, said);
+        }
+        if (event?.type === 'turn/end' && docTracker.shouldPropose(candidateSid)) {
+          proposeCandidate(db, {
+            sessionId: candidateSid,
+            reason: '本会话像是一篇定稿 / 方案（关键词或篇幅命中）',
+          });
+          docTracker.forget(candidateSid);
+        }
+      }
+    } catch { /* 候选只是提醒，不许影响主路径 */ }
     // v3 追加：只记「见过哪几个会话 / 哪些事件类型」——eventShape 必然有值（我们自己的 replay 一直在跑、
     // watermark 一直在涨），第一次收到的一定是**当前会话**的事件，所以它答不了「子代理的事件是否流经我们的
     // hook」。判读：sessionsSeen 只有 1 个 id（派活之后仍是 1 个）→ 不流经；出现第 2 个 id → 流经。

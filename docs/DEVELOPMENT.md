@@ -18,14 +18,17 @@
 项目无运行时 npm 依赖。使用 `package.json` 支持的 Node 版本（`engines` 要求 ≥24.9.0，本轮实测 24.21.0），在仓库根目录执行：
 
 ```powershell
-node --test "test/*.test.js"        # 2026-12-08 实测 439 pass / 0 fail
+node --test "test/*.test.js"        # 2026-12-14 实测 532 pass / 0 fail
 node scripts/smoke.mjs              # 同日实测 SMOKE OK / exit 0
+node scripts/eval.mjs               # 召回闸：Recall@5 低于 0.85 即红
 node scripts/verify-profile-install.mjs --selftest
 node scripts/backup-mind.mjs --help
 git diff --check
 ```
 
-`npm test` / `pnpm test` 当前依次执行 `node --test "test/*.test.js"` 与 `node scripts/smoke.mjs`，可以正常使用；2026-12-08 实测 439 pass / 0 fail 且 `SMOKE OK`。本机 PATH 没有 node 时，用 `load_workspace_dependencies` 返回的绝对 Node 路径，不要把 PATH 失败误判为项目测试失败。
+`npm test` / `pnpm test` 依次执行**全量单测 → 召回闸（`node scripts/eval.mjs --min-recall=0.85`）→ `node scripts/smoke.mjs`**，三段落一段即红。召回闸并入 `npm test` 是为了不改 `.github/workflows/`——改 workflow 文件需要 OAuth App 的 `workflow` scope，当前凭据没有。2026-12-14 实测 532 pass / 0 fail、召回基线以上、`SMOKE OK`。本机 PATH 没有 node 时，用 `load_workspace_dependencies` 返回的绝对 Node 路径，不要把 PATH 失败误判为项目测试失败。
+
+真库召回另有私人评测：`node scripts/eval-recall.mjs --golden <本机 golden.json>`。golden 不入仓（原话与标题来自真库），它只量数、不是门禁。
 
 ### v3 勘误（2026-11-30 实跑复核）
 
