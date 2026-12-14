@@ -7,11 +7,11 @@ Updated: 2026-12-14（合并 `origin/main` 之后）。**本文件只写"现在�
 ## 一、数字（2026-12-10 P10/P11 与 Lead 复验之后；历史累计项保留原口径）
 
 ```
-分支 main（本地提交未推；origin/main 83fe2a1 已合入；领先/落后数随每次本地提交变化，引用前重跑 git rev-list --left-right --count main...origin/main）
+分支 main（2026-12-14 已推送，origin/main = 558190e；合并前本地状态留在标签 backup-local-main-2026-12-14；领先/落后引用前重跑 git rev-list --left-right --count main...origin/main）
 版本 3.0.0-alpha.1 · 测试 532 全绿（含 P10 两条 FTS 回归、Lead 席位作用域、openIndex 结构证明与远端 33 提交的合并回归，2026-12-14 实测）
-真库 ~/.dsh/mind-data/mind-index.db · 合并后 schema v23（库仍是 v16，下次打开自动沿梯子迁到 23）；运行中的插件仍是 6738470 的旧客户端，未重载
-b_items 198（active 152；superseded / retired 历史保留不物理删除）· health status=ok、orphans 0、无效边 0、重复组 0
-b_seats 4（probe-owner 已归档）· b_intents 11（t-9 done；t10/t11 done）· b_projects 3（repos active，mind-no-handoff-probe cancelled，starport-dash done）· b_project_events 14 · b_attempts 10 · b_project_discussion 6（两条真实讨论与各自唯一 dispatch/receipt）
+真库 ~/.dsh/mind-data/mind-index.db · schema **v23**（2026-12-14 重启时已由 v16 沿梯子迁到 23，六张新表与三处新列齐）；运行中的插件就是 558190e
+b_items 206（active 164；superseded 38 / retired 4，历史保留不物理删除）· b_docs 0 · health status=ok、orphans 0、无效边 0、重复组 0
+b_seats 4（probe-owner 已归档）· b_intents 14 · b_projects 3（repos active，mind-no-handoff-probe cancelled，starport-dash done）· b_project_events 23 · b_attempts 15 · b_project_discussion 6（两条真实讨论与各自唯一 dispatch/receipt）
 工具面 14 个名字：12 个实装 + 2 个指路空壳
   实装 remember / recall / forget / correct / status / org / intent / discussion / document / promote / report / skill_mine
   空壳 artifact → intent submit / show、delegate → intent delegate（同一动作不开第二个入口）
