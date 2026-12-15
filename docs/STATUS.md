@@ -1,6 +1,6 @@
 # 当前状态（v3）
 
-Updated: 2026-12-14（合并 `origin/main` 之后）。**本文件只写"现在是什么样"，历史见 git 与本地完整历史标签。**
+Updated: 2026-12-15（备份对账扩到 v19–v23 新表之后；其余数字快照仍为 2026-12-14）。**本文件只写"现在是什么样"，历史见 git 与本地完整历史标签。**
 
 ---
 
@@ -52,6 +52,7 @@ b_seats 4（probe-owner 已归档）· b_intents 14 · b_projects 3（repos acti
 | 节点汇报 / 巩固体检 | `report` 只按节点（立项/方案/交卷/验收/阻塞/结项）与待拍板清单，不做日报；`maintain` 装配时只读体检，`scripts/maintain.mjs` 管周期 |
 | 交接契约（v18） | `project_handoff` 可带五段 JSON（决策/假设/未决/风险/影响面），续接读回；同一 `b_projects` 行，不加五列 |
 | 判重保护 | 标题里数值或拉丁词不同 ⇒ 判为两条断言，不合并（参数被改值不再被吞） |
+| 备份对账（2026-12-15） | `AUTHORITY_TABLES` 扩到 13 张：v19–v23 的 `b_docs` / `b_doc_candidates` / `b_not_applicable` / `b_access_log` / `b_skill_drafts` 也源库与备份逐项比行数，缺表/缺一侧仍报错或明示"不适用"；`b_docs_fts` 是 `b_docs` 的派生索引，不单列 |
 
 > **不要在这个文件里追加新的流水节。** 每次施工的完整过程写在提交 message 里；
 > 这里只保留"现在是什么样"。要看某次为什么这么决定，用 `git log -S` 或 `git show`。
@@ -104,7 +105,6 @@ b_seats 4（probe-owner 已归档）· b_intents 14 · b_projects 3（repos acti
 | 自动提炼与冲突归因 | P5 已有只读体检与可见待办；后台自动提炼、冲突归因和自动处置仍不实现，先让模型看到真实健康问题 |
 | 低信息输入的交接与澄清 | P8b 两类真实新根会话样本已由 t-8 独立复核，专用缺交接场景只问一个关键澄清；仍需积累自然缺交接项目、后续回答与其他措辞样本，不做句式路由 |
 | 记忆可见性的安全边界 | P3 已收口任务动作与席位绑定活性；但 scope 仍是检索过滤，显式 member/projects/ids 不能被当成安全授权 |
-| 备份对账未覆盖新表 | `scripts/backup-mind.mjs` 的 `AUTHORITY_TABLES` 仍是八张核心表；v19–v23 的 `b_docs` / `b_doc_candidates` / `b_not_applicable` / `b_access_log` / `b_skill_drafts` 在快照里（整库 `VACUUM INTO`）但不在逐项计数核对里。补法：把新表加进清单并同步 `test/backup.test.js` |
 | 项目群聊 | P9 最小讨论切片已由 Lead 验收（t-10 真实工具、t-11 真实 GUI 两条链路均完成 discussion→dispatch→receipt，`c862f3d`）：唯一性、幂等、`after` 增量、重载/刷新持久化全部实测；P9b（t-13）补了 agent 工具面的多 Peer 一次派发；P9c（t-14）补了看板讨论页的 GUI 多选并统一走 `seat_ids`，有 linkedom 渲染级回归但未在真实 GUI 点过、无真实多席位回复；订阅、窄屏/双主题、完整多人群聊仍留待真实新需求再议，不冒充完整多人群聊 |
 
 ## 五、组织层：现状与下一条

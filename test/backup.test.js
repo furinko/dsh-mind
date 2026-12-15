@@ -11,7 +11,7 @@ import { DatabaseSync } from 'node:sqlite';
 
 import { openIndex, SCHEMA_VERSION } from '../src/db.js';
 import {
-  AUTHORITY_TABLES, backupMind, formatBackupSummary,
+  AUTHORITY_TABLES, backupMind, compareSnapshots, formatBackupSummary,
 } from '../scripts/backup-mind.mjs';
 
 const SCRIPT = fileURLToPath(new URL('../scripts/backup-mind.mjs', import.meta.url));
@@ -48,6 +48,16 @@ function makeCurrentDb(file) {
       VALUES('intent-1','root-1','task-1',1);
       INSERT INTO b_project_discussion(project_id,seq,kind,body,created_at)
       VALUES('project-1',1,'discussion','讨论持久化',1);
+      INSERT INTO b_docs(id,title,body,search_text,owner,scope_kind,scope_id,created_at,updated_at)
+      VALUES('doc-1','备份文档','正文','备份文档','lead','org','',1,1);
+      INSERT INTO b_doc_candidates(id,session_id,reason,status,created_at)
+      VALUES('cand-1','session-1','测试候选','open',1);
+      INSERT INTO b_not_applicable(item_id,seat_id,reason,at)
+      VALUES('item-1','seat-1','不适用',1);
+      INSERT INTO b_access_log(item_id,seat_id,session_id,via,at)
+      VALUES('item-1','seat-1','session-1','recall',1);
+      INSERT INTO b_skill_drafts(id,name,description,content,source_items,status,created_at,updated_at)
+      VALUES('draft-1','backup-check','备份用草稿','内容','[]','draft',1,1);
     `);
   } finally { db.close(); }
 }
@@ -74,7 +84,7 @@ function counts(file) {
   } finally { db.close(); }
 }
 
-test('成功：按 DSH_HOME 默认路径在线备份，八张权威表逐表相等且源库字节不变', (t) => {
+test('成功：按 DSH_HOME 默认路径在线备份，全部权威表逐表相等且源库字节不变', (t) => {
   const home = tempDir(t, 'mind-backup-home-');
   const source = join(home, 'mind-data', 'mind-index.db');
   makeCurrentDb(source);
@@ -102,6 +112,43 @@ test('成功：按 DSH_HOME 默认路径在线备份，八张权威表逐表相�
   assert.notEqual(second.backupPath, backup);
   assert.equal(readdirSync(backupDir).length, 2);
   assert.deepEqual(readFileSync(source), bytesBefore);
+});
+
+test('权威表清单：v19–v23 的文档层、档案候选、负信号、访问台账、技能草稿都在对账清单里', () => {
+  for (const table of ['b_docs', 'b_doc_candidates', 'b_not_applicable', 'b_access_log', 'b_skill_drafts']) {
+    assert.ok(AUTHORITY_TABLES.includes(table), `AUTHORITY_TABLES 缺少 ${table}`);
+  }
+  // b_docs_fts 是 b_docs 的触发器维护的派生索引，不是独立权威数据。
+  assert.equal(AUTHORITY_TABLES.includes('b_docs_fts'), false);
+});
+
+test('失败：新表在源库与备份间行数或存在性不一致时必须报错，不静默放过', () => {
+  const clean = (tables) => ({
+    integrity: ['ok'], userVersion: SCHEMA_VERSION, tables: { ...tables },
+  });
+  for (const table of ['b_docs', 'b_doc_candidates', 'b_not_applicable', 'b_access_log', 'b_skill_drafts']) {
+    // 源库有 1 行、备份 0 行
+    assert.throws(
+      () => compareSnapshots(clean({ [table]: 1 }), clean({ [table]: 0 })),
+      new RegExp(`${table} 行数不一致：源库 1，备份 0`),
+    );
+    // 源库 0 行、备份 1 行（反向也不能放过）
+    assert.throws(
+      () => compareSnapshots(clean({ [table]: 0 }), clean({ [table]: 1 })),
+      new RegExp(`${table} 行数不一致：源库 0，备份 1`),
+    );
+    // 一边有表、一边缺表
+    assert.throws(
+      () => compareSnapshots(clean({ [table]: 1 }), clean({ [table]: null })),
+      new RegExp(`${table} 表存在性不一致：源库 有表，备份 缺表`),
+    );
+    assert.throws(
+      () => compareSnapshots(clean({ [table]: null }), clean({ [table]: 0 })),
+      new RegExp(`${table} 表存在性不一致：源库 缺表，备份 有表`),
+    );
+    // 两边都缺表（老库）仍视为一致，不按 0 行计
+    assert.doesNotThrow(() => compareSnapshots(clean({ [table]: null }), clean({ [table]: null })));
+  }
 });
 
 test('旧 check-backup 命令名只走安全备份，不删除固定目标', (t) => {
@@ -178,4 +225,8 @@ test('老库缺表：逐表明确报不适用，不把缺表冒充 0 行', (t) =
   assert.equal(summary.before.tables.b_seats, null);
   assert.equal(summary.after.tables.b_seats, null);
   assert.match(formatBackupSummary(summary), /b_seats：不适用/);
+  for (const table of ['b_docs', 'b_doc_candidates', 'b_not_applicable', 'b_access_log', 'b_skill_drafts']) {
+    assert.equal(summary.before.tables[table], null);
+    assert.match(formatBackupSummary(summary), new RegExp(`${table}：不适用`));
+  }
 });

@@ -22,6 +22,12 @@ export const AUTHORITY_TABLES = Object.freeze([
   'b_project_events',
   'b_intent_team_links',
   'b_project_discussion',
+  // v19–v23 新增的权威表。b_docs_fts / b_vocab / b_evolve 等是派生投影，不在此列。
+  'b_docs',
+  'b_doc_candidates',
+  'b_not_applicable',
+  'b_access_log',
+  'b_skill_drafts',
 ]);
 
 const HELP = `用法：
@@ -86,7 +92,8 @@ function requireIntegrity(snapshot, label) {
   }
 }
 
-function compareSnapshots(before, after) {
+/** 逐表核对源库与备份的读数；缺表（null）只在两边都缺时视为一致。 */
+export function compareSnapshots(before, after) {
   if (before.userVersion !== after.userVersion) {
     throw new Error(`user_version 不一致：源库 ${before.userVersion}，备份 ${after.userVersion}`);
   }
