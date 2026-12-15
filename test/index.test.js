@@ -166,8 +166,9 @@ test('生产入口：discussion 工具与 mind-discussion 命令共用操作，�
     commands: { register(def) { commands.push(def); return () => {}; } },
     webServer: { register(route) { routes.push(route); return () => {}; } },
   } });
-  assert.equal(commands.length, 1, 'apply 返回前必须同步注册 Host 命令');
-  assert.equal(commands[0].name, 'mind-discussion');
+  assert.equal(commands.length, 2, 'apply 返回前必须同步注册 Host 命令：讨论 + 看板写操作');
+  assert.deepEqual(commands.map((c) => c.name), ['mind-discussion', 'mind-board']);
+  const discussionCommand = commands.find((c) => c.name === 'mind-discussion');
   const discussion = h.tools.get('discussion');
   assert.ok(discussion, 'agent 工具必须注册');
 
@@ -179,7 +180,7 @@ test('生产入口：discussion 工具与 mind-discussion 命令共用操作，�
   assert.equal(posted.ok, true, posted.reason);
 
   const invoke = async (input, agent = ROOT_LEAD.agent) => {
-    const result = await commands[0].handler({
+    const result = await discussionCommand.handler({
       agent, rawInput: JSON.stringify(input), signal: new AbortController().signal,
     });
     return { kind: result.kind, value: JSON.parse(result.text) };
@@ -197,6 +198,48 @@ test('生产入口：discussion 工具与 mind-discussion 命令共用操作，�
   assert.equal((await invoke({ action: 'post', project_id: 'p', body: '越权' }, child)).value.ok, false);
   assert.deepEqual(routes.map((r) => [r.kind, r.path]), [['exact', '/mind-board/snapshot']],
     '讨论写入必须走认证命令，不能在现有无鉴权 webServer 上再加 POST 路由');
+});
+
+test('生产入口：mind-board 命令经认证身份验收通过/打回/重开，坏 JSON 可读拒绝', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'mind-board-cmd-'));
+  t.after(() => { try { rmSync(dir, { recursive: true, force: true }); } catch { /* 忽略句柄 */ } });
+  const dbFile = join(dir, 'mind.db');
+  const commands = [];
+  const h = boot({ db: dbFile, services: { commands: { register(def) { commands.push(def); return () => {}; } } } });
+  const cmd = commands.find((c) => c.name === 'mind-board');
+  assert.ok(cmd, 'mind-board 命令必须注册（与讨论命令共用认证 Host 命令通道）');
+  const opened = await h.tools.get('intent').execute({ action: 'open', title: '看板命令验收', criteria: '通过' }, ROOT_LEAD);
+  assert.equal(opened.ok, true, opened.reason);
+  const side = new DatabaseSync(dbFile);
+  try {
+    side.prepare("UPDATE b_intents SET state = 'submitted' WHERE id = ?").run(opened.id);
+    side.prepare("INSERT INTO b_attempts(intent_id, attempt, result, submit_auth) VALUES(?, 1, '交卷', 'token')").run(opened.id);
+  } finally { side.close(); }
+  const invoke = async (input, agent = ROOT_LEAD.agent) => {
+    const result = await cmd.handler({ agent, rawInput: JSON.stringify(input) });
+    return { kind: result.kind, value: JSON.parse(result.text) };
+  };
+  const child = { session: { id: 'child', header: { origin: 'subagent' } } };
+  const denied = await invoke({ action: 'close', id: opened.id, verdict: 'done' }, child);
+  assert.equal(denied.kind, 'error');
+  assert.equal(denied.value.ok, false);
+  assert.match(denied.value.reason, /授权失败/);
+
+  const missingNote = await invoke({ action: 'close', id: opened.id, verdict: 'rejected', note: '' });
+  assert.equal(missingNote.kind, 'error');
+  assert.match(missingNote.value.reason, /rejected 必须给非空 note/);
+
+  const rejected = await invoke({ action: 'close', id: opened.id, verdict: 'rejected', note: '请补回归测试' });
+  assert.equal(rejected.kind, 'success');
+  assert.equal(rejected.value.state, 'rejected');
+  const reopened = await invoke({ action: 'reopen', id: opened.id });
+  assert.equal(reopened.kind, 'success');
+  assert.equal(reopened.value.state, 'open');
+
+  const badJson = await cmd.handler({ agent: ROOT_LEAD.agent, rawInput: '{bad' });
+  assert.equal(badJson.kind, 'error');
+  assert.equal(JSON.parse(badJson.text).ok, false);
+  assert.match(JSON.parse(badJson.text).reason, /需要 JSON/);
 });
 
 test('生产入口：讨论子代理首条任务入队即装只读 guard，普通子代理不受影响', async (t) => {

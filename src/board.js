@@ -115,8 +115,16 @@ export function boardSnapshot(db, opts = {}) {
   try { orphanRows = orphans(db); } catch { /* 同上 */ }
   // 最近交卷的几条（含产物条数）：验收的人先看这个
   const submittedFull = db.prepare(`
-    SELECT id, title, seat_id, result, artifacts, closed_at
+    SELECT id, title, seat_id, project_id, criteria, result, artifacts, closed_at, last_activity_at
     FROM b_intents WHERE state = 'submitted' ORDER BY created_at ASC
+  `).all();
+  const rejectedFull = db.prepare(`
+    SELECT i.id, i.title, i.seat_id, i.project_id, i.last_activity_at,
+           (SELECT a.note FROM b_attempts a
+             WHERE a.intent_id = i.id AND a.verdict = 'rejected'
+             ORDER BY a.attempt DESC LIMIT 1) AS last_note
+    FROM b_intents i WHERE i.state = 'rejected'
+    ORDER BY i.last_activity_at DESC LIMIT 10
   `).all();
 
   // 每个席位沉淀了多少：记忆（active/disputed）+ 文档。
@@ -159,14 +167,39 @@ export function boardSnapshot(db, opts = {}) {
       })),
       submitted: submittedFull.map((t) => {
         let count = 0;
-        try { count = JSON.parse(t.artifacts ?? '[]').length; } catch { count = 0; }
+        let artifacts = [];
+        try {
+          const parsed = JSON.parse(t.artifacts ?? '[]');
+          if (Array.isArray(parsed)) {
+            count = parsed.length;
+            // 验收时要点开产物：只带定位与说明，最多 8 条，不把整篇正文吐到快照里。
+            artifacts = parsed.slice(0, 8).map((a) => ({
+              ref: String(a?.ref ?? ''), kind: String(a?.kind ?? 'other'), note: String(a?.note ?? ''),
+            }));
+          }
+        } catch { count = 0; }
         return {
           id: t.id, title: t.title, seat: t.seat_id,
+          project: t.project_id ?? null,
+          criteria: String(t.criteria ?? ''),
           // `result` 只给**首行**：验收的人先看结论，正文进对话里读（看板不整段回吐）
           resultHead: String(t.result ?? '').split('\n')[0].slice(0, 120),
+          // 看板验收要看得见交卷说明：最多 1200 字，超出截断并标注。
+          resultText: (() => {
+            const full = String(t.result ?? '');
+            return full.length > 1200 ? `${full.slice(0, 1200)}…` : full;
+          })(),
+          resultTruncated: String(t.result ?? '').length > 1200,
           artifactCount: count,
+          artifacts,
+          submittedAt: Number(t.last_activity_at ?? 0),
         };
       }),
+      rejected: rejectedFull.map((t) => ({
+        id: t.id, title: t.title, seat: t.seat_id, project: t.project_id ?? null,
+        lastNote: String(t.last_note ?? ''),
+        rejectedAt: Number(t.last_activity_at ?? 0),
+      })),
       delegated: delegated.slice(0, 10).map((t) => ({
         id: t.id, title: t.title, seat: t.seat_id, project: t.project_id ?? null,
         hours: Math.round((now - activityOf(t)) / 3600000 * 10) / 10,

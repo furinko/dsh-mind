@@ -15,6 +15,7 @@ import { recall } from './recall.js';
 import { MATURITY_WEIGHT } from './maturity.js';
 import { registerMindSkills } from './skills.js';
 import { registerBoardRoute, BOARD_PATH } from './board.js';
+import { executeBoardAction } from './board-actions.js';
 import { write, setState, supersede, KINDS, SOURCE_TYPES } from './memory.js';
 import {
   createEmbedder, configureEmbedder, createEmbeddingScheduler, embeddingStatus, getEmbedder,
@@ -1583,6 +1584,24 @@ export function apply(ctx) {
         return { kind: result.ok ? 'success' : 'error', text: JSON.stringify(result) };
       },
     }), 'mind-discussion-command');
+    ctx.effect(() => commandRegistry.register({
+      name: 'mind-board',
+      description: '心智看板写操作（JSON：close / reopen；验收通过、打回、重开任务）',
+      input: { hint: '{"action":"close","id":"t-…","verdict":"done","note":""}' },
+      async handler({ agent, rawInput }) {
+        let input;
+        try {
+          input = JSON.parse(String(rawInput ?? '').trim());
+        } catch (error) {
+          return {
+            kind: 'error',
+            text: JSON.stringify({ ok: false, action: null, reason: `mind-board 需要 JSON：${error?.message ?? error}` }),
+          };
+        }
+        const result = executeBoardAction(db, input, { agent });
+        return { kind: result.ok ? 'success' : 'error', text: JSON.stringify(result) };
+      },
+    }), 'mind-board-command');
   } else {
     ctx.logger?.info?.('[mind] 讨论命令未注册：宿主无 commands 服务；agent discussion 工具仍可用');
   }

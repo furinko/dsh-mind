@@ -209,3 +209,46 @@ test('浏览器半：文件是宿主认的 ModuleLoader 形状，id 与包名一
   assert.match(code, /after:\s*currentAfter/, '刷新必须携带 after=seq 增量游标');
   assert.doesNotMatch(code, /fetch\([^\n]*method:\s*['"]POST/, '不许新增无鉴权 HTTP 写路由');
 });
+
+test('快照：待验收任务带验收标准、交卷说明与产物摘要，已打回任务带最近理由，供看板直接操作', () => {
+  const db = openIndex(':memory:');
+  try {
+    const opened = openIntent(db, { callerIsLead: true, title: '看板验收展示', criteria: '接口 200 且回归通过', now: 1 });
+    db.prepare("UPDATE b_intents SET state = 'submitted', result = ?, last_activity_at = 123 WHERE id = ?")
+      .run('已完成改动\n第二行细节', opened.id);
+    db.prepare("INSERT INTO b_attempts(intent_id, attempt, result, submit_auth, submitted_at) VALUES(?, 1, ?, 'token', 123)")
+      .run(opened.id, '已完成改动\n第二行细节');
+    db.prepare('UPDATE b_intents SET artifacts = ? WHERE id = ?').run(JSON.stringify([
+      { ref: 'src/demo.js', kind: 'file', note: '主改动' },
+      { ref: 'https://example.test/mr/1', kind: 'url', note: 'MR' },
+    ]), opened.id);
+    const snap = boardSnapshot(db);
+    const item = snap.now.submitted[0];
+    assert.equal(item.id, opened.id);
+    assert.equal(item.criteria, '接口 200 且回归通过');
+    assert.equal(item.resultHead, '已完成改动');
+    assert.match(item.resultText, /第二行细节/);
+    assert.equal(item.resultTruncated, false);
+    assert.equal(item.artifactCount, 2);
+    assert.deepEqual(item.artifacts.map((a) => [a.ref, a.kind, a.note]), [
+      ['src/demo.js', 'file', '主改动'], ['https://example.test/mr/1', 'url', 'MR'],
+    ]);
+
+    // 长交卷说明截断，避免看板快照无限膨胀。
+    const longText = '长'.repeat(1500);
+    db.prepare('UPDATE b_intents SET result = ? WHERE id = ?').run(longText, opened.id);
+    db.prepare('UPDATE b_attempts SET result = ? WHERE intent_id = ?').run(longText, opened.id);
+    const capped = boardSnapshot(db).now.submitted[0];
+    assert.equal(capped.resultTruncated, true);
+    assert.equal(capped.resultText.length, 1201);
+
+    // 打回后进入 rejected 列表，并带出最近一次打回理由。
+    db.prepare("UPDATE b_intents SET state = 'rejected', last_activity_at = 200 WHERE id = ?").run(opened.id);
+    db.prepare("UPDATE b_attempts SET verdict = 'rejected', note = '请补边界测试', decided_at = 200 WHERE intent_id = ?").run(opened.id);
+    const after = boardSnapshot(db);
+    assert.equal(after.now.submitted.length, 0);
+    assert.equal(after.now.rejected[0].id, opened.id);
+    assert.equal(after.now.rejected[0].lastNote, '请补边界测试');
+    assert.equal(after.now.rejected[0].rejectedAt, 200);
+  } finally { db.close(); }
+});

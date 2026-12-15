@@ -189,17 +189,21 @@ function makeRun(handler) {
 }
 
 /** 挂载整个看板；返回可查询的 DOM 与调用记录。 */
-function mountBoard({ handler, clientSource = CLIENT, t: hostT = null } = {}) {
+function mountBoard({ handler, clientSource = CLIENT, t: hostT = null, boardAction = null, snapshotData = null } = {}) {
   const { window, document } = parseHTML('<!doctype html><html><body><div id="host"></div></body></html>');
   const React = makeReact();
   let definition;
   window.__ModuleLoader__ = { load(value) { definition = value; } };
   window.AbortController = AbortController;
   const snap = snapshot();
+  if (snapshotData) {
+    for (const [key, value] of Object.entries(snapshotData)) snap[key] = value;
+  }
+  const fetchLog = [];
   runInNewContext(clientSource, {
     window, document, AbortController, queueMicrotask, console, crypto: globalThis.crypto,
     setInterval: () => 0, clearInterval: () => {}, setTimeout: () => 0, clearTimeout: () => {},
-    fetch: async () => ({ ok: true, status: 200, json: async () => ({ ok: true, ...snap }) }),
+    fetch: async (url) => { fetchLog.push(String(url)); return { ok: true, status: 200, json: async () => ({ ok: true, ...snap }) }; },
   });
   assert.ok(definition, '客户端必须经 window.__ModuleLoader__.load 注册');
   assert.equal(definition.id, 'dsh-mind', '仍是同一个模块 id');
@@ -241,9 +245,11 @@ function mountBoard({ handler, clientSource = CLIENT, t: hostT = null } = {}) {
   let activeRun = run.run;
   // 宿主保留的根会话；swapSession 换掉它 → sessionId 变 → load 重建 → effect 换代。
   let sessionSnapshot = { byId: { s1: { id: 's1', retainedBy: { mainView: 1 } } } };
+  let activeBoardAction = boardAction ?? ((sessionId, input) => Promise.resolve({ ok: false, reason: '未配置看板动作' }));
 const mount = () => {
   return React.__mount(() => main[1]({
     runDiscussion: activeRun,
+    runBoardAction: activeBoardAction,
     t: hostT ?? localT,
     useSessions: (selector) => selector(sessionSnapshot),
   }), (tree) => render(tree, host));
@@ -256,7 +262,7 @@ const mount = () => {
     sessionSnapshot = { byId: { [id]: { id, retainedBy: { mainView: 1 } } } };
     mount();
   };
-  return { document, host, run, t: localT, window, swapRun, swapSession };
+  return { document, host, run, t: localT, window, swapRun, swapSession, snap, fetchLog, mount };
 }
 
 const q = (root, selector) => root.querySelector(selector);
@@ -519,4 +525,120 @@ test('字典：宿主 t 未收录词条（原样返回 key）时用本地字典�
   const status = statusText(board.host);
   assert.doesNotMatch(status, /discussion\./, '不得把 key 露给用户');
   assert.match(status, /已派发过/, '兜底后应显示字典里的中文');
+});
+
+test('看板重做·总览：待验收卡片显示验收标准/说明/产物，验收通过走认证动作回调并刷新', async () => {
+  const calls = [];
+  const task = {
+    id: 't-ui-approve', title: '看板验收任务', seat: 'dev-p1', project: 'repos',
+    criteria: '接口 200 且回归通过', resultHead: '已完成改动', resultText: '已完成改动\n第二行细节',
+    resultTruncated: false, artifactCount: 1, submittedAt: clock,
+    artifacts: [{ ref: 'src/a.js', kind: 'file', note: '主改动' }],
+  };
+  const base = snapshot();
+  let board;
+  const boardAction = async (sessionId, input) => {
+    calls.push({ sessionId, input });
+    if (input.verdict === 'done') board.snap.now.submitted = [];
+    return { ok: true, state: input.verdict === 'done' ? 'done' : 'rejected' };
+  };
+  board = mountBoard({
+    boardAction,
+    snapshotData: { now: { ...base.now, submitted: [task], totals: { ...base.now.totals, submitted: 1 } } },
+  });
+  await tick();
+  const root = board.host;
+  assert.match(root.textContent, /看板验收任务/);
+  assert.match(root.textContent, /接口 200 且回归通过/);
+  assert.match(root.textContent, /第二行细节/);
+  assert.match(root.textContent, /src\/a\.js/);
+  const approve = q(root, '[data-mind-action="approve"]');
+  assert.ok(approve, '待验收卡片必须有验收通过按钮');
+  approve.click();
+  await tick();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].sessionId, 's1', '动作必须绑定当前根会话');
+  assert.deepEqual({ ...calls[0].input }, { action: 'close', id: 't-ui-approve', verdict: 'done' });
+  assert.match(statusText(root), /已验收通过 t-ui-approve/);
+  assert.ok(!q(root, '[data-mind-task="t-ui-approve"]'), '刷新快照后待验收卡片消失');
+});
+
+test('看板重做·总览：打回必须先填写修改要求，确认后发送 rejected + note', async () => {
+  const calls = [];
+  const task = {
+    id: 't-ui-reject', title: '要打回的任务', seat: 'dev-p1', project: 'repos',
+    criteria: '标准', resultHead: '交卷', resultText: '交卷', resultTruncated: false,
+    artifactCount: 0, artifacts: [], submittedAt: clock,
+  };
+  const base = snapshot();
+  const boardAction = async (sessionId, input) => {
+    calls.push({ sessionId, input });
+    return { ok: true, state: 'rejected' };
+  };
+  const board = mountBoard({
+    boardAction,
+    snapshotData: { now: { ...base.now, submitted: [task], totals: { ...base.now.totals, submitted: 1 } } },
+  });
+  await tick();
+  const root = board.host;
+  q(root, '[data-mind-action="reject"]').click();
+  await tick();
+  const note = q(root, '[data-mind-action="reject-note"]');
+  const confirm = q(root, '[data-mind-action="reject-confirm"]');
+  assert.ok(note && confirm, '点打回后出现理由输入框与确认按钮');
+  assert.equal(confirm.disabled, true, '理由为空时确认打回禁用');
+  note.value = '请补边界测试与回归结果';
+  note.dispatchEvent(new board.window.Event('change'));
+  await tick();
+  const confirm2 = q(root, '[data-mind-action="reject-confirm"]');
+  assert.equal(confirm2.disabled, false);
+  confirm2.click();
+  await tick();
+  assert.equal(calls.length, 1);
+  assert.deepEqual({ ...calls[0].input }, {
+    action: 'close', id: 't-ui-reject', verdict: 'rejected', note: '请补边界测试与回归结果',
+  });
+  assert.match(statusText(root), /已打回 t-ui-reject/);
+});
+
+test('看板重做·记忆：搜索走只读快照查询，类型筛选在前端即时过滤', async () => {
+  const base = snapshot();
+  const recent = [
+    { id: 'i_1', kind: 'fact', title: '组织约定要同步', scope: 'org', state: 'active', updatedAt: clock, hasIfWrong: true },
+    { id: 'i_2', kind: 'lesson', title: '构建踩坑记录', scope: 'project:repos', state: 'active', updatedAt: clock, hasIfWrong: false },
+  ];
+  const board = mountBoard({
+    snapshotData: {
+      memory: {
+        totals: { all: 2, live: 2, edges: 1, graphEdges: 0 },
+        health: { summary: { status: 'ok' }, duplicates: { count: 0 }, derivedEdges: { invalid: { count: 0 } }, disputed: { count: 0 }, maturity: { staleEvidence: { count: 0 } }, zeroHit: { count: 0 }, staleTools: { count: 0 }, missingIfWrong: { count: 0 } },
+        scopes: [{ scope: 'org', n: 1 }, { scope: 'project:repos', n: 1 }],
+        kinds: [{ kind: 'fact', n: 1 }, { kind: 'lesson', n: 1 }],
+        recent,
+      },
+    },
+  });
+  await tick();
+  const root = board.host;
+  const tab = qa(root, 'nav button').find((b) => b.textContent?.includes('记忆'));
+  assert.ok(tab, '必须有记忆页签');
+  tab.click();
+  await tick();
+  assert.match(root.textContent, /组织约定要同步/);
+  assert.match(root.textContent, /构建踩坑记录/);
+  const search = q(root, '[data-mind-memory-search]');
+  assert.ok(search, '记忆页必须有搜索框');
+  search.value = '构建';
+  search.dispatchEvent(new board.window.Event('change'));
+  await tick();
+  assert.ok(board.fetchLog.some((url) => url.includes('?q=') && decodeURIComponent(url).includes('构建')), '搜索应带 q 查询只读快照');
+  q(root, '[data-mind-memory-kind="lesson"]').click();
+  await tick();
+  assert.match(root.textContent, /构建踩坑记录/);
+  assert.doesNotMatch(root.textContent, /组织约定要同步/, '类型筛选到 lesson 后 fact 条目不显示');
+  // 点标题展开详情：看 id 与提示，不伪造正文内容。
+  q(root, '[data-mind-memory-row="i_2"]').click();
+  await tick();
+  assert.match(root.textContent, /i_2/);
+  assert.match(root.textContent, /摘要来自只读快照/);
 });
