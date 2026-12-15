@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { openIndex } from '../src/db.js';
-import { writeDoc, updateDoc, searchDocs, getDoc, docCount, listDocs, listDocRevisions, getDocRevision, restoreDocRevision } from '../src/docs.js';
+import { writeDoc, updateDoc, deleteDoc, searchDocs, getDoc, docCount, listDocs, listDocRevisions, getDocRevision, restoreDocRevision } from '../src/docs.js';
 import { proposeCandidate, setCandidateStatus, listCandidates } from '../src/doc-candidates.js';
 
 const viewer = { member: 'lead', projects: ['gameX'], lead: false };
@@ -123,5 +123,28 @@ test('文档修订：可读取旧版正文并恢复为当前版（恢复前的�
     assert.equal(setCandidateStatus(db, { id: c.id, status: 'done' }).status, 'done');
     assert.equal(setCandidateStatus(db, { id: 'dc_missing', status: 'done' }).ok, false);
     assert.equal(setCandidateStatus(db, { id: c.id, status: 'bogus' }).ok, false);
+  } finally { db.close(); }
+});
+
+test('deleteDoc：删除前把当前版本写入审计修订，文档不可查且 FTS 同步移除；重复删除拒绝', () => {
+  const db = openIndex(':memory:');
+  try {
+    const allSeer = { member: 'lead', lead: true, projects: [] };
+    const a = writeDoc(db, { title: '待删文档', body: '苹果香蕉待删正文', scope: 'org', now: 10 });
+    updateDoc(db, { id: a.id, title: '待删文档二', body: '齿轮螺丝待删正文', editor: 's1', now: 20 });
+    const deleted = deleteDoc(db, { id: a.id, editor: 's2', now: 30 });
+    assert.equal(deleted.ok, true, deleted.reason);
+    assert.equal(deleted.action, 'deleted');
+    assert.equal(deleted.title, '待删文档二');
+    assert.ok(deleted.backupRevisionId > 0);
+    assert.equal(getDoc(db, { id: a.id, viewer: allSeer }), null);
+    assert.equal(searchDocs(db, { query: '齿轮螺丝待删正文', viewer: allSeer }).docs.length, 0, '删除后 FTS 不得再命中');
+    const backups = db.prepare('SELECT title, body, replaced_by FROM b_doc_revisions WHERE id = ?').get(deleted.backupRevisionId);
+    assert.equal(backups.title, '待删文档二');
+    assert.equal(backups.body, '齿轮螺丝待删正文');
+    assert.equal(backups.replaced_by, 's2');
+    assert.equal(docCount(db), 0);
+    assert.equal(deleteDoc(db, { id: a.id }).ok, false);
+    assert.equal(deleteDoc(db, { id: '' }).ok, false);
   } finally { db.close(); }
 });

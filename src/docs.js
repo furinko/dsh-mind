@@ -140,6 +140,33 @@ export function restoreDocRevision(db, { docId, revisionId, editor = 'lead', now
   return r.ok ? { ...r, restoredFrom: rev.id } : r;
 }
 
+/**
+ * 手动删除一篇文档：删除前把当前版本完整写入 b_doc_revisions 作为审计快照，
+ * 再删 b_docs（FTS 由触发器同步删除）。id 不再可查；修订表保留最后内容。
+ */
+export function deleteDoc(db, { id, editor = 'lead', now } = {}) {
+  const docId = String(id ?? '').trim();
+  if (!docId) return { ok: false, reason: 'deleteDoc 需要文档 id' };
+  const row = db.prepare('SELECT * FROM b_docs WHERE id = ?').get(docId);
+  if (!row) return { ok: false, reason: `文档不存在：${docId}` };
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const rev = db.prepare(`
+      INSERT INTO b_doc_revisions(doc_id, title, body, source_ref, replaced_at, replaced_by)
+      VALUES(?,?,?,?,?,?)
+    `).run(docId, row.title, row.body, row.source_ref ?? null, now, String(editor));
+    db.prepare('DELETE FROM b_docs WHERE id = ?').run(docId);
+    db.exec('COMMIT');
+    return {
+      ok: true, action: 'deleted', id: docId, title: row.title,
+      backupRevisionId: Number(rev.lastInsertRowid),
+    };
+  } catch (e) {
+    try { db.exec('ROLLBACK'); } catch { /* 保留原始异常 */ }
+    throw e;
+  }
+}
+
 /** 列出最近文档元数据（不含正文；给看板列表用）。 */
 export function listDocs(db, { limit = 50 } = {}) {
   const rows = db.prepare(`

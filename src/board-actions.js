@@ -8,7 +8,7 @@
  */
 import { closeIntent, reopenIntent } from './intents.js';
 import { callerIsRoot, callerSessionId } from './caller.js';
-import { writeDoc, updateDoc, getDoc, searchDocs, listDocs, listDocRevisions, getDocRevision, restoreDocRevision } from './docs.js';
+import { writeDoc, updateDoc, getDoc, searchDocs, listDocs, listDocRevisions, getDocRevision, restoreDocRevision, deleteDoc } from './docs.js';
 import { saveSkillDraft, getSkillDraft, deleteSkillDraft, exportDraft, listDrafts, importSkillFile } from './skill-mine.js';
 import { setCandidateStatus } from './doc-candidates.js';
 import { updatePostSkills } from './posts.js';
@@ -118,6 +118,16 @@ export function executeBoardAction(db, input = {}, args2 = {}, env = {}) {
     if (action === 'doc_candidate_resolve') {
       if (!caller.callerIsLead) return denied();
       return { action, ...setCandidateStatus(db, { id, status: input.status }) };
+    }
+    if (action === 'doc_delete') {
+      if (!caller.callerIsLead) return denied();
+      if (!id) return { ok: false, action, reason: 'doc_delete 需要文档 id' };
+      try {
+        const r = deleteDoc(db, { id, editor: caller.callerSessionId ?? 'lead' });
+        return { action, ...r };
+      } catch (e) {
+        return { ok: false, action, id, reason: e?.message ?? String(e) };
+      }
     }
 
     // ── 技能草稿手动增删改 / 导出（仅根 Lead）──

@@ -1020,7 +1020,7 @@ window.__ModuleLoader__.load({
         if (!r) return;
         patch({
           selectedId: r.doc.id, title: r.doc.title, body: r.doc.body,
-          sourceRef: r.doc.sourceRef ?? '', editing: true, revisions: r.revisions ?? [], revisionPreview: null,
+          sourceRef: r.doc.sourceRef ?? '', editing: true, revisions: r.revisions ?? [], revisionPreview: null, deleteArmed: false,
         });
       };
       const saveDoc = async () => {
@@ -1054,6 +1054,17 @@ window.__ModuleLoader__.load({
         const r = await run({ action: 'doc_candidate_resolve', id: candidateId, status: 'dismissed' }, '已忽略该归档候选');
         if (r) onRefresh?.();
       };
+      const deleteDocNow = async () => {
+        if (!ui.selectedId) return;
+        const r = await run({ action: 'doc_delete', id: ui.selectedId },
+          (res) => `已删除文档《${res.title ?? ui.title}》；删除前内容已保留审计快照 #${res.backupRevisionId ?? ''}`);
+        if (!r) return;
+        patch({
+          selectedId: null, title: '', body: '', sourceRef: '', revisions: [], revisionPreview: null,
+          candidateId: null, editing: false, deleteArmed: false,
+        });
+        onRefresh?.();
+      };
       const q = String(ui.query ?? '').trim().toLowerCase();
       const recent = docs.recent.filter((d) => !q || String(d.title).toLowerCase().includes(q) || String(d.scope).toLowerCase().includes(q));
       const candidates = Array.isArray(docs.candidates) ? docs.candidates : [];
@@ -1075,7 +1086,7 @@ window.__ModuleLoader__.load({
           variant: 'primary', size: 'sm', icon: 'folder', 'data-mind-doc-candidate-new': c.id, disabled: Boolean(ui.busy),
           onClick: () => patch({
             selectedId: null, title: '', body: '', sourceRef: '', scope: 'org', revisions: [],
-            candidateId: c.id, revisionPreview: null, editing: true, error: null, notice: '从待归档候选新建文档：填写内容并保存后，候选自动标记为已归档',
+            candidateId: c.id, revisionPreview: null, deleteArmed: false, editing: true, error: null, notice: '从待归档候选新建文档：填写内容并保存后，候选自动标记为已归档',
           }),
         }, '据此新建'),
         h(Button, {
@@ -1090,7 +1101,7 @@ window.__ModuleLoader__.load({
               variant: 'primary', size: 'sm', icon: 'spark', 'data-mind-doc-new': true,
               onClick: () => patch({
                 selectedId: null, title: '', body: '', sourceRef: '', scope: 'org', revisions: [],
-                candidateId: null, revisionPreview: null,
+                candidateId: null, revisionPreview: null, deleteArmed: false,
                 editing: true, error: null, notice: '新建文档：填写标题和正文后保存',
               }),
             }, '新建文档'),
@@ -1158,9 +1169,24 @@ window.__ModuleLoader__.load({
                   variant: 'primary', size: 'sm', icon: 'check', 'data-mind-doc-save': true,
                   disabled: Boolean(ui.busy), onClick: saveDoc,
                 }, ui.busy ? '保存中…' : '保存文档'),
+                ui.selectedId ? h(Button, {
+                  variant: 'ghost', size: 'sm', icon: 'x', 'data-mind-doc-delete': true,
+                  disabled: Boolean(ui.busy), onClick: () => patch({ deleteArmed: true }),
+                }, '删除文档') : null,
                 ui.selectedId && Array.isArray(ui.revisions) && ui.revisions.length > 0
                   ? h('span', { style: { fontSize: 11.5, color: T.text3 } }, `已有 ${ui.revisions.length} 个历史版本`)
                   : null),
+              ui.deleteArmed && ui.selectedId ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8, padding: '10px 12px', borderRadius: T.radiusSm, background: T.dangerSoft, border: `1px solid ${T.danger}` } },
+                h('div', { style: { fontSize: 12, color: T.text, lineHeight: 1.6 } }, `确认删除文档《${ui.title}》？删除前当前内容会保留为审计修订快照，删除后看板不再显示，且不可从此处恢复。`),
+                h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
+                  h(Button, {
+                    variant: 'danger', size: 'sm', icon: 'x', 'data-mind-doc-delete-confirm': true,
+                    disabled: Boolean(ui.busy), onClick: deleteDocNow,
+                  }, ui.busy ? '删除中…' : '确认删除'),
+                  h(Button, {
+                    variant: 'secondary', size: 'sm', 'data-mind-doc-delete-cancel': true,
+                    disabled: Boolean(ui.busy), onClick: () => patch({ deleteArmed: false }),
+                  }, '取消'))) : null,
               ui.selectedId && Array.isArray(ui.revisions) && ui.revisions.length > 0 ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 5, paddingTop: 6, borderTop: `1px solid ${T.border}` } },
                 h('div', { style: { fontSize: 11.5, color: T.text3, fontWeight: 500 } }, '历史版本'),
                 ...ui.revisions.slice(0, 6).map((rev) => h('div', { key: rev.id, style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 11.5, color: T.text2 } },
@@ -1435,7 +1461,7 @@ window.__ModuleLoader__.load({
       const [memOpenId, setMemOpenId] = React.useState(null);
       const [docsUi, setDocsUi] = React.useState({
         selectedId: null, title: '', body: '', sourceRef: '', scope: 'org', editing: false, query: '',
-        revisions: [], candidateId: null, revisionPreview: null, busy: false, error: null, notice: null,
+        revisions: [], candidateId: null, revisionPreview: null, deleteArmed: false, busy: false, error: null, notice: null,
       });
       const [skillsUi, setSkillsUi] = React.useState({
         selectedId: null, isNew: false, name: '', description: '', content: '',

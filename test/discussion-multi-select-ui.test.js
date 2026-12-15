@@ -756,3 +756,35 @@ test('看板重做·技能：可新建草稿、保存、导出/删除与岗位/�
   await tick();
   assert.ok(calls.some((c) => c.input.action === 'seat_skill_unmount' && c.input.seat_id === 'art-p1' && c.input.name === 'demo'));
 });
+
+test('看板重做·档案：删除必须二次确认，取消不发请求，确认后调用 doc_delete', async () => {
+  const calls = [];
+  const boardAction = async (sessionId, input) => {
+    calls.push(input);
+    if (input.action === 'doc_get') return { ok: true, doc: { id: 'd_del', title: '待删文档', body: '正文', scope: 'org', sourceRef: '', updatedAt: clock }, revisions: [] };
+    if (input.action === 'doc_delete') return { ok: true, action: 'deleted', id: 'd_del', title: '待删文档', backupRevisionId: 7 };
+    return { ok: false, reason: '未预期动作' };
+  };
+  const base = snapshot();
+  const board = mountBoard({ boardAction, snapshotData: { docs: { total: 1, recent: [{ id: 'd_del', title: '待删文档', scope: 'org', owner: 'lead', updatedAt: clock }], candidates: [] }, skills: { builtins: [], drafts: [], external: [] } } });
+  await tick();
+  const root = board.host;
+  qa(root, 'nav button').find((b) => b.textContent?.includes('档案')).click();
+  await tick();
+  q(root, '[data-mind-doc-item="d_del"]').click();
+  await tick();
+  q(root, '[data-mind-doc-delete]').click();
+  await tick();
+  assert.ok(q(root, '[data-mind-doc-delete-confirm]'), '点删除先出现二次确认');
+  assert.equal(calls.filter((c) => c.action === 'doc_delete').length, 0);
+  q(root, '[data-mind-doc-delete-cancel]').click();
+  await tick();
+  assert.equal(q(root, '[data-mind-doc-delete-confirm]'), null);
+  q(root, '[data-mind-doc-delete]').click();
+  await tick();
+  q(root, '[data-mind-doc-delete-confirm]').click();
+  await tick();
+  assert.equal(calls.filter((c) => c.action === 'doc_delete').length, 1);
+  assert.match(root.textContent, /已删除文档《待删文档》/);
+  assert.equal(q(root, '[data-mind-doc-title]'), null, '删除后编辑区关闭');
+});
