@@ -7,6 +7,9 @@
  * 用法：
  *   node scripts/eval.mjs                 # 临时库，跑完即清
  *   node scripts/eval.mjs --json          # 只输出 JSON
+ *   node scripts/eval.mjs --vector        # 需 MIND_EMBED_ENDPOINT + MIND_EMBED_MODEL（OpenAI 兼容，本地或远端均可）
+ *                                         # 语料先补向量，查询向量走 RRF 与词面融合；缺环境变量直接报错不降级
+ *   node scripts/eval.mjs --vector --vector-min=0.5   # 语义候选余弦阈值，缺省 0.5
  *
  * 口径：
  *   Recall@5  金标在返回前 5 条的查询占比（只算有金标的）

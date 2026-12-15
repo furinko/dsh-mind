@@ -44,7 +44,7 @@ schema 目标 **v23**（讨论时间线 v15/v16 + 语义通道两列 v17 + 交�
 | 档案候选（v20） | 会话结束按关键词/篇幅留一条"待归档"提示；只是提醒，不生成文档 |
 | 技能沉淀（v23） | `skill_mine`：lesson/method → SKILL.md 草稿 → 确认后才写 `~/.dsh/skills/`，已存在拒绝覆盖 |
 | 跨 scope 升级（v21） | `promote` 三动作（升级/撤回/不适用）；post 由成员定、project 由 owner、org 仅 Lead；"不适用"是席位级负信号 |
-| 语义通道（v17） | `embed.js` 可选：只认 `MIND_EMBED_ENDPOINT/MODEL`，缺省完全走词面；命中与 bm25 用 RRF(k=60) 融合，不配 provider 时零开销 |
+| 语义通道（v17） | `embed.js` 可选：只认 `MIND_EMBED_ENDPOINT/MODEL`，缺省完全走词面；命中与 bm25 用 RRF(k=60) 融合，不配 provider 时零开销。2026-12-15 用仓内种子集 + 本地 512 维中文模型实测（`eval.mjs --vector`，阈值 0.5）：Recall@5 0.882→**0.941**、MRR@10 0.853→**0.912**、paraphrase 6/8→**7/8**，误召回 0.333 不变、串项目 0；阈值 0.4 会把误召回升到 0.667，0.6 起收益消失，故保持 0.5 |
 | 访问台账（v22） | 召回命中留痕（同 item+session 一分钟一次）；`status` 报被多席位看过的条目；`recall cross_seat` 要 reason、只回标题、上限 5 |
 | 每轮标题层 | `turn-context.js` 只在**有用户原话**时给标题，收窄到当前项目 + org，太短或零命中不注入——与 memory-spec §六「top-20 每轮注入」不是同一件事 |
 | 节点汇报 / 巩固体检 | `report` 只按节点（立项/方案/交卷/验收/阻塞/结项）与待拍板清单，不做日报；`maintain` 装配时只读体检，`scripts/maintain.mjs` 管周期 |
