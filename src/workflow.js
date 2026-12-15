@@ -1347,7 +1347,9 @@ export function closePlan(db, input = {}) {
 }
 
 /**
- * 宿主工具定义：`workflow`。仅根 Lead（callerIsRoot(args2)）可调用。
+ * 宿主工具定义：`work_plan`。仅根 Lead（callerIsRoot(args2)）可调用。
+ * 不叫 `workflow`：宿主（DSH 编排器）已注册同名工具 `workflow`（跑 JS 子代理脚本），
+ * 插件同名工具会被它遮蔽——实测工具面里只剩宿主那个，本账本对模型不可见。
  */
 export function workflowTool(db) {
   const sliceSchema = {
@@ -1366,7 +1368,7 @@ export function workflowTool(db) {
     required: ['title'],
   };
   return {
-    name: 'workflow',
+    name: 'work_plan',
     description: 'Lead 工作路由账本：先判定→缺承接者先建岗位/席位/子代理→派单→独立验收；动态升级/停滞重规划。仅根 Lead 可用。'
       + 'plan=建计划(goal+slices)；show/list=只读；assign=派 delegate 给 seat/subagent；add_slice=追加切片；'
       + 'escalate=升级路由/角色/写域/reviewer；progress=记录一轮进展（未满足到 max_rounds 即 blocked；连续停滞自动重规划，重规划尝试超 max_resets 则 blocked）；'
@@ -1424,7 +1426,7 @@ export function workflowTool(db) {
         return {
           ok: false,
           action: action || null,
-          reason: `${action ? `workflow ${action}` : 'workflow'} 只允许根 Lead 调用（子代理/无身份被拒）`,
+          reason: `${action ? `work_plan ${action}` : 'work_plan'} 只允许根 Lead 调用（子代理/无身份被拒）`,
         };
       }
       if (!WORKFLOW_ACTIONS.includes(action)) {
@@ -1458,7 +1460,7 @@ export function workflowTool(db) {
         if (action === 'close') return closePlan(db, { ...a, actor });
         return { ok: false, action, reason: `未知 action：${action}` };
       } catch (e) {
-        return { ok: false, action, reason: `workflow ${action} 失败：${e?.message ?? e}` };
+        return { ok: false, action, reason: `work_plan ${action} 失败：${e?.message ?? e}` };
       }
     },
   };

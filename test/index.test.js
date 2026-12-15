@@ -125,7 +125,7 @@ function assertLosslessJson(value, path = '$') {
 
 test('apply 注册 15 个原语，且都带 output {schema, render}', () => {
   const h = boot();
-  assert.equal(h.tools.size, 15, '工具面含 discussion/document/promote/report/skill_mine/workflow');
+  assert.equal(h.tools.size, 15, '工具面含 discussion/document/promote/report/skill_mine/work_plan');
   for (const [n, def] of h.tools) {
     assert.equal(typeof def.output.render, 'function', `${n} 缺 render`);
     assert.ok(def.output.schema, `${n} 缺 schema`);
@@ -133,7 +133,7 @@ test('apply 注册 15 个原语，且都带 output {schema, render}', () => {
   }
   assert.deepEqual([...h.tools.keys()].sort(), [
     'artifact', 'correct', 'delegate', 'discussion', 'document', 'forget', 'intent', 'org',
-    'promote', 'recall', 'remember', 'report', 'skill_mine', 'status', 'workflow',
+    'promote', 'recall', 'remember', 'report', 'skill_mine', 'status', 'work_plan',
   ]);
 });
 
@@ -464,9 +464,9 @@ test('没有 skills 服务时不自作多情：一张都不注册，也不报错
 
 test('未 inject 的服务必须用 ctx.get() 软取 —— 硬访问会抛 cannot get property', () => {
   const h = boot();
-  // 有 systemPrompt 服务时，两段应被挂上（数据段 + 指令段）
-  assert.equal(h.sections.length, 2, 'systemPrompt 存在时应挂上目录段与指令段');
-  assert.deepEqual(h.sections.map((s) => s.name), ['mind:catalog', 'mind:extract']);
+  // 有 systemPrompt 服务时，三段应被挂上（路由闸 + 数据段 + 记忆指令段）
+  assert.equal(h.sections.length, 3, 'systemPrompt 存在时应挂上工作流闸、目录段与记忆指令段');
+  assert.deepEqual(h.sections.map((s) => s.name), ['mind:workflow', 'mind:catalog', 'mind:extract']);
   // 段标识**只有 name 一个字段**：宿主认 name（目录层已在真机上下文里出现过，生产验证过）；
   // 不要"再给一个 id 更保险"——同一事实两处表达，正是这轮拆了十几次的东西。
   for (const s of h.sections) {
@@ -481,6 +481,37 @@ test('未 inject 的服务必须用 ctx.get() 软取 —— 硬访问会抛 cann
   delete h2.services.systemPrompt;
   assert.doesNotThrow(() => apply(h2.ctx), '缺 systemPrompt 不该让插件加载失败');
   assert.equal(h2.tools.size, 15, '工具照常注册');
+});
+
+test('【生产入口】常驻工作流闸 mind:workflow：根会话可见、子代理不注入、静态且排在记忆段之前', () => {
+  const h = boot();
+  const wf = h.sections.find((s) => s.name === 'mind:workflow');
+  assert.ok(wf, '应注册 mind:workflow 段');
+  const cat = h.sections.find((s) => s.name === 'mind:catalog');
+  const ext = h.sections.find((s) => s.name === 'mind:extract');
+  assert.ok(wf.order < cat.order, '工作流闸要排在目录层之前：先判活路由，再看有什么');
+  const t = wf.text();
+  assert.match(t, /接到需求先过 Lead 路由闸/);
+  assert.match(t, /问进度 \/ 问建议/);
+  assert.match(t, /不建任务、不改文件/, '问建议不是执行授权');
+  assert.match(t, /边界与验收判据/, '问建议的答复仍要给出边界与承接建议，不能只做个人分析');
+  assert.match(t, /默认派活/, '派活是默认线');
+  assert.match(t, /M0 闸/, '自己做必须走 M0 闸');
+  assert.match(t, /缺人 \/ 缺技能 \/ 席位没 ready 不是自己上的理由/, '缺人不是单干的理由');
+  assert.match(t, /先记账再动手/);
+  assert.match(t, /禁止/, '必须把「跳过路由直接自己下场」列为反模式');
+  assert.match(t, /我可以接着做/, '要点名边界滑移：给了方案后顺势提出自己执行');
+  // 仅根会话注入：子代理收到的是岗位卡与任务判据，不该被要求再做 Lead 路由
+  assert.equal(wf.text({ agent: { session: { header: { origin: 'subagent' } } } }), '');
+  assert.equal(wf.text({ agent: { session: { header: { origin: 'interactive' } } } }), t, '非子代理照常可见');
+  assert.equal(wf.text(), t, '探针/无上下文时默认按根会话给出');
+  // 静态段：库关掉后照样返回同一段文本，不读库不抛
+  h.effects[0]();
+  assert.equal(wf.text(), t);
+  // 三段各管各的：不把记忆规则/目录内容串进工作流闸
+  assert.doesNotMatch(t, /何时写记忆/);
+  assert.doesNotMatch(t, /## 记忆存量/);
+  assert.ok(cat && ext);
 });
 
 test('记住 → 召回 走工具面能跑通', async () => {

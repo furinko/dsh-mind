@@ -1,5 +1,5 @@
 /**
- * 接线测试：`workflow` 工具必须真的注册进宿主工具面，且内建技能文案必须教对顺序。
+ * 接线测试：`work_plan` 工具必须真的注册进宿主工具面，且内建技能文案必须教对顺序。
  *
  * 为什么要单独一份而不再往 index.test.js 里加：
  * - 前者验"工具注册 + 调用"这条接线（新增文件、新增 db 表）；
@@ -73,14 +73,15 @@ function assertLosslessJson(value, path = '$') {
   assert.deepEqual(JSON.parse(JSON.stringify(value)), value, `${path} JSON 往返后发生值丢失或篡改`);
 }
 
-// ── 接线：workflow 工具 ──
+// ── 接线：work_plan 工具（不叫 workflow：宿主编排器已有同名工具，会被遮蔽）──
 
-test('生产入口：apply 把 workflow 工具注册进宿主工具面（与其它工具同一套 output 契约）', async () => {
+test('生产入口：apply 把 work_plan 工具注册进宿主工具面（与其它工具同一套 output 契约）', async () => {
   const h = boot();
   try {
-    const tool = h.tools.get('workflow');
-    assert.ok(tool, 'workflow 工具必须由 apply 注册——没注册等于这个能力对模型不可见');
-    assert.equal(tool.name, 'workflow');
+    const tool = h.tools.get('work_plan');
+    assert.ok(tool, 'work_plan 工具必须由 apply 注册——没注册等于这个能力对模型不可见');
+    assert.equal(tool.name, 'work_plan');
+    assert.equal(h.tools.has('workflow'), false, '不得再用 workflow 命名：会被宿主同名编排工具遮蔽');
     assert.equal(typeof tool.execute, 'function');
     assert.equal(typeof tool.output.render, 'function');
     assert.ok(tool.description.length > 0);
@@ -88,17 +89,17 @@ test('生产入口：apply 把 workflow 工具注册进宿主工具面（与其�
     assert.deepEqual(tool.parameters.required, ['action']);
     for (const action of ['plan', 'show', 'list', 'assign', 'add_slice', 'escalate', 'progress',
       'complete', 'fallback', 'promote', 'close']) {
-      assert.ok(tool.parameters.properties.action.enum.includes(action), `workflow 缺 action "${action}"`);
+      assert.ok(tool.parameters.properties.action.enum.includes(action), `work_plan 缺 action "${action}"`);
     }
   } finally {
     h.cleanup();
   }
 });
 
-test('根 Lead 能用 workflow 建最小 Work Plan，并拿回可追溯的 plan id（lossless JSON）', async () => {
+test('根 Lead 能用 work_plan 建最小 Work Plan，并拿回可追溯的 plan id（lossless JSON）', async () => {
   const h = boot();
   try {
-    const tool = h.tools.get('workflow');
+    const tool = h.tools.get('work_plan');
     const result = await tool.execute({
       action: 'plan',
       goal: '接线测试：最小自做切片',
@@ -124,10 +125,10 @@ test('根 Lead 能用 workflow 建最小 Work Plan，并拿回可追溯的 plan 
   }
 });
 
-test('子代理身份调 workflow 必须被拒（只允许根 Lead），且不抛错', async () => {
+test('子代理身份调 work_plan 必须被拒（只允许根 Lead），且不抛错', async () => {
   const h = boot();
   try {
-    const tool = h.tools.get('workflow');
+    const tool = h.tools.get('work_plan');
     // 身份只认宿主第二参：无会话 id = 拿不到身份；header.origin='subagent' = 子代理。
     // 注意根会话（没有 origin 标记）在组织里就是同一个 Lead 的工作窗口，不能被当成子代理拒掉。
     for (const args2 of [{}, { agent: { session: { id: 'session-fixture-child', header: { origin: 'subagent' } } } }]) {
@@ -140,7 +141,7 @@ test('子代理身份调 workflow 必须被拒（只允许根 Lead），且不�
     }
     // 反面对照：根会话（无 origin 标记）必须能开，否则上面的拒绝可能是"谁都不给用"
     const asRoot = await tool.execute({ action: 'list' }, ROOT_LEAD);
-    assert.equal(asRoot.ok, true, '根会话必须能用 workflow');
+    assert.equal(asRoot.ok, true, '根会话必须能用 work_plan');
     // 拒掉之后账本必须是空的：拒绝不能留下半条记录
     assert.deepEqual(asRoot.plans, []);
   } finally {
@@ -171,6 +172,7 @@ test('mind-workflow 教的是"先判活再落人"，不是"先探测有没有人
 });
 
 test('mind-workflow 把 workflow 当 Work Plan 账本写清时点与规则', () => {
+  assert.ok(flow.includes('`work_plan`'), '内建技能必须教真实工具名 work_plan（workflow 会被宿主同名工具遮蔽）');
   for (const needle of [
     'action: "plan"', 'action: "complete"', 'action: "progress"',
     'action: "close"', 'action: "escalate"', 'action: "promote"',

@@ -1083,7 +1083,7 @@ test('promote：active 必填 projectId/reason；promoted 后 close 直接 done 
 test('workflowTool：仅根 Lead 可用；output.render 产出合法 JSON；snake/camel 入参都接受', async (t) => {
   const db = memoryDb(t);
   const tool = workflowTool(db);
-  assert.equal(tool.name, 'workflow');
+  assert.equal(tool.name, 'work_plan');
   assert.match(tool.description, /只允许根 Lead 可用|仅根 Lead 可用/);
   assert.ok(tool.description.includes('工作路由'));
   assert.deepEqual(tool.parameters.properties.action.enum, WORKFLOW_ACTIONS);

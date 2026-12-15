@@ -1,6 +1,6 @@
 # 当前状态（v3）
 
-Updated: 2026-12-15（备份对账、版本线兼容、看板 UI 与档案/技能管理之后）。**本文件只写代码与契约的现状；不记录任何本机运行数据——真库计数、本机路径、备份文件名、个人记忆 id 都不入库。历史见 git 与本地标签。**
+Updated: 2026-12-16（工作流入常驻 + 账本工具改名之后）。**本文件只写代码与契约的现状；不记录任何本机运行数据——真库计数、本机路径、备份文件名、个人记忆 id 都不入库。历史见 git 与本地标签。**
 
 ---
 
@@ -8,12 +8,12 @@ Updated: 2026-12-15（备份对账、版本线兼容、看板 UI 与档案/技�
 
 ```
 分支 main（只保留这一条；合并前的本地状态只用本地标签保存，不入库）
-版本 3.0.0-alpha.1 · 测试全部通过（2026-12-16 实测 603 条；含 FTS、席位作用域、openIndex 结构证明、备份对账、语义增量补算、看板动作、岗位卡创建、文档修订、技能装载与工作流账本回归）
+版本 3.0.0-alpha.1 · 测试全部通过（2026-12-16 实测 604 条；含 FTS、席位作用域、openIndex 结构证明、备份对账、语义增量补算、看板动作、岗位卡创建、文档修订、技能装载与工作流账本回归）
 schema 目标 **v27**（讨论时间线 v15/v16 + 语义通道两列 v17 + 交接契约列 v18 + v19–v23 文档层/档案候选/负信号/访问台账/技能草稿 + v24 检索分词 + v25 文档修订表/席位技能覆盖表 + v26 工作流计划/切片/路由事件三张表 + v27 b_doc_candidates 增加 title/excerpt）
 工具面 15 个名字：13 个实装 + 2 个指路空壳
-  实装 remember / recall / forget / correct / status / org / intent / discussion / document / promote / report / skill_mine / workflow
+  实装 remember / recall / forget / correct / status / org / intent / discussion / document / promote / report / skill_mine / work_plan
   空壳 artifact → intent submit / show、delegate → intent delegate（同一动作不开第二个入口）
-装配：2 段固定文本（目录层 mind:catalog · 提炼指令 mind:extract）+ **5 张自产技能**
+装配：3 段固定文本（**路由闸 mind:workflow** · 目录层 mind:catalog · 提炼指令 mind:extract）+ **5 张自产技能**
   mind-memory（记忆怎么用）· mind-org（席位与派活）· mind-workflow（接需求走的标准流程）· mind-verify（验证与取证）· mind-change-safety（改动安全与边界）
   当前上下文由 mind:catalog 确定性提供；recall search/continue 由模型理解意图后按需调用
 运行边界：工具与装配有自动化测试覆盖；真实宿主装载、真实 GUI 点击等本机验收结论只留本机，不写进仓库
@@ -58,6 +58,7 @@ schema 目标 **v27**（讨论时间线 v15/v16 + 语义通道两列 v17 + 交�
 | 内建通用技能与技能清单提示（2026-12-15） | 新增两张运行时技能：`mind-verify`（先复现、真命令/退出码、负控、分层、真实最小用户操作、未验证边界）与 `mind-change-safety`（改动前查状态、权威数据先备份、删除覆盖先核实、高危动作要明确授权、外部内容不可信、留回退点、并行写隔离）；共 5 张内建技能。派活首条消息新增岗位卡引用技能 id 清单与“先用宿主技能工具按需读取，读不到就报告”指令（`loadPostSkills` 投影读取，不内嵌技能正文）；无技能引用时不写空清单 |
 
 | 归档候选可提取草稿（2026-12-16） | v27：b_doc_candidates 新增 title/excerpt；新候选在会话触发时从会话摘取标题/用户请求/助手正文（仅 text block，排除 reasoning/tool-call）；老候选首次点「据此新建」时从本机会话存储（jsonl 或首尾相接多 frame zstd）提取并回填，再打开预填编辑器；看板候选列表显示标题/摘要，保存文档时带 candidate_id 自动标记候选 done；提取不到会话正文时返回可读错误，不静默改为空白 |
+| 工作流入常驻与账本工具改名（2026-12-16） | `systemPrompt` 新增静态段 `mind:workflow`（order 45，排在 `mind:catalog` / `mind:extract` 之前）：每轮常驻「接到需求先过 Lead 路由闸」——问建议只回答但仍按 Lead 口径给判断 / 边界与验收判据 / 承接建议 / 待拍板项；授权执行先看控制面；默认派活；自己做要过 M0 闸并先写例外理由；先记账再动手；点名「跳过路由直接自己下场」「给出方案又顺势说我来做」两种反模式；`header.origin === 'subagent'` 不注入。`mind-workflow` 技能保留为细则手册并修正「问建议」口径。账本工具 `workflow` 改名 `work_plan`：宿主编排器已占用 `workflow`，插件同名工具在真实工具面被遮蔽；测试断言不再注册 `workflow` |
 | 档案候选、修订回滚与技能纳管（2026-12-15） | 看板「档案」页接入 _doc_candidates 待归档候选（据此新建 / 忽略，保存时自动标 done），可见历史版本正文并一键恢复（恢复前内容继续入修订表，FTS 同步）；支持手动删除文档（编辑区二次确认，删除前当前版本完整写入 b_doc_revisions 审计快照，FTS 同步移除）；「技能」页扫描宿主技能目录中已有 SKILL.md，可纳入 _skill_drafts 管理（状态 accepted，不重写文件）；org project_bootstrap（仅根 Lead）一步创建岗位卡（缺时可建）+ 负责人席位 + M2 项目开立，可幂等重入；语义通道本机用户环境已配置（endpoint/model，重启 DSH 后生效） || 档案/技能管理面板（2026-12-15） | 看板新增「档案」「技能」两屏；读写正文与写操作走宿主 `auth:'required'` 的 POST `/mind-board/action` 认证路由（仅 root Lead；不写会话日志，替代原会污染会话区的 slash 命令调用；`mind-board` agent 命令保留兼容），快照仍只读且只带元数据：文档按 id 手动编辑（保留 id/owner/scope，旧版本写 b_doc_revisions，FTS 同步）；技能草稿手动新建/编辑/导出/删除（内建名只读、同名拒绝、导出已存在拒绝覆盖、改已导出先备份并同步 SKILL.md、仍被引用拒绝删除）；岗位级技能装载卸载写回岗位卡 `## 技能` 并备份旧卡+重扫；席位级采用继承+覆盖（b_seat_skill_overrides：追加/停用/恢复继承），有效技能投影到 b_skill_refs 并参与 seatStatus 就绪判定；快照新增 docs/skills 元数据，不吐正文 |
 
 > **不要在这个文件里追加新的流水节。** 每次施工的完整过程写在提交 message 里；

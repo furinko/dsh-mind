@@ -205,9 +205,10 @@ intent { action: "submit", id: "t-3", result: "…", artifacts: [{ ref: "docs/RE
 # 接到需求怎么走
 
 ## 一句话
-**先判这活要不要派、边界在哪，再落实承接者；判完就用 \`workflow\` 记账，不靠记忆。**
+**先判这活要不要派、边界在哪，再落实承接者；判完就用 \`work_plan\` 记账，不靠记忆。**
 Lead 是组织级单一身份，多根会话窗口通过 mind 共享长期信息；Team 执行现场仍按窗口隔离。
 可运行 UI / 服务 / 插件的验收必须包含真实启动与至少一次最小用户操作；mock 和单元测试只能补充，未真实验证就写“未验证”，不得宣称可用。
+> 入口纪律已常驻系统提示段 \`mind:workflow\`（根会话每轮必见）；本卡是细则手册，按需查全文。
 
 ## 顺序：G0 判活 → 定边界 → 落承接者
 **G0 先判工作本身，不先探测有没有可接活的人**：拆交付切片、写验收判据、划写域、判依赖与风险。
@@ -243,19 +244,19 @@ Lead 是组织级单一身份，多根会话窗口通过 mind 共享长期信息
 
 统一路由记录用一行：\`M?｜依据：…｜承接：…｜写域：…｜验收/证据：…｜回退/阻塞：…\`。M0 必须逐项写“不派”的理由，不能只写“任务较小”。**每轮自动派活仍是禁止的**；本表是每次接到需求时的一次判断，不是后台自动派单。
 
-## Work Plan 账本：用 \`workflow\`
+## Work Plan 账本：用 \`work_plan\`
 判断完就落成账本，别留在脑子里。开工前先 plan，每一步都留证据。
 
 | 时点 | 动作 | 规则 |
 |---|---|---|
-| 开工前 | \`workflow { action: "plan" }\` | 先建计划再动手；没计划的活等于没有边界 |
+| 开工前 | \`work_plan { action: "plan" }\` | 先建计划再动手；没计划的活等于没有边界 |
 | assign 之前 | 确认承接者存在 | 缺人先建（见上方承接缺口表）；不 assign 给不存在的席位 |
-| 完成一片 | \`workflow { action: "complete" }\` | **必须带证据**（命令/退出码/路径/URL）；没证据只能标“未验证” |
-| 定期看进度 | \`workflow { action: "progress" }\` | 看 \`in_loop\` 与 \`progressing\`；一直在环里打转就是停滞信号 |
-| 收口 | \`workflow { action: "close" }\` | **先核验 gaps**；还有 open 缺口不许 close |
-| 范围/风险变大 | \`workflow { action: "escalate" }\` | 动态升级：升到 M2 项目控制面 |
-| 停滞 | \`workflow { action: "progress" }\` 判出停滞后 | 停滞重规划：改判并重切切片（\`add_slice\` + \`assign\`），不是把原计划再写一遍 |
-| 升级落地 | \`workflow { action: "promote" }\` | 把账本推到 M2 项目（配合 \`org project_open\`） |
+| 完成一片 | \`work_plan { action: "complete" }\` | **必须带证据**（命令/退出码/路径/URL）；没证据只能标“未验证” |
+| 定期看进度 | \`work_plan { action: "progress" }\` | 看 \`in_loop\` 与 \`progressing\`；一直在环里打转就是停滞信号 |
+| 收口 | \`work_plan { action: "close" }\` | **先核验 gaps**；还有 open 缺口不许 close |
+| 范围/风险变大 | \`work_plan { action: "escalate" }\` | 动态升级：升到 M2 项目控制面 |
+| 停滞 | \`work_plan { action: "progress" }\` 判出停滞后 | 停滞重规划：改判并重切切片（\`add_slice\` + \`assign\`），不是把原计划再写一遍 |
+| 升级落地 | \`work_plan { action: "promote" }\` | 把账本推到 M2 项目（配合 \`org project_open\`） |
 
 - **动态升级 ≠ 停滞重规划**：前者由范围、风险或验收判据变化触发（活变大了）；后者由 \`progress\` 的 \`in_loop\` / \`!progressing\` 触发（没在前进）。两者都要写明触发事件。
 - **升级时保留已完成工作**：不重开账本、不丢证据；写一份交接包（decision / assumptions / openQuestions / risks / impactScope），让下一棒接得住。
@@ -306,7 +307,7 @@ Lead 是组织级单一身份，多根会话窗口通过 mind 共享长期信息
 - 项目交接由 Lead/owner 写，模型不编造 summary/nextAction；没有交接就如实暴露缺口
 
 ### 低信息输入：先看结构，再决定动作
-1. **问进度 / 问建议**：问进度就如实汇报，问建议就给出下一步；二者都不是执行授权，不创建任务、不改文件
+1. **问进度 / 问建议**：问进度就如实汇报，问建议就给出下一步（判断 → 边界与验收判据 → 承接建议 → 要用户拍板什么）；二者都不是执行授权，不创建任务、不改文件。但答复仍是 Lead 路由的一部分——不得据此自己下场做专业取证、改文件，或提出「我来接着做」。
 2. **授权继续**：active 项目有交接与 nextAction、足以安全行动时直接推进；submitted 先验收，rejected 先返工，open/delegated 先接原任务，不重复开单
 3. **需要澄清**：no_project 时先问目标项目；no_handoff / no_next_action 会让动作显著分叉时，只问一个最能消除不确定性的问题；用户已给出明确新任务则按新任务推进，不为补旧交接反问
 4. **停止 / 切换**：项目为 done/cancelled 不自动重开；明确新主题用 search 或新任务，不套旧 nextAction
