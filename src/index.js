@@ -15,6 +15,7 @@ import { recall } from './recall.js';
 import { MATURITY_WEIGHT } from './maturity.js';
 import { registerMindSkills } from './skills.js';
 import { registerBoardRoute, BOARD_PATH } from './board.js';
+import { workflowTool } from './workflow.js';
 import { executeBoardAction } from './board-actions.js';
 import { write, setState, supersede, KINDS, SOURCE_TYPES } from './memory.js';
 import {
@@ -1634,6 +1635,8 @@ export function apply(ctx) {
   ctx.tools.register(promoteTool(db, env));
   ctx.tools.register(reportTool(db));
   ctx.tools.register(skillTool(db));
+  // 工作流账本：与 org / intent 同一套组织控制面，动作全在一个工具里（见 src/workflow.js）。
+  ctx.tools.register(workflowTool(db));
 
   // UI 写操作走宿主认证 commands Remote，与 agent discussion 工具共用 executeDiscussion。
   // 不在现有无鉴权 /mind-board/snapshot 旁再开任何 POST 路由。

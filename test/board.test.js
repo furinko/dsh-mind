@@ -294,3 +294,40 @@ test('快照：待验收任务带验收标准、交卷说明与产物摘要，�
     assert.equal(after.now.rejected[0].rejectedAt, 200);
   } finally { db.close(); }
 });
+
+test('快照：工作流账本带切片与缺口，但不吐 rootSessionId，长文本在快照侧截断', async () => {
+  const { createPlan } = await import('../src/workflow.js');
+  const { progressPlan } = await import('../src/workflow.js');
+  const db = openIndex(':memory:');
+  try {
+    const made = createPlan(db, {
+      goal: '目'.repeat(700), rootSessionId: 'session-private-root-id', actor: 'session-private-root-id',
+      slices: [
+        { title: '实现切片', route: 'delegate', required_role: 'dev', deliverable: '核'.repeat(5000), write_scope: 'w'.repeat(5000), acceptance: '测'.repeat(5000) },
+        { title: 'Lead 小改', route: 'self', m0_reason: '小且可逆' },
+      ],
+    });
+    assert.equal(made.ok, true, made.reason);
+    const pr = progressPlan(db, {
+      planId: made.planId, satisfied: false, inLoop: false, progressing: true,
+      nextActor: 'session-private-root-id', instruction: '长'.repeat(5000),
+    });
+    assert.equal(pr.ok, true, pr.reason);
+    const snap = boardSnapshot(db);
+    assert.equal(snap.workflow.plans.length, 1);
+    const p = snap.workflow.plans[0];
+    assert.equal(p.id, made.planId);
+    assert.equal(p.rootSessionId, undefined);
+    assert.equal(p.root_session_id, undefined);
+    assert.ok(p.goal.length <= 601, '快照侧长 goal 必须截断');
+    assert.ok(p.progress.instruction.length <= 601, '快照侧长 instruction 必须截断');
+    assert.equal(p.progress.nextActor, 'lead', 'nextActor 里的根会话 id 必须脱敏');
+    assert.equal('write_scope' in p.slices[0], false, '快照不应保留未裁切的 snake 重复键');
+    assert.ok(p.slices[0].writeScope.length <= 301, '快照侧长 writeScope 必须截断');
+    assert.ok(p.slices[0].acceptance.length <= 601 && p.slices[0].deliverable.length <= 601);
+    assert.equal(p.slices.length, 2);
+    assert.equal(p.slices[0].route, 'delegate');
+    assert.ok(p.gaps.some((g) => g.code === 'delegate-unassigned'));
+    assert.equal(JSON.stringify(snap).includes('session-private-root-id'), false);
+  } finally { db.close(); }
+});

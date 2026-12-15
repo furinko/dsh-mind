@@ -788,3 +788,49 @@ test('看板重做·档案：删除必须二次确认，取消不发请求，确
   assert.match(root.textContent, /已删除文档《待删文档》/);
   assert.equal(q(root, '[data-mind-doc-title]'), null, '删除后编辑区关闭');
 });
+
+test('看板重做·流程：总览显示工作流计划、缺口、进度与 M0/派活切片', async () => {
+  const plans = [{
+    id: 'wp_ui_1', goal: '测试工作流路由面板', profile: 'standard', status: 'active', revision: 2,
+    projectId: null, roundCount: 1, stallCount: 0, resetCount: 0, maxRounds: 20, maxStalls: 2, maxResets: 3,
+    updatedAt: clock, progress: { satisfied: false, inLoop: false, progressing: true, nextActor: 'seat-dev', instruction: '继续实现核心' },
+    slices: [
+      { id: 'ws_ui_1', title: '实现核心模块', route: 'delegate', assigneeKind: null, assigneeRef: null, reviewer: null, status: 'planned', requiredRole: 'dev', writeScope: 'src/core.js', fallbackReason: null },
+      { id: 'ws_ui_2', title: 'Lead 收尾小改动', route: 'self', m0Reason: '单一小改动可逆', status: 'done', assigneeKind: 'lead', assigneeRef: 'lead' },
+    ],
+    gaps: [{ slice_id: 'ws_ui_1', code: 'delegate-unassigned', text: '待承接：需要 dev' }],
+  }];
+  const board = mountBoard({ snapshotData: { workflow: { plans } } });
+  await tick();
+  const root = board.host;
+  assert.match(root.textContent, /工作流路由/);
+  assert.match(root.textContent, /测试工作流路由面板/);
+  assert.match(root.textContent, /修订 r2/);
+  assert.match(root.textContent, /缺口.*待承接：需要 dev/);
+  assert.match(root.textContent, /实现核心模块/);
+  assert.match(root.textContent, /派活/);
+  assert.match(root.textContent, /M0 理由：单一小改动可逆/);
+  assert.match(root.textContent, /继续实现核心/);
+  assert.ok(root.querySelector('[data-mind-workflow-gaps="wp_ui_1"]'));
+});
+
+test('看板重做·流程：snake_case 快照字段同样能显示轮次/写域/角色', async () => {
+  const plans = [{
+    id: 'wp_snake', goal: '兼容 snake 快照', profile: 'light', status: 'active', revision: 1,
+    project_id: 'p-snake', round_count: 2, stall_count: 1, reset_count: 0, max_rounds: 5, max_stalls: 2, max_resets: 3,
+    updated_at: clock, slices: [{
+      id: 'ws_snake', title: 'snake 切片', route: 'delegate', status: 'planned',
+      assignee_kind: 'seat', assignee_ref: 'seat-dev', reviewer: 'reviewer-x',
+      write_scope: 'src/x.js', required_role: 'dev', updated_at: clock,
+    }],
+  }];
+  const board = mountBoard({ snapshotData: { workflow: { plans } } });
+  await tick();
+  const root = board.host;
+  assert.match(root.textContent, /p-snake/);
+  assert.match(root.textContent, /轮次 2\/5/);
+  assert.match(root.textContent, /连续停滞 1\/2/);
+  assert.match(root.textContent, /写域：src\/x\.js/);
+  assert.match(root.textContent, /角色：dev/);
+  assert.match(root.textContent, /承接：seat-dev（seat）/);
+});

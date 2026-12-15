@@ -24,6 +24,7 @@ import { effectiveSeatSkills } from './skill-mounts.js';
 import { executeBoardAction } from './board-actions.js';
 import { listCandidates } from './doc-candidates.js';
 import { listExternalSkillFiles } from './skill-mine.js';
+import { listPlans } from './workflow.js';
 
 /** 路由前缀。一条 exact 路由 + 一个路径，够用就不开第二种。 */
 export const BOARD_PATH = '/mind-board/snapshot';
@@ -145,6 +146,60 @@ export function boardSnapshot(db, opts = {}) {
     name: s.name, dirName: s.dirName, description: s.description, file: s.file, bytes: s.bytes,
     imported: draftNames.has(s.name),
   }));
+  let workflowPlans = [];
+  try {
+    const clip = (value, max) => {
+      const s = value == null ? '' : String(value);
+      return s.length > max ? `${s.slice(0, max)}…` : s;
+    };
+    // 快照是本地只读面，不携带根会话 id；长文本在快照侧截断，账本完整内容仍由 workflow 工具读取。
+    workflowPlans = listPlans(db, { limit: 6 }).map((p) => {
+      const root = p.rootSessionId ?? p.root_session_id;
+      const redact = (v) => (v != null && root != null && String(v) === String(root) ? 'lead' : v);
+      const safeId = (v, max = 200) => {
+        if (v == null) return null;
+        return clip(redact(v), max);
+      };
+      const pr = p.progress || null;
+      return {
+        id: p.id, goal: clip(p.goal, 600), profile: p.profile, status: p.status,
+        revision: Number(p.revision ?? 1),
+        projectId: p.projectId ?? p.project_id ?? null,
+        roundCount: Number(p.roundCount ?? p.round_count ?? 0),
+        stallCount: Number(p.stallCount ?? p.stall_count ?? 0),
+        resetCount: Number(p.resetCount ?? p.reset_count ?? 0),
+        maxRounds: Number(p.maxRounds ?? p.max_rounds ?? 20),
+        maxStalls: Number(p.maxStalls ?? p.max_stalls ?? 2),
+        maxResets: Number(p.maxResets ?? p.max_resets ?? 3),
+        createdAt: Number(p.createdAt ?? p.created_at ?? 0),
+        updatedAt: Number(p.updatedAt ?? p.updated_at ?? 0),
+        progress: pr ? {
+          satisfied: Boolean(pr.satisfied), inLoop: Boolean(pr.inLoop ?? pr.in_loop),
+          progressing: pr.progressing === true, nextActor: safeId(pr.nextActor ?? pr.next_actor),
+          instruction: clip(pr.instruction ?? '', 600), round: Number(pr.round ?? pr.round_count ?? 0),
+        } : null,
+        slices: (p.slices || []).map((s) => ({
+          id: s.id, planId: s.planId ?? s.plan_id ?? p.id,
+          title: clip(s.title, 300), deliverable: clip(s.deliverable ?? '', 600),
+          writeScope: clip(s.writeScope ?? s.write_scope ?? '', 300),
+          acceptance: clip(s.acceptance ?? '', 600), route: s.route,
+          requiredRole: clip(s.requiredRole ?? s.required_role ?? '', 200) || null,
+          assigneeKind: s.assigneeKind ?? s.assignee_kind ?? null,
+          assigneeRef: safeId(s.assigneeRef ?? s.assignee_ref),
+          reviewer: safeId(s.reviewer),
+          status: s.status,
+          m0Reason: clip(s.m0Reason ?? s.m0_reason ?? '', 600) || null,
+          fallbackReason: clip(s.fallbackReason ?? s.fallback_reason ?? '', 600) || null,
+          intentId: s.intentId ?? s.intent_id ?? null,
+          resultRef: clip(s.resultRef ?? s.result_ref ?? '', 300) || null,
+          evidence: clip(s.evidence ?? '', 600) || null,
+          createdAt: Number(s.createdAt ?? s.created_at ?? 0),
+          updatedAt: Number(s.updatedAt ?? s.updated_at ?? 0),
+        })),
+        gaps: (p.gaps || []).map((g) => ({ ...g, text: clip(g.text ?? '', 600) })),
+      };
+    });
+  } catch { /* 老库尚无工作流账本 */ }
   // 最近交卷的几条（含产物条数）：验收的人先看这个
   const submittedFull = db.prepare(`
     SELECT id, title, seat_id, project_id, criteria, result, artifacts, closed_at, last_activity_at
@@ -278,6 +333,7 @@ export function boardSnapshot(db, opts = {}) {
     },
     docs: { total: docsTotal, recent: docsMeta, candidates: docCandidates },
     skills: { builtins: builtinSkills, drafts: draftsMeta, external: externalSkills },
+    workflow: { plans: workflowPlans },
   };
 }
 

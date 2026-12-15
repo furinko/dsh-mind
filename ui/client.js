@@ -337,6 +337,76 @@ window.__ModuleLoader__.load({
     ];
 
     /** ① 总览：先给要你处理的，再给项目/席位全貌。 */
+    /** 总览里的流程账本：只读展示 Lead 的路由、承接者、缺口与停滞/升级记录。 */
+    function WorkflowPanel({ data }) {
+      const plans = (data && data.workflow && Array.isArray(data.workflow.plans)) ? data.workflow.plans : [];
+      if (plans.length === 0) return null;
+      const planTone = (status) => status === 'done' ? 'success' : status === 'blocked' ? 'danger' : status === 'promoted' ? 'warn' : 'brand';
+      const sliceTone = (s) => s.status === 'done' ? 'success' : s.status === 'blocked' ? 'danger' : s.status === 'in_progress' ? 'brand' : 'neutral';
+      return h(Panel, {
+        title: '工作流路由', icon: 'shield',
+        subtitle: '先判定 → 缺岗位/席位先建 → 派单 → 独立验收；缺口红标提醒补齐，不把“没人/没技能”当退回自己做的理由',
+      },
+      h('div', { style: { display: 'flex', flexDirection: 'column', gap: 10 } }, ...plans.map((plan) => {
+        const slices = Array.isArray(plan.slices) ? plan.slices : [];
+        const gaps = Array.isArray(plan.gaps) ? plan.gaps : [];
+        const progress = plan.progress || null;
+        return h(Card, {
+          key: plan.id, 'data-mind-workflow-plan': plan.id,
+          style: { display: 'flex', flexDirection: 'column', gap: 9, borderColor: gaps.length > 0 ? T.danger : T.border },
+        },
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+          h('span', { style: { fontFamily: T.mono, fontSize: 11, color: T.text3, background: T.layer2, padding: '1px 6px', borderRadius: 5 } }, plan.id),
+          h('span', { style: { fontSize: 13.5, fontWeight: 600, color: T.text, flex: '1 1 200px', minWidth: 0, lineHeight: 1.45 } }, plan.goal),
+          h(Badge, { tone: 'neutral' }, plan.profile || 'standard'),
+          h(Badge, { tone: planTone(plan.status), dot: true }, plan.status === 'done' ? '已收口' : plan.status === 'blocked' ? '阻塞' : plan.status === 'promoted' ? '已立项' : '进行中'),
+          plan.revision > 1 ? h(Badge, { tone: 'warn' }, `修订 r${plan.revision}`) : null,
+          (plan.projectId ?? plan.project_id) ? h(Badge, { tone: 'brand' }, `项目 ${plan.projectId ?? plan.project_id}`) : null),
+        h('div', { style: { display: 'flex', gap: 10, flexWrap: 'wrap', fontSize: 11.5, color: T.text3 } },
+          h('span', null, `切片 ${slices.filter((s) => s.status === 'done').length}/${slices.length}`),
+          h('span', null, `轮次 ${plan.roundCount ?? plan.round_count ?? 0}/${plan.maxRounds ?? plan.max_rounds ?? '—'}`),
+          h('span', null, `连续停滞 ${plan.stallCount ?? plan.stall_count ?? 0}/${plan.maxStalls ?? plan.max_stalls ?? '—'}`),
+          h('span', null, `重规划 ${plan.resetCount ?? plan.reset_count ?? 0}/${plan.maxResets ?? plan.max_resets ?? '—'}`),
+          (plan.updatedAt ?? plan.updated_at) ? h('span', { style: { marginLeft: 'auto' } }, ago(plan.updatedAt ?? plan.updated_at)) : null),
+        gaps.length > 0 ? h('div', { 'data-mind-workflow-gaps': plan.id, style: { display: 'flex', flexDirection: 'column', gap: 4, padding: '8px 10px', borderRadius: T.radiusSm, background: T.dangerSoft } },
+          ...gaps.map((g, i) => h('div', { key: `${g.slice_id ?? 'plan'}:${g.code}:${i}`, style: { fontSize: 11.5, color: T.danger, lineHeight: 1.55 } },
+            `缺口${g.slice_id ? ` · ${g.slice_id}` : ''}：${g.text || g.code}`))) : null,
+        progress ? h('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'baseline', fontSize: 11.5, color: T.text2, lineHeight: 1.55 } },
+          h('span', { style: { color: T.text3 } }, '进度：'),
+          progress.satisfied ? h(Badge, { tone: 'success' }, '已满足') : h(Badge, { tone: 'neutral' }, '未满足'),
+          progress.inLoop ? h(Badge, { tone: 'danger' }, '检测到打转') : null,
+          progress.progressing === false ? h(Badge, { tone: 'warn' }, '本轮无进展') : h(Badge, { tone: 'success' }, '有进展'),
+          progress.nextActor ? h('span', null, `下一个：${progress.nextActor}`) : null,
+          progress.instruction ? h('span', { style: { color: T.text3 } }, progress.instruction) : null) : null,
+        h('div', { style: { display: 'flex', flexDirection: 'column', gap: 5 } }, ...slices.map((s) => {
+          const sliceGaps = gaps.filter((g) => g.slice_id === s.id);
+          const writeScope = s.writeScope ?? s.write_scope;
+          const requiredRole = s.requiredRole ?? s.required_role;
+          const evidence = s.evidence;
+          const updateAt = s.updatedAt ?? s.updated_at;
+          return h('div', {
+            key: s.id, 'data-mind-workflow-slice': s.id,
+            style: { display: 'flex', flexDirection: 'column', gap: 4, padding: '8px 10px', borderRadius: T.radiusSm, background: T.layer2, border: sliceGaps.length > 0 ? `1px solid ${T.danger}` : `1px solid ${T.border}` },
+          },
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' } },
+            h('span', { style: { fontSize: 12.5, fontWeight: 600, color: T.text, flex: '1 1 180px', minWidth: 0 } }, s.title),
+            h(Badge, { tone: s.route === 'delegate' ? 'brand' : 'neutral' }, s.route === 'delegate' ? '派活' : 'M0 自己做'),
+            h(Badge, { tone: sliceTone(s) }, s.status === 'done' ? '已完成' : s.status === 'blocked' ? '阻塞' : s.status === 'in_progress' ? '进行中' : s.status === 'superseded' ? '已替代' : '待开始'),
+            s.fallbackReason ? h(Badge, { tone: 'danger' }, '显式降级') : null),
+          h('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap', fontSize: 11.5, color: T.text2, lineHeight: 1.55 } },
+            h('span', null, `承接：${s.assigneeRef ?? s.assignee_ref ?? '待承接'}${s.assigneeKind || s.assignee_kind ? `（${s.assigneeKind || s.assignee_kind}）` : ''}`),
+            h('span', null, `评审：${s.reviewerRef ?? s.reviewer ?? '待安排'}`),
+            writeScope ? h('span', { style: { color: T.text3 } }, `写域：${writeScope}`) : null,
+            requiredRole ? h('span', { style: { color: T.text3 } }, `角色：${requiredRole}`) : null,
+            updateAt ? h('span', { style: { marginLeft: 'auto', color: T.text3 } }, ago(updateAt)) : null),
+          sliceGaps.map((g, i) => h('div', { key: `${g.code}:${i}`, style: { fontSize: 11.5, color: T.danger, lineHeight: 1.5 } }, `缺口：${g.text || g.code}`)),
+          s.m0Reason || s.m0_reason ? h('div', { style: { fontSize: 11.5, color: T.text3, lineHeight: 1.55 } }, `M0 理由：${s.m0Reason || s.m0_reason}`) : null,
+          s.fallbackReason || s.fallback_reason ? h('div', { style: { fontSize: 11.5, color: T.danger, lineHeight: 1.55 } }, `降级理由：${s.fallbackReason || s.fallback_reason}`) : null,
+          evidence ? h('div', { style: { fontSize: 11.5, color: T.text3, lineHeight: 1.55, overflowWrap: 'anywhere' } }, `证据：${evidence}`) : null);
+        })));
+      })));
+    }
+
     function NowTab({ data, sessionId, runBoardAction, onRefresh, action }) {
       const { busy, error, notice, rejecting, rejectNote, setBusy, setError, setNotice, setRejecting, setRejectNote } = action;
       const now = data && data.now;
@@ -384,6 +454,8 @@ window.__ModuleLoader__.load({
           h(StatCard, { label: '控制面阻塞', value: totals.blocked ?? 0, icon: 'alert', tone: (totals.blocked ?? 0) > 0 ? 'danger' : 'neutral', hint: (totals.blocked ?? 0) > 0 ? '需要决定怎么继续' : '没有阻塞' }),
           h(StatCard, { label: '活跃席位', value: totals.activeSeats, icon: 'people', tone: 'neutral', hint: '本机组织' }),
           h(StatCard, { label: '未结任务', value: totals.liveTasks, icon: 'clock', tone: 'neutral', hint: '不含已完成/已取消' })),
+
+        h(WorkflowPanel, { data }),
 
         h(Panel, {
           title: '需要你处理的', icon: 'inbox',

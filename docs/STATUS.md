@@ -8,10 +8,10 @@ Updated: 2026-12-15（备份对账、版本线兼容、看板 UI 与档案/技�
 
 ```
 分支 main（只保留这一条；合并前的本地状态只用本地标签保存，不入库）
-版本 3.0.0-alpha.1 · 测试全部通过（2026-12-15 实测 572 条；含 FTS、席位作用域、openIndex 结构证明、备份对账、语义增量补算、看板动作、岗位卡创建、文档修订与技能装载回归）
-schema 目标 **v25**（讨论时间线 v15/v16 + 语义通道两列 v17 + 交接契约列 v18 + v19–v23 文档层/档案候选/负信号/访问台账/技能草稿 + v24 检索分词 + v25 文档修订表 b_doc_revisions / 席位技能覆盖表 b_seat_skill_overrides）
-工具面 14 个名字：12 个实装 + 2 个指路空壳
-  实装 remember / recall / forget / correct / status / org / intent / discussion / document / promote / report / skill_mine
+版本 3.0.0-alpha.1 · 测试全部通过（2026-12-15 实测 599 条；含 FTS、席位作用域、openIndex 结构证明、备份对账、语义增量补算、看板动作、岗位卡创建、文档修订、技能装载与工作流账本回归）
+schema 目标 **v26**（讨论时间线 v15/v16 + 语义通道两列 v17 + 交接契约列 v18 + v19–v23 文档层/档案候选/负信号/访问台账/技能草稿 + v24 检索分词 + v25 文档修订表/席位技能覆盖表 + v26 工作流计划/切片/路由事件三张表）
+工具面 15 个名字：13 个实装 + 2 个指路空壳
+  实装 remember / recall / forget / correct / status / org / intent / discussion / document / promote / report / skill_mine / workflow
   空壳 artifact → intent submit / show、delegate → intent delegate（同一动作不开第二个入口）
 装配：2 段固定文本（目录层 mind:catalog · 提炼指令 mind:extract）+ **5 张自产技能**
   mind-memory（记忆怎么用）· mind-org（席位与派活）· mind-workflow（接需求走的标准流程）· mind-verify（验证与取证）· mind-change-safety（改动安全与边界）
@@ -50,7 +50,8 @@ schema 目标 **v25**（讨论时间线 v15/v16 + 语义通道两列 v17 + 交�
 | 节点汇报 / 巩固体检 | `report` 只按节点（立项/方案/交卷/验收/阻塞/结项）与待拍板清单，不做日报；`maintain` 装配时只读体检，`scripts/maintain.mjs` 管周期 |
 | 交接契约（v18） | `project_handoff` 可带五段 JSON（决策/假设/未决/风险/影响面），续接读回；同一 `b_projects` 行，不加五列 |
 | 判重保护 | 标题里数值或拉丁词不同 ⇒ 判为两条断言，不合并（参数被改值不再被吞） |
-| 备份对账（2026-12-15） | `AUTHORITY_TABLES` 扩到 15 张：v19–v23 的 `b_docs` / `b_doc_candidates` / `b_not_applicable` / `b_access_log` / `b_skill_drafts` 与 v25 的 `b_doc_revisions` / `b_seat_skill_overrides` 也源库与备份逐项比行数，缺表/缺一侧仍报错或明示"不适用"；`b_docs_fts` 是 `b_docs` 的派生索引，不单列 |
+| 备份对账（2026-12-15） | `AUTHORITY_TABLES` 扩到 18 张：v19–v23 的 `b_docs` / `b_doc_candidates` / `b_not_applicable` / `b_access_log` / `b_skill_drafts`、v25 的 `b_doc_revisions` / `b_seat_skill_overrides` 与 v26 的 `b_work_plans` / `b_work_slices` / `b_work_route_events` 也源库与备份逐项比行数，缺表/缺一侧仍报错或明示"不适用"；`b_docs_fts` 是 `b_docs` 的派生索引，不单列 |
+| 工作流路由账本（2026-12-15） | 新增认证工具 `workflow`（仅根 Lead）与账本：Work Plan（目标/档位/切片）+ 切片路由（self 需 M0 理由；delegate 需交付/写域/验收/角色）+ 路由事件；`assign` 只允许 seat/subagent 且校验独立评审；`complete` 要结果与证据、delegate 需独立 reviewer；`fallback` 显式记录降级并仍要独立评审；`escalate`/`add_slice` 支持动态升级并保留历史/revision；`progress` 记录 satisfied/in_loop/progressing，连续停滞触发自动 replan（有 max_stalls/max_resets，超限 blocked）；`promote` 支持 M2 立项；`close` 前校验切片完成与 gaps。内建 `mind-workflow` 改为“先判定→定边界→缺岗位/席位/子代理先创建→派单→独立验收”的顺序；看板总览新增只读「工作流路由」面板展示承接/评审/缺口/进度与降级 |
 | 版本线重排兼容（2026-12-15） | 合并前的本地线把 v16–v21 用作语义列/交接/文档层等，没有讨论表；合并后从这些版本升级会跳过 v14→v15 建表。`openIndex` 现在对 ≥16 且 ≤当前版本且缺讨论表的库幂等补 `DDL_DISCUSSION`（含 `attempt` 列与当前唯一索引）；已到 v23 但缺表的库再次打开也自愈；其余缺项仍由结构证明拒绝 |
 | 心智看板 UI 重做（2026-12-15） | 四屏（总览 / 讨论 / 记忆 / 组织）改用宿主原生主题变量与卡片层级；总览按待办优先，验收通过 / 打回 / 重开经认证 `mind-board` Host 命令写入（复用 `closeIntent`/`reopenIntent` 与 Lead/owner 判定，打回必填理由）；记忆页支持标题搜索（只读快照 `?q=`）与类型/范围前端筛选及详情展开；讨论页保留原多选/只读/游标契约；无鉴权路由仍只有 GET `/mind-board/snapshot` |
 | 内建派活规则与决策表（2026-12-15） | 运行时技能 `mind-workflow` / `mind-org` 对所有用户给出派活优先决策表：G1 清晰度 → G2 写域冲突 → D1 M2 立项 → D2 M1 派席位 → D3 M1 派子代理 → D4 M0 自己做（须同时满足全部条件并先写例外理由）→ G3 缺能力兜底 → G4 执行中复判；统一记录路由、写域、验收证据与回退。新增 `org post_create`（仅根 Lead）：按模板创建岗位卡、校验必填与 id、同名/同 id 拒绝覆盖、写后立即 `indexPosts` 重扫并落库；缺技能只标待复验/缺技能，不谎称 ready。规则在插件内建技能与工具里，不依赖某个用户保存偏好 |

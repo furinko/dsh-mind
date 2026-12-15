@@ -119,9 +119,9 @@ function assertLosslessJson(value, path = '$') {
   assert.deepEqual(JSON.parse(JSON.stringify(value)), value, `${path} JSON 往返后发生值丢失或篡改`);
 }
 
-test('apply 注册 14 个原语，且都带 output {schema, render}', () => {
+test('apply 注册 15 个原语，且都带 output {schema, render}', () => {
   const h = boot();
-  assert.equal(h.tools.size, 14, '工具面含 discussion/document/promote/report/skill_mine');
+  assert.equal(h.tools.size, 15, '工具面含 discussion/document/promote/report/skill_mine/workflow');
   for (const [n, def] of h.tools) {
     assert.equal(typeof def.output.render, 'function', `${n} 缺 render`);
     assert.ok(def.output.schema, `${n} 缺 schema`);
@@ -129,7 +129,7 @@ test('apply 注册 14 个原语，且都带 output {schema, render}', () => {
   }
   assert.deepEqual([...h.tools.keys()].sort(), [
     'artifact', 'correct', 'delegate', 'discussion', 'document', 'forget', 'intent', 'org',
-    'promote', 'recall', 'remember', 'report', 'skill_mine', 'status',
+    'promote', 'recall', 'remember', 'report', 'skill_mine', 'status', 'workflow',
   ]);
 });
 
@@ -476,7 +476,7 @@ test('未 inject 的服务必须用 ctx.get() 软取 —— 硬访问会抛 cann
   const h2 = fakeHost();
   delete h2.services.systemPrompt;
   assert.doesNotThrow(() => apply(h2.ctx), '缺 systemPrompt 不该让插件加载失败');
-  assert.equal(h2.tools.size, 14, '工具照常注册');
+  assert.equal(h2.tools.size, 15, '工具照常注册');
 });
 
 test('记住 → 召回 走工具面能跑通', async () => {

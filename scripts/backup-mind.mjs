@@ -31,6 +31,10 @@ export const AUTHORITY_TABLES = Object.freeze([
   // v25：文档旧版本、席位技能覆盖
   'b_doc_revisions',
   'b_seat_skill_overrides',
+  // v26：Work Plan 路由账本（计划 / 切片 / 路由事件）
+  'b_work_plans',
+  'b_work_slices',
+  'b_work_route_events',
 ]);
 
 const HELP = `用法：

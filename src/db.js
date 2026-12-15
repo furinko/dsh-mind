@@ -17,11 +17,13 @@ import { DDL_DISCUSSION, DDL_DISCUSSION_V15 } from './discussion-store.js';
  * - 17 语义通道两列、18 交接契约列（远端线，原为 15 / 16）
  * - 19–23 文档层 / 档案候选 / 不适用的负信号 / 访问台账 / 技能草稿（远端线，原为 17–21）
  * - 24 检索分词修订：中文 bigram、拉丁词/标识符整词；重算 search_text 并重建 FTS
+ * - 25 文档旧版本、席位级技能覆盖
+ * - 26 Work Plan 路由账本：计划 / 切片 / 路由事件（Lead 工作路由与动态升级）
  *
  * 为什么远端那几级整体后移两级：真库已经是 16 且带讨论表、没有 embedding 列；
  * 若把 embedding 留在 15，16 的库会认为"已迁完"而永远拿不到这两列。
  */
-export const SCHEMA_VERSION = 25;
+export const SCHEMA_VERSION = 26;
 
 /**
  * 文档层（v19）：长文知识，与 `b_items` 分开存。
@@ -161,6 +163,80 @@ CREATE INDEX IF NOT EXISTS b_seat_skill_overrides_seat ON b_seat_skill_overrides
 `;
 
 /**
+ * Work Plan 路由账本（v26）：Lead 的判定与派单账本。
+ *
+ * 三张表各管一件事：
+ * - `b_work_plans`：计划头与轮次/停滞/重规划计数（状态只有 active / blocked / promoted / done）
+ * - `b_work_slices`：可独立验收的切片（路由 self / delegate、承接者、独立 reviewer、证据）
+ * - `b_work_route_events`：append-only 路由审计（创建、派单、升级、重规划、降级、收口…）
+ *
+ * 不存本机路径或人物资料：只存工作目标、切片契约、角色/席位/子代理引用与验收证据。
+ */
+const DDL_WORK_PLANS = `
+CREATE TABLE IF NOT EXISTS b_work_plans (
+  id              TEXT PRIMARY KEY,
+  root_session_id TEXT,
+  goal            TEXT NOT NULL,
+  profile         TEXT NOT NULL DEFAULT 'standard',
+  status          TEXT NOT NULL DEFAULT 'active',
+  revision        INTEGER NOT NULL DEFAULT 1,
+  project_id      TEXT,
+  round_count     INTEGER NOT NULL DEFAULT 0,
+  stall_count     INTEGER NOT NULL DEFAULT 0,
+  reset_count     INTEGER NOT NULL DEFAULT 0,
+  max_rounds      INTEGER NOT NULL DEFAULT 20,
+  max_stalls      INTEGER NOT NULL DEFAULT 2,
+  max_resets      INTEGER NOT NULL DEFAULT 3,
+  progress_json   TEXT,
+  created_at      INTEGER NOT NULL,
+  updated_at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS b_work_plans_updated ON b_work_plans(updated_at DESC);
+CREATE INDEX IF NOT EXISTS b_work_plans_status ON b_work_plans(status, updated_at DESC);
+`;
+
+const DDL_WORK_SLICES = `
+CREATE TABLE IF NOT EXISTS b_work_slices (
+  id              TEXT PRIMARY KEY,
+  plan_id         TEXT NOT NULL,
+  title           TEXT NOT NULL,
+  deliverable     TEXT NOT NULL DEFAULT '',
+  write_scope     TEXT NOT NULL DEFAULT '',
+  acceptance      TEXT NOT NULL DEFAULT '',
+  route           TEXT NOT NULL DEFAULT 'self',
+  required_role   TEXT,
+  assignee_kind   TEXT,
+  assignee_ref    TEXT,
+  reviewer        TEXT,
+  status          TEXT NOT NULL DEFAULT 'planned',
+  m0_reason       TEXT,
+  fallback_reason TEXT,
+  intent_id       TEXT,
+  result_ref      TEXT,
+  evidence        TEXT,
+  created_at      INTEGER NOT NULL,
+  updated_at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS b_work_slices_plan ON b_work_slices(plan_id, created_at);
+`;
+
+const DDL_WORK_ROUTE_EVENTS = `
+CREATE TABLE IF NOT EXISTS b_work_route_events (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  plan_id    TEXT NOT NULL,
+  slice_id   TEXT,
+  kind       TEXT NOT NULL,
+  from_route TEXT,
+  to_route   TEXT,
+  reason     TEXT,
+  payload    TEXT,
+  actor      TEXT,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS b_work_route_events_plan ON b_work_route_events(plan_id, id);
+`;
+
+/**
  * 建"只靠 DDL、不走迁移梯子"的几张表。
  *
  * 为什么单独抽一个函数：这几张用 `IF NOT EXISTS`，每次打开重跑是幂等的（代价几条空操作
@@ -175,6 +251,9 @@ function ensureExtraTables(db) {
   db.exec(DDL_SKILL_DRAFTS);
   db.exec(DDL_DOC_REVISIONS);
   db.exec(DDL_SEAT_SKILL_OVERRIDES);
+  db.exec(DDL_WORK_PLANS);
+  db.exec(DDL_WORK_SLICES);
+  db.exec(DDL_WORK_ROUTE_EVENTS);
 }
 
 /** scope 的种类。`org` 全局；`project` 项目内；`seat` 席位私有；`post` 岗位级（跨项目）。 */
@@ -531,6 +610,8 @@ const ALL_TABLES = [
   'b_docs', 'b_docs_fts', 'b_doc_candidates', 'b_not_applicable', 'b_access_log', 'b_skill_drafts',
   // v25：文档旧版本、席位技能覆盖
   'b_doc_revisions', 'b_seat_skill_overrides',
+  // v26：Work Plan 路由账本（计划 / 切片 / 路由事件）
+  'b_work_plans', 'b_work_slices', 'b_work_route_events',
 ];
 
 /**
@@ -749,6 +830,8 @@ export const REQUIRED_SCHEMA_OBJECTS = [
   'table:b_docs', 'table:b_docs_fts', 'table:b_doc_candidates', 'table:b_not_applicable',
   'table:b_access_log', 'table:b_skill_drafts',
   'table:b_doc_revisions', 'table:b_seat_skill_overrides',
+  // v26 Work Plan 路由账本
+  'table:b_work_plans', 'table:b_work_slices', 'table:b_work_route_events',
   // 索引（`b_items_live` 被 `catalog()` 的 INDEXED BY 点名，缺了必炸）
   'index:b_items_scope', 'index:b_items_live', 'index:b_items_pinned', 'index:b_items_cold',
   'index:b_edges_to', 'index:b_intents_state', 'index:b_intents_project',
@@ -759,6 +842,8 @@ export const REQUIRED_SCHEMA_OBJECTS = [
   'index:b_docs_scope', 'index:b_doc_candidates_open',
   'index:b_access_item', 'index:b_access_seat', 'index:b_skill_drafts_name',
   'index:b_doc_revisions_doc', 'index:b_seat_skill_overrides_seat',
+  'index:b_work_plans_updated', 'index:b_work_plans_status',
+  'index:b_work_slices_plan', 'index:b_work_route_events_plan',
   // 触发器：FTS 同步靠它们；缺了不报错，但检索会静默停在旧内容
   'trigger:b_items_ai', 'trigger:b_items_ad', 'trigger:b_items_au',
   'trigger:b_docs_ai', 'trigger:b_docs_ad', 'trigger:b_docs_au',
@@ -896,6 +981,10 @@ function ensureSchema(db) {
     db.exec(DDL_SEAT_SKILL_OVERRIDES); // v25 席位级技能覆盖表
     current = 25;
   }
+  if (current === 25) {
+    migrateFrom25(db);                 // v26 Work Plan 路由账本三张表
+    current = 26;
+  }
   if (current === SCHEMA_VERSION) {
     // 版本号**只在梯子走完之后写一次**，各级迁移自己不写：
     // 否则中途抛错会留下"版本已涨、结构没迁"的库，下一次启动直接跳过那一级。
@@ -946,6 +1035,17 @@ function ensureSchema(db) {
   db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
   // 新建库也验一遍：清单漏项/DDL 漂移在第一次 open 就暴露，而不是等到某个查询。
   assertStructure(db);
+}
+
+/**
+ * v25 → v26：补 Work Plan 路由账本三张表与索引（纯新增表，不动既有数据）。
+ * 全部 `IF NOT EXISTS`，半途失败的库重跑安全。
+ * @param {DatabaseSync} db
+ */
+function migrateFrom25(db) {
+  db.exec(DDL_WORK_PLANS);
+  db.exec(DDL_WORK_SLICES);
+  db.exec(DDL_WORK_ROUTE_EVENTS);
 }
 
 /**

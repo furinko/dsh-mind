@@ -62,6 +62,12 @@ function makeCurrentDb(file) {
       VALUES('doc-1','旧标题','旧正文',NULL,1,'lead');
       INSERT INTO b_seat_skill_overrides(seat_id,name,mounted,updated_at)
       VALUES('seat-1','skill-x',1,1);
+      INSERT INTO b_work_plans(id,root_session_id,goal,profile,status,revision,created_at,updated_at)
+      VALUES('wp_fixture','session-1','备份工作流计划','standard','active',1,1,1);
+      INSERT INTO b_work_slices(id,plan_id,title,route,m0_reason,status,created_at,updated_at)
+      VALUES('ws_fixture','wp_fixture','备份切片','self','本地可自验','planned',1,1);
+      INSERT INTO b_work_route_events(plan_id,slice_id,kind,actor,created_at)
+      VALUES('wp_fixture','ws_fixture','created','lead',1);
     `);
   } finally { db.close(); }
 }
@@ -126,11 +132,23 @@ test('权威表清单：v19–v23 的文档层、档案候选、负信号、访�
   assert.equal(AUTHORITY_TABLES.includes('b_docs_fts'), false);
 });
 
+test('权威表清单：v26 Work Plan 三张表在列且总数为 18，派生索引不在列', () => {
+  assert.equal(AUTHORITY_TABLES.length, 18);
+  for (const table of ['b_work_plans', 'b_work_slices', 'b_work_route_events']) {
+    assert.ok(AUTHORITY_TABLES.includes(table), `AUTHORITY_TABLES 缺少 ${table}`);
+  }
+  assert.equal(AUTHORITY_TABLES.includes('b_docs_fts'), false);
+  assert.equal(new Set(AUTHORITY_TABLES).size, AUTHORITY_TABLES.length);
+});
+
 test('失败：新表在源库与备份间行数或存在性不一致时必须报错，不静默放过', () => {
   const clean = (tables) => ({
     integrity: ['ok'], userVersion: SCHEMA_VERSION, tables: { ...tables },
   });
-  for (const table of ['b_docs', 'b_doc_candidates', 'b_not_applicable', 'b_access_log', 'b_skill_drafts']) {
+  for (const table of [
+    'b_docs', 'b_doc_candidates', 'b_not_applicable', 'b_access_log', 'b_skill_drafts',
+    'b_work_plans', 'b_work_slices', 'b_work_route_events',
+  ]) {
     // 源库有 1 行、备份 0 行
     assert.throws(
       () => compareSnapshots(clean({ [table]: 1 }), clean({ [table]: 0 })),
@@ -232,5 +250,29 @@ test('老库缺表：逐表明确报不适用，不把缺表冒充 0 行', (t) =
   for (const table of ['b_docs', 'b_doc_candidates', 'b_not_applicable', 'b_access_log', 'b_skill_drafts']) {
     assert.equal(summary.before.tables[table], null);
     assert.match(formatBackupSummary(summary), new RegExp(`${table}：不适用`));
+  }
+  for (const table of ['b_work_plans', 'b_work_slices', 'b_work_route_events']) {
+    assert.equal(summary.before.tables[table], null);
+    assert.equal(summary.after.tables[table], null);
+    assert.match(formatBackupSummary(summary), new RegExp(`${table}：不适用（源库与备份均缺表，不按 0 行计）`));
+  }
+});
+
+test('失败：旧库缺 v26 三张表时不得伪报 0 行；只有两边都缺才算一致', () => {
+  const clean = (tables) => ({
+    integrity: ['ok'], userVersion: 25, tables: { ...tables },
+  });
+  for (const table of ['b_work_plans', 'b_work_slices', 'b_work_route_events']) {
+    // 源库仍是 v25 老形状（缺表）而备份意外多出表：存在性不一致必须报错。
+    assert.throws(
+      () => compareSnapshots(clean({ [table]: null }), clean({ [table]: 1 })),
+      new RegExp(`${table} 表存在性不一致：源库 缺表，备份 有表`),
+    );
+    assert.throws(
+      () => compareSnapshots(clean({ [table]: 0 }), clean({ [table]: null })),
+      new RegExp(`${table} 表存在性不一致：源库 有表，备份 缺表`),
+    );
+    // 两边都缺（老库对老库）才视为一致，且摘要必须写「不适用」而不是 0 行。
+    assert.doesNotThrow(() => compareSnapshots(clean({ [table]: null }), clean({ [table]: null })));
   }
 });
