@@ -13,6 +13,7 @@
  */
 import { catalog, orphans, postsUsable, scopeKey, viewerScopes } from './db.js';
 import { duplicateMemoryGroups } from './health.js';
+import { applySeatSkillOverrides, effectiveSeatSkills, getSeatSkillOverrides } from './skill-mounts.js';
 /** 席位状态枚举。 */
 export const SEAT_STATES = ['active', 'archived'];
 
@@ -224,6 +225,30 @@ export function setSkillRefs(db, seatId, refs, now = Date.now()) {
 }
 
 /**
+ * 按当前有效技能集合（岗位继承 + 席位覆盖）重算某席位的 b_skill_refs。
+ * 看板改完席位级装载/卸载后调用；需要 async 探宿主 skills.get。
+ */
+export async function recomputeSeatSkillRefs(db, seatId, skills, now = Date.now()) {
+  const seat = db.prepare('SELECT seat_id, post_id FROM b_seats WHERE seat_id = ?').get(seatId);
+  if (!seat) return { ok: false, reason: `席位不存在：${seatId}` };
+  const { effective } = effectiveSeatSkills(db, seatId);
+  const canAsk = Boolean(skills && typeof skills.get === 'function');
+  const refs = [];
+  let resolved = 0, unresolved = 0;
+  for (const name of effective) {
+    let hit;
+    if (canAsk) {
+      try { hit = await skills.get(name); } catch { hit = undefined; }
+    }
+    const ok = Boolean(hit);
+    if (ok) resolved += 1; else unresolved += 1;
+    refs.push({ name, resolved: ok });
+  }
+  setSkillRefs(db, seatId, refs, canAsk ? now : 0);
+  return { ok: true, seatId, skills: effective, resolved, unresolved, checked: canAsk };
+}
+
+/**
  * 把所有技能引用标记为「待复验」：`checked_at = 0`，**不删行**。
  *
  * 触发点：宿主的 `skills/change`（技能增删改后的失效通知）。行的存在本身
@@ -392,7 +417,8 @@ export function seatStatus(db, opts = {}) {
     // **不用哨兵数值表示"读不出来"**（Infinity 会漏进文案，而个数本来就未知）：
     // 声明条数按 1 计（保证落 pending），真相由 skillsUnreadable 这个布尔带到渲染层。
     const skillsUnreadable = Boolean(card && card.skills == null);
-    const declared = card == null ? 0 : (skillsUnreadable ? 1 : card.skills.length);
+    const declared = card == null ? 0
+      : (skillsUnreadable ? 1 : applySeatSkillOverrides(card.skills, getSeatSkillOverrides(db, s.seat_id)).length);
     const unparsed = canVerify ? Math.max(0, declared - Number(refCount.get(s.seat_id).n)) : 0;
     const pendingCount = pendingN + unparsed;
 

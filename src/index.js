@@ -1619,7 +1619,7 @@ export function apply(ctx) {
             text: JSON.stringify({ ok: false, action: null, reason: `mind-board 需要 JSON：${error?.message ?? error}` }),
           };
         }
-        const result = executeBoardAction(db, input, { agent });
+        const result = await executeBoardAction(db, input, { agent }, env);
         return { kind: result.ok ? 'success' : 'error', text: JSON.stringify(result) };
       },
     }), 'mind-board-command');

@@ -330,6 +330,8 @@ window.__ModuleLoader__.load({
       ['discussion', '讨论', 'chat'],
       ['memory', '记忆', 'memory'],
       ['people', '组织', 'people'],
+      ['docs', '档案', 'folder'],
+      ['skills', '技能', 'shield'],
     ];
 
     /** ① 总览：先给要你处理的，再给项目/席位全貌。 */
@@ -994,6 +996,314 @@ window.__ModuleLoader__.load({
             h('span', { style: { fontSize: 11, color: T.text3, marginLeft: 'auto' } }, `after=${after.current} · ${entries.length} ${t('discussion.entries')}`)))));
     }
 
+    /** 档案（文档层）：列表来自只读快照元数据；正文读取与修改走认证 mind-board 命令。 */
+    function DocsTab({ data, sessionId, runBoardAction, ui, setUi, onRefresh }) {
+      const docs = (data && data.docs) || { total: 0, recent: [] };
+      const patch = (p) => setUi((cur) => ({ ...cur, ...p }));
+      const run = async (input, okMessage) => {
+        if (!sessionId || typeof runBoardAction !== 'function') {
+          patch({ error: '当前没有可执行 Host 命令的根会话，操作未发送' });
+          return null;
+        }
+        patch({ busy: true, error: null, notice: null });
+        let result;
+        try { result = await runBoardAction(sessionId, input); }
+        catch (e) { result = { ok: false, reason: String(e?.message ?? e) }; }
+        if (!result?.ok) { patch({ busy: false, error: result?.reason ?? '操作失败' }); return null; }
+        patch({ busy: false, notice: typeof okMessage === 'function' ? okMessage(result) : okMessage });
+        return result;
+      };
+      const openDoc = async (id) => {
+        const r = await run({ action: 'doc_get', id }, null);
+        if (!r) return;
+        patch({
+          selectedId: r.doc.id, title: r.doc.title, body: r.doc.body,
+          sourceRef: r.doc.sourceRef ?? '', editing: true, revisions: r.revisions ?? [], notice: `已载入 ${r.doc.title}`,
+        });
+      };
+      const saveDoc = async () => {
+        if (!ui.title.trim() || !ui.body.trim()) { patch({ error: '文档标题和正文都不能为空', notice: null }); return; }
+        const r = await run({
+          action: 'doc_save', ...(ui.selectedId ? { id: ui.selectedId } : {}),
+          title: ui.title, body: ui.body, source_ref: ui.sourceRef || undefined,
+        }, (res) => `文档已保存（${res.action === 'updated' ? '修订' : '新建'}）${res.id}`);
+        if (!r) return;
+        patch({ selectedId: r.id, editing: true });
+        onRefresh?.();
+      };
+      const q = String(ui.query ?? '').trim().toLowerCase();
+      const recent = docs.recent.filter((d) => !q || String(d.title).toLowerCase().includes(q) || String(d.scope).toLowerCase().includes(q));
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 14 } },
+        ui.error ? h(Banner, { tone: 'danger', role: 'alert' }, ui.error) : null,
+        ui.notice ? h(Banner, { tone: 'success', role: 'status' }, ui.notice) : null,
+        h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: 14, alignItems: 'start' } },
+          h(Panel, {
+            title: '档案', icon: 'folder',
+            subtitle: `${docs.total} 篇文档 · 标题元数据只读快照；正文读取/修改走认证命令`,
+            actions: h(Button, {
+              variant: 'primary', size: 'sm', icon: 'spark', 'data-mind-doc-new': true,
+              onClick: () => patch({
+                selectedId: null, title: '', body: '', sourceRef: '', revisions: [],
+                editing: true, error: null, notice: '新建文档：填写标题和正文后保存',
+              }),
+            }, '新建文档'),
+          },
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, padding: '6px 10px', borderRadius: T.radiusSm, background: T.layer1, border: `1px solid ${T.border2}` } },
+            h(Icon, { name: 'search', size: 14, style: { color: T.text3 } }),
+            h('input', {
+              type: 'search', 'data-mind-doc-search': true, value: ui.query ?? '', placeholder: '筛选文档标题 / 范围…',
+              onChange: (e) => patch({ query: e.target.value }),
+              style: { flex: '1 1 auto', minWidth: 0, border: 'none', outline: 'none', background: 'transparent', color: T.text, fontFamily: T.font, fontSize: 12.5 },
+            })),
+          recent.length === 0
+            ? h(Empty, { icon: 'folder' }, docs.total === 0 ? '还没有档案。点「新建文档」或在对话里用 document 写入。' : '当前筛选没有文档，换个关键字试试。')
+            : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } }, recent.map((d) => h(Card, {
+              key: d.id, 'data-mind-doc-item': d.id,
+              style: {
+                display: 'flex', flexDirection: 'column', gap: 5, padding: '10px 12px', cursor: 'pointer',
+                borderColor: ui.selectedId === d.id ? T.brand : T.border,
+              },
+              onClick: () => openDoc(d.id),
+            },
+            h('div', { style: { display: 'flex', alignItems: 'center', gap: 7 } },
+              h('span', { style: { fontSize: 13, fontWeight: 600, color: T.text, flex: '1 1 auto', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, d.title),
+              ui.selectedId === d.id ? h(Badge, { tone: 'brand' }, '编辑中') : null),
+            h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', fontSize: 11.5, color: T.text3 } },
+              h('span', { style: { fontFamily: T.mono, fontSize: 11 } }, d.scope),
+              h('span', null, `· ${d.owner}`),
+              h('span', { style: { marginLeft: 'auto' } }, ago(d.updatedAt))))))),
+
+          h(Panel, {
+            title: ui.editing ? (ui.selectedId ? '编辑文档' : '新建文档') : '文档详情', icon: 'folder',
+            subtitle: ui.editing ? '保存时旧版本会写入修订记录，文档 id/owner/scope 不变' : '从左侧选一篇文档查看或编辑',
+          },
+          !ui.editing
+            ? h(Empty, { icon: 'folder' }, '选择左侧文档；正文只在认证读取后显示，不放进无鉴权快照。')
+            : h(Card, { style: { display: 'flex', flexDirection: 'column', gap: 9 } },
+              h('label', { style: { display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: T.text3 } }, '标题',
+                h('input', {
+                  'data-mind-doc-title': true, value: ui.title, disabled: Boolean(ui.busy),
+                  onChange: (e) => patch({ title: e.target.value }),
+                  style: { color: T.text, background: T.layer2, border: `1px solid ${T.border2}`, borderRadius: T.radiusSm, padding: '7px 10px', fontFamily: T.font, fontSize: 13, fontWeight: 600 },
+                })),
+              h('label', { style: { display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: T.text3 } }, `正文${ui.body ? ` · ${ui.body.length} 字符` : ''}`,
+                h('textarea', {
+                  'data-mind-doc-body': true, rows: 14, value: ui.body, disabled: Boolean(ui.busy),
+                  onChange: (e) => patch({ body: e.target.value }),
+                  placeholder: '在这里直接编辑文档正文…',
+                  style: { resize: 'vertical', minHeight: 240, color: T.text, background: T.layer2, border: `1px solid ${T.border2}`, borderRadius: T.radiusSm, padding: '10px 12px', fontFamily: T.font, fontSize: 13, lineHeight: 1.65 },
+                })),
+              h('label', { style: { display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: T.text3 } }, '来源定位（可选）',
+                h('input', {
+                  'data-mind-doc-source': true, value: ui.sourceRef, disabled: Boolean(ui.busy),
+                  onChange: (e) => patch({ sourceRef: e.target.value }),
+                  style: { color: T.text, background: T.layer2, border: `1px solid ${T.border2}`, borderRadius: T.radiusSm, padding: '7px 10px', fontFamily: T.mono, fontSize: 12 },
+                })),
+              h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+                h(Button, {
+                  variant: 'primary', size: 'sm', icon: 'check', 'data-mind-doc-save': true,
+                  disabled: Boolean(ui.busy), onClick: saveDoc,
+                }, ui.busy ? '保存中…' : '保存文档'),
+                ui.selectedId && Array.isArray(ui.revisions) && ui.revisions.length > 0
+                  ? h('span', { style: { fontSize: 11.5, color: T.text3 } }, `已有 ${ui.revisions.length} 个历史版本`)
+                  : null)))));
+    }
+
+    function skillStatusTone(status) {
+      if (status === 'accepted') return 'success';
+      if (status === 'rejected') return 'neutral';
+      return 'warn';
+    }
+
+    /** 技能：内建只读 + 用户草稿增删改/导出 + 岗位/席位装载卸载。 */
+    function SkillsTab({ data, sessionId, runBoardAction, ui, setUi, onRefresh }) {
+      const meta = (data && data.skills) || { builtins: [], drafts: [] };
+      const posts = (data && data.people && data.people.posts) || [];
+      const seats = (data && data.people && data.people.seats) || [];
+      const patch = (p) => setUi((cur) => ({ ...cur, ...p }));
+      const run = async (input, okMessage) => {
+        if (!sessionId || typeof runBoardAction !== 'function') {
+          patch({ error: '当前没有可执行 Host 命令的根会话，操作未发送' });
+          return null;
+        }
+        patch({ busy: true, error: null, notice: null });
+        let result;
+        try { result = await runBoardAction(sessionId, input); }
+        catch (e) { result = { ok: false, reason: String(e?.message ?? e) }; }
+        if (!result?.ok) { patch({ busy: false, error: result?.reason ?? '操作失败' }); return null; }
+        patch({ busy: false, notice: typeof okMessage === 'function' ? okMessage(result) : okMessage });
+        return result;
+      };
+      const openSkill = async (id) => {
+        const r = await run({ action: 'skill_get', id }, null);
+        if (!r) return;
+        patch({ selectedId: r.id, isNew: false, name: r.name, description: r.description, content: r.content, notice: `已载入草稿 ${r.name}` });
+      };
+      const newSkill = () => patch({
+        selectedId: null, isNew: true, name: '', description: '',
+        content: '## 什么时候用\n\n## 怎么做\n1. ',
+        error: null, notice: '新建技能草稿：保存后还需导出才会写入 ~/.dsh/skills',
+      });
+      const saveSkill = async () => {
+        const r = await run({
+          action: 'skill_save', ...(ui.selectedId ? { id: ui.selectedId } : {}),
+          name: ui.name, description: ui.description, content: ui.content,
+        }, (res) => `技能草稿已保存：${res.name}${res.action === 'updated' && res.syncedFile ? '（已同步更新 SKILL.md 并备份旧版）' : ''}`);
+        if (!r) return;
+        patch({ selectedId: r.id, isNew: false });
+        onRefresh?.();
+      };
+      const exportSkill = async () => {
+        if (!ui.selectedId) { patch({ error: '先保存草稿再导出', notice: null }); return; }
+        const r = await run({ action: 'skill_export', id: ui.selectedId }, (res) => `已导出到 ${res.file}；宿主重载后生效`);
+        if (r) onRefresh?.();
+      };
+      const deleteSkill = async () => {
+        if (!ui.selectedId) return;
+        const r = await run({ action: 'skill_delete', id: ui.selectedId }, (res) => `已删除技能 ${res.name}${res.removedFile ? '（旧文件已备份）' : ''}`);
+        if (!r) return;
+        patch({ selectedId: null, isNew: false, name: '', description: '', content: '' });
+        onRefresh?.();
+      };
+      const postSkill = async (postId, name, mount) => {
+        const r = await run({
+          action: mount ? 'post_skill_mount' : 'post_skill_unmount', post_id: postId, name,
+        }, (res) => `${mount ? '已装载到岗位 ' : '已从岗位 '}${postId}${mount ? '：' : ' 卸载：'}${name}`);
+        if (r) onRefresh?.();
+      };
+      const seatSkill = async (seatId, name, mount) => {
+        const r = await run({
+          action: mount ? 'seat_skill_mount' : 'seat_skill_unmount', seat_id: seatId, name,
+        }, (res) => `${mount ? '已为席位装载 ' : '已为席位卸载 '}${res.seatId ?? seatId}：${name}`);
+        if (r) onRefresh?.();
+      };
+
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 14 } },
+        ui.error ? h(Banner, { tone: 'danger', role: 'alert' }, ui.error) : null,
+        ui.notice ? h(Banner, { tone: 'success', role: 'status' }, ui.notice) : null,
+        h(Panel, { title: '内建技能', icon: 'shield', subtitle: '随插件代码注册，每个用户都有；只读，不可改删' },
+          h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6 } }, meta.builtins.map((s) => h(Card, {
+            key: s.name, style: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', padding: '8px 12px' },
+          },
+          h(Badge, { tone: 'brand' }, s.name),
+          h('span', { style: { fontSize: 12, color: T.text2, flex: '1 1 220px', minWidth: 0, lineHeight: 1.55 } }, s.description),
+          h(Badge, { tone: 'neutral' }, '只读'))))),
+
+        h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: 14, alignItems: 'start' } },
+          h(Panel, {
+            title: '技能草稿', icon: 'memory', subtitle: `${meta.drafts.length} 条 · 可手动新建/编辑/导出/删除；内建技能名不可占用`,
+            actions: h(Button, { variant: 'primary', size: 'sm', icon: 'spark', 'data-mind-skill-new': true, onClick: newSkill }, '新建技能'),
+          },
+          meta.drafts.length === 0
+            ? h(Empty, { icon: 'memory' }, '还没有技能草稿。点「新建技能」手动写一张，或在对话里用 skill_mine 沉淀。')
+            : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } }, meta.drafts.map((d) => h(Card, {
+              key: d.id, 'data-mind-skill-item': d.id, style: { display: 'flex', flexDirection: 'column', gap: 6, padding: '10px 12px', cursor: 'pointer', borderColor: ui.selectedId === d.id ? T.brand : T.border },
+              onClick: () => openSkill(d.id),
+            },
+            h('div', { style: { display: 'flex', alignItems: 'center', gap: 7 } },
+              h('span', { style: { fontSize: 13, fontWeight: 600, color: T.text, flex: '1 1 auto', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, d.name),
+              h(Badge, { tone: skillStatusTone(d.status) }, d.status === 'draft' ? '草稿' : d.status === 'accepted' ? '已导出' : '已拒绝')),
+            h('div', { style: { fontSize: 11.5, color: T.text2, lineHeight: 1.55 } }, d.description),
+            h('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap' } },
+              h(Button, {
+                variant: 'secondary', size: 'sm', icon: 'check', 'data-mind-skill-export': d.id,
+                disabled: Boolean(ui.busy), onClick: (e) => { if (e?.stopPropagation) e.stopPropagation(); patch({ selectedId: d.id }); run({ action: 'skill_export', id: d.id }, (res) => `已导出 ${res.name} 到 ${res.file}；宿主重载后生效`).then((r) => { if (r) onRefresh?.(); }); },
+              }, d.status === 'accepted' ? '重新导出' : '导出'),
+              h(Button, {
+                variant: 'ghost', size: 'sm', icon: 'x', 'data-mind-skill-delete': d.id,
+                disabled: Boolean(ui.busy), onClick: (e) => { if (e?.stopPropagation) e.stopPropagation(); patch({ selectedId: d.id }); run({ action: 'skill_delete', id: d.id }, (res) => `已删除技能 ${res.name}${res.removedFile ? '（旧文件已备份）' : ''}`).then((r) => { if (r) { patch({ selectedId: null, isNew: false, name: '', description: '', content: '' }); onRefresh?.(); } }); },
+              }, '删除')))))),
+
+          h(Panel, {
+            title: ui.isNew ? '新建技能' : (ui.selectedId ? '编辑技能草稿' : '技能编辑'), icon: 'memory',
+            subtitle: 'API 格式：front matter 含 name/description，正文写清步骤与边界；已导出技能保存时会备份并同步文件',
+          },
+          !ui.isNew && !ui.selectedId
+            ? h(Empty, { icon: 'memory' }, '从左侧选一条草稿编辑，或点「新建技能」。')
+            : h(Card, { style: { display: 'flex', flexDirection: 'column', gap: 9 } },
+              h('label', { style: { display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: T.text3 } }, '技能名（kebab-case）',
+                h('input', {
+                  'data-mind-skill-name': true, value: ui.name, disabled: Boolean(ui.busy),
+                  onChange: (e) => patch({ name: e.target.value }),
+                  style: { color: T.text, background: T.layer2, border: `1px solid ${T.border2}`, borderRadius: T.radiusSm, padding: '7px 10px', fontFamily: T.mono, fontSize: 12 },
+                })),
+              h('label', { style: { display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: T.text3 } }, '描述（什么时候加载它）',
+                h('input', {
+                  'data-mind-skill-description': true, value: ui.description, disabled: Boolean(ui.busy),
+                  onChange: (e) => patch({ description: e.target.value }),
+                  style: { color: T.text, background: T.layer2, border: `1px solid ${T.border2}`, borderRadius: T.radiusSm, padding: '7px 10px', fontFamily: T.font, fontSize: 12.5 },
+                })),
+              h('label', { style: { display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: T.text3 } }, '技能正文 / SKILL.md',
+                h('textarea', {
+                  'data-mind-skill-content': true, rows: 14, value: ui.content, disabled: Boolean(ui.busy),
+                  onChange: (e) => patch({ content: e.target.value }),
+                  placeholder: '正文（以 --- front matter 开头则原样保存；否则服务端自动补 name/description）',
+                  style: { resize: 'vertical', minHeight: 240, color: T.text, background: T.layer2, border: `1px solid ${T.border2}`, borderRadius: T.radiusSm, padding: '10px 12px', fontFamily: T.mono, fontSize: 12, lineHeight: 1.65 },
+                })),
+              h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
+                h(Button, { variant: 'primary', size: 'sm', icon: 'check', 'data-mind-skill-save': true, disabled: Boolean(ui.busy), onClick: saveSkill }, ui.busy ? '保存中…' : '保存草稿'),
+                h(Button, { variant: 'secondary', size: 'sm', icon: 'send', 'data-mind-skill-export-current': true, disabled: Boolean(ui.busy) || !ui.selectedId, onClick: exportSkill }, '导出到宿主技能目录'),
+                h(Button, { variant: 'ghost', size: 'sm', icon: 'x', 'data-mind-skill-delete-current': true, disabled: Boolean(ui.busy) || !ui.selectedId, onClick: deleteSkill }, '删除草稿/技能'))))),
+
+        h(Panel, { title: '岗位技能装载', icon: 'shield', subtitle: '岗位卡 ## 技能 是默认清单；改动会写回岗位卡并立即重扫，影响该岗位所有未覆盖的席位' },
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' } },
+            h('input', { 'data-mind-post-id': true, value: ui.postId, placeholder: '岗位 id', onChange: (e) => patch({ postId: e.target.value }),
+              style: { width: 140, color: T.text, background: T.layer2, border: `1px solid ${T.border2}`, borderRadius: T.radiusSm, padding: '5px 8px', fontFamily: T.mono, fontSize: 12 } }),
+            h('input', { 'data-mind-post-skill': true, value: ui.postSkill, placeholder: '技能 id', onChange: (e) => patch({ postSkill: e.target.value }),
+              style: { width: 170, color: T.text, background: T.layer2, border: `1px solid ${T.border2}`, borderRadius: T.radiusSm, padding: '5px 8px', fontFamily: T.mono, fontSize: 12 } }),
+            h(Button, { variant: 'primary', size: 'sm', 'data-mind-post-mount': true, disabled: Boolean(ui.busy) || !ui.postId.trim() || !ui.postSkill.trim(), onClick: () => postSkill(ui.postId.trim(), ui.postSkill.trim(), true) }, '装载到岗位'),
+            h(Button, { variant: 'secondary', size: 'sm', 'data-mind-post-unmount': true, disabled: Boolean(ui.busy) || !ui.postId.trim() || !ui.postSkill.trim(), onClick: () => postSkill(ui.postId.trim(), ui.postSkill.trim(), false) }, '从岗位卸载')),
+          posts.length === 0
+            ? h(Empty, { icon: 'shield' }, '还没有岗位卡。')
+            : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6 } }, posts.map((p) => h(Card, {
+              key: p.postId, 'data-mind-post-skill-row': p.postId, style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', padding: '8px 12px' },
+            },
+            h('span', { style: { fontFamily: T.mono, fontSize: 12, color: T.text, fontWeight: 600 } }, p.postId),
+            h(Badge, { tone: p.status === 'ok' ? 'success' : 'danger' }, p.status === 'ok' ? '岗位卡正常' : '岗位卡无效'),
+            (p.skills || []).length === 0 ? h('span', { style: { fontSize: 11.5, color: T.text3 } }, '未引用技能')
+              : (p.skills || []).map((s) => h('span', { key: s, style: { display: 'inline-flex', alignItems: 'center', gap: 4, padding: '1px 6px 1px 9px', borderRadius: 999, background: T.brandSoft, color: T.brand, fontSize: 11.5 } },
+                s, h('button', {
+                  type: 'button', 'aria-label': `从岗位 ${p.postId} 卸载技能 ${s}`, 'data-mind-post-skill-remove': `${p.postId}:${s}`,
+                  disabled: Boolean(ui.busy), onClick: () => postSkill(p.postId, s, false),
+                  style: { border: 'none', background: 'transparent', color: 'inherit', cursor: 'pointer', padding: '0 2px', fontSize: 12, lineHeight: 1 },
+                }, '×'))))))),
+
+        h(Panel, { title: '席位技能覆盖', icon: 'people', subtitle: '有效技能 =（岗位技能 ∪ 席位追加）− 席位停用；只影响该席位，不修改岗位卡' },
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' } },
+            h('input', { 'data-mind-seat-id': true, value: ui.seatId, placeholder: '席位 id', onChange: (e) => patch({ seatId: e.target.value }),
+              style: { width: 140, color: T.text, background: T.layer2, border: `1px solid ${T.border2}`, borderRadius: T.radiusSm, padding: '5px 8px', fontFamily: T.mono, fontSize: 12 } }),
+            h('input', { 'data-mind-seat-skill': true, value: ui.seatSkill, placeholder: '技能 id', onChange: (e) => patch({ seatSkill: e.target.value }),
+              style: { width: 170, color: T.text, background: T.layer2, border: `1px solid ${T.border2}`, borderRadius: T.radiusSm, padding: '5px 8px', fontFamily: T.mono, fontSize: 12 } }),
+            h(Button, { variant: 'primary', size: 'sm', 'data-mind-seat-mount': true, disabled: Boolean(ui.busy) || !ui.seatId.trim() || !ui.seatSkill.trim(), onClick: () => seatSkill(ui.seatId.trim(), ui.seatSkill.trim(), true) }, '为席位装载'),
+            h(Button, { variant: 'secondary', size: 'sm', 'data-mind-seat-unmount': true, disabled: Boolean(ui.busy) || !ui.seatId.trim() || !ui.seatSkill.trim(), onClick: () => seatSkill(ui.seatId.trim(), ui.seatSkill.trim(), false) }, '从席位卸载')),
+          seats.length === 0
+            ? h(Empty, { icon: 'people' }, '还没有活跃席位。')
+            : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6 } }, seats.map((s) => h(Card, {
+              key: `${s.project}/${s.seatId}`, 'data-mind-seat-skill-row': s.seatId, style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', padding: '8px 12px' },
+            },
+            h('span', { style: { fontFamily: T.mono, fontSize: 12, color: T.text, fontWeight: 600 } }, `${s.project}/${s.seatId}`),
+            h('span', { style: { fontSize: 11.5, color: T.text3 } }, `岗位 ${s.post}`),
+            (s.effectiveSkills || []).length === 0 ? h('span', { style: { fontSize: 11.5, color: T.text3 } }, '当前无有效技能')
+              : (s.effectiveSkills || []).map((name) => {
+                const ov = (s.skillOverrides || []).find((o) => o.name === name);
+                const inherited = (posts.find((p) => p.postId === s.post)?.skills || []).includes(name);
+                const extra = !inherited && ov && ov.mounted === 1;
+                return h('span', {
+                  key: name,
+                  style: { display: 'inline-flex', alignItems: 'center', gap: 4, padding: '1px 6px 1px 9px', borderRadius: 999, background: extra ? T.successSoft : T.brandSoft, color: extra ? T.success : T.brand, fontSize: 11.5 },
+                }, name, extra ? '（追加）' : '', h('button', {
+                  type: 'button', 'aria-label': `从席位 ${s.seatId} 卸载技能 ${name}`, 'data-mind-seat-skill-remove': `${s.seatId}:${name}`,
+                  disabled: Boolean(ui.busy), onClick: () => seatSkill(s.seatId, name, false),
+                  style: { border: 'none', background: 'transparent', color: 'inherit', cursor: 'pointer', padding: '0 2px', fontSize: 12, lineHeight: 1 },
+                }, '×'));
+              }),
+            (s.skillOverrides || []).filter((o) => o.mounted === 0).map((o) => h('button', {
+              key: `restore-${o.name}`, type: 'button', 'data-mind-seat-skill-restore': `${s.seatId}:${o.name}`, disabled: Boolean(ui.busy),
+              onClick: () => seatSkill(s.seatId, o.name, true),
+              style: { border: `1px dashed ${T.border2}`, background: 'transparent', color: T.text3, borderRadius: 999, padding: '1px 8px', fontSize: 11.5, cursor: 'pointer' },
+            }, `恢复继承 ${o.name}`)))))));
+    }
+
     /** 主面板：打开读一次，之后定时刷新。 */
     function BoardView(props) {
       const [state, setState] = React.useState({ status: 'idle', data: null, error: null });
@@ -1008,6 +1318,15 @@ window.__ModuleLoader__.load({
       const [memKind, setMemKind] = React.useState('all');
       const [memScope, setMemScope] = React.useState('all');
       const [memOpenId, setMemOpenId] = React.useState(null);
+      const [docsUi, setDocsUi] = React.useState({
+        selectedId: null, title: '', body: '', sourceRef: '', editing: false, query: '',
+        revisions: [], busy: false, error: null, notice: null,
+      });
+      const [skillsUi, setSkillsUi] = React.useState({
+        selectedId: null, isNew: false, name: '', description: '', content: '',
+        postId: '', postSkill: '', seatId: '', seatSkill: '',
+        busy: false, error: null, notice: null,
+      });
       const alive = React.useRef(true);
       const inflight = React.useRef(null);
 
@@ -1059,6 +1378,8 @@ window.__ModuleLoader__.load({
         if (key === 'now') return data.now ? data.now.totals.submitted + data.now.totals.delegated : null;
         if (key === 'memory') return data.memory ? data.memory.totals.live : null;
         if (key === 'people') return data.people ? data.people.seats.length : null;
+        if (key === 'docs') return data.docs ? data.docs.total : null;
+        if (key === 'skills') return data.skills ? data.skills.drafts.filter((d) => d.status === 'draft').length : null;
         return null;
       };
 
@@ -1133,7 +1454,13 @@ window.__ModuleLoader__.load({
                 kind: memKind, scope: memScope, openId: memOpenId,
                 setKind: setMemKind, setScope: setMemScope, setOpenId: setMemOpenId,
               })
-                : h(PeopleTab, { data })) : null,
+                : tab === 'people' ? h(PeopleTab, { data })
+                  : tab === 'docs' ? h(DocsTab, {
+                    data, sessionId, runBoardAction: props.runBoardAction, ui: docsUi, setUi: setDocsUi, onRefresh: load,
+                  })
+                    : h(SkillsTab, {
+                      data, sessionId, runBoardAction: props.runBoardAction, ui: skillsUi, setUi: setSkillsUi, onRefresh: load,
+                    })) : null,
           h('div', { style: { fontSize: 11, color: T.text3, marginTop: 'auto', paddingTop: 6, textAlign: 'center', lineHeight: 1.6 } },
             '看板读取本机 mind-data；讨论与验收经认证 Host 命令写入，回复由 intent submit 自动投影。'))));
     }

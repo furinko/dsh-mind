@@ -12,9 +12,10 @@
  * @module mind/skill-mine
  */
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdirSync, existsSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { SKILLS } from './skills.js';
 
 const MIN_BODY = 20;          // 太短的不叫技能
 
@@ -144,4 +145,122 @@ export function exportDraft(db, { id, force = false, now = Date.now() } = {}) {
   writeFileSync(file, row.content);
   db.prepare("UPDATE b_skill_drafts SET status = 'accepted', updated_at = ? WHERE id = ?").run(now, id);
   return { ok: true, id, name: row.name, file };
+}
+
+function skillsRoot() {
+  const home = process.env.DSH_HOME || join(homedir(), '.dsh');
+  return join(home, 'skills');
+}
+
+function validSkillName(name) {
+  return /^[a-z0-9][a-z0-9-]*$/.test(name);
+}
+
+function backupSkillFile(name, file, now) {
+  if (!existsSync(file)) return null;
+  const dir = join(skillsRoot(), '.backup');
+  mkdirSync(dir, { recursive: true });
+  const dst = join(dir, `${name}-${now}.md`);
+  copyFileSync(file, dst);
+  return dst;
+}
+
+/**
+ * 手动新建/编辑技能草稿（看板调用）。content 可以是纯正文（服务端补 front matter）
+ * 或完整 SKILL.md（以 --- 开头则原样保留）。名称 kebab-case；内建运行时技能名不可占用。
+ */
+export function saveSkillDraft(db, { id, name, description, content, now = Date.now() } = {}) {
+  const cleanName = String(name ?? '').trim();
+  const cleanDesc = String(description ?? '').trim();
+  let raw = String(content ?? '').trim();
+  if (!validSkillName(cleanName)) return { ok: false, reason: `技能名必须是 kebab-case（小写字母/数字/连字符）：${cleanName || '(空)'}` };
+  if (Object.prototype.hasOwnProperty.call(SKILLS, cleanName)) {
+    return { ok: false, reason: `技能 ${cleanName} 是插件内建只读技能，不能手动新建或以同名草稿覆盖` };
+  }
+  if (!cleanDesc) return { ok: false, reason: '技能需要 description（什么时候该加载它）' };
+  if (!raw) return { ok: false, reason: '技能正文不能为空' };
+  if (raw.length > 200_000) return { ok: false, reason: '技能正文过长（上限 200000 字符）' };
+  if (!raw.startsWith('---\n') && !raw.startsWith('---\r\n')) {
+    raw = `---\nname: ${cleanName}\ndescription: ${cleanDesc}\n---\n\n${raw}`;
+  } else if (!new RegExp(`^name:\\s*${cleanName}\\s*$`, 'm').test(raw.split(/\r?\n---/)[0] || '')) {
+    return { ok: false, reason: `SKILL.md 的 front matter 里 name 必须是 ${cleanName}` };
+  }
+  let existing;
+  if (id) {
+    existing = db.prepare('SELECT * FROM b_skill_drafts WHERE id = ?').get(id);
+    if (!existing) return { ok: false, reason: `技能草稿不存在：${id}` };
+  } else {
+    existing = db.prepare('SELECT * FROM b_skill_drafts WHERE name = ?').get(cleanName);
+    if (existing) return { ok: false, reason: `已存在同名技能草稿：${cleanName}（请编辑已有草稿）` };
+  }
+  const nameChanged = existing && existing.name !== cleanName;
+  if (existing?.status === 'accepted' && nameChanged) {
+    return { ok: false, reason: '已导出的技能不能在这里改名；请新建一份并删除旧文件' };
+  }
+  if (existing) {
+    db.prepare('UPDATE b_skill_drafts SET name = ?, description = ?, content = ?, updated_at = ? WHERE id = ?')
+      .run(cleanName, cleanDesc, raw, now, existing.id);
+    // 已导出的技能：同步它的 SKILL.md（旧文件先备份），不触碰其它用户的技能。
+    let syncedFile = null;
+    if (existing.status === 'accepted') {
+      const file = join(skillsRoot(), cleanName, 'SKILL.md');
+      if (existsSync(file)) {
+        const backup = backupSkillFile(cleanName, file, now);
+        writeFileSync(file, raw);
+        syncedFile = { file, backup };
+      }
+    }
+    return { ok: true, id: existing.id, name: cleanName, action: 'updated', syncedFile };
+  }
+  const newId = `sd_${randomUUID().slice(0, 8)}`;
+  db.prepare(`
+    INSERT INTO b_skill_drafts(id, name, description, content, source_items, status, created_at, updated_at)
+    VALUES(?,?,?,?,?,'draft',?,?)
+  `).run(newId, cleanName, cleanDesc, raw, '[]', now, now);
+  return { ok: true, id: newId, name: cleanName, action: 'added' };
+}
+
+/** 看板编辑前取一份草稿全文。 */
+export function getSkillDraft(db, { id } = {}) {
+  const row = db.prepare('SELECT * FROM b_skill_drafts WHERE id = ?').get(String(id ?? ''));
+  if (!row) return { ok: false, reason: `技能草稿不存在：${id}` };
+  return {
+    ok: true, id: row.id, name: row.name, description: row.description, content: row.content,
+    status: row.status, updatedAt: Number(row.updated_at),
+  };
+}
+
+/**
+ * 删除技能草稿；若已导出则同时删除用户技能文件（删前备份到 skills/.backup）。
+ * 仍被岗位卡/席位引用的技能拒绝删除，要求先卸载引用。
+ */
+export function deleteSkillDraft(db, { id, now = Date.now() } = {}) {
+  const row = db.prepare('SELECT * FROM b_skill_drafts WHERE id = ?').get(String(id ?? ''));
+  if (!row) return { ok: false, reason: `技能草稿不存在：${id}` };
+  if (Object.prototype.hasOwnProperty.call(SKILLS, row.name)) {
+    return { ok: false, reason: `技能 ${row.name} 是插件内建只读技能，不能删除` };
+  }
+  const posts = db.prepare('SELECT post_id, skills FROM b_posts').all()
+    .filter((p) => {
+      try { return Array.isArray(JSON.parse(p.skills ?? '[]')) && JSON.parse(p.skills ?? '[]').includes(row.name); }
+      catch { return false; }
+    }).map((p) => p.post_id);
+  const seats = db.prepare('SELECT DISTINCT seat_id FROM b_skill_refs WHERE name = ?').all(row.name).map((s) => s.seat_id);
+  if (posts.length || seats.length) {
+    return {
+      ok: false,
+      reason: `技能 ${row.name} 仍被引用：岗位 [${posts.join(', ') || '无'}]，席位 [${seats.join(', ') || '无'}]；请先卸载引用再删除`,
+      refs: { posts, seats },
+    };
+  }
+  const file = join(skillsRoot(), row.name, 'SKILL.md');
+  let backup = null;
+  let removedFile = false;
+  if (row.status === 'accepted' && existsSync(file)) {
+    backup = backupSkillFile(row.name, file, now);
+    unlinkSync(file);
+    removedFile = true;
+  }
+  db.prepare('DELETE FROM b_skill_drafts WHERE id = ?').run(row.id);
+  return { ok: true, id: row.id, name: row.name, action: 'deleted', removedFile, backup };
 }

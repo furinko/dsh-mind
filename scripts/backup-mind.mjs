@@ -28,6 +28,9 @@ export const AUTHORITY_TABLES = Object.freeze([
   'b_not_applicable',
   'b_access_log',
   'b_skill_drafts',
+  // v25：文档旧版本、席位技能覆盖
+  'b_doc_revisions',
+  'b_seat_skill_overrides',
 ]);
 
 const HELP = `用法：

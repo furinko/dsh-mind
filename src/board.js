@@ -18,6 +18,9 @@ import { catalog, stats, orphans } from './db.js';
 import { seatStatus } from './org.js';
 import { listProjects } from './projects.js';
 import { memoryHealth } from './health.js';
+import { listDocs, docCount } from './docs.js';
+import { SKILLS } from './skills.js';
+import { effectiveSeatSkills } from './skill-mounts.js';
 
 /** 路由前缀。一条 exact 路由 + 一个路径，够用就不开第二种。 */
 export const BOARD_PATH = '/mind-board/snapshot';
@@ -104,7 +107,7 @@ export function boardSnapshot(db, opts = {}) {
   const graphEdges = counts.edges;
 
   // ③ 谁：席位 × 岗位；岗位卡是否就绪由 seatStatus 给（与目录层同一处来源）
-  const posts = db.prepare('SELECT post_id, status, reason FROM b_posts').all();
+  const posts = db.prepare('SELECT post_id, status, reason, skills FROM b_posts').all();
   // 技能引用表：席位"能不能装配"的另一半（岗位卡里引用的技能在不在）
   let skillRefs = [];
   try {
@@ -113,6 +116,21 @@ export function boardSnapshot(db, opts = {}) {
   // 无主 scope：写了、数得出、谁也取不回
   let orphanRows = [];
   try { orphanRows = orphans(db); } catch { /* 同上 */ }
+  let docsMeta = [];
+  let docsTotal = 0;
+  try { docsMeta = listDocs(db, { limit: 50 }); docsTotal = docCount(db); } catch { /* 老库没有文档层 */ }
+  let draftsMeta = [];
+  try {
+    draftsMeta = db.prepare(`
+      SELECT id, name, description, status, updated_at FROM b_skill_drafts
+      ORDER BY updated_at DESC LIMIT 50
+    `).all().map((r) => ({
+      id: r.id, name: r.name, description: r.description, status: r.status, updatedAt: Number(r.updated_at),
+    }));
+  } catch { /* 老库没有技能草稿 */ }
+  const builtinSkills = Object.entries(SKILLS).map(([name, def]) => ({
+    name, description: def.description ?? '', readOnly: true,
+  }));
   // 最近交卷的几条（含产物条数）：验收的人先看这个
   const submittedFull = db.prepare(`
     SELECT id, title, seat_id, project_id, criteria, result, artifacts, closed_at, last_activity_at
@@ -231,10 +249,21 @@ export function boardSnapshot(db, opts = {}) {
         // 这个席位引用了哪些技能、解析成功没有：装配前就能看出"缺哪一条"
         skills: skillRefs.filter((k) => k.seat_id === s.seatId)
           .map((k) => ({ name: k.name, resolved: Boolean(k.resolved) })),
+        effectiveSkills: (() => {
+          try { return effectiveSeatSkills(db, s.seatId).effective; } catch { return []; }
+        })(),
+        skillOverrides: (() => {
+          try { return effectiveSeatSkills(db, s.seatId).overrides; } catch { return []; }
+        })(),
       })),
-      posts: posts.map((p) => ({ postId: p.post_id, status: p.status, reason: p.reason })),
+      posts: posts.map((p) => ({
+        postId: p.post_id, status: p.status, reason: p.reason,
+        skills: (() => { try { const v = JSON.parse(p.skills ?? '[]'); return Array.isArray(v) ? v.map(String) : []; } catch { return []; } })(),
+      })),
       orphans: orphanRows.map((o) => ({ kind: o.kind, id: o.id, n: o.n })),
     },
+    docs: { total: docsTotal, recent: docsMeta },
+    skills: { builtins: builtinSkills, drafts: draftsMeta },
   };
 }
 

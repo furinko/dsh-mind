@@ -2,32 +2,41 @@
  * 心智看板的认证写操作（经宿主 commands Remote 调用，不开无鉴权 HTTP 路由）。
  *
  * 授权只读宿主注入的调用方身份（`args2.agent`），不接受输入自报。
- * 业务状态机全在 intents.js：这里只收窄入口与错误形状，不复制第二套判定。
+ * 业务状态机全在各自模块：这里只收窄入口与错误形状，不复制第二套判定。
  *
  * @module mind/board-actions
  */
 import { closeIntent, reopenIntent } from './intents.js';
 import { callerIsRoot, callerSessionId } from './caller.js';
+import { writeDoc, updateDoc, getDoc, searchDocs, listDocs, listDocRevisions } from './docs.js';
+import { saveSkillDraft, getSkillDraft, deleteSkillDraft, exportDraft, listDrafts } from './skill-mine.js';
+import { updatePostSkills } from './posts.js';
+import { setSeatSkillMounted } from './skill-mounts.js';
+import { recomputeSeatSkillRefs } from './org.js';
+
+const ROOT_VIEWER = { member: 'lead', lead: true, projects: [] };
 
 /**
  * @param {import('node:sqlite').DatabaseSync} db
- * @param {object} input {action:'close'|'reopen', id, verdict?, note?}
- * @param {any} args2 宿主给的工具/命令上下文（含 agent）
+ * @param {object} input 看板动作 JSON
+ * @param {any} args2 宿主给的命令上下文（含 agent）
+ * @param {any} [env] apply 闭包环境（读取 ctx.get('skills')）
  */
-export function executeBoardAction(db, input = {}, args2 = {}) {
+export function executeBoardAction(db, input = {}, args2 = {}, env = {}) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) {
     return { ok: false, action: '(空)', reason: '看板操作参数必须是 JSON 对象' };
   }
   const action = String(input.action ?? '').trim();
   const id = String(input.id ?? '').trim();
-  if (!id) return { ok: false, action, reason: '看板操作缺少任务 id' };
   // 身份只从宿主上下文取：根会话是 Lead；子代理或拿不到身份的一律不是。
   const caller = {
     callerIsLead: callerIsRoot(args2),
     callerSessionId: callerSessionId(args2),
   };
+  const denied = () => ({ ok: false, action, reason: `看板动作 ${action} 只允许有宿主会话身份的根 Lead；子代理与缺少会话身份的调用均被拒绝` });
   try {
     if (action === 'close') {
+      if (!id) return { ok: false, action, reason: '看板操作缺少任务 id' };
       const verdict = String(input.verdict ?? '').trim();
       if (verdict !== 'done' && verdict !== 'rejected') {
         return { ok: false, action, id, reason: '看板只能验收通过（done）或打回（rejected）；取消等控制面动作请在对话中操作' };
@@ -36,10 +45,119 @@ export function executeBoardAction(db, input = {}, args2 = {}) {
       return { action, ...closeIntent(db, { id, verdict, note, ...caller }) };
     }
     if (action === 'reopen') {
+      if (!id) return { ok: false, action, reason: '看板操作缺少任务 id' };
       return { action, ...reopenIntent(db, { id, ...caller }) };
     }
-    return { ok: false, action, id, reason: `未知看板动作：${action || '(空)'}（只有 close / reopen）` };
+
+    // ── 文档手动管理（仅根 Lead；正文只经认证命令传输）──
+    if (action === 'doc_list') {
+      if (!caller.callerIsLead) return denied();
+      const query = String(input.query ?? '').trim();
+      const docs = query ? searchDocs(db, { query, viewer: ROOT_VIEWER, limit: input.limit ?? 20 }).docs : listDocs(db, { limit: input.limit ?? 50 });
+      return { ok: true, action, docs };
+    }
+    if (action === 'doc_get') {
+      if (!caller.callerIsLead) return denied();
+      if (!id) return { ok: false, action, reason: 'doc_get 需要 id' };
+      const doc = getDoc(db, { id, viewer: ROOT_VIEWER });
+      if (!doc) return { ok: false, action, id, reason: `文档不存在或不可见：${id}` };
+      return { ok: true, action, doc, revisions: listDocRevisions(db, { docId: id, limit: 10 }) };
+    }
+    if (action === 'doc_save') {
+      if (!caller.callerIsLead) return denied();
+      try {
+        const editor = caller.callerSessionId ?? 'lead';
+        if (id) {
+          const r = updateDoc(db, {
+            id, title: input.title, body: input.body, sourceRef: input.source_ref, editor,
+          });
+          return { action, ...r };
+        }
+        const written = writeDoc(db, {
+          title: input.title, body: input.body, scope: input.scope ?? 'org',
+          sourceRef: input.source_ref, owner: input.owner ?? 'lead',
+        });
+        return { ok: true, action, ...written };
+      } catch (e) {
+        return { ok: false, action, id: id || null, reason: e?.message ?? String(e) };
+      }
+    }
+
+    // ── 技能草稿手动增删改 / 导出（仅根 Lead）──
+    if (action === 'skill_list') {
+      if (!caller.callerIsLead) return denied();
+      return {
+        ok: true, action,
+        drafts: [
+          ...listDrafts(db, { status: 'draft', limit: input.limit ?? 50 }),
+          ...listDrafts(db, { status: 'accepted', limit: input.limit ?? 50 }),
+          ...listDrafts(db, { status: 'rejected', limit: input.limit ?? 50 }),
+        ],
+      };
+    }
+    if (action === 'skill_get') {
+      if (!caller.callerIsLead) return denied();
+      return { action, ...getSkillDraft(db, { id }) };
+    }
+    if (action === 'skill_save') {
+      if (!caller.callerIsLead) return denied();
+      return { action, ...saveSkillDraft(db, {
+        id: id || undefined, name: input.name, description: input.description, content: input.content,
+      }) };
+    }
+    if (action === 'skill_export') {
+      if (!caller.callerIsLead) return denied();
+      return { action, ...exportDraft(db, { id, force: input.force === true }) };
+    }
+    if (action === 'skill_delete') {
+      if (!caller.callerIsLead) return denied();
+      return { action, ...deleteSkillDraft(db, { id }) };
+    }
+
+    // ── 岗位/席位技能装载与卸载（仅根 Lead）──
+    if (action === 'post_skill_mount' || action === 'post_skill_unmount') {
+      if (!caller.callerIsLead) return denied();
+      const postId = String(input.post_id ?? '').trim();
+      const skill = String(input.name ?? input.skill ?? '').trim();
+      if (!postId) return { ok: false, action, reason: '需要 post_id' };
+      if (!skill) return { ok: false, action, postId, reason: '需要技能 id（name）' };
+      return runPostSkillAction(db, action, postId, skill, env);
+    }
+    if (action === 'seat_skill_mount' || action === 'seat_skill_unmount') {
+      if (!caller.callerIsLead) return denied();
+      const seatId = String(input.seat_id ?? '').trim();
+      const skill = String(input.name ?? input.skill ?? '').trim();
+      if (!seatId) return { ok: false, action, reason: '需要 seat_id' };
+      if (!skill) return { ok: false, action, seatId, reason: '需要技能 id（name）' };
+      return runSeatSkillAction(db, action, seatId, skill, env);
+    }
+
+    return { ok: false, action, id: id || undefined, reason: `未知看板动作：${action || '(空)'}` };
   } catch (e) {
-    return { ok: false, action, id, reason: String(e?.message ?? e) };
+    return { ok: false, action, id: id || undefined, reason: String(e?.message ?? e) };
+  }
+}
+
+async function runPostSkillAction(db, action, postId, skill, env) {
+  const args = action === 'post_skill_mount' ? { postId, mount: [skill] } : { postId, unmount: [skill] };
+  try {
+    const result = await updatePostSkills(db, args, { skills: env.get?.('skills') });
+    return { action, ...result };
+  } catch (e) {
+    return { ok: false, action, post_id: postId, reason: String(e?.message ?? e) };
+  }
+}
+
+async function runSeatSkillAction(db, action, seatId, skill, env) {
+  try {
+    const r = setSeatSkillMounted(db, { seatId, name: skill, mounted: action === 'seat_skill_mount' });
+    if (!r.ok) return { action, ...r };
+    if (r.changed) {
+      const refs = await recomputeSeatSkillRefs(db, seatId, env.get?.('skills'));
+      return { action, ok: true, ...r, refs };
+    }
+    return { action, ...r };
+  } catch (e) {
+    return { ok: false, action, seat_id: seatId, reason: String(e?.message ?? e) };
   }
 }

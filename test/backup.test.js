@@ -58,6 +58,10 @@ function makeCurrentDb(file) {
       VALUES('item-1','seat-1','session-1','recall',1);
       INSERT INTO b_skill_drafts(id,name,description,content,source_items,status,created_at,updated_at)
       VALUES('draft-1','backup-check','备份用草稿','内容','[]','draft',1,1);
+      INSERT INTO b_doc_revisions(doc_id,title,body,source_ref,replaced_at,replaced_by)
+      VALUES('doc-1','旧标题','旧正文',NULL,1,'lead');
+      INSERT INTO b_seat_skill_overrides(seat_id,name,mounted,updated_at)
+      VALUES('seat-1','skill-x',1,1);
     `);
   } finally { db.close(); }
 }

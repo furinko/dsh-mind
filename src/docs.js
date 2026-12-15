@@ -73,6 +73,67 @@ export function writeDoc(db, input = {}) {
 }
 
 /**
+ * 按 id 手动编辑文档：保留 id / owner / scope / created_at，改标题与正文时把旧版本存入修订表。
+ * 与 writeDoc 的区别：writeDoc 按 (scope,title) upsert，改标题会变成另一篇；编辑必须按 id 定位。
+ *
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {{id:string, title?:string, body?:string, sourceRef?:string, editor?:string, now?:number}} input
+ */
+export function updateDoc(db, input = {}) {
+  const id = String(input.id ?? '').trim();
+  if (!id) return { ok: false, reason: 'updateDoc 需要文档 id' };
+  const row = db.prepare('SELECT * FROM b_docs WHERE id = ?').get(id);
+  if (!row) return { ok: false, reason: `文档不存在：${id}` };
+  const title = input.title === undefined ? row.title : String(input.title ?? '').trim();
+  const body = input.body === undefined ? row.body : String(input.body ?? '').trim();
+  if (!title) throw new Error('文档标题不能为空');
+  if (title.length > TITLE_MAX) throw new Error(`文档标题超过 ${TITLE_MAX} 字`);
+  if (!body) throw new Error('文档正文不能为空');
+  const sourceRef = input.sourceRef === undefined ? row.source_ref : (input.sourceRef ?? null);
+  const now = input.now ?? Date.now();
+  const editor = String(input.editor ?? 'lead');
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const rev = db.prepare(`
+      INSERT INTO b_doc_revisions(doc_id, title, body, source_ref, replaced_at, replaced_by)
+      VALUES(?,?,?,?,?,?)
+    `).run(id, row.title, row.body, row.source_ref ?? null, now, editor);
+    db.prepare(`
+      UPDATE b_docs SET title = ?, body = ?, search_text = ?, source_ref = ?, updated_at = ? WHERE id = ?
+    `).run(title, body, docSearchText(title, body), sourceRef, now, id);
+    db.exec('COMMIT');
+    return { ok: true, id, action: 'updated', revisionId: Number(rev.lastInsertRowid), previousTitle: row.title };
+  } catch (e) {
+    try { db.exec('ROLLBACK'); } catch { /* 保留原始异常 */ }
+    throw e;
+  }
+}
+
+/** 列出某文档的历史版本摘要（不含旧正文，读全文按 revision id 另行查询）。 */
+export function listDocRevisions(db, { docId, limit = 20 } = {}) {
+  const rows = db.prepare(`
+    SELECT id, doc_id, title, source_ref, replaced_at, replaced_by
+    FROM b_doc_revisions WHERE doc_id = ? ORDER BY id DESC LIMIT ?
+  `).all(String(docId ?? ''), Math.max(1, Math.min(Number(limit) || 20, 100)));
+  return rows.map((r) => ({
+    id: Number(r.id), docId: r.doc_id, title: r.title, sourceRef: r.source_ref ?? null,
+    replacedAt: Number(r.replaced_at), replacedBy: r.replaced_by ?? null,
+  }));
+}
+
+/** 列出最近文档元数据（不含正文；给看板列表用）。 */
+export function listDocs(db, { limit = 50 } = {}) {
+  const rows = db.prepare(`
+    SELECT id, title, scope_kind, scope_id, owner, source_ref, created_at, updated_at
+    FROM b_docs ORDER BY updated_at DESC LIMIT ?
+  `).all(Math.max(1, Math.min(Number(limit) || 50, 200)));
+  return rows.map((r) => ({
+    id: r.id, title: r.title, scope: scopeKey(r.scope_kind, r.scope_id), owner: r.owner,
+    sourceRef: r.source_ref ?? null, createdAt: Number(r.created_at), updatedAt: Number(r.updated_at),
+  }));
+}
+
+/**
  * 检索文档。空查询 = 按更新时间倒序列出（浏览）。
  *
  * @param {import('node:sqlite').DatabaseSync} db

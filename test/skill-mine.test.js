@@ -1,11 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openIndex } from '../src/db.js';
 import { write } from '../src/memory.js';
-import { skillCandidates, draftSkill, listDrafts, exportDraft } from '../src/skill-mine.js';
+import {
+  skillCandidates, draftSkill, listDrafts, exportDraft,
+  saveSkillDraft, getSkillDraft, deleteSkillDraft,
+} from '../src/skill-mine.js';
 
 const base = (over = {}) => ({
   kind: 'lesson', sourceType: 'verified', evidence: '实测两次',
@@ -122,4 +125,61 @@ test('有步骤的草稿 quality=ok', () => {
   const d = draftSkill(db, { itemId: a.id });
   assert.equal(d.quality, 'ok');
   db.close();
+});
+
+test('手动技能 CRUD：新建/编辑/导出/改已导出（备份旧版）/引用时拒绝删除；内建与同名不可占用', () => {
+  const home = mkdtempSync(join(tmpdir(), 'mind-home-manual-'));
+  const prev = process.env.DSH_HOME;
+  process.env.DSH_HOME = home;
+  const db = openIndex(':memory:');
+  try {
+    const builtin = saveSkillDraft(db, {
+      name: 'mind-workflow', description: '冒充内建', content: '## 步骤\n1. x',
+    });
+    assert.equal(builtin.ok, false);
+    assert.match(builtin.reason, /内建只读/);
+
+    const created = saveSkillDraft(db, {
+      name: 'release-checklist', description: '发布前检查时加载',
+      content: '## 什么时候用\n发布前。\n\n## 怎么做\n1. 跑回归。',
+    });
+    assert.equal(created.ok, true, created.reason);
+    assert.equal(created.action, 'added');
+    const full = getSkillDraft(db, { id: created.id });
+    assert.equal(full.ok, true);
+    assert.match(full.content, /^---\nname: release-checklist\ndescription: 发布前检查时加载\n---/);
+    const dup = saveSkillDraft(db, { name: 'release-checklist', description: '重复', content: '## x' });
+    assert.equal(dup.ok, false);
+    assert.match(dup.reason, /同名/);
+
+    const exported = exportDraft(db, { id: created.id });
+    assert.equal(exported.ok, true, exported.reason);
+    const file = exported.file;
+    assert.equal(existsSync(file), true);
+    const edited = saveSkillDraft(db, {
+      id: created.id, name: 'release-checklist', description: '发布前检查时加载',
+      content: '## 什么时候用\n发布或回滚前。\n\n## 怎么做\n1. 跑回归。\n2. 写回滚步骤。',
+    });
+    assert.equal(edited.ok, true, edited.reason);
+    assert.equal(edited.action, 'updated');
+    assert.ok(edited.syncedFile?.backup, '已导出技能编辑时必须备份旧文件');
+    assert.match(readFileSync(file, 'utf8'), /写回滚步骤/);
+
+    // 被岗位卡引用时拒绝删除
+    db.prepare("INSERT INTO b_posts(post_id,status,reason,skills,scanned_at) VALUES('p1','ok',NULL,?,1)")
+      .run(JSON.stringify(['release-checklist']));
+    const blocked = deleteSkillDraft(db, { id: created.id });
+    assert.equal(blocked.ok, false);
+    assert.match(blocked.reason, /仍被引用/);
+    db.prepare("DELETE FROM b_posts WHERE post_id='p1'").run();
+    const removed = deleteSkillDraft(db, { id: created.id });
+    assert.equal(removed.ok, true, removed.reason);
+    assert.equal(removed.removedFile, true);
+    assert.equal(existsSync(file), false);
+    assert.equal(getSkillDraft(db, { id: created.id }).ok, false);
+  } finally {
+    db.close();
+    process.env.DSH_HOME = prev;
+    rmSync(home, { recursive: true, force: true });
+  }
 });

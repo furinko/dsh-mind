@@ -642,3 +642,117 @@ test('看板重做·记忆：搜索走只读快照查询，类型筛选在前端
   assert.match(root.textContent, /i_2/);
   assert.match(root.textContent, /摘要来自只读快照/);
 });
+
+test('看板重做·档案：快照只给元数据，点击读取正文、编辑并保存走认证动作', async () => {
+  const calls = [];
+  const doc = { id: 'd_ui_1', title: '旧文档', scope: 'project:repos', owner: 'lead', updatedAt: clock };
+  const boardAction = async (sessionId, input) => {
+    calls.push({ sessionId, input });
+    if (input.action === 'doc_get') {
+      return {
+        ok: true, action: 'doc_get',
+        doc: { id: 'd_ui_1', title: '旧文档', body: '旧正文内容', scope: 'project:repos', sourceRef: '', updatedAt: clock },
+        revisions: [],
+      };
+    }
+    if (input.action === 'doc_save') return { ok: true, action: 'doc_save', id: input.id, action2: 'updated' };
+    return { ok: false, reason: '未预期动作' };
+  };
+  const base = snapshot();
+  const board = mountBoard({
+    boardAction,
+    snapshotData: { docs: { total: 1, recent: [doc] }, skills: { builtins: [], drafts: [] } },
+  });
+  await tick();
+  const root = board.host;
+  qa(root, 'nav button').find((b) => b.textContent?.includes('档案')).click();
+  await tick();
+  assert.match(root.textContent, /旧文档/);
+  q(root, '[data-mind-doc-item="d_ui_1"]').click();
+  await tick();
+  assert.equal(calls[0].input.action, 'doc_get');
+  assert.equal(q(root, '[data-mind-doc-title]').value, '旧文档');
+  const title = q(root, '[data-mind-doc-title]');
+  const body = q(root, '[data-mind-doc-body]');
+  title.value = '新标题';
+  title.dispatchEvent(new board.window.Event('change'));
+  body.value = '新正文加工后的内容';
+  body.dispatchEvent(new board.window.Event('change'));
+  await tick();
+  q(root, '[data-mind-doc-save]').click();
+  await tick();
+  const save = calls.find((c) => c.input.action === 'doc_save');
+  assert.ok(save, '点击保存必须调用 doc_save 认证动作');
+  assert.equal(save.input.id, 'd_ui_1');
+  assert.equal(save.input.title, '新标题');
+  assert.equal(save.input.body, '新正文加工后的内容');
+  assert.match(statusText(root), /文档已保存/);
+});
+
+test('看板重做·技能：可新建草稿、保存、导出/删除与岗位/席位装载卸载按钮都走认证动作', async () => {
+  const calls = [];
+  const boardAction = async (sessionId, input) => {
+    calls.push({ sessionId, input });
+    if (input.action === 'skill_save') return { ok: true, action: 'skill_save', id: 'sd_ui_new', name: input.name, action2: 'added' };
+    if (input.action === 'skill_export') return { ok: true, action: 'skill_export', file: 'C:/skills/demo/SKILL.md' };
+    if (input.action === 'skill_delete') return { ok: true, action: 'skill_delete', name: 'demo', removedFile: true };
+    if (input.action === 'skill_get') return { ok: true, action: 'skill_get', id: input.id, name: 'demo', description: '演示', content: '## 正文', status: 'draft', updatedAt: clock };
+    if (input.action === 'post_skill_mount' || input.action === 'post_skill_unmount') return { ok: true, action: input.action, skills: [] };
+    if (input.action === 'seat_skill_mount' || input.action === 'seat_skill_unmount') return { ok: true, action: input.action, seatId: input.seat_id, changed: true, effective: [] };
+    return { ok: false, reason: '未预期动作' };
+  };
+  const base = snapshot();
+  const board = mountBoard({
+    boardAction,
+    snapshotData: {
+      skills: {
+        builtins: [{ name: 'mind-verify', description: '验证与取证', readOnly: true }],
+        drafts: [{ id: 'sd_demo', name: 'demo', description: '演示', status: 'draft', updatedAt: clock }],
+      },
+      people: {
+        ...base.people,
+        posts: [{ postId: 'plugin-eng', status: 'ok', reason: null, skills: ['demo'] }],
+        seats: [{ ...base.people.seats[0], effectiveSkills: ['demo'], skillOverrides: [] }],
+      },
+    },
+  });
+  await tick();
+  const root = board.host;
+  qa(root, 'nav button').find((b) => b.textContent?.includes('技能')).click();
+  await tick();
+  assert.match(root.textContent, /mind-verify/);
+  assert.match(root.textContent, /只读/);
+  q(root, '[data-mind-skill-new]').click();
+  await tick();
+  const name = q(root, '[data-mind-skill-name]');
+  const desc = q(root, '[data-mind-skill-description]');
+  const content = q(root, '[data-mind-skill-content]');
+  name.value = 'demo-skill';
+  name.dispatchEvent(new board.window.Event('change'));
+  desc.value = '演示技能';
+  desc.dispatchEvent(new board.window.Event('change'));
+  content.value = '## 怎么做\n1. 做一步。';
+  content.dispatchEvent(new board.window.Event('change'));
+  await tick();
+  q(root, '[data-mind-skill-save]').click();
+  await tick();
+  const saved = calls.find((c) => c.input.action === 'skill_save');
+  assert.ok(saved, '新建技能保存必须调用 skill_save');
+  assert.equal(saved.input.name, 'demo-skill');
+  assert.match(saved.input.content, /做一步/);
+  // 岗位/席位装载卸载表单
+  const pid = q(root, '[data-mind-post-id]'); const ps = q(root, '[data-mind-post-skill]');
+  pid.value = 'plugin-eng'; pid.dispatchEvent(new board.window.Event('change'));
+  ps.value = 'demo'; ps.dispatchEvent(new board.window.Event('change'));
+  await tick();
+  q(root, '[data-mind-post-mount]').click();
+  await tick();
+  assert.ok(calls.some((c) => c.input.action === 'post_skill_mount' && c.input.post_id === 'plugin-eng' && c.input.name === 'demo'));
+  const sid = q(root, '[data-mind-seat-id]'); const ss = q(root, '[data-mind-seat-skill]');
+  sid.value = 'art-p1'; sid.dispatchEvent(new board.window.Event('change'));
+  ss.value = 'demo'; ss.dispatchEvent(new board.window.Event('change'));
+  await tick();
+  q(root, '[data-mind-seat-unmount]').click();
+  await tick();
+  assert.ok(calls.some((c) => c.input.action === 'seat_skill_unmount' && c.input.seat_id === 'art-p1' && c.input.name === 'demo'));
+});

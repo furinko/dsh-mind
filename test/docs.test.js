@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { openIndex } from '../src/db.js';
-import { writeDoc, searchDocs, getDoc, docCount } from '../src/docs.js';
+import { writeDoc, updateDoc, searchDocs, getDoc, docCount, listDocs, listDocRevisions } from '../src/docs.js';
 
 const viewer = { member: 'lead', projects: ['gameX'], lead: false };
 
@@ -58,4 +58,39 @@ test('文档：缺标题/正文要响亮报错', () => {
   assert.throws(() => writeDoc(db, { title: '', body: 'x' }), /标题/);
   assert.throws(() => writeDoc(db, { title: 'x', body: '  ' }), /正文/);
   db.close();
+});
+
+test('updateDoc：按 id 修改（含改标题）保持 id/owner/scope，旧版正文进修订表，FTS 同步', () => {
+  const db = openIndex(':memory:');
+  try {
+    const allSeer = { member: 'lead', lead: true, projects: ['gameX'] };
+    const a = writeDoc(db, {
+      title: '旧标题', body: '苹果香蕉配方', scope: 'project:gameX', sourceRef: 'doc-old.md', owner: 'lead', now: 10,
+    });
+    assert.equal(a.action, 'added');
+    const updated = updateDoc(db, {
+      id: a.id, title: '新标题', body: '齿轮螺丝规格', sourceRef: 'doc-new.md', editor: 'session-1', now: 20,
+    });
+    assert.equal(updated.ok, true);
+    assert.equal(updated.id, a.id, '改标题也必须保持同一 id');
+    assert.equal(updated.action, 'updated');
+    const doc = getDoc(db, { id: a.id, viewer: allSeer });
+    assert.equal(doc.title, '新标题');
+    assert.equal(doc.body, '齿轮螺丝规格');
+    assert.equal(doc.sourceRef, 'doc-new.md');
+    assert.equal(doc.updatedAt, 20);
+    assert.equal(searchDocs(db, { query: '齿轮螺丝规格', viewer: allSeer }).docs[0].id, a.id);
+    assert.equal(searchDocs(db, { query: '苹果香蕉配方', viewer: allSeer }).docs.length, 0, '旧正文不得留在 FTS');
+    const revs = listDocRevisions(db, { docId: a.id });
+    assert.equal(revs.length, 1);
+    assert.equal(revs[0].title, '旧标题');
+    assert.equal(revs[0].replacedBy, 'session-1');
+    const oldBody = db.prepare('SELECT body FROM b_doc_revisions WHERE doc_id = ?').get(a.id).body;
+    assert.equal(oldBody, '苹果香蕉配方');
+    const listed = listDocs(db);
+    assert.equal(listed[0].id, a.id);
+    assert.equal(listed[0].title, '新标题');
+    assert.equal(updateDoc(db, { id: 'd_missing', body: 'x' }).ok, false);
+    assert.throws(() => updateDoc(db, { id: a.id, body: '   ' }), /正文不能为空/);
+  } finally { db.close(); }
 });

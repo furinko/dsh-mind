@@ -17,6 +17,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { rebuildOrphans } from './db.js';
 import { setSkillRefs } from './org.js';
+import { allSeatSkillOverrides, applySeatSkillOverrides } from './skill-mounts.js';
 
 /**
  * 模板要求的**必需**段落。
@@ -151,6 +152,68 @@ export async function createPostCard(db, input = {}, opts = {}) {
     };
   } catch (e) {
     return { ok: false, post_id: checked.id, file, reason: `岗位卡已写入，但重索引失败：${e?.message ?? e}` };
+  }
+}
+
+/**
+ * 受控修改岗位卡的 `## 技能` 清单（岗位级装载/卸载）：只替换这一节，保留身份/规则原文，
+ * 写前 parseCard 自检，写后立即 indexPosts；席位级 overrides 在重扫时继续生效。
+ * 旧卡文件复制到 `.backup/<post>-<timestamp>.md`（目录由扫描器跳过 .md 以外的隐藏目录）。
+ */
+export async function updatePostSkills(db, { postId, mount = [], unmount = [] } = {}, opts = {}) {
+  const id = String(postId ?? '').trim();
+  const dir = opts.dir ?? postsDir();
+  const found = scanPostsDir(dir).cards.find((c) => c.post_id === id);
+  if (!found) return { ok: false, post_id: id, reason: `岗位卡不存在：${id || '(空)'}` };
+  if (!found.ok) return { ok: false, post_id: id, reason: `岗位卡解析失败，拒绝改技能：${found.reason ?? '未知原因'}` };
+  const file = join(dir, found.file);
+  const raw = readFileSync(file, 'utf8');
+  const current = found.skills ?? [];
+  const mounts = [...new Set((Array.isArray(mount) ? mount : []).map((s) => String(s ?? '').trim()).filter(Boolean))];
+  const unmounts = new Set((Array.isArray(unmount) ? unmount : []).map((s) => String(s ?? '').trim()).filter(Boolean));
+  for (const s of mounts) {
+    if (!/^[^\s`]+$/.test(s)) return { ok: false, post_id: id, reason: `技能 id 不合法：${s}` };
+  }
+  const next = [];
+  for (const s of current) if (!unmounts.has(s) && !next.includes(s)) next.push(s);
+  for (const s of mounts) {
+    if (next.includes(s)) continue;
+    if (unmounts.has(s)) return { ok: false, post_id: id, reason: `技能 ${s} 不能同时装载与卸载` };
+    next.push(s);
+  }
+  if (next.length === current.length && next.every((s, i) => s === current[i])) {
+    return { ok: true, post_id: id, skills: next, action: 'unchanged' };
+  }
+  const skillsYaml = ['skills:', ...next.map((s) => `  - ${s}`)].join('\n');
+  const heading = '## 技能';
+  const hAt = raw.indexOf(heading);
+  if (hAt < 0) return { ok: false, post_id: id, reason: '岗位卡缺 `## 技能` 段，拒绝盲改' };
+  const afterHeading = raw.indexOf('\n', hAt + heading.length);
+  const tail = afterHeading >= 0 ? raw.slice(afterHeading + 1) : '';
+  const nextHeadingRel = tail.search(/^## /m);
+  const rest = nextHeadingRel >= 0 ? tail.slice(nextHeadingRel) : '';
+  const before = raw.slice(0, afterHeading + 1);
+  const nextText = `${before}\n\`\`\`yaml\n${skillsYaml}\n\`\`\`\n${rest ? `\n${rest}` : ''}`;
+  const parsed = parseCard(nextText);
+  if (!parsed.ok || parsed.id !== id || JSON.stringify(parsed.skills) !== JSON.stringify(next)) {
+    return { ok: false, post_id: id, reason: `改技能后的岗位卡未通过解析自检：${parsed.reason ?? '技能清单不一致'}` };
+  }
+  try {
+    mkdirSync(join(dir, '.backup'), { recursive: true });
+    writeFileSync(join(dir, '.backup', `${id}-${Date.now()}.md`), raw, { encoding: 'utf8', flag: 'wx' });
+  } catch { /* 备份失败不阻止修改，但原内容仍在内存可重试；保留错误由写入阶段暴露 */ }
+  writeFileSync(file, nextText, 'utf8');
+  try {
+    const indexed = await indexPosts(db, { dir, skills: opts.skills });
+    return {
+      ok: true, post_id: id, file, action: 'updated', mounted: mounts.filter((s) => !current.includes(s)),
+      unmounted: [...unmounts].filter((s) => current.includes(s)), skills: next, indexed: {
+        total: indexed.total, ok: indexed.ok, invalid: indexed.invalid,
+        resolved: indexed.resolved, unresolved: indexed.unresolved,
+      },
+    };
+  } catch (e) {
+    return { ok: false, post_id: id, file, reason: `岗位卡已更新，但重索引失败：${e?.message ?? e}` };
   }
 }
 
@@ -434,12 +497,15 @@ export async function indexPosts(db, opts = {}) {
   let resolved = 0;
   let unresolved = 0;
   const canAsk = Boolean(opts.skills && typeof opts.skills.get === 'function');
+  const overridesBySeat = allSeatSkillOverrides(db);
 
   for (const s of seats) {
     const card = byId.get(s.post_id);
     if (!card || !card.ok) { setSkillRefs(db, s.seat_id, [], 0); continue; }   // 卡缺失/坏了：清空，理由由 b_posts 表达
+    // 岗位卡技能是默认清单；席位级覆盖（追加/停用）只影响该席位。
+    const effective = applySeatSkillOverrides(card.skills, overridesBySeat.get(s.seat_id) ?? []);
     const refs = [];
-    for (const name of card.skills) {
+    for (const name of effective) {
       let hit;
       if (canAsk) {
         try { hit = await opts.skills.get(name); } catch { hit = undefined; }

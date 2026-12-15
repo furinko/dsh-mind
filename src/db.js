@@ -21,7 +21,7 @@ import { DDL_DISCUSSION, DDL_DISCUSSION_V15 } from './discussion-store.js';
  * 为什么远端那几级整体后移两级：真库已经是 16 且带讨论表、没有 embedding 列；
  * 若把 embedding 留在 15，16 的库会认为"已迁完"而永远拿不到这两列。
  */
-export const SCHEMA_VERSION = 24;
+export const SCHEMA_VERSION = 25;
 
 /**
  * 文档层（v19）：长文知识，与 `b_items` 分开存。
@@ -134,6 +134,32 @@ CREATE TABLE IF NOT EXISTS b_skill_drafts (
 CREATE UNIQUE INDEX IF NOT EXISTS b_skill_drafts_name ON b_skill_drafts(name);
 `;
 
+/** v25：文档手动修改前保存旧版本，便于追责与回滚。 */
+const DDL_DOC_REVISIONS = `
+CREATE TABLE IF NOT EXISTS b_doc_revisions (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  doc_id      TEXT NOT NULL,
+  title       TEXT NOT NULL,
+  body        TEXT NOT NULL,
+  source_ref  TEXT,
+  replaced_at INTEGER NOT NULL,
+  replaced_by TEXT
+);
+CREATE INDEX IF NOT EXISTS b_doc_revisions_doc ON b_doc_revisions(doc_id, replaced_at);
+`;
+
+/** v25：席位级技能覆盖（mounted=1 追加，mounted=0 停用岗位继承的技能）。 */
+const DDL_SEAT_SKILL_OVERRIDES = `
+CREATE TABLE IF NOT EXISTS b_seat_skill_overrides (
+  seat_id    TEXT NOT NULL,
+  name       TEXT NOT NULL,
+  mounted    INTEGER NOT NULL CHECK (mounted IN (0,1)),
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (seat_id, name)
+);
+CREATE INDEX IF NOT EXISTS b_seat_skill_overrides_seat ON b_seat_skill_overrides(seat_id);
+`;
+
 /**
  * 建"只靠 DDL、不走迁移梯子"的几张表。
  *
@@ -147,6 +173,8 @@ function ensureExtraTables(db) {
   db.exec(DDL_NOT_APPLICABLE);
   db.exec(DDL_ACCESS_LOG);
   db.exec(DDL_SKILL_DRAFTS);
+  db.exec(DDL_DOC_REVISIONS);
+  db.exec(DDL_SEAT_SKILL_OVERRIDES);
 }
 
 /** scope 的种类。`org` 全局；`project` 项目内；`seat` 席位私有；`post` 岗位级（跨项目）。 */
@@ -501,6 +529,8 @@ const ALL_TABLES = [
   'b_project_discussion',
   // v19–v23：文档层、档案候选、负信号、访问台账、技能草稿（v17/v18 只是加列，不新增表）
   'b_docs', 'b_docs_fts', 'b_doc_candidates', 'b_not_applicable', 'b_access_log', 'b_skill_drafts',
+  // v25：文档旧版本、席位技能覆盖
+  'b_doc_revisions', 'b_seat_skill_overrides',
 ];
 
 /**
@@ -718,6 +748,7 @@ export const REQUIRED_SCHEMA_OBJECTS = [
   // v19–v23 的文档层与负信号（`b_docs_fts` 同样是虚拟表，shadow 表不列）
   'table:b_docs', 'table:b_docs_fts', 'table:b_doc_candidates', 'table:b_not_applicable',
   'table:b_access_log', 'table:b_skill_drafts',
+  'table:b_doc_revisions', 'table:b_seat_skill_overrides',
   // 索引（`b_items_live` 被 `catalog()` 的 INDEXED BY 点名，缺了必炸）
   'index:b_items_scope', 'index:b_items_live', 'index:b_items_pinned', 'index:b_items_cold',
   'index:b_edges_to', 'index:b_intents_state', 'index:b_intents_project',
@@ -727,6 +758,7 @@ export const REQUIRED_SCHEMA_OBJECTS = [
   'index:b_seats_project', 'index:b_seats_post', 'index:b_skill_refs_seat',
   'index:b_docs_scope', 'index:b_doc_candidates_open',
   'index:b_access_item', 'index:b_access_seat', 'index:b_skill_drafts_name',
+  'index:b_doc_revisions_doc', 'index:b_seat_skill_overrides_seat',
   // 触发器：FTS 同步靠它们；缺了不报错，但检索会静默停在旧内容
   'trigger:b_items_ai', 'trigger:b_items_ad', 'trigger:b_items_au',
   'trigger:b_docs_ai', 'trigger:b_docs_ad', 'trigger:b_docs_au',
@@ -858,6 +890,11 @@ function ensureSchema(db) {
   if (current === 23) {
     migrateFrom23(db);                 // v24 检索分词：重算 search_text 并重建 FTS
     current = 24;
+  }
+  if (current === 24) {
+    db.exec(DDL_DOC_REVISIONS);        // v25 文档旧版本表
+    db.exec(DDL_SEAT_SKILL_OVERRIDES); // v25 席位级技能覆盖表
+    current = 25;
   }
   if (current === SCHEMA_VERSION) {
     // 版本号**只在梯子走完之后写一次**，各级迁移自己不写：
