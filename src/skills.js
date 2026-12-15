@@ -2,7 +2,7 @@
  * dsh-mind 自产技能。
  *
  * 为什么注册成**运行时技能**而不是建 `.dsh/skills/` 目录：
- * - 默认根是**按 cwd 的 git 根**发现的（`.dsh/skills`、`.agents/skills`），用户很可能从 `C:\Users\kuro\.dsh`
+ * - 默认根是**按 cwd 的 git 根**发现的（`.dsh/skills`、`.agents/skills`），用户很可能从 `C:\Users\<user>\.dsh`
  *   启动会话 ⇒ git 根 = 用户目录，那份技能跟"项目"根本没有关系；
  * - 放在 `<repo>/.dsh/skills/` 里，`ctx.skills` 断线时它**静默消失**，且每次迁移要重新扫；
  * - `ctx.skills.register()` 是宿主自己的入口，不需要另建第二套目录约定，也不用给 profile 改配置。

@@ -70,10 +70,10 @@ guard 放行 `read / read_image / glob / grep`、必要的 `org bind/list`、`in
 
 ### 真库备份、副本迁移与重载
 
-- 在线一致性备份：`C:\Users\kuro\.dsh\mind-data\private\backup\mind-index-2026-12-07T09-12-31-263Z-2ca89b1446c5.db`。
-- 备份时源库为 v14；源库与备份均 `integrity_check=ok`；160 条 `b_items` 及既有权威表逐项相等；`b_project_discussion` 在旧库中明确为“不适用（缺表）”，不是伪报 0 行。
-- `scripts/preflight-migrate.mjs` 只打开系统临时目录中的副本，v14 → v15 为 `pass` / exit 0；160/160 条记忆 id、多重集 hash 与 vocab 均一致，源库未改。
-- desktop profile 的 `node_modules/dsh-mind` 已核实为 Junction，目标 `C:\Users\kuro\.dsh\repos\dsh-mind`。
+- 在线一致性备份：已完成；快照路径属本机运维记录，不写入仓库。
+- 备份时源库为 v14；源库与备份均 `integrity_check=ok`；`b_items` 及既有权威表逐项相等；`b_project_discussion` 在旧库中明确为“不适用（缺表）”，不是伪报 0 行。
+- `scripts/preflight-migrate.mjs` 只打开系统临时目录中的副本，v14 → v15 为 `pass` / exit 0；记忆 id、多重集 hash 与 vocab 均一致，源库未改。
+- desktop profile 的 `node_modules/dsh-mind` 已核实为 Junction，指向本仓库克隆目录（路径不入库）。
 - 2026-12-07 的 `include:dsh-mind` 禁用与启用均返回 `application=applied`、`warnings=[]`；没有重启整机。上述加载证据只对应当时的 v15；最终 v16 的备份/中态漂移与真实加载见下一节，不混为同一时点。
 - 重载后读取现有 Web GUI 同一地址的 `/mind-board/snapshot`，HTTP 200，`schemaVersion=15`，既有任务/席位/项目仍可见。
 - 根 Lead 随后通过真实 `discussion post` 在 `repos` 写入 `seq=1`，正文含唯一标记 `P9-LIVE-d2160978-001`；以同一 `client_id=p9-live-d2160978-001` 重发返回 `created=false` 且仍为 `seq=1`。art-p1 另用 `node:sqlite` **readOnly** 打开真库，实读 `user_version=15`、`repos` 仅 1 行，kind=discussion，dedup_key=`["client","p9-live-d2160978-001"]`；只读查询 exit 0，没有调用 `openIndex()`。这是真实工具发送与持久化证据，仍不是 GUI 点击证据。
@@ -83,8 +83,8 @@ guard 放行 `read / read_image / glob / grep`、必要的 `org bind/list`、`in
 - Lead 对最终代码提交 `0c7878f` 独立复跑 **439/439**、`SMOKE OK`。禁用→启用 `include:dsh-mind` 均 `application=applied`；`http://127.0.0.1:6028/mind-board/snapshot` 随后出现 `discussionSeq / discussionActivityAt`，证明最终 Host 而不是旧中态已加载。
 - **真实工具回复**：repos discussion `seq=1`（P9-LIVE-d2160978-001）→ t10 `dispatch seq=2` → `receipt seq=3`。回复确认看到唯一标记且未修改文件；重复 reply 返回 `existing=true / dispatched=false`，`after=3` 无新增；重载后原消息仍在。t10 已由 Lead close done。
 - **真实 GUI 回复**：用户在现有 6028 页面发送 `P9-GUI-001` → `discussion seq=4`；点击指定 art-p1 后形成 t11 `dispatch seq=5` → `receipt seq=6`，正文逐字为“已看到 P9-GUI-001”，`submitAuth=session`；刷新后原讨论与回复持久化，t11 已由 Lead close done。
-- art-p1 通过生产 `intent show` 读回 t10/t11 的结果、attempt=1 与 done 验收；再用 `node:sqlite` **readOnly** 独立读取真库，确认 `user_version=16`、repos 恰有 seq1…6 且每个意图只有一对 dispatch/receipt，receipt 原始 body 均为 NULL（正文继续由 attempts 投影）。八张权威表实数：items 169、seats 4、intents 11、attempts 10、projects 3、project_events 14、team_links 0、discussion 6。
-- 2026-12-08 的在线备份为 `C:\Users\kuro\.dsh\mind-data\private\backup\mind-index-2026-12-08T08-50-03-361Z-c5a62e7a48b2.db`，备份时八表逐项一致。由于当时真库已被某个中态迁到 v16，副本预检按设计返回 exit 2（当前版本不重复迁移），**这不是 v15→v16 的 pass 证据**；最终 Host 的加载证据来自上述 applied 与新增字段实读。
+- art-p1 通过生产 `intent show` 读回 t10/t11 的结果、attempt=1 与 done 验收；再用 `node:sqlite` **readOnly** 独立读取真库，确认 `user_version=16`、repos 的讨论序号连续且每个意图只有一对 dispatch/receipt，receipt 原始 body 均为 NULL（正文继续由 attempts 投影）；八张权威表逐项一致。
+- 2026-12-08 的在线备份已完成，备份时八表逐项一致（具体快照文件名不入库）。由于当时真库已被某个中态迁到 v16，副本预检按设计返回 exit 2（当前版本不重复迁移），**这不是 v15→v16 的 pass 证据**；最终 Host 的加载证据来自上述 applied 与新增字段实读。
 
 ## 尚未验证与后续阶段
 
@@ -172,7 +172,7 @@ guard 放行 `read / read_image / glob / grep`、必要的 `org bind/list`、`in
   - effect cleanup 只 `generation++` 不置空 `inFlight.current` → 换代那条红。
 - 全量：`node --test "test/*.test.js"` → **448 pass / 0 fail**（442 基线 + 6 新增）。
 - `node scripts/smoke.mjs` → `SMOKE OK`。
-- 执行环境 Node **v26.13.1**（本机 `node` 不在 PATH，用 `D:\nodejs\node.exe`）。DOM 用 `linkedom 0.18.15`（devDependencies）。
+- 执行环境 Node **v26.13.1**（本机 `node` 不在 PATH，使用其绝对路径启动）。DOM 用 `linkedom 0.18.15`（devDependencies）。
 
 ### 未覆盖边界
 

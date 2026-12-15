@@ -6,7 +6,7 @@
 
 遵守父目录 `AGENTS.md`：**v3 直接在 `dsh-mind` 上开发、验证、提交**（2026-11-30 起；`<legacy-dev-checkout>` 那份独立开发检出已删除）。桌面 profile 的 `node_modules/dsh-mind` 是 junction 指向本仓库，所以磁盘改动对下次重启即生效——"源码已改"不等于"当前 GUI 已加载"，后者仍要看重启后的实机证据。
 
-> ⚠️ **2026-12-03 复核**：`dsh-mind` 是 **v3 目录（`package.json` 3.0.0-alpha.1，分支 `main`）**，桌面 profile 的 `dsh-mind` junction 指向 `C:/Users/kuro/.dsh/repos/dsh-mind`。此前实跑确认：
+> ⚠️ **2026-12-03 复核**：`dsh-mind` 是 **v3 目录（`package.json` 3.0.0-alpha.1，分支 `main`）**，桌面 profile 的 `dsh-mind` junction 指向本仓库的克隆目录（具体路径随机器而异，不入库）。此前实跑确认：
 > · 仓库没有 `components/` 目录（board/guard/kernel 不再是独立联结点）；
 > · 当前 `package.json` 导出 `.`、`./client` 与 `./package.json`，没有 board 的独立导出；
 > · 「三个组件装配」这类说法、`components/board/test/*` 与 `client-harness.mjs` 这两条验证命令**都属 v2，在 v3 下确实不存在**——处置见下节勘误表。

@@ -1,24 +1,22 @@
 # 当前状态（v3）
 
-Updated: 2026-12-15（备份对账扩到 v19–v23 新表之后；其余数字快照仍为 2026-12-14）。**本文件只写"现在是什么样"，历史见 git 与本地完整历史标签。**
+Updated: 2026-12-15（备份对账扩到 v19–v23 新表之后）。**本文件只写代码与契约的现状；不记录任何本机运行数据——真库计数、本机路径、备份文件名、个人记忆 id 都不入库。历史见 git 与本地标签。**
 
 ---
 
-## 一、数字（2026-12-10 P10/P11 与 Lead 复验之后；历史累计项保留原口径）
+## 一、仓库可验证的事实
 
 ```
-分支 main（2026-12-14 已推送，origin/main = 558190e；合并前本地状态留在标签 backup-local-main-2026-12-14；领先/落后引用前重跑 git rev-list --left-right --count main...origin/main）
-版本 3.0.0-alpha.1 · 测试 532 全绿（含 P10 两条 FTS 回归、Lead 席位作用域、openIndex 结构证明与远端 33 提交的合并回归，2026-12-14 实测）
-真库 ~/.dsh/mind-data/mind-index.db · schema **v23**（2026-12-14 重启时已由 v16 沿梯子迁到 23，六张新表与三处新列齐）；运行中的插件就是 558190e
-b_items 206（active 164；superseded 38 / retired 4，历史保留不物理删除）· b_docs 0 · health status=ok、orphans 0、无效边 0、重复组 0
-b_seats 4（probe-owner 已归档）· b_intents 14 · b_projects 3（repos active，mind-no-handoff-probe cancelled，starport-dash done）· b_project_events 23 · b_attempts 15 · b_project_discussion 6（两条真实讨论与各自唯一 dispatch/receipt）
+分支 main（只保留这一条；合并前的本地状态只用本地标签保存，不入库）
+版本 3.0.0-alpha.1 · 测试全部通过（2026-12-14 合并后 532 条；2026-12-15 备份对账新增 2 条后 534 条，本机实测；含 FTS、席位作用域、openIndex 结构证明与合并回归）
+schema 目标 **v23**（讨论时间线 v15/v16 + 语义通道两列 v17 + 交接契约列 v18 + v19–v23 文档层/档案候选/负信号/访问台账/技能草稿）
 工具面 14 个名字：12 个实装 + 2 个指路空壳
   实装 remember / recall / forget / correct / status / org / intent / discussion / document / promote / report / skill_mine
   空壳 artifact → intent submit / show、delegate → intent delegate（同一动作不开第二个入口）
 装配：2 段固定文本（目录层 mind:catalog · 提炼指令 mind:extract）+ **3 张自产技能**
   mind-memory（记忆怎么用）· mind-org（席位与派活）· mind-workflow（接需求走的标准流程）
   当前上下文由 mind:catalog 确定性提供；recall search/continue 由模型理解意图后按需调用
-运行边界：P0–P7 已装载并做生产核验；P8a 技能已重载并读回；P8b 两类真实新根会话样本经 t-8 独立复核并由 Lead 验收；三屏点击未自动验证
+运行边界：工具与装配有自动化测试覆盖；真实宿主装载、真实 GUI 点击等本机验收结论只留本机，不写进仓库
 ```
 
 ## 一·五、已完成切片（一行一条；过程、证据与当时的未验证边界在 git 提交里）
@@ -36,7 +34,7 @@ b_seats 4（probe-owner 已归档）· b_intents 14 · b_projects 3（repos acti
 | P8 低信息输入 | 缺交接时只问**一个**关键澄清；不按用户句式硬路由 |
 | P9 讨论区 | 单一时间线 `(project_id, seq)`；receipt 由 `b_attempts` 投影，不存第二份正文 |
 | P10 召回评测 | 两套：`scripts/eval.mjs` 用仓内 18 条种子 + 20 条查询，Recall@5 **0.882**、误召回 0.333、串项目 0，已并入 `npm test` 当闸（<0.85 红）；`scripts/eval-recall.mjs` 打本机 golden（不入仓），真实组 **80%** / 释义组 **70%** / crash 0（2026-12-10） |
-| P11 真库维护 | 补证据边、去重、分支时点事实更正；首条 actionable 条目 `i_e0fd713d` |
+| P11 真库维护 | 补证据边、去重、分支时点事实更正等维护动作已实测可用 |
 
 以下为 2026-12-14 合并 `origin/main`（33 提交）后新进主链的切片：
 
@@ -79,7 +77,7 @@ b_seats 4（probe-owner 已归档）· b_intents 14 · b_projects 3（repos acti
 
 | 环 | 现状 |
 |---|---|
-| 按 query 检索 | SQL 的 `state` 带表前缀后，真库能命中（「记忆」2~3 条、「岗位」1~3 条） |
+| 按 query 检索 | SQL 的 `state` 带表前缀后才能命中；已有回归测试覆盖，不记录本机命中条数 |
 | 缺省视角 | 不传 `projects` 时按本会话绑定的席位补；**显式传的优先**，两条线索都没有就不猜 |
 | 成熟度排序 | 工具层传 `[{kind,stage,weight}]`，**先排后截断**；手工造的结论级确实排到了第一 |
 | 单字查询 | 走前缀匹配（单字在词中间不成 bigram、不入索引） |

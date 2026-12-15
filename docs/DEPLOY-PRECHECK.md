@@ -15,11 +15,11 @@ Updated: 2026-12-15（当前源码 **v23**：v15/v16 讨论时间线 + v17 语�
 
 ## 1. 固定环境与路径
 
-以下 PowerShell 变量是本文命令的唯一环境设定。Node 路径是当前指定运行时；不要用另一个 Node 的结果替代。
+以下 PowerShell 变量是本文命令的唯一环境设定。把两个占位符换成本机路径：`Node` 用满足 `engines`（≥24.9.0）的 Node 运行时，`Repo` 用本仓库克隆目录。文档不写死任何人的用户名或机器路径。
 
 ```powershell
-$Node = 'C:\Users\kuro\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\node\bin\node.exe'
-$Repo = 'C:\Users\kuro\.dsh\repos\dsh-mind'
+$Node = '<本机 Node ≥24.9.0 的 node.exe 绝对路径>'
+$Repo = '<本仓库克隆的绝对路径>'
 if (-not $env:DSH_HOME) { $env:DSH_HOME = Join-Path $HOME '.dsh' }
 $MindData = Join-Path $env:DSH_HOME 'mind-data'
 $Source = Join-Path $MindData 'mind-index.db'
