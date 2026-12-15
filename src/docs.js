@@ -121,6 +121,25 @@ export function listDocRevisions(db, { docId, limit = 20 } = {}) {
   }));
 }
 
+/** 读取一条历史版本的完整旧正文（查看/恢复用）。 */
+export function getDocRevision(db, { docId, revisionId } = {}) {
+  const row = db.prepare('SELECT * FROM b_doc_revisions WHERE id = ? AND doc_id = ?')
+    .get(Number(revisionId), String(docId ?? ''));
+  if (!row) return null;
+  return {
+    id: Number(row.id), docId: row.doc_id, title: row.title, body: row.body,
+    sourceRef: row.source_ref ?? null, replacedAt: Number(row.replaced_at), replacedBy: row.replaced_by ?? null,
+  };
+}
+
+/** 把某条历史版本恢复为当前版本（当前内容先入修订表，id/owner/scope 不变）。 */
+export function restoreDocRevision(db, { docId, revisionId, editor = 'lead', now } = {}) {
+  const rev = getDocRevision(db, { docId, revisionId });
+  if (!rev) return { ok: false, reason: `历史版本不存在：${revisionId}` };
+  const r = updateDoc(db, { id: docId, title: rev.title, body: rev.body, sourceRef: rev.sourceRef, editor, now });
+  return r.ok ? { ...r, restoredFrom: rev.id } : r;
+}
+
 /** 列出最近文档元数据（不含正文；给看板列表用）。 */
 export function listDocs(db, { limit = 50 } = {}) {
   const rows = db.prepare(`

@@ -817,18 +817,18 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
     // 写入只走 openSeat / archiveSeat / setSkillRefs——和事件路径同一批函数，不另写 SQL。
     {
       name: 'org',
-      description: '组织与项目：post_create 按模板创建成员卡并立即重扫（仅根 Lead）；open/archive/bind/unbind/list/reindex 管理席位；reindex 立即重扫岗位卡（仅同一 Lead 的根会话窗口）；'
+        description: '组织与项目：post_create 按模板创建成员卡并立即重扫（仅根 Lead）；project_bootstrap 一步补齐项目、岗位卡（缺时可建）、负责人席位与 M2 立项（仅根 Lead）；open/archive/bind/unbind/list/reindex 管理席位；reindex 立即重扫岗位卡（仅同一 Lead 的根会话窗口）；'
         + 'project_open/project_list/project_close/project_reopen/project_events/project_handoff 管理项目目标、负责人、状态、历史与交接。',
       parameters: {
         type: 'object',
         properties: {
           action: {
             type: 'string',
-            enum: ['post_create', 'open', 'archive', 'bind', 'unbind', 'list', 'reindex', 'project_open', 'project_list',
-              'project_close', 'project_reopen', 'project_events', 'project_handoff'],
+        enum: ['post_create', 'project_bootstrap', 'open', 'archive', 'bind', 'unbind', 'list', 'reindex', 'project_open', 'project_list',
+          'project_close', 'project_reopen', 'project_events', 'project_handoff'],
           },
           seat_id: { type: 'string' },
-          owner_seat_id: { type: 'string', description: 'project_open 用：同项目 active 负责人席位' },
+        owner_seat_id: { type: 'string', description: 'project_open / project_bootstrap 用：同项目 active 负责人席位' },
           goal: { type: 'string', description: 'project_open 用：项目要达成的结果' },
           verdict: { type: 'string', enum: ['done', 'cancelled'], description: 'project_close 用' },
           note: { type: 'string', description: 'project_close 用：可选关闭说明，写入项目历史' },
@@ -872,7 +872,7 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
       output: out({ type: 'object', properties: { action: { type: 'string' } } }),
       async execute(args = {}, args2) {
         const a = args ?? {};
-        if (['post_create', 'open', 'archive'].includes(a.action) && !callerIsRoot(args2)) {
+        if (['post_create', 'project_bootstrap', 'open', 'archive'].includes(a.action) && !callerIsRoot(args2)) {
           return {
             ok: false,
             action: a.action,
@@ -889,6 +889,58 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
             return { action: 'post_create', ...r };
           } catch (e) {
             return { ok: false, action: 'post_create', post_id: a.post_id ?? null, reason: e?.message ?? String(e) };
+          }
+        }
+        if (a.action === 'project_bootstrap') {
+          try {
+            const pid = String(a.project_id ?? '').trim();
+            const seatId = String(a.owner_seat_id ?? '').trim();
+            const goal = String(a.goal ?? '').trim();
+            if (!pid || !seatId || !goal) {
+              return { ok: false, action: 'project_bootstrap', reason: 'project_bootstrap 需要 project_id、owner_seat_id 与 goal' };
+            }
+            let existingSeat = null;
+            try { existingSeat = db.prepare('SELECT seat_id, post_id, project_id, state FROM b_seats WHERE seat_id = ?').get(seatId); } catch { /* 老库 */ }
+            if (existingSeat && existingSeat.project_id !== pid && existingSeat.state === 'active') {
+              return { ok: false, action: 'project_bootstrap', project_id: pid, reason: `负责人席位 ${seatId} 已属于项目 ${existingSeat.project_id}，拒绝挪项目` };
+            }
+            if (existingSeat && existingSeat.state === 'active' && a.post_id && String(a.post_id).trim() && String(a.post_id).trim() !== existingSeat.post_id) {
+              return { ok: false, action: 'project_bootstrap', project_id: pid, reason: `负责人席位 ${seatId} 已存在但岗位是 ${existingSeat.post_id}，与传入 post_id=${a.post_id} 不一致` };
+            }
+            let postId = String(a.post_id ?? existingSeat?.post_id ?? '').trim();
+            let postCreated = false;
+            if (!existingSeat) {
+              if (!postId) return { ok: false, action: 'project_bootstrap', project_id: pid, reason: '负责人席位不存在时需要 post_id（可同时提供 name/identity/rules 新建岗位卡）' };
+              let postRow = null;
+              try { postRow = db.prepare('SELECT post_id, status FROM b_posts WHERE post_id = ?').get(postId); } catch { /* ignore */ }
+              if (!postRow) {
+                if (!a.name || !a.identity || !a.rules) {
+                  return { ok: false, action: 'project_bootstrap', project_id: pid, post_id: postId, reason: `岗位卡 ${postId} 尚未登记；请提供 name、identity、rules 让 bootstrap 按模板创建，或先 org post_create` };
+                }
+                const made = await createPostCard(db, {
+                  post_id: postId, name: a.name, identity: a.identity, rules: a.rules, skills: a.skills,
+                }, { skills: env.get?.('skills') });
+                if (!made.ok) return { action: 'project_bootstrap', ...made };
+                postCreated = true;
+              }
+              if (existingSeat && existingSeat.state === 'active' && postId && existingSeat.post_id !== postId) {
+                return { ok: false, action: 'project_bootstrap', project_id: pid, reason: `负责人席位 ${seatId} 已存在但岗位是 ${existingSeat.post_id}，与传入 post_id=${postId} 不一致` };
+              }
+            }
+            try {
+              openSeat(db, { seat_id: seatId, post_id: postId, project_id: pid, roles: a.roles ?? [] });
+            } catch (e) {
+              return { ok: false, action: 'project_bootstrap', project_id: pid, reason: `开负责人席位失败：${e?.message ?? e}` };
+            }
+            const project = openProject(db, { project_id: pid, goal, owner_seat_id: seatId, actor_session_id: callerSessionId(args2) });
+            return {
+              ok: true, action: 'project_bootstrap', project_id: pid,
+              postCreated, post_id: postId,
+              seat: { seat_id: seatId, post_id: postId, project_id: pid, state: 'active', existed: Boolean(existingSeat) },
+              project,
+            };
+          } catch (e) {
+            return { ok: false, action: 'project_bootstrap', project_id: a.project_id ?? null, reason: e?.message ?? String(e) };
           }
         }
         if (a.action === 'bind') {

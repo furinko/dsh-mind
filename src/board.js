@@ -22,6 +22,8 @@ import { listDocs, docCount } from './docs.js';
 import { SKILLS } from './skills.js';
 import { effectiveSeatSkills } from './skill-mounts.js';
 import { executeBoardAction } from './board-actions.js';
+import { listCandidates } from './doc-candidates.js';
+import { listExternalSkillFiles } from './skill-mine.js';
 
 /** 路由前缀。一条 exact 路由 + 一个路径，够用就不开第二种。 */
 export const BOARD_PATH = '/mind-board/snapshot';
@@ -133,6 +135,15 @@ export function boardSnapshot(db, opts = {}) {
   } catch { /* 老库没有技能草稿 */ }
   const builtinSkills = Object.entries(SKILLS).map(([name, def]) => ({
     name, description: def.description ?? '', readOnly: true,
+  }));
+  let docCandidates = [];
+  try { docCandidates = listCandidates(db, { limit: 20 }); } catch { /* 老库没有候选表 */ }
+  let externalSkillFiles = [];
+  try { externalSkillFiles = listExternalSkillFiles(); } catch { /* 技能目录不存在 */ }
+  const draftNames = new Set(draftsMeta.map((d) => d.name));
+  const externalSkills = externalSkillFiles.map((s) => ({
+    name: s.name, dirName: s.dirName, description: s.description, file: s.file, bytes: s.bytes,
+    imported: draftNames.has(s.name),
   }));
   // 最近交卷的几条（含产物条数）：验收的人先看这个
   const submittedFull = db.prepare(`
@@ -265,8 +276,8 @@ export function boardSnapshot(db, opts = {}) {
       })),
       orphans: orphanRows.map((o) => ({ kind: o.kind, id: o.id, n: o.n })),
     },
-    docs: { total: docsTotal, recent: docsMeta },
-    skills: { builtins: builtinSkills, drafts: draftsMeta },
+    docs: { total: docsTotal, recent: docsMeta, candidates: docCandidates },
+    skills: { builtins: builtinSkills, drafts: draftsMeta, external: externalSkills },
   };
 }
 

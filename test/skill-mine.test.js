@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openIndex } from '../src/db.js';
@@ -8,6 +8,7 @@ import { write } from '../src/memory.js';
 import {
   skillCandidates, draftSkill, listDrafts, exportDraft,
   saveSkillDraft, getSkillDraft, deleteSkillDraft,
+  listExternalSkillFiles, importSkillFile,
 } from '../src/skill-mine.js';
 
 const base = (over = {}) => ({
@@ -177,6 +178,38 @@ test('手动技能 CRUD：新建/编辑/导出/改已导出（备份旧版）/�
     assert.equal(removed.removedFile, true);
     assert.equal(existsSync(file), false);
     assert.equal(getSkillDraft(db, { id: created.id }).ok, false);
+  } finally {
+    db.close();
+    process.env.DSH_HOME = prev;
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('外部技能文件纳管：扫描 ~/.dsh/skills 下已有 SKILL.md；纳入后为 accepted 草稿且不重写文件', () => {
+  const home = mkdtempSync(join(tmpdir(), 'mind-home-ext-'));
+  const prev = process.env.DSH_HOME;
+  process.env.DSH_HOME = home;
+  const db = openIndex(':memory:');
+  try {
+    const dir = join(home, 'skills', 'my-external');
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, 'SKILL.md');
+    writeFileSync(file, '---\nname: my-external\ndescription: 外部已有技能\n---\n\n## 步骤\n1. 做。\n', 'utf8');
+    const list = listExternalSkillFiles();
+    assert.equal(list.length, 1);
+    assert.equal(list[0].name, 'my-external');
+    assert.equal(list[0].description, '外部已有技能');
+    const imported = importSkillFile(db, { name: 'my-external' });
+    assert.equal(imported.ok, true, imported.reason);
+    assert.equal(imported.action, 'imported');
+    const row = db.prepare('SELECT status, description FROM b_skill_drafts WHERE name = ?').get('my-external');
+    assert.equal(row.status, 'accepted');
+    assert.equal(row.description, '外部已有技能');
+    const again = importSkillFile(db, { name: 'my-external' });
+    assert.equal(again.ok, true);
+    assert.equal(again.action, 'already_imported');
+    assert.equal(importSkillFile(db, { name: 'mind-workflow' }).ok, false);
+    assert.equal(importSkillFile(db, { name: 'no-such-skill' }).ok, false);
   } finally {
     db.close();
     process.env.DSH_HOME = prev;

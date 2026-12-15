@@ -8,8 +8,9 @@
  */
 import { closeIntent, reopenIntent } from './intents.js';
 import { callerIsRoot, callerSessionId } from './caller.js';
-import { writeDoc, updateDoc, getDoc, searchDocs, listDocs, listDocRevisions } from './docs.js';
-import { saveSkillDraft, getSkillDraft, deleteSkillDraft, exportDraft, listDrafts } from './skill-mine.js';
+import { writeDoc, updateDoc, getDoc, searchDocs, listDocs, listDocRevisions, getDocRevision, restoreDocRevision } from './docs.js';
+import { saveSkillDraft, getSkillDraft, deleteSkillDraft, exportDraft, listDrafts, importSkillFile } from './skill-mine.js';
+import { setCandidateStatus } from './doc-candidates.js';
 import { updatePostSkills } from './posts.js';
 import { setSeatSkillMounted } from './skill-mounts.js';
 import { recomputeSeatSkillRefs } from './org.js';
@@ -76,20 +77,47 @@ export function executeBoardAction(db, input = {}, args2 = {}, env = {}) {
       if (!caller.callerIsLead) return denied();
       try {
         const editor = caller.callerSessionId ?? 'lead';
+        let out;
         if (id) {
           const r = updateDoc(db, {
             id, title: input.title, body: input.body, sourceRef: input.source_ref, editor,
           });
-          return { action, ...r };
+          out = { action, ...r };
+        } else {
+          const written = writeDoc(db, {
+            title: input.title, body: input.body, scope: input.scope ?? 'org',
+            sourceRef: input.source_ref, owner: input.owner ?? 'lead',
+          });
+          out = { ok: true, action, ...written };
         }
-        const written = writeDoc(db, {
-          title: input.title, body: input.body, scope: input.scope ?? 'org',
-          sourceRef: input.source_ref, owner: input.owner ?? 'lead',
-        });
-        return { ok: true, action, ...written };
+        if (out.ok && input.candidate_id) {
+          try { setCandidateStatus(db, { id: input.candidate_id, status: 'done' }); } catch { /* 候选表缺失不阻止保存 */ }
+        }
+        return out;
       } catch (e) {
         return { ok: false, action, id: id || null, reason: e?.message ?? String(e) };
       }
+    }
+    if (action === 'doc_revision_get') {
+      if (!caller.callerIsLead) return denied();
+      if (!id) return { ok: false, action, reason: 'doc_revision_get 需要文档 id' };
+      const revision = getDocRevision(db, { docId: id, revisionId: input.revision_id });
+      if (!revision) return { ok: false, action, id, reason: `历史版本不存在：${input.revision_id}` };
+      return { ok: true, action, revision };
+    }
+    if (action === 'doc_restore') {
+      if (!caller.callerIsLead) return denied();
+      if (!id) return { ok: false, action, reason: 'doc_restore 需要文档 id' };
+      try {
+        const r = restoreDocRevision(db, { docId: id, revisionId: input.revision_id, editor: caller.callerSessionId ?? 'lead' });
+        return { action, ...r };
+      } catch (e) {
+        return { ok: false, action, id, reason: e?.message ?? String(e) };
+      }
+    }
+    if (action === 'doc_candidate_resolve') {
+      if (!caller.callerIsLead) return denied();
+      return { action, ...setCandidateStatus(db, { id, status: input.status }) };
     }
 
     // ── 技能草稿手动增删改 / 导出（仅根 Lead）──
@@ -121,6 +149,10 @@ export function executeBoardAction(db, input = {}, args2 = {}, env = {}) {
     if (action === 'skill_delete') {
       if (!caller.callerIsLead) return denied();
       return { action, ...deleteSkillDraft(db, { id }) };
+    }
+    if (action === 'skill_import') {
+      if (!caller.callerIsLead) return denied();
+      return { action, ...importSkillFile(db, { name: input.name ?? input.skill }) };
     }
 
     // ── 岗位/席位技能装载与卸载（仅根 Lead）──

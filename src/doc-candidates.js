@@ -106,3 +106,15 @@ export function markSessionDocumented(db, sessionId) {
   ).run(sessionId);
   return Number(r.changes ?? 0);
 }
+
+/** 处理一条候选：done（已归档）/ dismissed（忽略）/ open（重开）。 */
+export function setCandidateStatus(db, { id, status } = {}) {
+  const cid = String(id ?? '').trim();
+  const next = String(status ?? '').trim();
+  if (!cid) return { ok: false, reason: '需要候选 id' };
+  if (!['done', 'dismissed', 'open'].includes(next)) return { ok: false, reason: '状态只能是 done / dismissed / open' };
+  const row = db.prepare('SELECT id FROM b_doc_candidates WHERE id = ?').get(cid);
+  if (!row) return { ok: false, reason: `候选不存在：${cid}` };
+  db.prepare('UPDATE b_doc_candidates SET status = ? WHERE id = ?').run(next, cid);
+  return { ok: true, id: cid, status: next };
+}

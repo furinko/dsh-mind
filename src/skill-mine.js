@@ -12,7 +12,7 @@
  * @module mind/skill-mine
  */
 import { createHash, randomUUID } from 'node:crypto';
-import { copyFileSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { SKILLS } from './skills.js';
@@ -264,4 +264,63 @@ export function deleteSkillDraft(db, { id, now = Date.now() } = {}) {
   }
   db.prepare('DELETE FROM b_skill_drafts WHERE id = ?').run(row.id);
   return { ok: true, id: row.id, name: row.name, action: 'deleted', removedFile, backup };
+}
+
+function parseSkillFrontMatter(text) {
+  const src = String(text ?? '').replace(/^\uFEFF/, '');
+  const m = src.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+  const meta = {};
+  if (!m) return meta;
+  for (const line of m[1].split(/\r?\n/)) {
+    const kv = line.match(/^([A-Za-z0-9_-]+):\s*(.*)$/);
+    if (kv) meta[kv[1]] = kv[2].trim().replace(/^['"]|['"]$/g, '');
+  }
+  return meta;
+}
+
+/** 扫描宿主技能目录（~/.dsh/skills/<dir>/SKILL.md）中已有的文件技能元数据（只读）。 */
+export function listExternalSkillFiles() {
+  let dirs = [];
+  try {
+    dirs = readdirSync(skillsRoot(), { withFileTypes: true })
+      .filter((d) => d.isDirectory() && !d.name.startsWith('.')).map((d) => d.name).sort();
+  } catch { return []; }
+  const out = [];
+  for (const dirName of dirs) {
+    const file = join(skillsRoot(), dirName, 'SKILL.md');
+    if (!existsSync(file)) continue;
+    let text = '';
+    try {
+      if (!statSync(file).isFile()) continue;
+      text = readFileSync(file, 'utf8');
+    } catch { continue; }
+    const meta = parseSkillFrontMatter(text);
+    const name = String(meta.name ?? dirName).trim() || dirName;
+    out.push({
+      name, dirName, description: String(meta.description ?? '').trim(), file, bytes: Buffer.byteLength(text),
+    });
+  }
+  return out;
+}
+
+/** 把宿主技能目录里已有的一张 SKILL.md 纳入 b_skill_drafts 管理（状态 accepted，不重复写文件）。 */
+export function importSkillFile(db, { name } = {}) {
+  const wanted = String(name ?? '').trim();
+  if (!wanted) return { ok: false, reason: '需要技能名' };
+  if (Object.prototype.hasOwnProperty.call(SKILLS, wanted)) return { ok: false, reason: `技能 ${wanted} 是插件内建只读技能` };
+  const found = listExternalSkillFiles().find((e) => e.dirName === wanted || e.name === wanted);
+  if (!found) return { ok: false, reason: `宿主技能目录里找不到技能文件：${wanted}` };
+  if (!validSkillName(found.name)) return { ok: false, reason: `技能 front matter 的 name 不合法：${found.name}` };
+  if (Object.prototype.hasOwnProperty.call(SKILLS, found.name)) return { ok: false, reason: `技能 ${found.name} 是插件内建只读技能` };
+  const existing = db.prepare('SELECT id FROM b_skill_drafts WHERE name = ?').get(found.name);
+  if (existing) return { ok: true, id: existing.id, name: found.name, action: 'already_imported' };
+  let text;
+  try { text = readFileSync(found.file, 'utf8'); } catch (e) { return { ok: false, reason: `读取技能文件失败：${e?.message ?? e}` }; }
+  const now = Date.now();
+  const id = `sd_${randomUUID().slice(0, 8)}`;
+  db.prepare(`
+    INSERT INTO b_skill_drafts(id, name, description, content, source_items, status, created_at, updated_at)
+    VALUES(?,?,?,?,?,'accepted',?,?)
+  `).run(id, found.name, found.description || `来自宿主技能目录 ${found.dirName}`, text, '[]', now, now);
+  return { ok: true, id, name: found.name, action: 'imported', file: found.file };
 }

@@ -3168,3 +3168,45 @@ test('生产入口：根 Lead 可用 org post_create 按模板创建成员卡并
   assert.match(incomplete.reason, /需要 identity/);
   assert.equal(existsSync(join(postsDir, 'empty-role.md')), false);
 });
+
+test('生产入口：org project_bootstrap 一步创建岗位卡+负责人席位并开立项目；只允许根 Lead；可幂等重入', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'mind-bootstrap-'));
+  const postsDir = join(dir, 'posts');
+  const h = boot({ db: join(dir, 'idx.db'), postsDir });
+  t.after(() => { try { rmSync(dir, { recursive: true, force: true }); } catch { /* 句柄清理 */ } });
+  await settle();
+  const org = h.tools.get('org');
+  const input = {
+    action: 'project_bootstrap', project_id: 'proj-boot', goal: '交付可验收的一步立项',
+    owner_seat_id: 'boot-lead', post_id: 'boot-pm', name: '立项负责人',
+    identity: '我是立项负责人，负责把目标变成可派活的任务。', rules: ['写清验收标准再派活。'],
+    skills: [],
+  };
+  const child = { agent: { session: { id: 'child-bootstrap', header: { origin: 'subagent' } } } };
+  const denied = await org.execute(input, child);
+  assert.equal(denied.ok, false);
+  assert.match(denied.reason, /只允许有宿主会话身份的根 Lead/);
+  const made = await org.execute(input, ROOT_LEAD);
+  assert.equal(made.ok, true, made.reason);
+  assert.equal(made.action, 'project_bootstrap');
+  assert.equal(made.postCreated, true);
+  assert.equal(made.seat.seat_id, 'boot-lead');
+  assert.equal(made.project.project_id, 'proj-boot');
+  assert.equal(made.project.state, 'active');
+  assert.equal(existsSync(join(postsDir, 'boot-pm.md')), true);
+  const side = new DatabaseSync(h.dbFile);
+  try {
+    assert.equal(side.prepare("SELECT state FROM b_seats WHERE seat_id = 'boot-lead'").get().state, 'active');
+    assert.equal(side.prepare("SELECT state FROM b_projects WHERE project_id = 'proj-boot'").get().state, 'active');
+    assert.equal(side.prepare("SELECT owner_seat_id FROM b_projects WHERE project_id = 'proj-boot'").get().owner_seat_id, 'boot-lead');
+  } finally { side.close(); }
+  const again = await org.execute(input, ROOT_LEAD);
+  assert.equal(again.ok, true, again.reason);
+  assert.equal(again.postCreated, false);
+  const bad = await org.execute({
+    action: 'project_bootstrap', project_id: 'proj-boot2', goal: '缺岗位卡信息',
+    owner_seat_id: 'lead-2', post_id: 'other-post',
+  }, ROOT_LEAD);
+  assert.equal(bad.ok, false);
+  assert.match(bad.reason, /尚未登记/);
+});

@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { openIndex } from '../src/db.js';
-import { writeDoc, updateDoc, searchDocs, getDoc, docCount, listDocs, listDocRevisions } from '../src/docs.js';
+import { writeDoc, updateDoc, searchDocs, getDoc, docCount, listDocs, listDocRevisions, getDocRevision, restoreDocRevision } from '../src/docs.js';
+import { proposeCandidate, setCandidateStatus, listCandidates } from '../src/doc-candidates.js';
 
 const viewer = { member: 'lead', projects: ['gameX'], lead: false };
 
@@ -92,5 +93,35 @@ test('updateDoc：按 id 修改（含改标题）保持 id/owner/scope，旧版�
     assert.equal(listed[0].title, '新标题');
     assert.equal(updateDoc(db, { id: 'd_missing', body: 'x' }).ok, false);
     assert.throws(() => updateDoc(db, { id: a.id, body: '   ' }), /正文不能为空/);
+  } finally { db.close(); }
+});
+
+test('文档修订：可读取旧版正文并恢复为当前版（恢复前的内容继续入修订表）；候选可忽略/完成', () => {
+  const db = openIndex(':memory:');
+  try {
+    const allSeer = { member: 'lead', lead: true, projects: [] };
+    const a = writeDoc(db, { title: '第一版', body: '苹果香蕉正文', scope: 'org', now: 10 });
+    updateDoc(db, { id: a.id, title: '第二版', body: '齿轮螺丝正文', editor: 's1', now: 20 });
+    updateDoc(db, { id: a.id, title: '第三版', body: '云朵河流正文', editor: 's2', now: 30 });
+    const revs = listDocRevisions(db, { docId: a.id });
+    assert.equal(revs.length, 2);
+    const old = revs.find((r) => r.title === '第一版');
+    const full = getDocRevision(db, { docId: a.id, revisionId: old.id });
+    assert.equal(full.body, '苹果香蕉正文');
+    const restored = restoreDocRevision(db, { docId: a.id, revisionId: old.id, editor: 's3', now: 40 });
+    assert.equal(restored.ok, true);
+    assert.equal(restored.restoredFrom, old.id);
+    assert.equal(getDoc(db, { id: a.id, viewer: allSeer }).title, '第一版');
+    assert.equal(getDoc(db, { id: a.id, viewer: allSeer }).body, '苹果香蕉正文');
+    assert.equal(listDocRevisions(db, { docId: a.id }).length, 3, '恢复前的内容也要留下修订');
+    assert.equal(getDocRevision(db, { docId: a.id, revisionId: 999999 }), null);
+
+    const c = proposeCandidate(db, { sessionId: 'sess-1', reason: '像定稿', now: 50 });
+    assert.equal(listCandidates(db).length, 1);
+    assert.equal(setCandidateStatus(db, { id: c.id, status: 'dismissed' }).ok, true);
+    assert.equal(listCandidates(db).length, 0);
+    assert.equal(setCandidateStatus(db, { id: c.id, status: 'done' }).status, 'done');
+    assert.equal(setCandidateStatus(db, { id: 'dc_missing', status: 'done' }).ok, false);
+    assert.equal(setCandidateStatus(db, { id: c.id, status: 'bogus' }).ok, false);
   } finally { db.close(); }
 });

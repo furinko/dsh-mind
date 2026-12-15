@@ -1020,7 +1020,7 @@ window.__ModuleLoader__.load({
         if (!r) return;
         patch({
           selectedId: r.doc.id, title: r.doc.title, body: r.doc.body,
-          sourceRef: r.doc.sourceRef ?? '', editing: true, revisions: r.revisions ?? [],
+          sourceRef: r.doc.sourceRef ?? '', editing: true, revisions: r.revisions ?? [], revisionPreview: null,
         });
       };
       const saveDoc = async () => {
@@ -1029,16 +1029,59 @@ window.__ModuleLoader__.load({
           action: 'doc_save', ...(ui.selectedId ? { id: ui.selectedId } : {}),
           title: ui.title, body: ui.body, source_ref: ui.sourceRef || undefined,
           ...(!ui.selectedId ? { scope: ui.scope || 'org' } : {}),
+          ...(ui.candidateId ? { candidate_id: ui.candidateId } : {}),
         }, (res) => `文档已保存（${res.action === 'updated' ? '修订' : '新建'}）${res.id}`);
         if (!r) return;
-        patch({ selectedId: r.id, editing: true });
+        patch({ selectedId: r.id, editing: true, candidateId: null });
         onRefresh?.();
+      };
+      const viewRevision = async (revId) => {
+        const r = await run({ action: 'doc_revision_get', id: ui.selectedId, revision_id: revId }, null);
+        if (r?.revision) patch({ revisionPreview: r.revision });
+      };
+      const restoreRevision = async (revId) => {
+        const restored = await run({ action: 'doc_restore', id: ui.selectedId, revision_id: revId }, null);
+        if (!restored) return;
+        const got = await run({ action: 'doc_get', id: ui.selectedId }, null);
+        patch({
+          title: got?.doc?.title ?? ui.title, body: got?.doc?.body ?? ui.body,
+          sourceRef: got?.doc?.sourceRef ?? '', revisions: got?.revisions ?? ui.revisions,
+          revisionPreview: null, notice: `已恢复到历史版本 #${revId}（恢复前的内容已存入修订记录）`,
+        });
+        onRefresh?.();
+      };
+      const dismissCandidate = async (candidateId) => {
+        const r = await run({ action: 'doc_candidate_resolve', id: candidateId, status: 'dismissed' }, '已忽略该归档候选');
+        if (r) onRefresh?.();
       };
       const q = String(ui.query ?? '').trim().toLowerCase();
       const recent = docs.recent.filter((d) => !q || String(d.title).toLowerCase().includes(q) || String(d.scope).toLowerCase().includes(q));
+      const candidates = Array.isArray(docs.candidates) ? docs.candidates : [];
       return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 14 } },
         ui.error ? h(Banner, { tone: 'danger', role: 'alert' }, ui.error) : null,
         ui.notice ? h(Banner, { tone: 'success', role: 'status' }, ui.notice) : null,
+        candidates.length > 0 ? h(Panel, {
+          title: '待归档候选', icon: 'spark',
+          subtitle: `${candidates.length} 条来自会话的归档提醒 · 候选只给理由，不会自动生成文档`,
+        },
+        h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } }, ...candidates.map((c) => h(Card, {
+          key: c.id, 'data-mind-doc-candidate': c.id,
+          style: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', padding: '9px 12px' },
+        },
+        h('div', { style: { display: 'flex', flexDirection: 'column', gap: 3, flex: '1 1 240px', minWidth: 0 } },
+          h('span', { style: { fontSize: 12.5, color: T.text, lineHeight: 1.55 } }, c.reason || '会话可能值得归档'),
+          h('span', { style: { fontSize: 11, color: T.text3 } }, `${ago(c.createdAt)} · 会话 ${String(c.sessionId ?? '').slice(0, 12)}${String(c.sessionId ?? '').length > 12 ? '…' : ''}`)),
+        h(Button, {
+          variant: 'primary', size: 'sm', icon: 'folder', 'data-mind-doc-candidate-new': c.id, disabled: Boolean(ui.busy),
+          onClick: () => patch({
+            selectedId: null, title: '', body: '', sourceRef: '', scope: 'org', revisions: [],
+            candidateId: c.id, revisionPreview: null, editing: true, error: null, notice: '从待归档候选新建文档：填写内容并保存后，候选自动标记为已归档',
+          }),
+        }, '据此新建'),
+        h(Button, {
+          variant: 'ghost', size: 'sm', icon: 'x', 'data-mind-doc-candidate-dismiss': c.id, disabled: Boolean(ui.busy),
+          onClick: () => dismissCandidate(c.id),
+        }, '忽略'))))) : null,
         h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: 14, alignItems: 'start' } },
           h(Panel, {
             title: '档案', icon: 'folder',
@@ -1047,6 +1090,7 @@ window.__ModuleLoader__.load({
               variant: 'primary', size: 'sm', icon: 'spark', 'data-mind-doc-new': true,
               onClick: () => patch({
                 selectedId: null, title: '', body: '', sourceRef: '', scope: 'org', revisions: [],
+                candidateId: null, revisionPreview: null,
                 editing: true, error: null, notice: '新建文档：填写标题和正文后保存',
               }),
             }, '新建文档'),
@@ -1116,7 +1160,22 @@ window.__ModuleLoader__.load({
                 }, ui.busy ? '保存中…' : '保存文档'),
                 ui.selectedId && Array.isArray(ui.revisions) && ui.revisions.length > 0
                   ? h('span', { style: { fontSize: 11.5, color: T.text3 } }, `已有 ${ui.revisions.length} 个历史版本`)
-                  : null)))));
+                  : null),
+              ui.selectedId && Array.isArray(ui.revisions) && ui.revisions.length > 0 ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 5, paddingTop: 6, borderTop: `1px solid ${T.border}` } },
+                h('div', { style: { fontSize: 11.5, color: T.text3, fontWeight: 500 } }, '历史版本'),
+                ...ui.revisions.slice(0, 6).map((rev) => h('div', { key: rev.id, style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 11.5, color: T.text2 } },
+                  h('span', { style: { flex: '1 1 160px', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, `#${rev.id} · ${rev.title} · ${ago(rev.replacedAt)}`),
+                  h(Button, {
+                    variant: 'ghost', size: 'sm', 'data-mind-doc-revision-view': rev.id, disabled: Boolean(ui.busy),
+                    onClick: () => viewRevision(rev.id),
+                  }, '查看'),
+                  h(Button, {
+                    variant: 'secondary', size: 'sm', 'data-mind-doc-revision-restore': rev.id, disabled: Boolean(ui.busy),
+                    onClick: () => restoreRevision(rev.id),
+                  }, '恢复')))) : null,
+              ui.revisionPreview ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 5, marginTop: 4, padding: '9px 11px', borderRadius: T.radiusSm, background: T.layer2, border: `1px solid ${T.warn}` } },
+                h('div', { style: { fontSize: 11.5, color: T.warn, fontWeight: 500 } }, `历史版本 #${ui.revisionPreview.id} · ${ui.revisionPreview.title}`),
+                h('div', { style: { fontSize: 12, color: T.text2, lineHeight: 1.6, whiteSpace: 'pre-wrap', maxHeight: 220, overflowY: 'auto', overflowWrap: 'anywhere' } }, ui.revisionPreview.body)) : null))));
     }
 
     function skillStatusTone(status) {
@@ -1199,8 +1258,13 @@ window.__ModuleLoader__.load({
         }, (res) => `${mount ? '已为席位装载 ' : '已为席位卸载 '}${res.seatId ?? seatId}：${name}`);
         if (r) onRefresh?.();
       };
+      const importExternal = async (name) => {
+        const r = await run({ action: 'skill_import', name }, (res) => `已将外部技能 ${res.name} 纳入管理（已导出状态）`);
+        if (r) onRefresh?.();
+      };
       const pendingDrafts = meta.drafts.filter((d) => d.status !== 'accepted');
       const exportedSkills = meta.drafts.filter((d) => d.status === 'accepted');
+      const externalSkills = Array.isArray(meta.external) ? meta.external : [];
       const skillRow = (d) => h(Card, {
         key: d.id, 'data-mind-skill-item': d.id,
         style: { display: 'flex', flexDirection: 'column', gap: 6, padding: '10px 12px', cursor: 'pointer', borderColor: ui.selectedId === d.id ? T.brand : T.border },
@@ -1230,6 +1294,23 @@ window.__ModuleLoader__.load({
           h(Badge, { tone: 'brand' }, s.name),
           h('span', { style: { fontSize: 12, color: T.text2, flex: '1 1 220px', minWidth: 0, lineHeight: 1.55 } }, s.description),
           h(Badge, { tone: 'neutral' }, '只读'))))),
+
+        externalSkills.length > 0 ? h(Panel, {
+          title: '宿主技能目录中的其他技能', icon: 'folder',
+          subtitle: `${externalSkills.length} 个已有 SKILL.md · 纳入管理后可在技能库编辑/删除，不会重复写文件`,
+        },
+        h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6 } }, ...externalSkills.map((s) => h(Card, {
+          key: `${s.dirName}:${s.name}`, style: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', padding: '8px 12px' },
+        },
+        h(Badge, { tone: 'brand' }, s.name),
+        h('span', { style: { fontSize: 12, color: T.text2, flex: '1 1 220px', minWidth: 0, lineHeight: 1.55 } }, s.description || '（无 description）'),
+        h('span', { style: { fontSize: 11, color: T.text3, fontFamily: T.mono } }, `${s.bytes} B`),
+        s.imported
+          ? h(Badge, { tone: 'success' }, '已纳入管理')
+          : h(Button, {
+            variant: 'secondary', size: 'sm', 'data-mind-skill-import': s.name, disabled: Boolean(ui.busy),
+            onClick: () => importExternal(s.name),
+          }, '纳入管理'))))) : null,
 
         h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: 14, alignItems: 'start' } },
           h(Panel, {
@@ -1354,7 +1435,7 @@ window.__ModuleLoader__.load({
       const [memOpenId, setMemOpenId] = React.useState(null);
       const [docsUi, setDocsUi] = React.useState({
         selectedId: null, title: '', body: '', sourceRef: '', scope: 'org', editing: false, query: '',
-        revisions: [], busy: false, error: null, notice: null,
+        revisions: [], candidateId: null, revisionPreview: null, busy: false, error: null, notice: null,
       });
       const [skillsUi, setSkillsUi] = React.useState({
         selectedId: null, isNew: false, name: '', description: '', content: '',
