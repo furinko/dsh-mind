@@ -299,7 +299,10 @@ export function savePostBodies(db, cards, now = Date.now()) {
   for (const c of cards) {
     if (!c.ok) continue;
     // **投影里带 post_id**：一个键装全部卡，读的时候只能靠它认人
-    rows.push(JSON.stringify({ post_id: c.post_id, body: c.body ?? null, file: c.file ?? null }));
+    rows.push(JSON.stringify({
+      post_id: c.post_id, body: c.body ?? null, file: c.file ?? null,
+      skills: Array.isArray(c.skills) ? c.skills : [],
+    }));
     n += 1;
   }
   // **一个键装全部卡**：整表重写 ⇒ 卡被删 / 变坏时投影自然跟着消失，
@@ -355,6 +358,31 @@ export function loadPostBody(db, postId) {
     for (const s of pack.cards) {
       const one = JSON.parse(s);
       if (one?.post_id === postId) return one.body ?? null;
+    }
+    return null;
+  } catch { return null; }
+}
+
+/**
+ * 读一张卡投影的技能 id 清单（派活首条消息提示用；只读库，零文件 IO）。
+ * 老投影没有 skills 字段时返回 []；没有这张卡的投影返回 null（不冒充有清单）。
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {string} postId
+ * @returns {string[]|null}
+ */
+export function loadPostSkills(db, postId) {
+  const row = db.prepare('SELECT value FROM b_evolve WHERE key = ?').get(POST_BODIES_KEY);
+  if (!row) return null;
+  const raw = unpackText(row.value);
+  if (!raw) return null;
+  try {
+    const pack = JSON.parse(raw);
+    if (!pack || pack.v !== 1 || !Array.isArray(pack.cards)) return null;
+    for (const s of pack.cards) {
+      const one = JSON.parse(s);
+      if (one?.post_id === postId) {
+        return Array.isArray(one.skills) ? one.skills.map((x) => String(x)).filter(Boolean) : [];
+      }
     }
     return null;
   } catch { return null; }

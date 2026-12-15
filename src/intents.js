@@ -19,7 +19,7 @@
  * @module mind/intents
  */
 import { randomBytes, randomUUID } from 'node:crypto';
-import { loadPostBody } from './posts.js';
+import { loadPostBody, loadPostSkills } from './posts.js';
 import { seatStatus } from './org.js';
 import { projectDiscussionReceipt } from './discussion-store.js';
 
@@ -489,6 +489,9 @@ export function firstContactMessage(v) {
   const duties = Array.isArray(v.duties)
     ? v.duties.filter((x) => typeof x === 'string').map((x) => x.trim()).filter(Boolean)
     : [];
+  const skills = Array.isArray(v.skills)
+    ? v.skills.filter((x) => typeof x === 'string' && x.trim()).map((x) => x.trim())
+    : [];
   const reworkRefs = v.rework?.artifactRefs ?? [];
   const text = [
     `你是席位 ${v.seatId}（岗位 ${v.postId ?? '未知'}）。`,
@@ -496,6 +499,11 @@ export function firstContactMessage(v) {
     // 不给它就会按"通用助手"的方式干活，而岗位的价值恰恰在"不做什么"。
     ...(v.identity ? ['', '你的身份核心：', v.identity] : []),
     ...(v.rules ? ['', '你的作业规则：', v.rules] : []),
+    ...(skills.length ? [
+      '',
+      `你的岗位卡引用技能：${skills.map((s) => `「${s}」`).join('、')}。`,
+      '开工前先用宿主的技能加载工具按需读取与当前任务相关的技能；读不到就向我报告，不要假装已加载。',
+    ] : []),
     ...(duties.length ? ['', `你在本项目中的职责：${duties.join('；')}`] : []),
     ...(v.isProjectOwner === true ? [
       '',
@@ -700,6 +708,7 @@ export async function delegateIntent(db, input = {}) {
   //   `typeof tools?.selectExecutor === 'function'`。抄一半等于没抄——另一半决定这一半什么时候用。
   // 岗位卡的身份部分：只读库（扫描时已投影），**这里不做文件 IO**
   const card = seat.post_id ? loadPostBody(db, seat.post_id) : null;
+  const cardSkills = seat.post_id ? loadPostSkills(db, seat.post_id) : null;
   const isProjectOwner = projectId
     ? Boolean(db.prepare(
       'SELECT 1 AS ok FROM b_projects WHERE project_id = ? AND owner_seat_id = ?',
@@ -709,6 +718,7 @@ export async function delegateIntent(db, input = {}) {
     seatId, postId: seat.post_id, id: key, title: task.title, criteria: task.criteria, token,
     identity: card?.identity ?? null,
     rules: card?.rules ?? null,
+    skills: cardSkills ?? [],
     duties: seatDuties(seat.roles),
     isProjectOwner,
     rework: latestReworkContext(db, key),

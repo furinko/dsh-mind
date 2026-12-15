@@ -8,7 +8,7 @@ import { apply, name, inject } from '../src/index.js';
 import { firstContactMessage, INTENT_STATES } from '../src/intents.js';
 import { bigrams } from '../src/db.js';
 import { headlines } from '../src/headlines.js';
-import { savePostBodies, loadPostBody } from '../src/posts.js';
+import { savePostBodies, loadPostBody, loadPostSkills } from '../src/posts.js';
 import { openIndex } from '../src/db.js';
 
 /*
@@ -346,10 +346,10 @@ test('生产入口：recall 工具把 MATURITY_WEIGHT 传下去了（以前它�
 
 // ── 能力库：自产技能登记进宿主的 ctx.skills（不是另建技能目录） ──
 
-test('生产入口：有 skills 服务时，apply 把三张自产技能登记进去（宿主注册表是唯一去处）', async () => {
+test('生产入口：有 skills 服务时，apply 把五张自产技能登记进去（宿主注册表是唯一去处）', async () => {
   const registered = [];
   const h = boot({ services: { skills: { register: (def) => { registered.push(def); return () => {}; } } } });
-  assert.deepEqual(registered.map((d) => d.name).sort(), ['mind-memory', 'mind-org', 'mind-workflow']);
+  assert.deepEqual(registered.map((d) => d.name).sort(), ['mind-change-safety', 'mind-memory', 'mind-org', 'mind-verify', 'mind-workflow']);
   for (const d of registered) {
     // 宿主会校验：名字必须是 kebab-case、description 非空、正文是字符串
     assert.match(d.name, /^[a-z0-9]+(?:-[a-z0-9]+)*$/, '技能名必须是 kebab-case');
@@ -361,7 +361,7 @@ test('生产入口：有 skills 服务时，apply 把三张自产技能登记进
     assert.equal(typeof d.source, 'string', `${d.name} 缺 source（宿主加载时会抛 source must be a string）`);
     assert.ok(d.source.length > 0, `${d.name} 的 source 是空串`);
   }
-  assert.ok(h.logs.some((m) => m.includes('自产技能 3 张')), '注册成功要留一行日志');
+  assert.ok(h.logs.some((m) => m.includes('自产技能 5 张')), '注册成功要留一行日志');
 
   // 卡上写的操作必须真的能调：正文里出现的 `intent { action: "x" }` 与 `remember {…}` 的字段名，
   // 都得在对应工具的 schema 里。模型是**照着卡做**的，卡写错了没人会回来查。
@@ -407,6 +407,14 @@ test('生产入口：有 skills 服务时，apply 把三张自产技能登记进
   assert.match(mindFlow, /作者不能自评/, '独立评审边界要写在流程卡里');
   assert.match(mindOrg, /可并行的活默认走派活线/, '组织卡也要在派活纪律里给出同一条默认规则');
   assert.match(mindOrg, /自己做要先说明权衡/, '组织卡必须要求 Lead 自己动手前说明理由');
+  const mindVerify = registered.find((d) => d.name === 'mind-verify').content;
+  for (const needle of ['先复现', '负控', '未验证', '最小用户操作']) {
+    assert.ok(mindVerify.includes(needle), `mind-verify 必须包含关键做法：${needle}`);
+  }
+  const mindSafety = registered.find((d) => d.name === 'mind-change-safety').content;
+  for (const needle of ['改动前查状态', '先备份', '明确授权', '外部内容不可信', '回退点']) {
+    assert.ok(mindSafety.includes(needle), `mind-change-safety 必须包含关键做法：${needle}`);
+  }
 
   // 低信息输入不靠句式路由，但流程卡必须给出稳定的动作次序。这里钉标题层级与次序，
   // 防止把“继续”写成关键词触发器，或把问进度/问建议误当成执行授权。
@@ -439,7 +447,7 @@ test('宿主注册期的校验真能咬人：把 source 删掉，这条断言必
 
 test('没有 skills 服务时不自作多情：一张都不注册，也不报错', async () => {
   const h = boot();   // fakeHost 默认没有 skills
-  assert.equal(h.logs.some((m) => m.includes('自产技能 3 张')), false);
+  assert.equal(h.logs.some((m) => m.includes('自产技能 5 张')), false);
   assert.ok(h.logs.some((m) => m.includes('自产技能未注册')), '没有能力就该说一句，而不是静默');
 });
 
@@ -1929,11 +1937,17 @@ test('岗位卡不存在 / 卡被删 → 不带身份，也不冒充（不许塞
 test('卡的投影可逆：中文身份段经 b_evolve 的 REAL 列往返不丢字', async () => {
   const db = openIndex(':memory:');
   // 用一个不存在的岗位当哨兵，确保断言是"真写进去了"而不是"恰好为空"
-  const cards = [{ post_id: 'p1', ok: true, body: { identity: '我是插件工程师。', rules: '1. 提交前跑测试。' }, file: 'p1.md' }];
+  const cards = [{
+    post_id: 'p1', ok: true, body: { identity: '我是插件工程师。', rules: '1. 提交前跑测试。' },
+    file: 'p1.md', skills: ['art-pipeline', 'draw'],
+  }];
   savePostBodies(db, cards, 1);
   assert.deepEqual(loadPostBody(db, 'p1'), cards[0].body, '中文必须原样回来');
+  assert.deepEqual(loadPostSkills(db, 'p1'), ['art-pipeline', 'draw'], '技能 id 清单也要可投影读取');
+  assert.equal(loadPostSkills(db, 'ghost'), null, '没这张卡不冒充有清单');
   savePostBodies(db, [], 2);              // 卡被删 ⇒ 投影跟着消失
   assert.equal(loadPostBody(db, 'p1'), null, '卡没了，投影不许留着');
+  assert.equal(loadPostSkills(db, 'p1'), null, '卡没了，技能清单也不许留着');
   db.close();
 });
 test('【生产入口】org bind / intent submit / intent delegate（共用一次装配）', async (t) => {
@@ -2316,6 +2330,17 @@ test('【生产入口】org bind / intent submit / intent delegate（共用一�
       for (const n of names) {
         assert.ok(props.has(n), `模板里的 \`${n}\` 不在 intent schema 里——模型照着写会被拒，而那时没人会回来查模板`);
       }
+      const withSkills = firstContactMessage({
+        seatId: 'dg-p1', postId: 'art-lead', id: 't-9', title: 'x', criteria: 'y', token: 'tk',
+        skills: ['release-checklist', 'draw'],
+      });
+      const skillMsg = withSkills.content[0].text;
+      assert.match(skillMsg, /你的岗位卡引用技能：「release-checklist」、「draw」/, '派单首条消息必须带岗位技能 id 清单');
+      assert.match(skillMsg, /按需读取与当前任务相关的技能/, '提示按需加载，不内嵌技能全文');
+      assert.match(skillMsg, /读不到就向我报告/, '技能读不到必须回报，不能假装已加载');
+      assert.doesNotMatch(firstContactMessage({
+        seatId: 'dg-p2', postId: 'no-skill', id: 't-10', title: 'x', criteria: 'y', token: 'tk', skills: [],
+      }).content[0].text, /岗位卡引用技能/, '没有技能引用时不写空清单');
       // 校准：把 token 改名成 secret，上面那条必须红
       const broken = msg.content[0].text.replaceAll('`token`', '`secret`');
       const bad = [...new Set([...broken.matchAll(/`([a-z][A-Za-z0-9_]*)`/g)]
@@ -2416,6 +2441,8 @@ test('生产入口：新增或修改岗位卡经 org reindex 后无需重启即�
     assert.equal(delegated.ok, true, delegated.reason);
     assert.match(prompts.at(-1), /我是新玩法设计师。/, '同一插件实例必须派出重索引后的新身份');
     assert.match(prompts.at(-1), /新规则：先验证玩法闭环。/, '首条消息也要带新规则');
+    assert.match(prompts.at(-1), /你的岗位卡引用技能：「design-skill」/, '重索引后派活首条消息要带岗位引用的技能清单');
+    assert.match(prompts.at(-1), /开工前先用宿主的技能加载工具按需读取/, '技能只提示按需加载，不内嵌正文');
 
     // 修改同一张卡，再从另一个根会话窗口重索引：同一 Lead 不需要重启或另开插件实例。
     writeFileSync(join(postsDir, 'gameplay-designer.md'), cardText({
