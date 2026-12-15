@@ -10,7 +10,7 @@ import { closeIntent, reopenIntent } from './intents.js';
 import { callerIsRoot, callerSessionId } from './caller.js';
 import { writeDoc, updateDoc, getDoc, searchDocs, listDocs, listDocRevisions, getDocRevision, restoreDocRevision, deleteDoc } from './docs.js';
 import { saveSkillDraft, getSkillDraft, deleteSkillDraft, exportDraft, listDrafts, importSkillFile } from './skill-mine.js';
-import { setCandidateStatus } from './doc-candidates.js';
+import { setCandidateStatus, prepareCandidate } from './doc-candidates.js';
 import { updatePostSkills } from './posts.js';
 import { setSeatSkillMounted } from './skill-mounts.js';
 import { recomputeSeatSkillRefs } from './org.js';
@@ -118,6 +118,10 @@ export function executeBoardAction(db, input = {}, args2 = {}, env = {}) {
     if (action === 'doc_candidate_resolve') {
       if (!caller.callerIsLead) return denied();
       return { action, ...setCandidateStatus(db, { id, status: input.status }) };
+    }
+    if (action === 'doc_candidate_prepare') {
+      if (!caller.callerIsLead) return denied();
+      return { action, ...prepareCandidate(db, { id }) };
     }
     if (action === 'doc_delete') {
       if (!caller.callerIsLead) return denied();

@@ -31,6 +31,7 @@ import { openIntent, submitIntent, closeIntent, reopenIntent, setIntentBlocked,
 import { openProject, listProjects, closeProject, reopenProject, listProjectEvents, recordHandoff } from './projects.js';
 import { writeDoc, searchDocs, getDoc, docCount } from './docs.js';
 import { createDocTracker, proposeCandidate, listCandidates, markSessionDocumented } from './doc-candidates.js';
+import { composeCandidateDraft } from './session-digest.js';
 import { actorOf, promote, rollbackPromotion, markNotApplicable, reviewCandidates } from './promote.js';
 import { turnHeadlines, visibleUserText } from './turn-context.js';
 import { logAccess, accessReport, shapeCrossSeat, CROSS_SEAT_LIMIT } from './access-log.js';
@@ -1915,9 +1916,18 @@ export function apply(ctx) {
           if (said) lastUserText.set(candidateSid, said);
         }
         if (event?.type === 'turn/end' && docTracker.shouldPropose(candidateSid)) {
+          const st = docTracker.stats(candidateSid) ?? {};
+          const draft = composeCandidateDraft({
+            sessionId: candidateSid,
+            sessionTitle: st.sessionTitle,
+            userText: st.bestUser,
+            assistantText: st.bestAssistant,
+          });
           proposeCandidate(db, {
             sessionId: candidateSid,
             reason: '本会话像是一篇定稿 / 方案（关键词或篇幅命中）',
+            title: draft.title,
+            excerpt: draft.body,
           });
           docTracker.forget(candidateSid);
         }

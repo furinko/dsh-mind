@@ -1126,6 +1126,16 @@ window.__ModuleLoader__.load({
         const r = await run({ action: 'doc_candidate_resolve', id: candidateId, status: 'dismissed' }, '已忽略该归档候选');
         if (r) onRefresh?.();
       };
+      const prepareCandidateNew = async (candidateId) => {
+        const r = await run({ action: 'doc_candidate_prepare', id: candidateId }, null);
+        if (!r) return;
+        patch({
+          selectedId: null, title: r.title ?? '', body: r.body ?? '', sourceRef: r.sourceRef ?? '',
+          scope: 'org', revisions: [], candidateId, revisionPreview: null, deleteArmed: false,
+          editing: true, error: null,
+          notice: '已从会话记录提取可编辑草稿；整理后点「保存文档」，该候选自动标记为已归档',
+        });
+      };
       const deleteDocNow = async () => {
         if (!ui.selectedId) return;
         const r = await run({ action: 'doc_delete', id: ui.selectedId },
@@ -1145,21 +1155,20 @@ window.__ModuleLoader__.load({
         ui.notice ? h(Banner, { tone: 'success', role: 'status' }, ui.notice) : null,
         candidates.length > 0 ? h(Panel, {
           title: '待归档候选', icon: 'spark',
-          subtitle: `${candidates.length} 条来自会话的归档提醒 · 候选只给理由，不会自动生成文档`,
+          subtitle: `${candidates.length} 条来自会话的归档提醒 · 「据此新建」会从会话记录提取可编辑草稿，不会自动保存`,
         },
         h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } }, ...candidates.map((c) => h(Card, {
           key: c.id, 'data-mind-doc-candidate': c.id,
           style: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', padding: '9px 12px' },
         },
         h('div', { style: { display: 'flex', flexDirection: 'column', gap: 3, flex: '1 1 240px', minWidth: 0 } },
-          h('span', { style: { fontSize: 12.5, color: T.text, lineHeight: 1.55 } }, c.reason || '会话可能值得归档'),
+          h('span', { style: { fontSize: 12.5, color: T.text, lineHeight: 1.55, fontWeight: c.title ? 600 : 400 } }, c.title || c.reason || '会话可能值得归档'),
+          c.excerpt ? h('span', { style: { fontSize: 11.5, color: T.text2, lineHeight: 1.5 } }, `${String(c.excerpt).replace(/\s+/g, ' ').trim().slice(0, 150)}${String(c.excerpt).length > 150 ? '…' : ''}`) : null,
+          c.title && c.reason ? h('span', { style: { fontSize: 11, color: T.text3 } }, c.reason) : null,
           h('span', { style: { fontSize: 11, color: T.text3 } }, `${ago(c.createdAt)} · 会话 ${String(c.sessionId ?? '').slice(0, 12)}${String(c.sessionId ?? '').length > 12 ? '…' : ''}`)),
         h(Button, {
           variant: 'primary', size: 'sm', icon: 'folder', 'data-mind-doc-candidate-new': c.id, disabled: Boolean(ui.busy),
-          onClick: () => patch({
-            selectedId: null, title: '', body: '', sourceRef: '', scope: 'org', revisions: [],
-            candidateId: c.id, revisionPreview: null, deleteArmed: false, editing: true, error: null, notice: '从待归档候选新建文档：填写内容并保存后，候选自动标记为已归档',
-          }),
+          onClick: () => prepareCandidateNew(c.id),
         }, '据此新建'),
         h(Button, {
           variant: 'ghost', size: 'sm', icon: 'x', 'data-mind-doc-candidate-dismiss': c.id, disabled: Boolean(ui.busy),

@@ -138,7 +138,13 @@ export function boardSnapshot(db, opts = {}) {
     name, description: def.description ?? '', readOnly: true,
   }));
   let docCandidates = [];
-  try { docCandidates = listCandidates(db, { limit: 20 }); } catch { /* 老库没有候选表 */ }
+  try {
+    docCandidates = listCandidates(db, { limit: 20 }).map((c) => ({
+      ...c,
+      title: c.title ? String(c.title).slice(0, 120) : null,
+      excerpt: c.excerpt ? (String(c.excerpt).length > 600 ? `${String(c.excerpt).slice(0, 600)}…` : String(c.excerpt)) : null,
+    }));
+  } catch { /* 老库没有候选表 */ }
   let externalSkillFiles = [];
   try { externalSkillFiles = listExternalSkillFiles(); } catch { /* 技能目录不存在 */ }
   const draftNames = new Set(draftsMeta.map((d) => d.name));

@@ -23,7 +23,7 @@ import { DDL_DISCUSSION, DDL_DISCUSSION_V15 } from './discussion-store.js';
  * 为什么远端那几级整体后移两级：真库已经是 16 且带讨论表、没有 embedding 列；
  * 若把 embedding 留在 15，16 的库会认为"已迁完"而永远拿不到这两列。
  */
-export const SCHEMA_VERSION = 26;
+export const SCHEMA_VERSION = 27;
 
 /**
  * 文档层（v19）：长文知识，与 `b_items` 分开存。
@@ -75,6 +75,8 @@ CREATE TABLE IF NOT EXISTS b_doc_candidates (
   session_id TEXT NOT NULL,
   reason     TEXT NOT NULL,
   status     TEXT NOT NULL DEFAULT 'open',   -- open | done | dismissed
+  title      TEXT,                            -- v27：从会话提取的候选标题
+  excerpt    TEXT,                            -- v27：从会话提取的可编辑草稿正文
   created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS b_doc_candidates_open ON b_doc_candidates(status, created_at);
@@ -985,6 +987,10 @@ function ensureSchema(db) {
     migrateFrom25(db);                 // v26 Work Plan 路由账本三张表
     current = 26;
   }
+  if (current === 26) {
+    migrateFrom26(db);                 // v27：归档候选 title/excerpt（幂等补列）
+    current = 27;
+  }
   if (current === SCHEMA_VERSION) {
     // 版本号**只在梯子走完之后写一次**，各级迁移自己不写：
     // 否则中途抛错会留下"版本已涨、结构没迁"的库，下一次启动直接跳过那一级。
@@ -1046,6 +1052,14 @@ function migrateFrom25(db) {
   db.exec(DDL_WORK_PLANS);
   db.exec(DDL_WORK_SLICES);
   db.exec(DDL_WORK_ROUTE_EVENTS);
+}
+
+/** v27：归档候选增加 title/excerpt；老库可能尚未建候选表，也可能列已存在（幂等）。 */
+function migrateFrom26(db) {
+  db.exec(DDL_DOC_CANDIDATES);
+  const cols = new Set(db.prepare('PRAGMA table_info(b_doc_candidates)').all().map((r) => r.name));
+  if (!cols.has('title')) db.exec('ALTER TABLE b_doc_candidates ADD COLUMN title TEXT');
+  if (!cols.has('excerpt')) db.exec('ALTER TABLE b_doc_candidates ADD COLUMN excerpt TEXT');
 }
 
 /**

@@ -834,3 +834,38 @@ test('看板重做·流程：snake_case 快照字段同样能显示轮次/写域
   assert.match(root.textContent, /角色：dev/);
   assert.match(root.textContent, /承接：seat-dev（seat）/);
 });
+
+test('看板重做·档案候选：据此新建先调用 prepare 提取会话草稿并预填，保存时带 candidate_id', async () => {
+  const calls = [];
+  const boardAction = async (sessionId, input) => {
+    calls.push(input);
+    if (input.action === 'doc_candidate_prepare') {
+      return { ok: true, action: 'doc_candidate_prepare', id: 'dc_ui_1', title: '会话标题', body: '## 相关请求\n\n请整理方案\n\n## 会话中的主要答复\n\n正文', sourceRef: 'session:sess-ui-1' };
+    }
+    if (input.action === 'doc_save') return { ok: true, action: 'updated', id: 'd_from_candidate' };
+    return { ok: false, reason: '未预期动作' };
+  };
+  const base = snapshot();
+  const board = mountBoard({
+    boardAction,
+    snapshotData: { docs: { total: 0, recent: [], candidates: [{ id: 'dc_ui_1', sessionId: 'sess-ui-1', reason: '像定稿', title: null, excerpt: null, createdAt: clock }] } },
+  });
+  await tick();
+  const root = board.host;
+  qa(root, 'nav button').find((b) => b.textContent?.includes('档案')).click();
+  await tick();
+  assert.match(root.textContent, /待归档候选/);
+  q(root, '[data-mind-doc-candidate-new="dc_ui_1"]').click();
+  await tick();
+  assert.ok(calls.some((c) => c.action === 'doc_candidate_prepare' && c.id === 'dc_ui_1'));
+  assert.equal(q(root, '[data-mind-doc-title]').value, '会话标题');
+  assert.match(q(root, '[data-mind-doc-body]').value, /主要答复/);
+  assert.equal(q(root, '[data-mind-doc-source]').value, 'session:sess-ui-1');
+  q(root, '[data-mind-doc-save]').click();
+  await tick();
+  const save = calls.find((c) => c.action === 'doc_save');
+  assert.ok(save);
+  assert.equal(save.candidate_id, 'dc_ui_1');
+  assert.equal(save.title, '会话标题');
+  assert.match(save.body, /主要答复/);
+});

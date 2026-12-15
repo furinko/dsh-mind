@@ -65,6 +65,10 @@ function fakeHost(extraServices = {}) {
 }
 
 function boot(opts = {}) {
+  // 本机真实环境可能已配置语义通道；除专门测试外清掉，保证 tools/effects 数量与装配结果可复现。
+  if (!opts.keepEmbedEnv) {
+    for (const key of ['MIND_EMBED_ENDPOINT', 'MIND_EMBED_MODEL', 'MIND_EMBED_KEY']) delete process.env[key];
+  }
   process.env.MIND_INDEX_DB = opts.db ?? ':memory:';
   if (opts.postsDir !== undefined) process.env.MIND_POSTS_DIR = opts.postsDir;
   else delete process.env.MIND_POSTS_DIR;
@@ -3055,7 +3059,7 @@ test('生产入口：配置 embed provider 后 remember/correct 后台增量补�
     const side = new DatabaseSync(dbFile);
     try { return side.prepare('SELECT embedding, embed_model, state FROM b_items WHERE id = ?').get(id); } finally { side.close(); }
   };
-  const h = boot({ db: dbFile });
+  const h = boot({ db: dbFile, keepEmbedEnv: true });
   const remember = h.tools.get('remember');
   const correct = h.tools.get('correct');
   const recallTool = h.tools.get('recall');
