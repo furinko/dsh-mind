@@ -1199,6 +1199,26 @@ window.__ModuleLoader__.load({
         }, (res) => `${mount ? '已为席位装载 ' : '已为席位卸载 '}${res.seatId ?? seatId}：${name}`);
         if (r) onRefresh?.();
       };
+      const pendingDrafts = meta.drafts.filter((d) => d.status !== 'accepted');
+      const exportedSkills = meta.drafts.filter((d) => d.status === 'accepted');
+      const skillRow = (d) => h(Card, {
+        key: d.id, 'data-mind-skill-item': d.id,
+        style: { display: 'flex', flexDirection: 'column', gap: 6, padding: '10px 12px', cursor: 'pointer', borderColor: ui.selectedId === d.id ? T.brand : T.border },
+        onClick: () => openSkill(d.id),
+      },
+      h('div', { style: { display: 'flex', alignItems: 'center', gap: 7 } },
+        h('span', { style: { fontSize: 13, fontWeight: 600, color: T.text, flex: '1 1 auto', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, d.name),
+        h(Badge, { tone: skillStatusTone(d.status) }, d.status === 'draft' ? '草稿（未安装）' : d.status === 'accepted' ? '已导出' : '已拒绝')),
+      h('div', { style: { fontSize: 11.5, color: T.text2, lineHeight: 1.55 } }, d.description),
+      h('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap' } },
+        d.status !== 'accepted' ? h(Button, {
+          variant: 'secondary', size: 'sm', icon: 'check', 'data-mind-skill-export': d.id,
+          disabled: Boolean(ui.busy), onClick: (e) => { if (e?.stopPropagation) e.stopPropagation(); patch({ selectedId: d.id }); run({ action: 'skill_export', id: d.id }, (res) => `已导出 ${res.name} 到 ${res.file}；宿主重载后生效`).then((r) => { if (r) onRefresh?.(); }); },
+        }, '导出') : null,
+        h(Button, {
+          variant: 'ghost', size: 'sm', icon: 'x', 'data-mind-skill-delete': d.id,
+          disabled: Boolean(ui.busy), onClick: (e) => { if (e?.stopPropagation) e.stopPropagation(); patch({ selectedId: d.id }); run({ action: 'skill_delete', id: d.id }, (res) => `已删除技能 ${res.name}${res.removedFile ? '（旧文件已备份）' : ''}`).then((r) => { if (r) { patch({ selectedId: null, isNew: false, name: '', description: '', content: '' }); onRefresh?.(); } }); },
+        }, '删除')));
 
       return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 14 } },
         ui.error ? h(Banner, { tone: 'danger', role: 'alert' }, ui.error) : null,
@@ -1213,28 +1233,18 @@ window.__ModuleLoader__.load({
 
         h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: 14, alignItems: 'start' } },
           h(Panel, {
-            title: '技能草稿', icon: 'memory', subtitle: `${meta.drafts.length} 条 · 可手动新建/编辑/导出/删除；内建技能名不可占用`,
+            title: '技能库', icon: 'memory',
+            subtitle: `${pendingDrafts.length} 条草稿（未安装） · ${exportedSkills.length} 条已导出（已安装到宿主技能目录，重载后生效）`,
             actions: h(Button, { variant: 'primary', size: 'sm', icon: 'spark', 'data-mind-skill-new': true, onClick: newSkill }, '新建技能'),
           },
-          meta.drafts.length === 0
-            ? h(Empty, { icon: 'memory' }, '还没有技能草稿。点「新建技能」手动写一张，或在对话里用 skill_mine 沉淀。')
-            : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } }, meta.drafts.map((d) => h(Card, {
-              key: d.id, 'data-mind-skill-item': d.id, style: { display: 'flex', flexDirection: 'column', gap: 6, padding: '10px 12px', cursor: 'pointer', borderColor: ui.selectedId === d.id ? T.brand : T.border },
-              onClick: () => openSkill(d.id),
-            },
-            h('div', { style: { display: 'flex', alignItems: 'center', gap: 7 } },
-              h('span', { style: { fontSize: 13, fontWeight: 600, color: T.text, flex: '1 1 auto', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, d.name),
-              h(Badge, { tone: skillStatusTone(d.status) }, d.status === 'draft' ? '草稿（未安装）' : d.status === 'accepted' ? '已导出' : '已拒绝')),
-            h('div', { style: { fontSize: 11.5, color: T.text2, lineHeight: 1.55 } }, d.description),
-            h('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap' } },
-              d.status !== 'accepted' ? h(Button, {
-                variant: 'secondary', size: 'sm', icon: 'check', 'data-mind-skill-export': d.id,
-                disabled: Boolean(ui.busy), onClick: (e) => { if (e?.stopPropagation) e.stopPropagation(); patch({ selectedId: d.id }); run({ action: 'skill_export', id: d.id }, (res) => `已导出 ${res.name} 到 ${res.file}；宿主重载后生效`).then((r) => { if (r) onRefresh?.(); }); },
-              }, '导出') : null,
-              h(Button, {
-                variant: 'ghost', size: 'sm', icon: 'x', 'data-mind-skill-delete': d.id,
-                disabled: Boolean(ui.busy), onClick: (e) => { if (e?.stopPropagation) e.stopPropagation(); patch({ selectedId: d.id }); run({ action: 'skill_delete', id: d.id }, (res) => `已删除技能 ${res.name}${res.removedFile ? '（旧文件已备份）' : ''}`).then((r) => { if (r) { patch({ selectedId: null, isNew: false, name: '', description: '', content: '' }); onRefresh?.(); } }); },
-              }, '删除')))))),
+          pendingDrafts.length === 0
+            ? h(Empty, { icon: 'memory' }, '没有未安装的技能草稿。点「新建技能」手动写一张，或在对话里用 skill_mine 沉淀。')
+            : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } }, ...pendingDrafts.map(skillRow)),
+          exportedSkills.length > 0
+            ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8, marginTop: 6 } },
+              h('div', { style: { fontSize: 11.5, color: T.text3, fontWeight: 500, letterSpacing: 0.2 } }, '已导出技能'),
+              ...exportedSkills.map(skillRow))
+            : null),
 
           h(Panel, {
             title: ui.isNew ? '新建技能' : (ui.selectedId ? '编辑技能草稿' : '技能编辑'), icon: 'memory',
