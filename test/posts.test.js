@@ -1,9 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { parseCard, scanPostsDir, indexPosts, postsDir } from '../src/posts.js';
+import { parseCard, scanPostsDir, indexPosts, postsDir, createPostCard, formatPostCard } from '../src/posts.js';
 import { openIndex, reset, truncate } from '../src/db.js';
 
 const card = ({ id = 'art-lead', skills = ['art-pipeline'] } = {}) => [
@@ -141,4 +141,95 @@ test('indexPosts：坏卡不给它写技能引用（引用只来自解析成功�
     db.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('createPostCard：按模板写卡、立即重扫落库并写技能引用；同名/同 id 拒绝覆盖', async () => {
+  const dir = tmp();
+  const db = openIndex(':memory:');
+  try {
+    const now = Date.now();
+    db.prepare(`INSERT INTO b_seats(seat_id, post_id, project_id, roles, state, created_at, updated_at)
+      VALUES (?,?,?,?, 'active', ?, ?)`).run('rel', 'release-eng', 'gameX', '[]', now, now);
+    const skills = { get: async (n) => (n === 'release-skill' ? { name: n } : undefined) };
+    const created = await createPostCard(db, {
+      post_id: 'release-eng', name: '发布工程',
+      identity: '我是发布工程。我的专业价值：把可发布的变更安全送上生产。我不做产品取舍、不绕过测试门禁。',
+      rules: ['发布前跑 npm test，红了不许提交。', '回滚步骤没写出来不许发布。'],
+      skills: ['release-skill', 'missing-skill'],
+    }, { dir, skills });
+    assert.equal(created.ok, true, created.reason);
+    assert.equal(created.post_id, 'release-eng');
+    assert.equal(created.file, join(dir, 'release-eng.md'));
+    const text = readFileSync(created.file, 'utf8');
+    const parsed = parseCard(text);
+    assert.equal(parsed.ok, true, parsed.reason);
+    assert.equal(parsed.id, 'release-eng');
+    assert.deepEqual(parsed.skills, ['release-skill', 'missing-skill']);
+    assert.match(text, /## 身份核心/);
+    assert.match(text, /- 发布前跑 npm test/);
+    const row = db.prepare("SELECT status, skills FROM b_posts WHERE post_id = 'release-eng'").get();
+    assert.equal(row.status, 'ok');
+    assert.deepEqual(JSON.parse(row.skills), ['release-skill', 'missing-skill']);
+    assert.equal(created.indexed.total, 1);
+    assert.equal(created.indexed.invalid, 0);
+    assert.equal(created.indexed.resolved, 1);
+    assert.equal(created.indexed.unresolved, 1);
+    const refs = db.prepare("SELECT name, resolved FROM b_skill_refs WHERE seat_id = 'rel' ORDER BY name").all();
+    assert.deepEqual(refs.map((x) => [x.name, x.resolved]), [['missing-skill', 0], ['release-skill', 1]]);
+
+    // 同名再次创建：拒绝覆盖，原文件逐字不变。
+    const again = await createPostCard(db, {
+      post_id: 'release-eng', name: '另一个发布', identity: '我是别的岗位。', rules: ['- 别的规则'],
+    }, { dir, skills });
+    assert.equal(again.ok, false);
+    assert.match(again.reason, /已存在.*拒绝覆盖/);
+    assert.equal(readFileSync(created.file, 'utf8'), text, '已有卡文件不得被改写');
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('createPostCard：用别的文件名占用同 id 也判重；坏输入可读拒绝且不落盘', async () => {
+  const dir = tmp();
+  const db = openIndex(':memory:');
+  try {
+    writeFileSync(join(dir, 'alias.md'), card({ id: 'taken-role', skills: [] }), 'utf8');
+    const dup = await createPostCard(db, {
+      post_id: 'taken-role', name: '重复岗位', identity: '我是重复岗位。', rules: ['- 任意规则'],
+    }, { dir });
+    assert.equal(dup.ok, false);
+    assert.match(dup.reason, /已存在（alias\.md）/);
+    assert.equal(scanPostsDir(dir).cards.length, 1, '不得写出第二张同 id 卡');
+
+    const before = scanPostsDir(dir).cards.length;
+    const cases = [
+      [{ post_id: 'Bad_ID', name: '岗位', identity: '我是岗位。', rules: ['- 规则'] }, /kebab-case/],
+      [{ post_id: 'ok-id', name: '', identity: '我是岗位。', rules: ['- 规则'] }, /需要 name/],
+      [{ post_id: 'ok-id', name: '岗位', identity: '', rules: ['- 规则'] }, /需要 identity/],
+      [{ post_id: 'ok-id', name: '岗位', identity: '我是岗位。', rules: [] }, /需要 rules/],
+      [{ post_id: 'ok-id', name: '岗位', identity: '我是岗位。', rules: ['- 规则'], skills: 'not-array' }, /skills 必须/],
+      [{ post_id: 'ok-id', name: '岗位', identity: '我是岗位。', rules: ['- 规则'], skills: ['bad skill'] }, /技能 id 不合法/],
+    ];
+    for (const [input, pattern] of cases) {
+      const r = await createPostCard(db, input, { dir });
+      assert.equal(r.ok, false, JSON.stringify(input));
+      assert.match(r.reason, pattern);
+    }
+    assert.equal(scanPostsDir(dir).cards.length, before, '被拒的输入不得产生文件');
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('formatPostCard：规则用字符串或数组、技能为空都能生成可解析卡', () => {
+  const text = formatPostCard({
+    id: 'qa-eng', name: '质量工程', identity: '我是质量工程。', rules: '提交前跑 npm test。', skills: [],
+  });
+  const parsed = parseCard(text);
+  assert.equal(parsed.ok, true, parsed.reason);
+  assert.equal(parsed.id, 'qa-eng');
+  assert.deepEqual(parsed.skills, []);
+  assert.match(text, /提交前跑 npm test。/);
 });

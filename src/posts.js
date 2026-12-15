@@ -12,7 +12,7 @@
  *
  * @module mind/posts
  */
-import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { rebuildOrphans } from './db.js';
@@ -37,6 +37,121 @@ export const SECTIONS = {
  */
 export function postsDir() {
   return process.env.MIND_POSTS_DIR || join(homedir(), '.dsh', 'mind-data', 'posts');
+}
+
+/**
+ * 按 `members/_template.md` 的当前格式拼一张岗位卡。只生成文本，不落盘；
+ * 落盘前会用 parseCard 自检，保证写出来的文件一定能被扫描器解析。
+ *
+ * @param {{id:string,name:string,identity:string,rules:string|string[],skills?:string[]}} input
+ * @returns {string}
+ */
+export function formatPostCard({ id, name, identity, rules, skills = [] }) {
+  const ruleBlock = Array.isArray(rules)
+    ? rules.map((r) => `- ${String(r).replace(/\r?\n/g, ' ').trim()}`).join('\n')
+    : String(rules).trim();
+  const skillsYaml = ['skills:', ...skills.map((s) => `  - ${s}`)].join('\n');
+  return [
+    '---',
+    `id: ${id}`,
+    `name: ${name}`,
+    'version: 1',
+    '---',
+    '',
+    `# ${name}`,
+    '',
+    '## 身份核心',
+    '',
+    identity,
+    '',
+    '## 规则',
+    '',
+    ruleBlock,
+    '',
+    '## 技能',
+    '',
+    '```yaml',
+    skillsYaml,
+    '```',
+    '',
+  ].join('\n');
+}
+
+function normalizePostInput(input = {}) {
+  const id = String(input.id ?? input.post_id ?? '').trim();
+  if (!/^[a-z0-9][a-z0-9-]*$/.test(id)) {
+    return { ok: false, reason: `post_id 必须是 kebab-case（小写字母/数字/连字符）：${id || '(空)'}` };
+  }
+  const name = String(input.name ?? '').trim();
+  if (!name) return { ok: false, reason: 'post_create 需要 name（岗位名，人话）' };
+  if (/[\r\n]/.test(name)) return { ok: false, reason: 'name 必须是一行' };
+  const identity = String(input.identity ?? '').trim();
+  if (!identity) return { ok: false, reason: 'post_create 需要 identity（我是谁 / 专业价值 / 不做什么，三句话以内）' };
+  let rules = input.rules;
+  if (Array.isArray(rules)) rules = rules.map((x) => String(x ?? '').trim()).filter(Boolean);
+  else if (typeof rules === 'string') rules = rules.trim();
+  if (!rules || (Array.isArray(rules) && rules.length === 0)) {
+    return { ok: false, reason: 'post_create 需要 rules（至少一条能被外部检查的作业规则）' };
+  }
+  const rawSkills = input.skills ?? [];
+  if (!Array.isArray(rawSkills)) return { ok: false, reason: 'skills 必须是技能 id 字符串数组' };
+  const skills = [];
+  for (const raw of rawSkills) {
+    const s = String(raw ?? '').trim();
+    if (!s) continue;
+    if (!/^[^\s`]+$/.test(s)) return { ok: false, reason: `技能 id 不合法（不能含空白或反引号）：${s}` };
+    if (!skills.includes(s)) skills.push(s);
+  }
+  return { ok: true, id, name, identity, rules, skills };
+}
+
+/**
+ * 主动创建成员卡（岗位卡）：校验必填内容 → 按模板写 `postsDir()/<id>.md` → 立即重扫落库。
+ *
+ * - 同名岗位（已存在同 id 文件或用别的文件名占用同 id）直接拒绝，绝不覆盖已有卡；
+ * - 写入用 wx 独占创建，避免并发创建时后写覆盖先写；
+ * - 写入前自检 parseCard；写入后调 indexPosts，b_posts、身份投影、技能引用一次更新；
+ * - 技能引用只存 id，不校验技能本体是否存在（由 indexPosts/seatStatus 标记待复验或缺失）。
+ *
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {{post_id?:string,id?:string,name:string,identity:string,rules:string|string[],skills?:string[]}} input
+ * @param {{dir?:string, skills?:object}} [opts]
+ */
+export async function createPostCard(db, input = {}, opts = {}) {
+  const checked = normalizePostInput(input);
+  if (!checked.ok) return { ok: false, post_id: String(input.post_id ?? input.id ?? '').trim() || null, reason: checked.reason };
+  const dir = opts.dir ?? postsDir();
+  try { mkdirSync(dir, { recursive: true }); } catch (e) {
+    return { ok: false, post_id: checked.id, reason: `岗位卡目录不可创建：${e?.message ?? e}` };
+  }
+  const file = join(dir, `${checked.id}.md`);
+  const existing = scanPostsDir(dir).cards.find((c) => c.post_id === checked.id || c.file === `${checked.id}.md`);
+  if (existing) {
+    return { ok: false, post_id: checked.id, file: existing.file ?? `${checked.id}.md`, reason: `岗位卡 ${checked.id} 已存在（${existing.file}），拒绝覆盖` };
+  }
+  const text = formatPostCard(checked);
+  const parsed = parseCard(text);
+  if (!parsed.ok || parsed.id !== checked.id) {
+    return { ok: false, post_id: checked.id, reason: `生成的岗位卡未通过解析自检：${parsed.reason ?? 'id 不一致'}` };
+  }
+  try {
+    writeFileSync(file, text, { encoding: 'utf8', flag: 'wx', mode: 0o644 });
+  } catch (e) {
+    if (e?.code === 'EEXIST') return { ok: false, post_id: checked.id, file, reason: `岗位卡 ${checked.id} 已存在，拒绝覆盖` };
+    return { ok: false, post_id: checked.id, reason: `岗位卡写入失败：${e?.message ?? e}` };
+  }
+  try {
+    const indexed = await indexPosts(db, { dir, skills: opts.skills });
+    return {
+      ok: true, post_id: checked.id, file, skills: checked.skills,
+      indexed: {
+        total: indexed.total, ok: indexed.ok, invalid: indexed.invalid,
+        resolved: indexed.resolved, unresolved: indexed.unresolved,
+      },
+    };
+  } catch (e) {
+    return { ok: false, post_id: checked.id, file, reason: `岗位卡已写入，但重索引失败：${e?.message ?? e}` };
+  }
 }
 
 /**

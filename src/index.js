@@ -37,7 +37,7 @@ import { nodeReport, pendingDecisions, NODES } from './report.js';
 import { skillCandidates, draftSkill, listDrafts, exportDraft } from './skill-mine.js';
 import { textOfEvent } from './doc-candidates.js';
 import { linkIntentTeam, listIntentTeamLinks } from './team-links.js';
-import { indexPosts } from './posts.js';
+import { indexPosts, createPostCard } from './posts.js';
 import { memoryHealth } from './health.js';
 import { continuationContext } from './continuation.js';
 import { callerIsRoot, callerSessionId } from './caller.js';
@@ -817,14 +817,14 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
     // 写入只走 openSeat / archiveSeat / setSkillRefs——和事件路径同一批函数，不另写 SQL。
     {
       name: 'org',
-      description: '组织与项目：open/archive/bind/unbind/list/reindex 管理席位；reindex 立即重扫岗位卡（仅同一 Lead 的根会话窗口）；'
+      description: '组织与项目：post_create 按模板创建成员卡并立即重扫（仅根 Lead）；open/archive/bind/unbind/list/reindex 管理席位；reindex 立即重扫岗位卡（仅同一 Lead 的根会话窗口）；'
         + 'project_open/project_list/project_close/project_reopen/project_events/project_handoff 管理项目目标、负责人、状态、历史与交接。',
       parameters: {
         type: 'object',
         properties: {
           action: {
             type: 'string',
-            enum: ['open', 'archive', 'bind', 'unbind', 'list', 'reindex', 'project_open', 'project_list',
+            enum: ['post_create', 'open', 'archive', 'bind', 'unbind', 'list', 'reindex', 'project_open', 'project_list',
               'project_close', 'project_reopen', 'project_events', 'project_handoff'],
           },
           seat_id: { type: 'string' },
@@ -839,7 +839,17 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
           },
           id: { type: 'string', description: '子代理绑定用：被派 intent 的 id' },
           token: { type: 'string', description: '子代理绑定用：首条消息注入的一次性任务凭据' },
-          post_id: { type: 'string' },
+          post_id: { type: 'string', description: '岗位/成员卡 id（kebab-case）；post_create 用' },
+          name: { type: 'string', description: 'post_create 用：岗位名（人话）' },
+          identity: { type: 'string', description: 'post_create 用：身份核心，三句话以内（我是谁 / 专业价值 / 不做什么）' },
+          rules: {
+            oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }],
+            description: 'post_create 用：作业规则（每条能被外部检查；字符串或规则数组）',
+          },
+          skills: {
+            type: 'array', items: { type: 'string' },
+            description: 'post_create 用：引用的技能 id 列表（只存 id；解析与待复验由扫描器负责）',
+          },
           project_id: { type: 'string' },
           summary: { type: 'string', description: 'project_handoff 用：当前完成状态与已验证结论' },
           next_action: { type: 'string', description: 'project_handoff 用：下一次续接可直接推进的动作' },
@@ -862,13 +872,24 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
       output: out({ type: 'object', properties: { action: { type: 'string' } } }),
       async execute(args = {}, args2) {
         const a = args ?? {};
-        if ((a.action === 'open' || a.action === 'archive') && !callerIsRoot(args2)) {
+        if (['post_create', 'open', 'archive'].includes(a.action) && !callerIsRoot(args2)) {
           return {
             ok: false,
             action: a.action,
             ...(a.seat_id ? { seat_id: a.seat_id } : {}),
+            ...(a.post_id ? { post_id: a.post_id } : {}),
             reason: `org ${a.action} 只允许有宿主会话身份的根 Lead；子代理与缺少会话身份的调用均被拒绝`,
           };
+        }
+        if (a.action === 'post_create') {
+          try {
+            const r = await createPostCard(db, {
+              post_id: a.post_id, name: a.name, identity: a.identity, rules: a.rules, skills: a.skills,
+            }, { skills: env.get?.('skills') });
+            return { action: 'post_create', ...r };
+          } catch (e) {
+            return { ok: false, action: 'post_create', post_id: a.post_id ?? null, reason: e?.message ?? String(e) };
+          }
         }
         if (a.action === 'bind') {
           if (!a.seat_id) return { ok: false, action: 'bind', reason: 'bind 需要 seat_id' };
@@ -1034,7 +1055,7 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
         }
         return {
           ok: false,
-          reason: `未知 action：${a.action}（席位 open/archive/bind/unbind/list/reindex；项目 project_open/project_list/project_close/project_reopen/project_events/project_handoff）`,
+          reason: `未知 action：${a.action}（岗位卡 post_create；席位 open/archive/bind/unbind/list/reindex；项目 project_open/project_list/project_close/project_reopen/project_events/project_handoff）`,
         };
       },
     },

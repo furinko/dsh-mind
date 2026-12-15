@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -397,9 +397,14 @@ test('生产入口：有 skills 服务时，apply 把三张自产技能登记进
   assert.match(mindFlow, /判据/, '流程必须以判据为准绳');
   assert.match(mindFlow, /Lead 是唯一的对外出口/, '成员协作边界要写清楚');
   // 派活线是插件的内建能力，不是某个用户的偏好：所有用户拿到的流程卡都必须教这条默认规则。
-  assert.match(mindFlow, /默认先看能不能派/, '流程卡必须把“先看能不能派”写成默认动作');
+  assert.match(mindFlow, /默认派活优先/, '流程卡必须把派活优先写成默认动作');
   assert.match(mindFlow, /多模块、可并行、需要独立调研或独立评审的任务/, '要写清哪些任务默认走派活线');
-  assert.match(mindFlow, /先说明理由/, '决定自己做或派活走不通退回时，必须先向用户说明权衡理由');
+  assert.match(mindFlow, /先向用户写一行 M0 例外理由/, '决定自己做时必须先向用户说明权衡理由');
+  for (const gate of ['G1 清晰度', 'G2 写域冲突', 'D1 M2 立项', 'D2 M1 派席位', 'D3 M1 派子代理', 'D4 M0 自己做', 'G3 缺能力', 'G4 执行中变化']) {
+    assert.ok(mindFlow.includes(gate), `流程决策表缺 ${gate}`);
+  }
+  assert.match(mindFlow, /org post_create \{ post_id, name, identity, rules, skills \}/, '流程卡必须教 Lead 如何创建缺失的岗位卡');
+  assert.match(mindFlow, /作者不能自评/, '独立评审边界要写在流程卡里');
   assert.match(mindOrg, /可并行的活默认走派活线/, '组织卡也要在派活纪律里给出同一条默认规则');
   assert.match(mindOrg, /自己做要先说明权衡/, '组织卡必须要求 Lead 自己动手前说明理由');
 
@@ -3067,4 +3072,65 @@ test('生产入口：配置 embed provider 后 remember/correct 后台增量补�
   // 连不上时查询转词面，不把召回整条打崩。
   const degraded = await recallTool.execute({ query: '故障期间的新条目', limit: 5 }, ROOT_LEAD);
   assert.equal(degraded.items[0]?.id, failedItem.id, '语义不可用时词面召回仍可用');
+});
+
+test('生产入口：根 Lead 可用 org post_create 按模板创建成员卡并立即重扫；子代理被拒、同名拒绝覆盖', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'mind-post-create-'));
+  const postsDir = join(dir, 'posts');
+  const h = boot({
+    db: join(dir, 'idx.db'),
+    postsDir,
+    services: {
+      skills: {
+        get: async (name) => (name === 'qa-skill' ? { name } : undefined),
+        register: () => () => {},
+      },
+    },
+  });
+  t.after(() => { try { rmSync(dir, { recursive: true, force: true }); } catch { /* 句柄清理 */ } });
+  await settle();
+  const org = h.tools.get('org');
+  const input = {
+    action: 'post_create', post_id: 'qa-eng', name: '质量工程',
+    identity: '我是质量工程。我的专业价值：把回归风险提前到合并前。我不做产品取舍、不代替开发修实现。',
+    rules: ['合并前跑 npm test，红了不许提交。', '验收结论必须附可复现命令。'],
+    skills: ['qa-skill', 'not-installed-skill'],
+  };
+  const child = { agent: { session: { id: 'child-post-create', header: { origin: 'subagent' } } } };
+  const denied = await org.execute(input, child);
+  assert.equal(denied.ok, false);
+  assert.match(denied.reason, /只允许有宿主会话身份的根 Lead/);
+  assert.equal(existsSync(join(postsDir, 'qa-eng.md')), false, '被拒的子代理不得写出卡文件');
+
+  const created = await org.execute(input, ROOT_LEAD);
+  assert.equal(created.ok, true, created.reason);
+  assert.equal(created.action, 'post_create');
+  assert.equal(created.post_id, 'qa-eng');
+  assert.equal(created.file, join(postsDir, 'qa-eng.md'));
+  const text = readFileSync(created.file, 'utf8');
+  assert.match(text, /## 身份核心/);
+  assert.match(text, /## 规则/);
+  assert.match(text, /## 技能/);
+  assert.match(text, /- qa-skill/);
+  assert.match(text, /- not-installed-skill/);
+  const side = new DatabaseSync(h.dbFile);
+  try {
+    const row = side.prepare("SELECT status, skills FROM b_posts WHERE post_id = 'qa-eng'").get();
+    assert.equal(row.status, 'ok', '创建后立即重扫，b_posts 必须可查询');
+    assert.deepEqual(JSON.parse(row.skills), ['qa-skill', 'not-installed-skill']);
+    assert.ok(side.prepare("SELECT 1 AS x FROM b_evolve WHERE key = 'post.bodies'").get(), '身份核心/规则投影已写入');
+  } finally { side.close(); }
+
+  // 同名同 id 再建：拒绝，原文件不变。
+  const duplicate = await org.execute({
+    action: 'post_create', post_id: 'qa-eng', name: '另一个质量岗', identity: '我是别的岗位。', rules: ['- 别的规则'],
+  }, ROOT_LEAD);
+  assert.equal(duplicate.ok, false);
+  assert.match(duplicate.reason, /已存在.*拒绝覆盖/);
+  assert.equal(readFileSync(created.file, 'utf8'), text);
+  // 缺必填内容：可读拒绝，不写空壳卡。
+  const incomplete = await org.execute({ action: 'post_create', post_id: 'empty-role', name: '空岗位' }, ROOT_LEAD);
+  assert.equal(incomplete.ok, false);
+  assert.match(incomplete.reason, /需要 identity/);
+  assert.equal(existsSync(join(postsDir, 'empty-role.md')), false);
 });
