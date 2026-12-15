@@ -178,3 +178,62 @@ test('跨词边界不许拼出伪 bigram：「包管理 器」只出 包管/管�
   assert.deepEqual(queryTerms('召'), ['召*']);
   assert.deepEqual(queryTerms('  '), []);
 });
+
+// ── v24 回归：URL/英文问句不再被 bigram 碎片误召回；多词项查询只留覆盖度够的条目 ──
+
+const leadViewer = { member: 'lead', projects: [], lead: true };
+
+test('截图同款 URL 查询：不注入任何标题（URL 不切碎，中文实词零命中）', () => {
+  const db = fresh();
+  add(db, { title: 'desktop 档记忆已从 mnemon 切到 dsh-mind', scope: 'org' });
+  add(db, { title: '隐藏 PowerShell sleep 20 秒的 Run 自启项会拖掉后面所有自启程序', scope: 'org' });
+  add(db, { title: 'schema 版本线重排后不能只看 user_version', scope: 'org' });
+  const r = headlines(db, {
+    query: 'https://github.com/MoyerZhang-Claude/link-downloader 值得使用吗',
+    viewer: leadViewer,
+  });
+  assert.equal(r.mode, 'vocab', '零命中才切坐标系；turn-context 在 vocab 模式不会注入标题');
+  assert.equal(renderHeadlines(r).includes('## 可能相关'), false);
+  db.close();
+});
+
+test('无 URL 的纯英文问句不再靠 "-d"/"er" 等碎片命中；真正含该词条的条目仍能召回', () => {
+  const db = fresh();
+  add(db, { title: '隐藏 PowerShell sleep 20 秒的 Run 自启项会拖掉后面所有自启程序', scope: 'org' });
+  add(db, { title: 'desktop 档记忆已从 mnemon 切到 dsh-mind', scope: 'org' });
+  add(db, { title: 'schema 版本线重排后不能只看 user_version', scope: 'org' });
+  let r = headlines(db, { query: 'Is link-downloader worth using?', viewer: leadViewer });
+  assert.equal(r.mode, 'vocab', '库里没有任何 link/downloader 词项，不许靠子串碎片命中');
+  assert.equal(headlines(db, { query: 'er', viewer: leadViewer }).mode, 'vocab', '双字母碎片不是词项');
+  add(db, { title: 'link-downloader 项目评估记录', scope: 'org' });
+  r = headlines(db, { query: 'Is link-downloader worth using?', viewer: leadViewer });
+  assert.equal(r.mode, 'titles');
+  assert.deepEqual(r.items.map((x) => x.title), ['link-downloader 项目评估记录'], '整词命中且闸门只留覆盖两个词项的那条');
+  db.close();
+});
+
+test('相关性闸门：只命中 dsh/mind 等泛词、未覆盖查询主体的条目被挡掉', () => {
+  const db = fresh();
+  add(db, { title: 'desktop 档记忆已从 mnemon 切到 dsh-mind', scope: 'org' });
+  add(db, { title: 'dsh-mind 真库存本地 SQLite', scope: 'org' });
+  add(db, { title: 'dsh-mind 种子集加语义通道', scope: 'org' });
+  add(db, { title: 'dsh-mind 公开仓库不得含个人痕迹', scope: 'org' });
+  const r = headlines(db, { query: 'desktop 档记忆切到 dsh-mind 后怎么配置', viewer: leadViewer });
+  assert.equal(r.mode, 'titles');
+  assert.deepEqual(r.items.map((x) => x.title), ['desktop 档记忆已从 mnemon 切到 dsh-mind'],
+    '覆盖 desktop/记忆/切到/dsh/mind 的目标保留；只共享 dsh/mind 的无关条目不得占名额');
+  db.close();
+});
+
+test('中英混合查询：PowerShell、user_version 等标识符按整词/子词命中目标，不拉进无关条目', () => {
+  const db = fresh();
+  add(db, { title: '隐藏 PowerShell sleep 20 秒的 Run 自启项会拖掉后面所有自启程序', scope: 'org' });
+  add(db, { title: 'schema 版本线重排后不能只看 user_version', scope: 'org' });
+  add(db, { title: 'dsh-mind 种子集加语义通道', scope: 'org' });
+  const a = headlines(db, { query: 'PowerShell 开机自启项为什么拖慢启动', viewer: leadViewer });
+  assert.deepEqual(a.items.map((x) => x.title), ['隐藏 PowerShell sleep 20 秒的 Run 自启项会拖掉后面所有自启程序']);
+  assert.ok(a.items[0].hits.includes('PowerShell'), '命中词展示标题里原样的整词，不是 "er" 之类碎片');
+  const b = headlines(db, { query: 'memory schema migration user_version missing table', viewer: leadViewer });
+  assert.deepEqual(b.items.map((x) => x.title), ['schema 版本线重排后不能只看 user_version']);
+  db.close();
+});

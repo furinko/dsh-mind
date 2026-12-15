@@ -8,10 +8,11 @@
  *
  * @module mind/headlines
  */
-import { scopeKey, viewerScopes, queryTerms, selectQueryTerms } from './db.js';
+import { scopeKey, viewerScopes, queryTokens, selectQueryTokens, selectQueryTerms, analyzeText } from './db.js';
 
 /** 图扩展最多占几个名额。高 degree 节点不限槽会把词面命中全挤掉。 */
 const GRAPH_SLOTS = 5;
+const HAN_RE = /\p{Script=Han}/u;
 
 /**
  * @typedef {object} Viewer
@@ -106,18 +107,58 @@ function scopePairs(scopes, alias = '') {
  * @param {number} limit
  */
 function lexicalHits(db, query, scopes, limit) {
-  const bis = selectQueryTerms(query);
-  if (bis.length === 0) return [];
+  // 标题层每轮最多看 12 个词项：只取 6 个会丢掉词中间的相邻 bigram
+  // （如「开机自启项」抽样后丢掉「自启」），闸门就看不到完整覆盖度。
+  const tokens = selectQueryTokens(query, 12);
+  if (tokens.length === 0) return [];
+  const bis = selectQueryTerms(query, 12);
   // `queryTerms` 返回的就是 FTS5 片段（bigram 已加引号，单字是 `x*`），这里只拼 OR
   const expr = bis.join(' OR ');
   const cond = scopePairs(scopes, 'i');
   try {
-    return db.prepare(`
-      SELECT i.id, i.title, i.kind, i.scope_kind, i.scope_id, i.updated_at, bm25(b_fts) AS score
+    const rows = db.prepare(`
+      SELECT i.id, i.title, i.kind, i.scope_kind, i.scope_id, i.updated_at, i.search_text, bm25(b_fts) AS score
       FROM b_fts JOIN b_items i ON i.rowid = b_fts.rowid
       WHERE b_fts MATCH ? AND i.state IN ('active','disputed') AND (${cond.sql})
       ORDER BY bm25(b_fts) LIMIT ?
-    `).all(expr, ...cond.params, limit);
+    `).all(expr, ...cond.params, Math.max(limit * 4, 24));
+    // 相关性闸门：
+    // 1. 覆盖度：单词项查询命中 1 个即可；多词项查询至少命中 max(2, ceil(40% 词项数))。
+    // 2. 相对分：IDF 加权命中分不得低于首条的 40%（绝对 bm25 分不可跨库比较，用相对值）。
+    // 排序按 IDF 加权命中分，而不是“命中了哪一个碎片”。
+    const total = Number(db.prepare(`
+      SELECT COUNT(*) AS n FROM b_items i
+      WHERE i.state IN ('active','disputed') AND (${cond.sql})
+    `).get(...cond.params).n);
+    const N = Math.max(1, total);
+    const dfStmt = db.prepare(`
+      SELECT COUNT(*) AS n FROM b_fts JOIN b_items i ON i.rowid = b_fts.rowid
+      WHERE b_fts MATCH ? AND i.state IN ('active','disputed') AND (${cond.sql})
+    `);
+    const weights = bis.map((term) => {
+      const df = Number(dfStmt.get(term, ...cond.params).n);
+      return Math.log(1 + N / (df + 0.5));
+    });
+    const minMatch = tokens.length === 1 ? 1 : Math.max(2, Math.ceil(tokens.length * 0.4));
+    const graded = [];
+    rows.forEach((row, idx) => {
+      const titleTokens = String(row.search_text ?? '').split(' ').filter(Boolean);
+      let matched = 0;
+      let score = 0;
+      tokens.forEach((t, i) => {
+        const hit = titleTokens.some((x) => (
+          t.length === 1 && HAN_RE.test(t) ? x.startsWith(t) : x === t
+        ));
+        if (hit) { matched += 1; score += weights[i]; }
+      });
+      if (matched >= minMatch) graded.push({ row, idx, matched, score });
+    });
+    graded.sort((a, b) => (b.score - a.score) || (b.matched - a.matched) || (a.idx - b.idx));
+    const floor = (graded[0]?.score ?? 0) * 0.4;
+    return graded
+      .filter((x) => x.score >= floor)
+      .slice(0, limit)
+      .map((x) => x.row);
   } catch (e) {
     return { error: String(e?.message ?? e) };
   }
@@ -183,24 +224,32 @@ function vocabView(db, scopes) {
 }
 
 /**
- * 从标题里找出命中查询的片段，给模型判断依据。
- * 先按词切，切不出再退到 2-gram。
+ * 从标题里找出真正命中的查询词项，给模型判断依据。
+ * 与检索共用 `analyzeText()` 的分词口径：显示的是完整拉丁词或中文 bigram，
+ * 不再是英文碎片；没有命中就返回空数组（不硬凑一个看起来像理由的片段）。
  * @param {string} title
  * @param {string} query
  * @returns {string[]}
  */
 function hitWords(title, query) {
+  // 整段查询词原样出现在标题里时优先展示它（如「项目约定」「验收」），与中文 bigram 回退互补。
   const words = String(query ?? '').split(/[\s,，。;；、!！?？]+/).filter((w) => w.length >= 2);
   const byWord = words.filter((w) => title.includes(w));
   if (byWord.length) return byWord.slice(0, 3);
 
-  const q = new Set(queryTerms(query));
+  const q = queryTokens(query);
+  const titleTokens = analyzeText(title);
+  const titleSet = new Set(titleTokens);
   const found = [];
-  for (let i = 0; i < title.length - 1 && found.length < 3; i++) {
-    const bi = title.slice(i, i + 2).toLowerCase();
-    // 只回退到 CJK 双字：英文双字大多是标识符碎片（"in"、"sh"），
-    // 显示出来是噪声，读的人会以为命中了什么。
-    if (/[\u4e00-\u9fff]/.test(bi) && q.has(bi) && !found.includes(bi)) found.push(bi);
+  for (const t of q) {
+    let hit = null;
+    if (titleSet.has(t)) hit = t;
+    else if (t.length === 1 && HAN_RE.test(t)) {
+      hit = titleTokens.find((x) => x.startsWith(t)) ?? null;
+    }
+    if (!hit) continue;
+    if (!found.includes(hit)) found.push(hit);
+    if (found.length >= 3) break;
   }
   return found;
 }

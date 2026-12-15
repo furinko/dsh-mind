@@ -106,13 +106,14 @@ test('根会话 Lead 视角覆盖全组织项目与已登记岗位，普通视�
   db.close();
 });
 
-test('长查询代表性取词覆盖开头与末尾，不只截取前六个 bigram', () => {
+test('长查询代表性取词覆盖开头与末尾，不只截取开头；拉丁词按整词计', () => {
   const terms = selectQueryTerms('现在mind插件还有什么没做');
-  assert.equal(terms.length, 6);
-  assert.equal(terms[0], '"mi"', '通用词“现在”不占用检索名额');
+  assert.deepEqual(terms, ['"mind"', '"插件"', '"没做"'], '通用词“现在/什么/还有”不占用检索名额；mind 是完整词项');
   assert.ok(!terms.includes('"现在"') && !terms.includes('"什么"'));
   assert.equal(terms.at(-1), '"没做"', '查询末尾的意图词必须有机会进入检索');
   assert.equal(new Set(terms).size, terms.length);
+  const long = selectQueryTerms('alpha beta gamma delta epsilon zeta eta theta');
+  assert.deepEqual(long, ['"alpha"', '"beta"', '"delta"', '"epsilon"', '"eta"', '"theta"'], '超过 6 项时首末必在、中间等距取样');
   assert.deepEqual(selectQueryTerms('验收 部署'), ['"验收"', '"部署"'], '短查询保持原顺序');
   assert.deepEqual(selectQueryTerms('现在应该做什么'), [], '通用问话词不能独立构成查询');
 });

@@ -12,7 +12,7 @@
  * @module mind/memory
  */
 import { randomUUID } from 'node:crypto';
-import { bigrams, parseScope, scopeKey, bumpOrphanIfUnknown } from './db.js';
+import { analyzeText, indexTerms, parseScope, scopeKey, bumpOrphanIfUnknown } from './db.js';
 import { POLARITIES } from './maturity.js';
 
 /** 内容类型。与「四库」不同：它不是存储分区，只是内容的形态。 */
@@ -86,7 +86,7 @@ const EVIDENCE_MAX = 50;
  * @returns {string}
  */
 export function searchTextOf(title, body) {
-  return bigrams(`${title} ${body}`);
+  return indexTerms(`${title} ${body}`);
 }
 
 /**
@@ -226,10 +226,10 @@ function tokensOf(text) {
 }
 
 function findDuplicate(db, title, kind, scope) {
-  const target = new Set(bigrams(title).split(' ').filter(Boolean));
+  const target = new Set(analyzeText(title));
   if (target.size === 0) return null;
   const mine = tokensOf(title);
-  const probe = [...target].slice(0, 4).map((b) => `"${b}"`).join(' OR ');
+  const probe = [...target].slice(0, 4).map((b) => `"${b.replace(/"/g, '""')}"`).join(' OR ');
   let rows;
   try {
     rows = db.prepare(`
@@ -249,7 +249,7 @@ function findDuplicate(db, title, kind, scope) {
     // 保护：拉丁词不同（两边都有）⇒ 不同断言（systemd 换成 pm2 / gameX 换成 gameY）。
     if (mine.latin && theirs.latin && mine.latin !== theirs.latin) continue;
     // 查重比较的是标题；search_text 还含正文，把正文长短混进标题相似度会漏掉同标题结论。
-    const other = new Set(bigrams(r.title).split(' ').filter(Boolean));
+    const other = new Set(analyzeText(r.title));
     if (jaccard(target, other) >= 0.9) return r;
   }
   return null;

@@ -9,13 +9,13 @@
  * @module mind/docs
  */
 import { randomUUID } from 'node:crypto';
-import { bigrams, parseScope, scopeKey, selectQueryTerms, viewerScopes } from './db.js';
+import { indexTerms, parseScope, scopeKey, selectQueryTerms, viewerScopes } from './db.js';
 
 const TITLE_MAX = 200;
 
-/** 派生列的唯一一处实现（与 b_items 同口径：bigram 串给 FTS5）。 */
+/** 派生列的唯一一处实现（与 b_items 同口径：中文 bigram + 拉丁整词的检索串给 FTS5）。 */
 export function docSearchText(title, body) {
-  return bigrams(`${title}\n${body}`);
+  return indexTerms(`${title}\n${body}`);
 }
 
 /** 标题 + scope 稳定哈希：同一 scope 下同名文档是"覆盖更新"，不是新增。 */

@@ -414,25 +414,29 @@ function hitsOf(r, qterms) {
   if (!qterms.length) return [];
   const tokens = new Set(String(r.search_text ?? '').split(' '));
   const spans = [];
-  let start = -1;
-  // 前缀项（`x*`）按"以 x 开头"判；bigram 项（`"xy"`）按"完全相等"判。
-  const hitOf = (term) => (term.endsWith('*')
-    ? [...tokens].some((t) => t.startsWith(term.slice(0, -1)))
-    : tokens.has(term.replace(/^"|"$/g, '')));
-  for (let i = 0; i <= qterms.length; i += 1) {
-    const hit = i < qterms.length && hitOf(qterms[i]);
-    if (hit) { if (start < 0) start = i; continue; }
-    if (start >= 0) {
-      // 只把 bigram 折回文字；以 `x*` 结尾的那一段没有"最后一个字"可续，就停在它前面。
-      let span = qterms[start].endsWith('*') ? qterms[start].slice(0, -1) : qterms[start].replace(/^"|"$/g, '');
-      for (let j = start + 1; j < i; j += 1) {
-        const t = qterms[j];
-        if (t.endsWith('*')) break;                 // 前缀项不参与拼接（它代表一段，不是一个字）
-        span += t.replace(/^"|"$/g, '').slice(-1);  // 只取新增的那个字
-      }
-      if (span.length >= 2) spans.push(span);        // 单字片段宁可不显示
-      start = -1;
+  const HAN_ONLY = /^\p{Script=Han}+$/u;
+  let span = '';
+  const flush = () => {
+    if (span.length >= 2) spans.push(span);          // 单字片段宁可不显示
+    span = '';
+  };
+  for (const term of qterms) {
+    // 单字前缀项（不带引号的 `x*`）：只判断命中，单字片段不展示（空着比给碎片好）。
+    if (term.endsWith('*') && !term.startsWith('"')) {
+      flush();
+      continue;
+    }
+    // 正常项（`"xy"` 或完整拉丁词）：按完全相等判。
+    const raw = term.replace(/^"|"$/g, '');
+    if (!tokens.has(raw)) { flush(); continue; }
+    // 相邻的中文 bigram 首尾相接折回一段（包管 + 管理 → 包管理）；完整拉丁词单独成段。
+    if (span && HAN_ONLY.test(span) && HAN_ONLY.test(raw) && span.endsWith(raw[0])) {
+      span += raw.slice(-1);
+    } else {
+      flush();
+      span = raw;
     }
   }
+  flush();
   return spans.sort((a, b) => b.length - a.length).slice(0, 2);
 }

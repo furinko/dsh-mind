@@ -16,11 +16,12 @@ import { DDL_DISCUSSION, DDL_DISCUSSION_V15 } from './discussion-store.js';
  * - 15 / 16 是 Project 讨论时间线（本地线，真库已迁到这里）
  * - 17 语义通道两列、18 交接契约列（远端线，原为 15 / 16）
  * - 19–23 文档层 / 档案候选 / 不适用的负信号 / 访问台账 / 技能草稿（远端线，原为 17–21）
+ * - 24 检索分词修订：中文 bigram、拉丁词/标识符整词；重算 search_text 并重建 FTS
  *
  * 为什么远端那几级整体后移两级：真库已经是 16 且带讨论表、没有 embedding 列；
  * 若把 embedding 留在 15，16 的库会认为"已迁完"而永远拿不到这两列。
  */
-export const SCHEMA_VERSION = 23;
+export const SCHEMA_VERSION = 24;
 
 /**
  * 文档层（v19）：长文知识，与 `b_items` 分开存。
@@ -517,42 +518,127 @@ export function bigrams(text) {
 }
 
 /**
+ * 检索分词（v24）：中文按连续汉字段切 bigram；拉丁字母/数字按完整词或标识符切，
+ * 不再对整段 ASCII 滑窗切双字母（`link-downloader` 的 `"-d"` 会在 FTS 里退化成单字母 `d`）。
+ *
+ * - 汉字段只在段内切 bigram：标点、空格、与英文相邻处都不产生跨边界伪 bigram。
+ * - 拉丁/数字段：下划线、连字符、斜杠、点都是分隔符；camelCase 额外拆词；统一小写。
+ *   长度 < 2 的 ASCII 碎片（单字母，包括标点残留）不入库——单个 `d` 没有检索判别力。
+ * - 独立成词的单个汉字也入库（与查询侧前缀 `x*` 配套）；两字以上的汉字段只入 bigram。
+ *
+ * @param {string} text
+ * @param {{query?: boolean}} [opts]
+ * @returns {string[]} 去重（仅 query）后的词项
+ */
+export function analyzeText(text, { query = false } = {}) {
+  const s = String(text ?? '');
+  const out = [];
+  let i = 0;
+  while (i < s.length) {
+    const ch = String.fromCodePoint(s.codePointAt(i));
+    if (HAN_CHAR.test(ch)) {
+      let run = '';
+      while (i < s.length) {
+        const c = String.fromCodePoint(s.codePointAt(i));
+        if (!HAN_CHAR.test(c)) break;
+        run += c;
+        i += c.length;
+      }
+      const chars = [...run];
+      if (chars.length >= 2) {
+        for (let k = 0; k < chars.length - 1; k++) out.push(chars[k] + chars[k + 1]);
+      } else {
+        out.push(chars[0]);
+      }
+      continue;
+    }
+    if (WORD_CHAR.test(ch)) {
+      let run = '';
+      while (i < s.length) {
+        const c = String.fromCodePoint(s.codePointAt(i));
+        if (HAN_CHAR.test(c) || !WORD_CHAR.test(c)) break;
+        run += c;
+        i += c.length;
+      }
+      // camelCase / 缩略词边界：MoyerZhang → moyer zhang，PDFReader → pdf reader。
+      const parts = run
+        .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+        .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+        .split(/\s+/);
+      for (const p of parts) {
+        const t = p.toLowerCase();
+        if (t.length < 2) continue;
+        if (!/[\p{L}\p{N}]/u.test(t)) continue;
+        out.push(t);
+      }
+      continue;
+    }
+    i += ch.length;
+  }
+  return query ? [...new Set(out)] : out;
+}
+
+const HAN_CHAR = /\p{Script=Han}/u;
+const WORD_CHAR = /[\p{L}\p{N}]/u;
+const ASCII_WORD = /^[a-z0-9]+$/;
+
+/** 入库侧派生列：与 `analyzeText` 同一份分词（唯一实现）。 */
+export function indexTerms(text) {
+  return analyzeText(text).join(' ');
+}
+
+/**
+ * 查询清洗：URL、文件路径、围栏代码块不是自然语言查询词，先从用户原话里剥掉；
+ * 其余文字（含中文里的英文标识符）照常走 `analyzeText`，由它按整词/标识符处理。
+ */
+export function stripQueryPayload(text) {
+  return String(text ?? '')
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/\b(?:https?|ftp):\/\/[^\s，。；、！？；)）"']+/gi, ' ')
+    .replace(/\bwww\.[^\s，。；、！？；)）"']+/gi, ' ')
+    .replace(/[A-Za-z]:\\[^\s，。；、！？)）"']+/g, ' ')
+    .replace(/(^|[\s(（"'])(?:\.{1,2}\/|~\/|\/)[^\s，。；、！？)）"']+/g, '$1 ');
+}
+
+/** 查询侧词项（未加 FTS 引号/前缀符），已剥非自然语言负载、去重保序。 */
+export function queryTokens(text) {
+  return analyzeText(stripQueryPayload(text), { query: true });
+}
+
+/** 英文问话/功能词：只在查询侧剔除，不改变入库分词。 */
+const EN_STOP = new Set([
+  'a', 'an', 'the', 'and', 'or', 'but', 'if', 'then', 'than', 'so', 'to', 'of', 'in', 'on', 'at', 'by',
+  'for', 'with', 'from', 'as', 'is', 'are', 'was', 'were', 'be', 'been', 'being', 'am', 'do', 'does', 'did',
+  'this', 'that', 'these', 'those', 'it', 'its', 'i', 'you', 'we', 'they', 'he', 'she', 'me', 'my', 'your',
+  'our', 'their', 'his', 'her', 'what', 'which', 'who', 'whom', 'whose', 'when', 'where', 'why', 'how',
+  'can', 'could', 'should', 'would', 'will', 'shall', 'may', 'might', 'must', 'have', 'has', 'had',
+  'use', 'uses', 'used', 'using', 'worth', 'about', 'into', 'over', 'after', 'before', 'please', 'thanks',
+  'ok', 'okay', 'just', 'very', 'too', 'not', 'no', 'yes',
+]);
+const HAN_STOP_SINGLE = new Set([...'的是了在有和与及或也而就都我吗呢吧啊呀嘛里']);
+
+/**
  * 查询切分（`recall` / `headlines` 共用这一份，**不许各写一遍**）。
  *
- * 两条口径叠在一起：
- * 1. **每个空白/标点分隔的词各自切 bigram**——先删空白再整体切，会把相邻两个词的边界
- *    也拼出一个 bigram（「包管理 器」→ `理器`），查询以它去 OR，召回的是**碰巧含那两个字**的条目。
- * 2. **单字词造不出 bigram，改成前缀匹配 `x*`**——入库侧（`bigrams()`）只切两字以上的 bigram，
- *    单字**根本不进索引**（实测：`"召"` 命中 0 条，`"召回"` 命中 1 条）。所以单字查询要用
- *    `召*`：它匹配以「召」开头的 bigram（召回 / 召集…）。旧口径对单字返回空词表 ⇒
- *    查询直接当"没命中"，表现为"文本框里打了字，却什么都没搜到"，且没有任何提示。
+ * 口径与入库侧 `analyzeText()` 同源：
+ * 1. 汉字段内切 bigram：不会跨空格/标点拼伪 bigram（「包管理 器」只出 包管/管理/器*）。
+ * 2. 拉丁词/标识符是完整词项（`desktop`、`mind`），不再切成 `"er"` 或 `"-d"` 碎片；
+ *    单个 ASCII 字符没有判别力，丢弃。
+ * 3. 单个汉字造不出 bigram，改成前缀匹配 `x*`（匹配以该字开头的 bigram，或独立成词的该字）。
  *
  * 返回值是**FTS5 查询片段**（已加引号的 bigram，或 `字*` 前缀），调用方用 ` OR ` 拼起来。
- * 入库口径（`bigrams()`）不变：它切的是整段文本，越过词边界是**正常的**。
  *
  * @param {string} text
  * @returns {string[]} 去重后的片段，保持出现顺序
  */
+function ftsTerm(t) {
+  return t.length === 1 && HAN_CHAR.test(t)
+    ? `${t.replace(/"/g, '""')}*`
+    : `"${t.replace(/"/g, '""')}"`;
+}
+
 export function queryTerms(text) {
-  const raw = String(text ?? '').toLowerCase().split(/[\s,，。;；、!！?？:：()（）\[\]{}"'“”‘’]+/);
-  const out = [];
-  for (const w of raw) {
-    const t = w.replace(/\s+/g, '');
-    if (!t) continue;
-    if (t.length === 1) {
-      // 单字前缀项是**不带引号**进 FTS5 MATCH 的：标点单字（~ % @ - /）不是词元，
-      // 直接抛 `fts5: syntax error`，整条 recall 跟着死。P10 真实查询「现在应该做什么~」
-      // 经 selectQueryTerms 只剩 [做*, ~*]，实测整条崩溃。标点单字本来也切不出 bigram、
-      // 索引里没有，丢弃是对的；只有字母/数字/下划线能当词元前缀。
-      if (!/[\p{L}\p{N}_]/u.test(t)) continue;
-      out.push(`${t.replace(/"/g, '""')}*`); continue;
-    }
-    for (let i = 0; i < t.length - 1; i++) {
-      const bi = t.slice(i, i + 2);
-      out.push(`"${bi.replace(/"/g, '""')}"`);
-    }
-  }
-  return [...new Set(out)];
+  return queryTokens(text).map(ftsTerm);
 }
 
 /**
@@ -562,20 +648,26 @@ export function queryTerms(text) {
  * @param {number} [limit=6]
  * @returns {string[]}
  */
-export function selectQueryTerms(text, limit = 6) {
+export function selectQueryTokens(text, limit = 6) {
   // 通用时间、问话与客套词不能独立构成记忆相关性。它们只从查询侧剔除，
-  // 不改变入库 bigram，也不删除记忆正文中的同形文字。
-  const cleaned = String(text ?? '').replace(
+  // 不改变入库分词，也不删除记忆正文中的同形文字。URL/路径先剥掉，避免整串被切碎。
+  const cleaned = stripQueryPayload(String(text ?? '')).replace(
     /现在|目前|当前|最近|今天|明天|昨天|我们|你们|大家|请问|谢谢|好的?|好呀|应该|该做|该干|干嘛|什么|怎么|怎样|如何|为什么|哪个|哪些|一下|可以|可能|还是|还有|嘛|吗|呢|吧|啊|呀|啦/g,
     ' ',
   ).trim();
   if (!cleaned || /^(?:做|干|说|看|想|问|听|讲|啥|那|没有|还没|有吗|有没有)$/.test(cleaned)) return [];
-  const all = queryTerms(cleaned);
+  const all = analyzeText(cleaned, { query: true })
+    .filter((t) => !(ASCII_WORD.test(t) && EN_STOP.has(t)))
+    .filter((t) => !(t.length === 1 && HAN_STOP_SINGLE.has(t)));
   const max = Number.isFinite(limit) ? Math.max(1, Math.floor(limit)) : 6;
   if (all.length <= max) return all;
   if (max === 1) return [all[0]];
   const picked = Array.from({ length: max }, (_, i) => Math.round(i * (all.length - 1) / (max - 1)));
   return picked.map((index) => all[index]);
+}
+
+export function selectQueryTerms(text, limit = 6) {
+  return selectQueryTokens(text, limit).map(ftsTerm);
 }
 
 /**
@@ -763,6 +855,10 @@ function ensureSchema(db) {
     // v23 的技能草稿同理。
     current = 23;
   }
+  if (current === 23) {
+    migrateFrom23(db);                 // v24 检索分词：重算 search_text 并重建 FTS
+    current = 24;
+  }
   if (current === SCHEMA_VERSION) {
     // 版本号**只在梯子走完之后写一次**，各级迁移自己不写：
     // 否则中途抛错会留下"版本已涨、结构没迁"的库，下一次启动直接跳过那一级。
@@ -841,6 +937,43 @@ function ensureDiscussionSchema(db) {
       db.exec('DROP INDEX IF EXISTS b_project_discussion_intent_kind');
     }
     db.exec(DDL_DISCUSSION);
+    db.exec('COMMIT');
+  } catch (e) {
+    try { db.exec('ROLLBACK'); } catch { /* 保留原始异常 */ }
+    throw e;
+  }
+}
+
+/**
+ * v23 → v24：检索分词修订。
+ *
+ * 旧 search_text 是对整段文字（含 ASCII）滑窗切出的 bigram。ASCII 碎片（如 `-d`）会在
+ * unicode61 里退化成单字母令牌，任何含该字母的条目都能被 OR 命中。这一级就地重算
+ * b_items 与 b_docs 的派生列，再 rebuild 两张 FTS；不改任何权威字段，不丢数据。
+ * 行级 UPDATE 会触发 FTS 同步，最后 rebuild 是幂等对账，防止触发器缺失留下影子索引。
+ *
+ * @param {DatabaseSync} db
+ */
+function migrateFrom23(db) {
+  const hasTable = (name) => Boolean(db.prepare(
+    "SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = ?",
+  ).get(name));
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    // 历史迁移测试的局部夹具可能只有 b_items（没有 b_fts），或连 b_items 都没有；
+    // 与其它迁移级一样：缺表就跳过对应步骤，不替夹具补造结构。
+    if (hasTable('b_items')) {
+      const items = db.prepare('SELECT rowid, title, body FROM b_items').all();
+      const updItem = db.prepare('UPDATE b_items SET search_text = ? WHERE rowid = ?');
+      for (const r of items) updItem.run(indexTerms(`${r.title} ${r.body}`), r.rowid);
+      if (hasTable('b_fts')) db.exec("INSERT INTO b_fts(b_fts) VALUES('rebuild')");
+    }
+    if (hasTable('b_docs')) {
+      const docs = db.prepare('SELECT rowid, title, body FROM b_docs').all();
+      const updDoc = db.prepare('UPDATE b_docs SET search_text = ? WHERE rowid = ?');
+      for (const r of docs) updDoc.run(indexTerms(`${r.title}\n${r.body}`), r.rowid);
+      if (hasTable('b_docs_fts')) db.exec("INSERT INTO b_docs_fts(b_docs_fts) VALUES('rebuild')");
+    }
     db.exec('COMMIT');
   } catch (e) {
     try { db.exec('ROLLBACK'); } catch { /* 保留原始异常 */ }

@@ -4,8 +4,9 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { openIndex, catalog, stats, watermark, advanceWatermark, bigrams, queryTerms, selectQueryTerms, SCHEMA_VERSION, REQUIRED_SCHEMA_OBJECTS } from '../src/db.js';
+import { openIndex, catalog, stats, watermark, advanceWatermark, bigrams, analyzeText, indexTerms, stripQueryPayload, queryTerms, selectQueryTerms, SCHEMA_VERSION, REQUIRED_SCHEMA_OBJECTS } from '../src/db.js';
 import { write } from '../src/memory.js';
+import { writeDoc } from '../src/docs.js';
 
 const fresh = () => openIndex(':memory:');
 
@@ -34,12 +35,34 @@ test('queryTerms：标点单字不生成无引号前缀项（P10 真实查询崩
   assert.deepEqual(queryTerms('-'), []);
   assert.deepEqual(queryTerms('/'), []);
   assert.deepEqual(selectQueryTerms('现在应该做什么~'), ['做*'], '真实查询：只剩汉字单字前缀，标点尾巴不许进 MATCH');
-  // 反证：合法单字前缀必须保留（CJK 与 ASCII 字母/数字/下划线）
+  // 合法单字前缀：单个汉字保留为前缀项；单个 ASCII 字符没有判别力，丢弃。
   assert.deepEqual(queryTerms('召'), ['召*']);
-  assert.deepEqual(queryTerms('a'), ['a*']);
-  assert.deepEqual(queryTerms('_'), ['_*'], '下划线是词元字符（实测 _* 不抛错），与标点不同');
-  // 多字标点 bigram 走引号路径，本来就不抛错（"o~" 实测 OK），修复不该误伤
-  assert.ok(queryTerms('gogogo~').includes('"o~"'), '多字尾缀标点仍走引号 bigram');
+  assert.deepEqual(queryTerms('a'), [], '单字母 ASCII 碎片不再进查询');
+  assert.deepEqual(queryTerms('_'), []);
+  // 拉丁词按完整词项处理，不再对尾缀标点切出 `"o~"` 这种跨标点碎片。
+  assert.deepEqual(queryTerms('gogogo~'), ['"gogogo"']);
+});
+
+test('v24 分词：中文段内 bigram，拉丁词/标识符整词，标点与单字母碎片不入库', () => {
+  assert.deepEqual(analyzeText('dsh-mind'), ['dsh', 'mind']);
+  assert.deepEqual(analyzeText('MoyerZhang-Claude'), ['moyer', 'zhang', 'claude']);
+  assert.deepEqual(analyzeText('user_version'), ['user', 'version']);
+  assert.deepEqual(analyzeText('验收流程'), ['验收', '收流', '流程']);
+  assert.deepEqual(analyzeText('中文mix测试'), ['中文', 'mix', '测试']);
+  assert.ok(!indexTerms('PowerShell 自启').split(' ').some((t) => t.length < 2), '不留单字母 ASCII 令牌');
+  assert.ok(!indexTerms('dsh-mind').split(' ').includes('-d'), '标点碎片不入库');
+  assert.deepEqual(analyzeText('召'), ['召'], '独立成词的单个汉字入库，配合查询侧前缀匹配');
+  assert.deepEqual(queryTerms('召'), ['召*']);
+});
+
+test('查询清洗：URL、Windows/POSIX 路径与围栏代码不进入词面查询；英文问话词剔除', () => {
+  assert.equal(stripQueryPayload('https://github.com/MoyerZhang-Claude/link-downloader 值得使用吗').trim(), '值得使用吗');
+  assert.equal(stripQueryPayload('D:\\DSH插件开发\\dsh-mind\\src\\db.js 里 schema 版本的问题').trim(), '里 schema 版本的问题');
+  assert.ok(!stripQueryPayload('看下 /home/user/project/main.py 的报错').includes('project'));
+  assert.equal(stripQueryPayload('```js\nconst x = 1;\n```\n这是什么').trim(), '这是什么');
+  assert.deepEqual(selectQueryTerms('https://github.com/MoyerZhang-Claude/link-downloader 值得使用吗'), ['"值得"', '"得使"', '"使用"']);
+  assert.deepEqual(selectQueryTerms('Is link-downloader worth using?'), ['"link"', '"downloader"']);
+  assert.deepEqual(selectQueryTerms('链接 https://example.com 的 说明'), ['"链接"', '"说明"']);
 });
 
 test('catalog 按 scope 数存量，只算 active / disputed', () => {
@@ -202,4 +225,36 @@ test('版本线重排兼容：已到 v23 但缺讨论表的库（被旧梯子迁
   db = openIndex(file);
   assert.equal(Number(db.prepare('SELECT COUNT(*) AS n FROM b_items').get().n), 1);
   db.close();
+});
+
+test('v23 → v24：旧 bigram search_text 重算为中文 bigram + 拉丁整词，并重建 b_items/b_docs 的 FTS', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'mind-v24-tokenizer-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 20 }));
+  const file = join(dir, 'v23.db');
+  let db = openIndex(file);
+  const item = seed(db, 'desktop 档记忆切到 dsh-mind');
+  writeDoc(db, { title: 'dsh-mind 文档', body: '桌面配置说明', scope: 'org', owner: 'lead' });
+  // 模拟 v23 磁盘形态：search_text 是旧 bigrams() 的整段滑窗结果。
+  db.prepare('UPDATE b_items SET search_text = ? WHERE id = ?')
+    .run(bigrams('desktop 档记忆切到 dsh-mind desktop 档记忆切到 dsh-mind'), item.id);
+  db.prepare('UPDATE b_docs SET search_text = ?')
+    .run(bigrams('dsh-mind 文档 桌面配置说明 dsh-mind 文档 桌面配置说明'));
+  db.exec('PRAGMA user_version = 23');
+  db.close();
+
+  db = openIndex(file);
+  try {
+    assert.equal(Number(db.prepare('PRAGMA user_version').get().user_version), SCHEMA_VERSION);
+    const row = db.prepare('SELECT title, body, search_text FROM b_items WHERE id = ?').get(item.id);
+    assert.equal(row.search_text, indexTerms(`${row.title} ${row.body}`));
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM b_fts WHERE b_fts MATCH '\"desktop\"'").get().n, 1, '拉丁整词可检索');
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM b_fts WHERE b_fts MATCH '\"to\"'").get().n, 0,
+      '旧 bigram 碎片（desktop→to）不再命中');
+    const doc = db.prepare('SELECT title, body, search_text FROM b_docs').get();
+    assert.equal(doc.search_text, indexTerms(`${doc.title}\n${doc.body}`));
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM b_docs_fts WHERE b_docs_fts MATCH '\"dsh\"'").get().n, 1);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM b_docs_fts WHERE b_docs_fts MATCH '\"配置\"'").get().n, 1);
+  } finally {
+    db.close();
+  }
 });
