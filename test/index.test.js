@@ -144,19 +144,25 @@ test('导出 name / inject 供宿主识别', () => {
 
 test('生产入口：apply 同步执行看板注册，并把 disposer 交给 effect', () => {
   const routes = [];
-  const disposeBoardRoute = () => {};
+  const disposed = [];
   const h = boot({
     services: {
       webServer: {
-        register(route) { routes.push(route); return disposeBoardRoute; },
+        register(route) { routes.push(route); return () => disposed.push(route.path); },
       },
     },
   });
-  assert.equal(routes.length, 1, 'apply 返回前就必须注册，不能藏在未等待的异步分支里');
-  assert.equal(routes[0].kind, 'exact');
-  assert.equal(routes[0].path, '/mind-board/snapshot');
-  assert.equal(typeof routes[0].handler, 'function');
-  assert.ok(h.effects.includes(disposeBoardRoute), '必须是路由自己的 disposer，不是拿数据库清理冒充');
+  assert.equal(routes.length, 2, 'apply 返回前就必须注册快照路由与认证动作路由');
+  const snapRoute = routes.find((r) => r.path === '/mind-board/snapshot');
+  const actionRoute = routes.find((r) => r.path === '/mind-board/action');
+  assert.ok(snapRoute && actionRoute);
+  assert.equal(snapRoute.kind, 'exact');
+  assert.equal(actionRoute.kind, 'exact');
+  assert.equal(actionRoute.auth, 'required');
+  assert.equal(typeof snapRoute.handler, 'function');
+  assert.equal(typeof actionRoute.handler, 'function');
+  for (const dispose of h.effects) { try { if (typeof dispose === 'function') dispose(); } catch { /* 其他 effect 清理 */ } }
+  assert.deepEqual(disposed.sort(), ['/mind-board/action', '/mind-board/snapshot'], '两条路由各自的 disposer 都已交给 effect 并在卸载时调用');
 });
 
 test('生产入口：discussion 工具与 mind-discussion 命令共用操作，且不新增无鉴权写路由', async () => {
@@ -196,8 +202,9 @@ test('生产入口：discussion 工具与 mind-discussion 命令共用操作，�
   const child = { session: { id: 'child', header: { origin: 'subagent' } } };
   assert.equal((await discussion.execute({ action: 'post', project_id: 'p', body: '越权' }, { agent: child })).ok, false);
   assert.equal((await invoke({ action: 'post', project_id: 'p', body: '越权' }, child)).value.ok, false);
-  assert.deepEqual(routes.map((r) => [r.kind, r.path]), [['exact', '/mind-board/snapshot']],
-    '讨论写入必须走认证命令，不能在现有无鉴权 webServer 上再加 POST 路由');
+  assert.deepEqual(routes.map((r) => [r.kind, r.path]), [
+    ['exact', '/mind-board/snapshot'], ['exact', '/mind-board/action'],
+  ], '讨论写入仍走认证命令；看板动作走 auth:required 的 webServer 路由');
 });
 
 test('生产入口：mind-board 命令经认证身份验收通过/打回/重开，坏 JSON 可读拒绝', async (t) => {

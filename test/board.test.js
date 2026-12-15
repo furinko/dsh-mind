@@ -14,7 +14,8 @@ import { write } from '../src/memory.js';
 import { openSeat } from '../src/org.js';
 import { openProject } from '../src/projects.js';
 import { openIntent, setIntentBlocked } from '../src/intents.js';
-import { boardSnapshot, registerBoardRoute, BOARD_PATH } from '../src/board.js';
+import { getDoc } from '../src/docs.js';
+import { boardSnapshot, registerBoardRoute, BOARD_PATH, BOARD_ACTION_PATH } from '../src/board.js';
 
 test('快照：席位 / 任务 / 记忆三块都在，且不吐正文', () => {
   const db = openIndex(':memory:');
@@ -111,9 +112,13 @@ test('路由：挂到 webServer 上的是 /mind-board/snapshot，且不经过 /a
   const db = openIndex(':memory:');
   const r = registerBoardRoute(ctx, db);
   assert.equal(r.registered, true);
-  assert.equal(registered.length, 1);
-  assert.equal(registered[0].path, BOARD_PATH);
-  assert.equal(registered[0].kind, 'exact');
+  assert.equal(registered.length, 2);
+  const snapRoute = registered.find((r) => r.path === BOARD_PATH);
+  const actionRoute = registered.find((r) => r.path === BOARD_ACTION_PATH);
+  assert.ok(snapRoute && actionRoute);
+  assert.equal(snapRoute.kind, 'exact');
+  assert.equal(actionRoute.kind, 'exact');
+  assert.equal(actionRoute.auth, 'required', '写/读正文的动作路由必须要求宿主认证');
   assert.ok(!BOARD_PATH.startsWith('/api'), '不许占用 /api —— 那条通道已被 dsh-api-* 占满');
   db.close();
 });
@@ -161,8 +166,10 @@ test('路由：disposer 交给 ctx.effect，卸载时不留死路由', () => {
   const db = openIndex(':memory:');
   assert.equal(registerBoardRoute(ctx, db).registered, true);
   assert.equal(routes.has(BOARD_PATH), true);
+  assert.equal(routes.has(BOARD_ACTION_PATH), true);
   dispose();
   assert.equal(routes.has(BOARD_PATH), false);
+  assert.equal(routes.has(BOARD_ACTION_PATH), false);
   db.close();
 });
 
@@ -207,7 +214,42 @@ test('浏览器半：文件是宿主认的 ModuleLoader 形状，id 与包名一
   assert.match(code, /remote\.commands\.execute/, '讨论写操作必须走现有认证 Host 命令通道');
   assert.match(code, /mind-discussion/, 'UI 与 agent 必须落到同一个 discussion 操作');
   assert.match(code, /after:\s*currentAfter/, '刷新必须携带 after=seq 增量游标');
-  assert.doesNotMatch(code, /fetch\([^\n]*method:\s*['"]POST/, '不许新增无鉴权 HTTP 写路由');
+  assert.match(code, /BOARD_ACTION_PATH/, '看板动作走认证的 /mind-board/action 路由，不写会话日志');
+  assert.match(code, /method:\s*'POST'/, '看板动作 POST 只发往认证路由');
+  assert.doesNotMatch(code, /\/api\//, '不碰 /api');
+});
+
+test('认证动作路由：非 owner 403、非 POST 405、坏 JSON 400；owner 的请求交给同一 action 处理器', async () => {
+  const routes = [];
+  const ctx = { get: () => ({ register: (route) => { routes.push(route); return () => {}; } }) };
+  const db = openIndex(':memory:');
+  try {
+    assert.equal(registerBoardRoute(ctx, db).registered, true);
+    const actionRoute = routes.find((r) => r.path === BOARD_ACTION_PATH);
+    assert.ok(actionRoute);
+    const call = async (method, body, peer) => {
+      const out = { status: null, body: null };
+      const res = { writeHead(s) { out.status = s; }, end(b) { out.body = b ?? null; } };
+      const req = {
+        method,
+        async *[Symbol.asyncIterator]() { if (body !== undefined) yield Buffer.from(body); },
+      };
+      await actionRoute.handler(req, res, peer);
+      return { status: out.status, json: out.body ? JSON.parse(out.body) : null };
+    };
+    const unauth = await call('POST', '{}', undefined);
+    assert.equal(unauth.status, 403);
+    assert.equal(unauth.json.ok, false);
+    const wrongMethod = await call('GET', undefined, { principal: { kind: 'owner' }, id: 'owner-1' });
+    assert.equal(wrongMethod.status, 405);
+    const owner = { principal: { kind: 'owner' }, id: 'owner-1' };
+    const bad = await call('POST', '{bad', owner);
+    assert.equal(bad.status, 400);
+    const valid = await call('POST', JSON.stringify({ action: 'doc_save', title: '路由文档', body: '正文', scope: 'org' }), owner);
+    assert.equal(valid.status, 200);
+    assert.equal(valid.json.ok, true);
+    assert.equal(getDoc(db, { id: valid.json.id, viewer: { member: 'lead', lead: true, projects: [] } }).body, '正文');
+  } finally { db.close(); }
 });
 
 test('快照：待验收任务带验收标准、交卷说明与产物摘要，已打回任务带最近理由，供看板直接操作', () => {

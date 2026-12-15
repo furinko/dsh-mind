@@ -21,9 +21,12 @@ import { memoryHealth } from './health.js';
 import { listDocs, docCount } from './docs.js';
 import { SKILLS } from './skills.js';
 import { effectiveSeatSkills } from './skill-mounts.js';
+import { executeBoardAction } from './board-actions.js';
 
 /** 路由前缀。一条 exact 路由 + 一个路径，够用就不开第二种。 */
 export const BOARD_PATH = '/mind-board/snapshot';
+/** 认证写/读取入口：走宿主 webServer 的 auth:'required'，不写会话日志。 */
+export const BOARD_ACTION_PATH = '/mind-board/action';
 
 /** 「派出去很久没回」的门槛。 */
 const STALE_DELEGATED_MS = 24 * 3600 * 1000;
@@ -314,8 +317,51 @@ export function registerBoardRoute(ctx, db, opts = {}) {
         res.end(req.method === 'HEAD' ? undefined : body);
       },
     };
+    const actionRoute = {
+      kind: 'exact',
+      path: BOARD_ACTION_PATH,
+      auth: 'required',
+      handler: async (req, res, peer) => {
+        const send = (status, payload) => {
+          res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+          res.end(JSON.stringify(payload));
+        };
+        if (req.method !== 'POST') {
+          res.writeHead(405, { allow: 'POST', 'content-type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, reason: 'mind-board/action 只接受 POST' }));
+          return;
+        }
+        if (!peer || peer.principal?.kind !== 'owner') {
+          send(403, { ok: false, reason: '看板动作需要已认证的本机用户身份' });
+          return;
+        }
+        let raw = '';
+        try {
+          for await (const chunk of req) {
+            raw += chunk;
+            if (raw.length > 2_000_000) { send(413, { ok: false, reason: '请求体过大' }); return; }
+          }
+        } catch { send(400, { ok: false, reason: '读取请求体失败' }); return; }
+        let input;
+        try { input = JSON.parse(raw || '{}'); }
+        catch { send(400, { ok: false, reason: '看板动作需要 JSON 请求体' }); return; }
+        // 认证由 webServer auth:'required' + peer.principal==='owner' 完成；根 Lead 身份由内部固定提供。
+        const env = { get: (n) => { try { return typeof ctx.get === 'function' ? ctx.get(n) : undefined; } catch { return undefined; } } };
+        const result = await executeBoardAction(db, input, {
+          agent: { session: { id: `mind-board-web:${peer.id ?? 'owner'}`, header: {} } },
+        }, env);
+        send(200, result);
+      },
+    };
     // register() 的返回值是卸载路由的 disposer；交给 cordis 管理，插件卸载后不留死路由。
-    const register = () => webServer.register(route);
+    const register = () => {
+      const d1 = webServer.register(route);
+      const d2 = webServer.register(actionRoute);
+      return () => {
+        try { d1?.(); } catch { /* 已释放 */ }
+        try { d2?.(); } catch { /* 已释放 */ }
+      };
+    };
     if (typeof ctx.effect === 'function') ctx.effect(register, 'mind-board-route');
     else register();
     return { registered: true };

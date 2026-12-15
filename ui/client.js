@@ -42,6 +42,8 @@ window.__ModuleLoader__.load({
     const KEY = 'mind-board';
     /** 只读路由。 */
     const SNAPSHOT_PATH = '/mind-board/snapshot';
+    /** 认证动作路由（POST，宿主 auth:'required'，不写会话日志）。 */
+    const BOARD_ACTION_PATH = '/mind-board/action';
     /** 打开后多久刷新一次。 */
     const POLL_MS = 30_000;
     // 讨论页不自动跑 slash 命令：宿主每次 command/run/done 都写会话日志。
@@ -1018,7 +1020,7 @@ window.__ModuleLoader__.load({
         if (!r) return;
         patch({
           selectedId: r.doc.id, title: r.doc.title, body: r.doc.body,
-          sourceRef: r.doc.sourceRef ?? '', editing: true, revisions: r.revisions ?? [], notice: `已载入 ${r.doc.title}`,
+          sourceRef: r.doc.sourceRef ?? '', editing: true, revisions: r.revisions ?? [],
         });
       };
       const saveDoc = async () => {
@@ -1145,7 +1147,7 @@ window.__ModuleLoader__.load({
       const openSkill = async (id) => {
         const r = await run({ action: 'skill_get', id }, null);
         if (!r) return;
-        patch({ selectedId: r.id, isNew: false, name: r.name, description: r.description, content: r.content, notice: `已载入草稿 ${r.name}` });
+        patch({ selectedId: r.id, isNew: false, name: r.name, description: r.description, content: r.content });
       };
       const newSkill = () => patch({
         selectedId: null, isNew: true, name: '', description: '',
@@ -1156,10 +1158,22 @@ window.__ModuleLoader__.load({
         const r = await run({
           action: 'skill_save', ...(ui.selectedId ? { id: ui.selectedId } : {}),
           name: ui.name, description: ui.description, content: ui.content,
-        }, (res) => `技能草稿已保存：${res.name}${res.action === 'updated' && res.syncedFile ? '（已同步更新 SKILL.md 并备份旧版）' : ''}`);
+        }, (res) => `技能草稿已保存：${res.name}${res.action === 'updated' && res.syncedFile ? '（已同步更新 SKILL.md 并备份旧版）' : '（草稿未安装；点导出后宿主重载生效）'}`);
         if (!r) return;
         patch({ selectedId: r.id, isNew: false });
         onRefresh?.();
+      };
+      const saveAndExportSkill = async () => {
+        const saved = await run({
+          action: 'skill_save', ...(ui.selectedId ? { id: ui.selectedId } : {}),
+          name: ui.name, description: ui.description, content: ui.content,
+        }, (res) => `技能已保存：${res.name}`);
+        if (!saved) return;
+        patch({ selectedId: saved.id, isNew: false });
+        if (saved.syncedFile) { onRefresh?.(); return; }
+        const exported = await run({ action: 'skill_export', id: saved.id },
+          (res) => `已导出 ${res.name} 到 ${res.file}；宿主重载后生效`);
+        if (exported) onRefresh?.();
       };
       const exportSkill = async (force = false) => {
         if (!ui.selectedId) { patch({ error: '先保存草稿再导出', notice: null }); return; }
@@ -1210,7 +1224,7 @@ window.__ModuleLoader__.load({
             },
             h('div', { style: { display: 'flex', alignItems: 'center', gap: 7 } },
               h('span', { style: { fontSize: 13, fontWeight: 600, color: T.text, flex: '1 1 auto', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, d.name),
-              h(Badge, { tone: skillStatusTone(d.status) }, d.status === 'draft' ? '草稿' : d.status === 'accepted' ? '已导出' : '已拒绝')),
+              h(Badge, { tone: skillStatusTone(d.status) }, d.status === 'draft' ? '草稿（未安装）' : d.status === 'accepted' ? '已导出' : '已拒绝')),
             h('div', { style: { fontSize: 11.5, color: T.text2, lineHeight: 1.55 } }, d.description),
             h('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap' } },
               d.status !== 'accepted' ? h(Button, {
@@ -1250,6 +1264,7 @@ window.__ModuleLoader__.load({
                 })),
               h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
                 h(Button, { variant: 'primary', size: 'sm', icon: 'check', 'data-mind-skill-save': true, disabled: Boolean(ui.busy), onClick: saveSkill }, ui.busy ? '保存中…' : '保存草稿'),
+                h(Button, { variant: 'primary', size: 'sm', icon: 'send', 'data-mind-skill-save-export': true, disabled: Boolean(ui.busy), onClick: saveAndExportSkill }, '保存并导出'),
                 h(Button, { variant: 'secondary', size: 'sm', icon: 'send', 'data-mind-skill-export-current': true, disabled: Boolean(ui.busy) || !ui.selectedId, onClick: () => exportSkill(false) }, '导出到宿主技能目录'),
                 h(Button, { variant: 'ghost', size: 'sm', icon: 'send', 'data-mind-skill-export-force': true, disabled: Boolean(ui.busy) || !ui.selectedId, onClick: () => exportSkill(true) }, '强制导出（覆盖文件）'),
                 h(Button, { variant: 'ghost', size: 'sm', icon: 'x', 'data-mind-skill-delete-current': true, disabled: Boolean(ui.busy) || !ui.selectedId, onClick: deleteSkill }, '删除草稿/技能'))))),
@@ -1513,7 +1528,23 @@ window.__ModuleLoader__.load({
           }
         };
         const runDiscussion = (sessionId, input) => runHostCommand(sessionId, 'mind-discussion', input, '讨论');
-        const runBoardAction = (sessionId, input) => runHostCommand(sessionId, 'mind-board', input, '看板');
+        // 看板读写不再走 slash command：commands.execute 会把每次 command/run+done 写进会话记录，
+        // 点一次文档/技能就在对话里留下 mind-board 回执。改走宿主认证 webServer 路由（auth:'required'）。
+        const runBoardAction = async (sessionId, input) => {
+          try {
+            const res = await fetch(BOARD_ACTION_PATH, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json', accept: 'application/json' },
+              body: JSON.stringify(input ?? {}),
+            });
+            let data = null;
+            try { data = await res.json(); } catch { data = null; }
+            if (!res.ok) return { ok: false, reason: (data && data.reason) || `看板接口返回 HTTP ${res.status}` };
+            return data && typeof data === 'object' ? data : { ok: false, reason: '看板接口返回的不是 JSON 对象' };
+          } catch (e) {
+            return { ok: false, reason: String(e?.message ?? e) };
+          }
+        };
         ctx.slots.inject('sidebar.panellist', () => {
           const disposers = [
             ctx.slots.register({ name: 'sidebar.panellist', id: KEY, order: 60, label: () => '心智看板' }, BoardIcon),
