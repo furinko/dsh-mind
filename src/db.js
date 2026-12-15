@@ -666,6 +666,12 @@ function assertStructure(db) {
 function ensureSchema(db) {
   const row = db.prepare('PRAGMA user_version').get();
   let current = Number(row?.user_version ?? 0);
+  // 兼容修复（2026-12-15）：合并前的本地线把 v16–v21 用作语义列/交接/文档层等，没有讨论表；
+  // 合并后的梯子从 v16 起走的是"语义列 → 交接 → 文档层"，不会再经过 v14→v15 的建表步，
+  // 于是旧本地线的 v16–v21 库升到 v23 时缺 b_project_discussion（下一次打开还会被结构证明拒绝）。
+  // 对版本号 ≥16 且不超过当前版本的库，按当前 DDL 幂等补齐这张表与索引；只补这一张，
+  // 其余缺项仍由 assertStructure 拒绝，不把结构证明放宽成自动重建。
+  if (current >= 16 && current <= SCHEMA_VERSION) ensureDiscussionSchema(db);
   if (current === SCHEMA_VERSION) {
     // 幂等补表：这几张不靠 ALTER，缺了就在验证结构之前补上（老库升级到本版本时也一样）。
     ensureExtraTables(db);
@@ -807,6 +813,39 @@ function ensureSchema(db) {
   db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
   // 新建库也验一遍：清单漏项/DDL 漂移在第一次 open 就暴露，而不是等到某个查询。
   assertStructure(db);
+}
+
+/**
+ * 幂等补齐讨论时间线表与索引（只补这一张，见 ensureSchema 的版本线说明）。
+ * 已有表缺 attempt 列（v15 形状）时先补列、去掉旧唯一索引，再建当前 DDL。
+ */
+function ensureDiscussionSchema(db) {
+  const hasTable = Boolean(db.prepare(
+    "SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'b_project_discussion'",
+  ).get());
+  let needsWrite = true;
+  if (hasTable) {
+    const cols = db.prepare('PRAGMA table_info(b_project_discussion)').all().map((r) => r.name);
+    const hasAttempt = cols.includes('attempt');
+    const hasIndex = Boolean(db.prepare(
+      "SELECT 1 AS x FROM sqlite_master WHERE type = 'index' AND name = 'b_project_discussion_intent_attempt'",
+    ).get());
+    if (hasAttempt && hasIndex) needsWrite = false;
+  }
+  if (!needsWrite) return;
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    if (hasTable) {
+      const cols = db.prepare('PRAGMA table_info(b_project_discussion)').all().map((r) => r.name);
+      if (!cols.includes('attempt')) db.exec('ALTER TABLE b_project_discussion ADD COLUMN attempt INTEGER');
+      db.exec('DROP INDEX IF EXISTS b_project_discussion_intent_kind');
+    }
+    db.exec(DDL_DISCUSSION);
+    db.exec('COMMIT');
+  } catch (e) {
+    try { db.exec('ROLLBACK'); } catch { /* 保留原始异常 */ }
+    throw e;
+  }
 }
 
 /**

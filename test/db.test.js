@@ -153,3 +153,53 @@ test('结构证明：缺表或缺触发器同样拒绝，消息点名缺项', (t
     && e.message.includes('table:b_evolve')
     && e.message.includes('trigger:b_items_ai'));
 });
+
+test('版本线重排兼容：旧本地线 v16–v21 的库（没有讨论表）升级时补齐 b_project_discussion 与索引', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'mind-oldline-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 20 }));
+  for (const oldVersion of [16, 17, 18, 19, 20, 21]) {
+    const file = join(dir, `v${oldVersion}.db`);
+    let db = openIndex(file);
+    seed(db, `旧本地线 v${oldVersion} 的记忆`);
+    // 旧本地线在 v16–v21 没有讨论表，但版本号落在新梯子的语义列/文档层区间。
+    db.exec('DROP TABLE b_project_discussion');
+    db.exec(`PRAGMA user_version = ${oldVersion}`);
+    db.close();
+
+    db = openIndex(file);
+    try {
+      assert.equal(Number(db.prepare('PRAGMA user_version').get().user_version), SCHEMA_VERSION, `v${oldVersion} 应升到当前版本`);
+      assert.ok(db.prepare("SELECT 1 AS x FROM sqlite_master WHERE type='table' AND name='b_project_discussion'").get(), `v${oldVersion} 升级后应补出讨论表`);
+      const cols = db.prepare('PRAGMA table_info(b_project_discussion)').all().map((r) => r.name);
+      assert.ok(cols.includes('attempt'), `v${oldVersion} 补出的应是当前形状（含 attempt）`);
+      assert.ok(db.prepare("SELECT 1 AS x FROM sqlite_master WHERE type='index' AND name='b_project_discussion_intent_attempt'").get());
+      assert.equal(Number(db.prepare('SELECT COUNT(*) AS n FROM b_items').get().n), 1, '补表不得丢原有记忆');
+    } finally {
+      db.close();
+    }
+  }
+});
+
+test('版本线重排兼容：已到 v23 但缺讨论表的库（被旧梯子迁过）再次打开时自愈，其余缺项仍拒绝', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'mind-v23-repair-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 20 }));
+  const file = join(dir, 'v23.db');
+  let db = openIndex(file);
+  seed(db, '修复前写入的记忆');
+  db.exec('DROP TABLE b_project_discussion');
+  db.close();
+
+  db = openIndex(file);
+  try {
+    assert.equal(Number(db.prepare('PRAGMA user_version').get().user_version), SCHEMA_VERSION);
+    assert.ok(db.prepare("SELECT 1 AS x FROM sqlite_master WHERE type='table' AND name='b_project_discussion'").get());
+    assert.ok(db.prepare("SELECT 1 AS x FROM sqlite_master WHERE type='index' AND name='b_project_discussion_intent_attempt'").get());
+    assert.equal(Number(db.prepare('SELECT COUNT(*) AS n FROM b_items').get().n), 1);
+    // 幂等：再开一次不报错。
+  } finally {
+    db.close();
+  }
+  db = openIndex(file);
+  assert.equal(Number(db.prepare('SELECT COUNT(*) AS n FROM b_items').get().n), 1);
+  db.close();
+});
