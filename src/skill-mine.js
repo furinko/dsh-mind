@@ -141,6 +141,7 @@ export function exportDraft(db, { id, force = false, now = Date.now() } = {}) {
   const dir = join(home, 'skills', row.name);
   const file = join(dir, 'SKILL.md');
   if (existsSync(file) && !force) return { ok: false, reason: `已存在：${file}（要覆盖传 force=true）` };
+  if (existsSync(file) && force) backupSkillFile(row.name, file, now);
   mkdirSync(dir, { recursive: true });
   writeFileSync(file, row.content);
   db.prepare("UPDATE b_skill_drafts SET status = 'accepted', updated_at = ? WHERE id = ?").run(now, id);

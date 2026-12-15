@@ -14,7 +14,16 @@ import { updatePostSkills } from './posts.js';
 import { setSeatSkillMounted } from './skill-mounts.js';
 import { recomputeSeatSkillRefs } from './org.js';
 
-const ROOT_VIEWER = { member: 'lead', lead: true, projects: [] };
+function rootDocViewer(db) {
+  // 根 Lead 可以看到所有文档：把文档里出现过的 project scope 也并入 viewer，
+  // 避免“项目只存在于文档里、尚未登记 b_projects/b_seats”时读不到自己的文档。
+  let projects = [];
+  try {
+    projects = db.prepare("SELECT DISTINCT scope_id AS id FROM b_docs WHERE scope_kind = 'project'")
+      .all().map((r) => String(r.id));
+  } catch { /* 老库没有文档表 */ }
+  return { member: 'lead', lead: true, projects };
+}
 
 /**
  * @param {import('node:sqlite').DatabaseSync} db
@@ -53,13 +62,13 @@ export function executeBoardAction(db, input = {}, args2 = {}, env = {}) {
     if (action === 'doc_list') {
       if (!caller.callerIsLead) return denied();
       const query = String(input.query ?? '').trim();
-      const docs = query ? searchDocs(db, { query, viewer: ROOT_VIEWER, limit: input.limit ?? 20 }).docs : listDocs(db, { limit: input.limit ?? 50 });
+      const docs = query ? searchDocs(db, { query, viewer: rootDocViewer(db), limit: input.limit ?? 20 }).docs : listDocs(db, { limit: input.limit ?? 50 });
       return { ok: true, action, docs };
     }
     if (action === 'doc_get') {
       if (!caller.callerIsLead) return denied();
       if (!id) return { ok: false, action, reason: 'doc_get 需要 id' };
-      const doc = getDoc(db, { id, viewer: ROOT_VIEWER });
+      const doc = getDoc(db, { id, viewer: rootDocViewer(db) });
       if (!doc) return { ok: false, action, id, reason: `文档不存在或不可见：${id}` };
       return { ok: true, action, doc, revisions: listDocRevisions(db, { docId: id, limit: 10 }) };
     }
