@@ -305,6 +305,7 @@ function mergeDuplicate(db, old, input, now) {
       return conflict('body');
     }
   }
+  const bodyChanged = body !== old.body;
 
   const oldSupports = storedArray(old, 'supports');
   const oldEdges = storedArray(old, 'derived_from');
@@ -333,6 +334,11 @@ function mergeDuplicate(db, old, input, now) {
     merged.precondition, merged.exception, JSON.stringify(steps),
     merged.tool_version, merged.tool_verify_at, now, old.id,
   );
+  // 正文变了，旧向量描述的是旧内容：作废它（embed_model 一起清），让增量补算或下次回填重算。
+  // 不清就会按旧正文算语义相似度，而且 embedMissing 只挑 embedding IS NULL，永远不会修。
+  if (bodyChanged) {
+    db.prepare('UPDATE b_items SET embedding = NULL, embed_model = NULL WHERE id = ?').run(old.id);
+  }
   return { ok: true, id: old.id, action: 'merged', trust: old.trust };
 }
 

@@ -2922,3 +2922,100 @@ test('【生产入口】多席位绑定：第二个席位的任务不许静默�
     try { rmSync(dir, { recursive: true, force: true }); } catch { /* 插件还开着库 */ }
   }
 });
+
+test('生产入口：配置 embed provider 后 remember/correct 后台增量补向量；服务失败在 status 留痕', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'mind-embed-prod-'));
+  const dbFile = join(dir, 'mind.db');
+  const envKeys = ['MIND_EMBED_ENDPOINT', 'MIND_EMBED_MODEL', 'MIND_EMBED_KEY'];
+  const saved = Object.fromEntries(envKeys.map((key) => [key, process.env[key]]));
+  const realFetch = globalThis.fetch;
+  let failProvider = false;
+  const sentTexts = [];
+  globalThis.fetch = async (url, init) => {
+    if (!String(url).includes('embed.test')) return realFetch(url, init);
+    if (failProvider) throw new Error('connect ECONNREFUSED 127.0.0.1:11436');
+    const body = JSON.parse(init.body);
+    sentTexts.push(...body.input);
+    return {
+      ok: true, status: 200,
+      json: async () => ({
+        data: body.input.map((text) => ({ embedding: /新版|新语义/.test(text) ? [0, 1] : [1, 0] })),
+      }),
+    };
+  };
+  t.after(() => {
+    globalThis.fetch = realFetch;
+    for (const key of envKeys) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+    try { rmSync(dir, { recursive: true, force: true }); } catch { /* 忽略 Windows 句柄清理 */ }
+  });
+  process.env.MIND_EMBED_ENDPOINT = 'http://embed.test/v1';
+  process.env.MIND_EMBED_MODEL = 'fake-embed';
+  process.env.MIND_EMBED_KEY = 'local';
+
+  const waitFor = async (check, label, ms = 1500) => {
+    const deadline = Date.now() + ms;
+    while (Date.now() < deadline) {
+      if (await check()) return;
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    throw new Error(`等待超时：${label}`);
+  };
+  const rowOf = (id) => {
+    const side = new DatabaseSync(dbFile);
+    try { return side.prepare('SELECT embedding, embed_model, state FROM b_items WHERE id = ?').get(id); } finally { side.close(); }
+  };
+  const h = boot({ db: dbFile });
+  const remember = h.tools.get('remember');
+  const correct = h.tools.get('correct');
+  const recallTool = h.tools.get('recall');
+  const statusTool = h.tools.get('status');
+
+  const oldItem = await remember.execute(single('预算约束', { scope: 'org', body: '旧版本正文' }), ROOT_LEAD);
+  assert.equal(oldItem.ok, true);
+  await waitFor(() => rowOf(oldItem.id).embedding !== null, 'remember 后增量向量落库');
+  assert.equal(rowOf(oldItem.id).embed_model, 'fake-embed');
+  assert.ok(sentTexts.some((text) => text.includes('旧版本正文')));
+  const oldHit = await recallTool.execute({ query: '完全无关的查询词', limit: 5 }, ROOT_LEAD);
+  assert.equal(oldHit.items[0]?.id, oldItem.id, 'remember 的新条目应无需重启即可被语义召回');
+
+  const replacement = await correct.execute({
+    id: oldItem.id, kind: 'fact', title: '预算约束', sourceType: 'verified', evidence: '再核对', body: '新版正文',
+  }, ROOT_LEAD);
+  assert.equal(replacement.ok, true);
+  assert.notEqual(replacement.id, oldItem.id, 'correct 生成新条目 id');
+  await waitFor(() => rowOf(replacement.id).embedding !== null, 'correct 的新条目增量向量落库');
+  assert.equal(rowOf(oldItem.id).state, 'superseded');
+  assert.ok(sentTexts.some((text) => text.includes('新版正文')), '新向量必须来自更正后的正文');
+  const newHit = await recallTool.execute({ query: '新语义查询词', limit: 5 }, ROOT_LEAD);
+  assert.equal(newHit.items[0]?.id, replacement.id, '更正后的条目应立即按新内容被语义召回');
+  const oldQueryAgain = await recallTool.execute({ query: '完全无关的查询词', limit: 5 }, ROOT_LEAD);
+  assert.equal(oldQueryAgain.items.length, 0, '旧条目已被取代，旧向量不应再被召回');
+
+  const healthyStatus = await statusTool.execute({}, ROOT_LEAD);
+  assert.equal(healthyStatus.embedding.enabled, true);
+  assert.equal(healthyStatus.embedding.model, 'fake-embed');
+  assert.equal(healthyStatus.embedding.pending, 0);
+  assert.equal(healthyStatus.embedding.lastError, null);
+  assert.ok(Number.isFinite(healthyStatus.embedding.lastSuccessAt));
+
+  // provider 故障：写入照常成功，但条目留下缺向量，status 如实报告最近错误。
+  failProvider = true;
+  const failedItem = await remember.execute(single('故障期间的新条目', { scope: 'org', body: '旧版本正文' }), ROOT_LEAD);
+  assert.equal(failedItem.ok, true, '向量服务故障不得影响写入');
+  await waitFor(async () => {
+    const s = await statusTool.execute({}, ROOT_LEAD);
+    return Boolean(s.embedding?.lastError);
+  }, 'status.embedding.lastError 记录 provider 失败');
+  const broken = await statusTool.execute({}, ROOT_LEAD);
+  assert.match(broken.embedding.lastError, /ECONNREFUSED/);
+  assert.ok(broken.embedding.pending >= 1, '失败条目保持缺向量等待回填');
+  assert.equal(rowOf(failedItem.id).embedding, null);
+  assert.equal(rowOf(failedItem.id).embed_model, null);
+
+  // 连不上时查询转词面，不把召回整条打崩。
+  const degraded = await recallTool.execute({ query: '故障期间的新条目', limit: 5 }, ROOT_LEAD);
+  assert.equal(degraded.items[0]?.id, failedItem.id, '语义不可用时词面召回仍可用');
+});

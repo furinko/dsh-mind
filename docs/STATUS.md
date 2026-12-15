@@ -8,7 +8,7 @@ Updated: 2026-12-15（备份对账扩到 v19–v23 新表之后）。**本文件
 
 ```
 分支 main（只保留这一条；合并前的本地状态只用本地标签保存，不入库）
-版本 3.0.0-alpha.1 · 测试全部通过（2026-12-14 合并后 532 条；2026-12-15 备份对账新增 2 条后 534 条，本机实测；含 FTS、席位作用域、openIndex 结构证明与合并回归）
+版本 3.0.0-alpha.1 · 测试全部通过（2026-12-15 实测 538 条；含 FTS、席位作用域、openIndex 结构证明、备份对账、语义增量补算与合并回归）
 schema 目标 **v23**（讨论时间线 v15/v16 + 语义通道两列 v17 + 交接契约列 v18 + v19–v23 文档层/档案候选/负信号/访问台账/技能草稿）
 工具面 14 个名字：12 个实装 + 2 个指路空壳
   实装 remember / recall / forget / correct / status / org / intent / discussion / document / promote / report / skill_mine
@@ -44,7 +44,7 @@ schema 目标 **v23**（讨论时间线 v15/v16 + 语义通道两列 v17 + 交�
 | 档案候选（v20） | 会话结束按关键词/篇幅留一条"待归档"提示；只是提醒，不生成文档 |
 | 技能沉淀（v23） | `skill_mine`：lesson/method → SKILL.md 草稿 → 确认后才写 `~/.dsh/skills/`，已存在拒绝覆盖 |
 | 跨 scope 升级（v21） | `promote` 三动作（升级/撤回/不适用）；post 由成员定、project 由 owner、org 仅 Lead；"不适用"是席位级负信号 |
-| 语义通道（v17） | `embed.js` 可选：只认 `MIND_EMBED_ENDPOINT/MODEL`，缺省完全走词面；命中与 bm25 用 RRF(k=60) 融合，不配 provider 时零开销。2026-12-15 用仓内种子集 + 本地 512 维中文模型实测（`eval.mjs --vector`，阈值 0.5）：Recall@5 0.882→**0.941**、MRR@10 0.853→**0.912**、paraphrase 6/8→**7/8**，误召回 0.333 不变、串项目 0；阈值 0.4 会把误召回升到 0.667，0.6 起收益消失，故保持 0.5 |
+| 语义通道（v17） | `embed.js` 可选：只认 `MIND_EMBED_ENDPOINT/MODEL`，缺省完全走词面；命中与 bm25 用 RRF(k=60) 融合，不配 provider 时零开销。2026-12-15 用仓内种子集 + 本地 512 维中文模型实测（`eval.mjs --vector`，阈值 0.5）：Recall@5 0.882→**0.941**、MRR@10 0.853→**0.912**、paraphrase 6/8→**7/8**，误召回 0.333 不变、串项目 0；阈值 0.4 会把误召回升到 0.667，0.6 起收益消失，故保持 0.5。**向量新鲜度（2026-12-15）**：remember/correct/promote 成功后后台增量补算（`embedItems`）；合并改正文会清空旧向量，provider 等待期间内容再变则不写回过期响应；启动回填 + 每 5 分钟重试失败/遗漏（`createEmbeddingScheduler`）；失败不影响写入、查询退回词面并记日志，`status` 返回 `embedding{enabled,model,active,pending,lastSuccessAt,lastError,...}` 供观测 |
 | 访问台账（v22） | 召回命中留痕（同 item+session 一分钟一次）；`status` 报被多席位看过的条目；`recall cross_seat` 要 reason、只回标题、上限 5 |
 | 每轮标题层 | `turn-context.js` 只在**有用户原话**时给标题，收窄到当前项目 + org，太短或零命中不注入——与 memory-spec §六「top-20 每轮注入」不是同一件事 |
 | 节点汇报 / 巩固体检 | `report` 只按节点（立项/方案/交卷/验收/阻塞/结项）与待拍板清单，不做日报；`maintain` 装配时只读体检，`scripts/maintain.mjs` 管周期 |

@@ -16,7 +16,9 @@ import { MATURITY_WEIGHT } from './maturity.js';
 import { registerMindSkills } from './skills.js';
 import { registerBoardRoute, BOARD_PATH } from './board.js';
 import { write, setState, supersede, KINDS, SOURCE_TYPES } from './memory.js';
-import { createEmbedder, configureEmbedder, embedMissing, getEmbedder } from './embed.js';
+import {
+  createEmbedder, configureEmbedder, createEmbeddingScheduler, embeddingStatus, getEmbedder,
+} from './embed.js';
 import { runMaintain, summarize } from './maintain.js';
 import { headlines, renderHeadlines } from './headlines.js';
 import { replaySession } from './replay.js';
@@ -468,7 +470,7 @@ function reportTool(db) {
  * 三个动作合一个工具，因为它们都是"让知识在 scope 间移动或标记"，
  * 分开会让工具面膨胀而语义是同一件事。
  */
-function promoteTool(db) {
+function promoteTool(db, env = {}) {
   return {
     name: 'promote',
     description: '把若干条提升到更宽的 scope（post 由成员自己定，project 由 owner 定，org 只有 Lead），'
@@ -496,19 +498,25 @@ function promoteTool(db) {
       const actor = actorOf(db, callerSessionId(args2));
       try {
         if (args.op === 'review') return { ok: true, candidates: reviewCandidates(db, { actor }) };
-        if (args.op === 'rollback') return rollbackPromotion(db, { id: args.id, reason: args.reason });
+        if (args.op === 'rollback') {
+          const result = rollbackPromotion(db, { id: args.id, reason: args.reason });
+          if (result.ok) env.embed?.schedule?.(Array.isArray(result.restored) ? result.restored : []);
+          return result;
+        }
         if (args.op === 'not_applicable') {
           const seatId = actor.seats[0]?.seat_id ?? null;
           if (!seatId) return { ok: false, reason: '未绑定席位的会话不能标「不适用」——它是席位级信号' };
           return markNotApplicable(db, { itemId: args.itemId, seatId, reason: args.reason });
         }
-        return promote(db, {
+        const result = promote(db, {
           ids: args.ids, target: args.target, reason: args.reason, actor,
           patch: {
             kind: args.kind, title: args.title, body: args.body,
             sourceType: args.sourceType, evidence: args.evidence, sourceRef: args.sourceRef,
           },
         });
+        if (result.ok) env.embed?.schedule?.([result.id]);
+        return result;
       } catch (e) {
         return { ok: false, reason: e?.message ?? String(e) };
       }
@@ -576,9 +584,12 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
         const kinds = KINDS.flatMap((kind) => Object.entries(MATURITY_WEIGHT)
           .map(([stage, weight]) => ({ kind, stage, weight })));
         // 语义通道：只有在配了 provider **且**这次是查询（不是按 id 取）时才算向量。
-        // 失败返回 null ⇒ 这次召回退回词面，不报错、不重试。
+        // 失败返回 null ⇒ 这次召回退回词面、不抛错；错误写入日志与 status.embedding.lastError。
         const embedder = getEmbedder();
         const queryVector = embedder && args.query ? await embedder.embedOne(args.query) : null;
+        if (embedder && args.query && !queryVector) {
+          env.log?.('[mind] 查询向量生成失败，本次召回退回词面');
+        }
         // 跨席位：越界不是禁止，但要理由、要留痕。授权面不因它放宽——只是把可见集扩到全部。
         let scopedViewer = viewer;
         if (args.cross_seat) {
@@ -690,8 +701,14 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
         },
       }),
       async execute(args) {
-        if (Array.isArray(args.items)) return writeBatch(db, args.items, rejectMemory);
-        return write(db, args);
+        if (Array.isArray(args.items)) {
+          const result = writeBatch(db, args.items, rejectMemory);
+          env.embed?.schedule?.(result.results.filter((r) => r.ok).map((r) => r.id));
+          return result;
+        }
+        const result = write(db, args);
+        if (result.ok) env.embed?.schedule?.([result.id]);
+        return result;
       },
     },
 
@@ -724,7 +741,9 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
       output: out({ type: 'object', properties: { ok: { type: 'boolean' }, id: { type: 'string' } } }),
       async execute(args) {
         const { id, ...patch } = args;
-        return supersede(db, id, patch);
+        const result = supersede(db, id, patch);
+        if (result.ok) env.embed?.schedule?.([result.id]);
+        return result;
       },
     },
 
@@ -732,7 +751,7 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
       name: 'status',
       description: '自检：存量、分布、索引健康，以及重复/证据/争议/零命中等只读体检；返回实际打开的库文件。',
       parameters: { type: 'object', properties: {} },
-      output: out({ type: 'object', properties: { items: { type: 'number' } } }),
+      output: out({ type: 'object', properties: { items: { type: 'number' }, embedding: { type: 'object' } } }),
       async execute(args, args2) {
         // `db` = 真的打开了哪个文件。dbPath() 有三级回退（MIND_INDEX_DB → DSH_HOME → 默认），
         // 回退结果必须可见，否则"我查的库 = 插件读的库"只能靠猜。
@@ -748,6 +767,8 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
           health: memoryHealth(db),
           // 访问台账：被多个席位看过的条目，是升级/降级最硬的证据
           access: accessReport(db),
+          // 语义通道当前进程状态：启用/模型/缺向量条数/最近错误（不落库）
+          embedding: embeddingStatus(db, getEmbedder()),
         };
       },
     },
@@ -1273,6 +1294,7 @@ export function apply(ctx) {
   // ── 语义通道：可选。没配 provider 就整段空转，召回退回词面（见 src/embed.js）──
   // 端点/模型由环境变量给；**不写死任何第三方服务地址**，也不在这里做网络探测：
   // 探测失败会让装配路径有超时，而装配失败比"没有语义通道"严重得多。
+  let embeddingScheduler = null;
   {
     const embedder = createEmbedder({
       endpoint: process.env.MIND_EMBED_ENDPOINT,
@@ -1281,12 +1303,13 @@ export function apply(ctx) {
     });
     configureEmbedder(embedder);
     if (embedder) {
-      ctx.logger?.info?.(`[mind] 语义通道已启用（model=${embedder.model}），开始补向量`);
-      // 后台补，不阻塞装配；失败只记一行，不影响任何工具可用性。
-      embedMissing(db, embedder, { limit: 500 }).then((r) => {
+      // 启动回填 + 写完立刻增量补 + 周期重试都在调度器里；不阻塞装配，失败不影响工具可用性。
+      embeddingScheduler = createEmbeddingScheduler(db, embedder, { logger: ctx.logger });
+      embeddingScheduler.start();
+      ctx.logger?.info?.(`[mind] 语义通道已启用（model=${embedder.model}），开始后台补向量`);
+      embeddingScheduler.backfill().then((r) => {
+        if (!r) return;
         ctx.logger?.info?.(`[mind] 向量补齐：${r.embedded} 条，失败 ${r.failed}，剩余 ${r.remaining}`);
-      }).catch((e) => {
-        ctx.logger?.warn?.(`[mind] 向量补齐失败：${e?.message ?? e}`);
       });
     } else {
       ctx.logger?.info?.('[mind] 语义通道未配置（MIND_EMBED_ENDPOINT/MODEL 为空），召回走词面');
@@ -1393,6 +1416,7 @@ export function apply(ctx) {
     // `agents` 只能软取：未 inject 的服务硬访问会抛 `cannot get property … without inject`
     get: (n) => { try { return typeof ctx.get === 'function' ? ctx.get(n) : undefined; } catch { return undefined; } },
     log: (m) => ctx.logger?.warn?.(m),
+    embed: embeddingScheduler,
     // 真机第一次 delegate 失败就是我们的探针——只回一句"失败了"等于白跑一次
     probeDelegate: (stage, message) => {
       probe.delegateLast = { stage, message: String(message).slice(0, 300), at: new Date().toISOString() };
@@ -1533,7 +1557,7 @@ export function apply(ctx) {
   };
   for (const tool of buildTools(db, rejectMemory, hasSkills, indexPath, probeCaller, env)) ctx.tools.register(tool);
   ctx.tools.register(documentTool(db));
-  ctx.tools.register(promoteTool(db));
+  ctx.tools.register(promoteTool(db, env));
   ctx.tools.register(reportTool(db));
   ctx.tools.register(skillTool(db));
 
@@ -1879,6 +1903,7 @@ export function apply(ctx) {
   });
 
   // effect 接收「返回 disposer 的工厂」。写成 `() => db.close()` 会在装配时就关库。
+  if (embeddingScheduler) ctx.effect(() => () => embeddingScheduler.stop());
   ctx.effect(() => () => db.close());
 
   ctx.logger?.info?.(`[mind] ready · ${JSON.stringify(stats(db))}`);

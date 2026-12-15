@@ -15,6 +15,39 @@
  * @module mind/embed
  */
 
+/**
+ * 运行时可观测状态（进程内，易失）：供 status 工具报告语义通道是否真的在工作。
+ * 不落库——它只描述当前进程最近一次调用向量服务的结果。
+ */
+const embedRuntime = {
+  lastAttemptAt: null,
+  lastSuccessAt: null,
+  lastError: null,
+  lastErrorAt: null,
+};
+
+function recordEmbedError(error) {
+  const at = Date.now();
+  embedRuntime.lastAttemptAt = at;
+  embedRuntime.lastErrorAt = at;
+  embedRuntime.lastError = String(error?.message ?? error).slice(0, 300);
+}
+
+function recordEmbedSuccess() {
+  const at = Date.now();
+  embedRuntime.lastAttemptAt = at;
+  embedRuntime.lastSuccessAt = at;
+  embedRuntime.lastError = null;
+}
+
+/** 仅供测试隔离：清空进程内向量服务状态。 */
+export function resetEmbedRuntime() {
+  embedRuntime.lastAttemptAt = null;
+  embedRuntime.lastSuccessAt = null;
+  embedRuntime.lastError = null;
+  embedRuntime.lastErrorAt = null;
+}
+
 /** 余弦相似度；长度不等返回 -1（当作不相关，不抛）。 */
 export function cosine(a, b) {
   if (!a || !b || a.length !== b.length || a.length === 0) return -1;
@@ -90,8 +123,10 @@ export function createEmbedder({ endpoint, model, apiKey = '', fetchImpl = globa
     async embedOne(text) {
       try {
         const [v] = await embed([text]);
+        recordEmbedSuccess();
         return v && v.length ? v : null;
-      } catch {
+      } catch (error) {
+        recordEmbedError(error);
         return null;
       }
     },
@@ -122,23 +157,167 @@ export async function embedMissing(db, embedder, { limit = 500, batch = 32 } = {
     ORDER BY updated_at DESC LIMIT ?
   `).all(embedder.model, limit);
 
-  let embedded = 0, failed = 0;
+  let embedded = 0, failed = 0, skipped = 0;
   for (let i = 0; i < rows.length; i += batch) {
     const slice = rows.slice(i, i + batch);
     try {
       const vecs = await embedder.embed(slice.map((r) => `${r.title}\n${r.body ?? ''}`));
-      const stmt = db.prepare('UPDATE b_items SET embedding = ?, embed_model = ? WHERE id = ?');
+      // 只在标题/正文仍是本次读取的那一版时写回：等待 provider 期间内容被改了，绝不写回过期向量。
+      const stmt = db.prepare('UPDATE b_items SET embedding = ?, embed_model = ? WHERE id = ? AND title = ? AND body = ?');
       for (let j = 0; j < slice.length; j += 1) {
         if (!vecs[j]?.length) { failed += 1; continue; }
-        stmt.run(serialize(vecs[j]), embedder.model, slice[j].id);
-        embedded += 1;
+        const res = stmt.run(serialize(vecs[j]), embedder.model, slice[j].id, slice[j].title, slice[j].body);
+        if (Number(res.changes) > 0) embedded += 1;
+        else skipped += 1;
       }
-    } catch {
+      recordEmbedSuccess();
+    } catch (error) {
       failed += slice.length;
+      recordEmbedError(error);
     }
   }
   const left = db.prepare(
     'SELECT COUNT(*) AS n FROM b_items WHERE embedding IS NULL OR embed_model IS NULL OR embed_model <> ?',
   ).get(embedder.model).n;
-  return { embedded, failed, remaining: Number(left) };
+  return { embedded, failed, remaining: Number(left), ...(skipped ? { skipped } : {}) };
+}
+
+/**
+ * 只给指定 id 补/重算向量（写入、合并改正文后的增量路径）。
+ * - 只处理 active/disputed 且确实缺向量或模型不同的行；已有同模型向量不重算。
+ * - 单批失败不抛，返回 failed 计数并记录 lastError；条目保持“缺向量”，等待回填重试。
+ *
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {object|null} embedder
+ * @param {string[]} ids
+ * @returns {Promise<{embedded:number, failed:number, skipped:number}>}
+ */
+export async function embedItems(db, embedder, ids = []) {
+  const wanted = [...new Set((Array.isArray(ids) ? ids : []).filter((id) => typeof id === 'string' && id))];
+  if (!embedder || wanted.length === 0) return { embedded: 0, failed: 0, skipped: 0 };
+  let embedded = 0, failed = 0, skipped = 0;
+  const BATCH = 32;
+  for (let i = 0; i < wanted.length; i += BATCH) {
+    const sliceIds = wanted.slice(i, i + BATCH);
+    const rows = db.prepare(`
+      SELECT id, title, body FROM b_items
+      WHERE id IN (${sliceIds.map(() => '?').join(',')})
+        AND state IN ('active','disputed')
+        AND (embedding IS NULL OR embed_model IS NULL OR embed_model <> ?)
+    `).all(...sliceIds, embedder.model);
+    if (rows.length === 0) { skipped += sliceIds.length; continue; }
+    try {
+      const vecs = await embedder.embed(rows.map((r) => `${r.title}\n${r.body ?? ''}`));
+      const stmt = db.prepare('UPDATE b_items SET embedding = ?, embed_model = ? WHERE id = ? AND title = ? AND body = ?');
+      for (let j = 0; j < rows.length; j += 1) {
+        if (!vecs[j]?.length) { failed += 1; continue; }
+        const res = stmt.run(serialize(vecs[j]), embedder.model, rows[j].id, rows[j].title, rows[j].body);
+        if (Number(res.changes) > 0) embedded += 1;
+        else skipped += 1;
+      }
+      recordEmbedSuccess();
+    } catch (error) {
+      failed += rows.length;
+      recordEmbedError(error);
+    }
+  }
+  return { embedded, failed, skipped };
+}
+
+/**
+ * 语义通道的运行状态（给 status 工具与排障看）：是否启用、模型、活跃条目数、
+ * 还有多少条缺当前模型的向量、最近一次成功/失败。
+ */
+export function embeddingStatus(db, embedder = current) {
+  const status = {
+    enabled: Boolean(embedder),
+    model: embedder?.model ?? null,
+    active: 0,
+    pending: 0,
+    lastAttemptAt: embedRuntime.lastAttemptAt,
+    lastSuccessAt: embedRuntime.lastSuccessAt,
+    lastError: embedRuntime.lastError,
+    lastErrorAt: embedRuntime.lastErrorAt,
+  };
+  if (!embedder) return status;
+  try {
+    const active = Number(db.prepare("SELECT COUNT(*) AS n FROM b_items WHERE state IN ('active','disputed')").get().n);
+    const pending = Number(db.prepare(
+      "SELECT COUNT(*) AS n FROM b_items WHERE state IN ('active','disputed') AND (embedding IS NULL OR embed_model IS NULL OR embed_model <> ?)",
+    ).get(embedder.model).n);
+    return { ...status, active, pending };
+  } catch {
+    return status;
+  }
+}
+
+/**
+ * 增量补向量调度器（每个插件实例一个）：
+ * - schedule(ids)：remember/correct/promote 成功后立刻排队补；同一 id 合并，串行调用 provider。
+ * - start()：周期回填，重试失败/遗漏的条目；定时器 unref，不阻止进程退出。
+ * - 失败只记日志与运行时状态，绝不影响写入或召回主路径。
+ *
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {object|null} embedder
+ * @param {{logger?:object|null, retryMs?:number}} [opts]
+ */
+export function createEmbeddingScheduler(db, embedder, { logger = null, retryMs = 5 * 60 * 1000 } = {}) {
+  const pending = new Set();
+  let chain = Promise.resolve();
+  let timer = null;
+  const warn = (message) => {
+    try { logger?.warn?.(message); } catch { /* 日志失败不影响主流程 */ }
+  };
+  function warnFailed(label, result) {
+    if (result && result.failed > 0) {
+      warn(`[mind] 向量${label}失败 ${result.failed} 条（${embedRuntime.lastError ?? '未知错误'}），条目保持缺向量等待回填`);
+    }
+  }
+  function enqueue(label, task) {
+    const run = chain.then(async () => {
+      try {
+        const result = await task();
+        warnFailed(label, result);
+        return result;
+      } catch (error) {
+        recordEmbedError(error);
+        warn(`[mind] 向量${label}失败：${String(error?.message ?? error).slice(0, 200)}`);
+        return null;
+      }
+    });
+    chain = run.then(() => undefined);
+    return run;
+  }
+  function backfill() {
+    if (!embedder) return Promise.resolve({ embedded: 0, failed: 0, remaining: 0 });
+    return enqueue('回填', () => embedMissing(db, embedder, { limit: 500 }));
+  }
+  function schedule(ids = []) {
+    if (!embedder) return Promise.resolve(null);
+    const before = pending.size;
+    for (const id of ids) if (typeof id === 'string' && id) pending.add(id);
+    if (pending.size === before) return chain;
+    return enqueue('补算', async () => {
+      const batch = [...pending];
+      pending.clear();
+      return embedItems(db, embedder, batch);
+    });
+  }
+  function start() {
+    if (!embedder || timer) return;
+    timer = setInterval(() => { void backfill(); }, retryMs);
+    timer.unref?.();
+  }
+  function stop() {
+    if (timer) clearInterval(timer);
+    timer = null;
+  }
+  async function drain() {
+    let tail;
+    do {
+      tail = chain;
+      await tail;
+    } while (tail !== chain || pending.size > 0);
+  }
+  return { schedule, backfill, start, stop, drain };
 }
