@@ -112,6 +112,17 @@ test('根 Lead 能用 work_plan 建最小 Work Plan，并拿回可追溯的 plan
     assert.ok(planId, `返回里必须带 plan id，实际 keys=${Object.keys(result).join(',')}`);
     assertLosslessJson(result, 'plan');
 
+    // 宿主 spill-policy 钩子会对 render 的返回值调用 content.some(...)：
+    // 必须是内容块数组；裸字符串会在真实调用里报 "content.some is not a function"（且写库已生效）。
+    const rendered = tool.output.render({}, result);
+    assert.ok(Array.isArray(rendered), 'work_plan output.render 必须返回内容块数组');
+    assert.equal(rendered.length, 1);
+    assert.equal(rendered[0].type, 'text');
+    assert.equal(typeof rendered[0].text, 'string');
+    assert.deepEqual(JSON.parse(rendered[0].text), result, '渲染后的 JSON 必须无损还原原始返回值');
+    assert.doesNotThrow(() => rendered.some((block) => block.type === 'image'),
+      '宿主对 render 结果调用 .some() 时不得抛错');
+
     // id 要能回查：记账的意义是"下一步/下一棒看得见"，不能是一次性的返回值
     const shown = await tool.execute({ action: 'show', plan_id: planId }, ROOT_LEAD);
     assert.equal(shown.ok, true, `按 id 回查必须成功：${shown.reason ?? ''}`);

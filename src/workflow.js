@@ -1417,7 +1417,8 @@ export function workflowTool(db) {
     },
     output: {
       schema: { type: 'object' },
-      render: (_a, v) => JSON.stringify(v),
+      // 宿主契约：render 返回模型内容块数组；裸字符串会在 post-execute 钩子里被当数组调用 .some()。
+      render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }],
     },
     async execute(args, args2) {
       const a = isObj(args) ? args : {};

@@ -1080,7 +1080,7 @@ test('promote：active 必填 projectId/reason；promoted 后 close 直接 done 
   looseCheck(closed);
 });
 
-test('workflowTool：仅根 Lead 可用；output.render 产出合法 JSON；snake/camel 入参都接受', async (t) => {
+test('workflowTool：仅根 Lead 可用；output.render 产出宿主内容块；snake/camel 入参都接受', async (t) => {
   const db = memoryDb(t);
   const tool = workflowTool(db);
   assert.equal(tool.name, 'work_plan');
@@ -1127,8 +1127,16 @@ test('workflowTool：仅根 Lead 可用；output.render 产出合法 JSON；snak
   assert.match(sliceId, /^ws_/);
   assert.deepEqual(planned.gaps.map((g) => g.code), ['delegate-unassigned']);
   looseCheck(planned);
-  assert.equal(tool.output.render({}, planned), JSON.stringify(planned));
-  assert.deepEqual(JSON.parse(tool.output.render({}, planned)), planned);
+  // 宿主工具结果契约：render 必须返回内容块数组；返回裸字符串会在 post-execute 钩子
+  // （dsh-spill-policy: content.some(...)）抛 "content.some is not a function"。
+  const rendered = tool.output.render({}, planned);
+  assert.ok(Array.isArray(rendered), 'output.render 必须返回内容块数组，不能返回裸字符串');
+  assert.equal(rendered.length, 1);
+  assert.equal(rendered[0].type, 'text');
+  assert.equal(typeof rendered[0].text, 'string');
+  assert.deepEqual(JSON.parse(rendered[0].text), planned);
+  assert.doesNotThrow(() => rendered.some((block) => block.type === 'image'),
+    '宿主会对 render 的返回值调用 .some()');
 
   // add_slice：self 平铺 snake_case，assignee_ref 取宿主 callerSessionId
   const added = await tool.execute({
