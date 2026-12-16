@@ -57,6 +57,21 @@ function boot() {
   return { ...host, cleanup: () => rmSync(postsDir, { recursive: true, force: true }) };
 }
 
+/**
+ * 按宿主的真实消费方式读取已注册工具的渲染结果：
+ * output.render 必须产出 content 块数组（不是 JSON 字符串），下游会直接对它调用 .some。
+ * 返回值是宿主看到的 content 与从 text 块还原出的业务值。
+ */
+function hostRead(tool, args, value) {
+  const content = tool.output.render(args, value);
+  assert.ok(content.some((block) => block.type === 'text'), 'content 必须含 text 块');
+  for (const block of content) {
+    assert.equal(typeof block.type, 'string', '每个 content 块必须有 string type');
+    if (block.type === 'text') assert.equal(typeof block.text, 'string', 'text 块的 text 必须是字符串');
+  }
+  return { content, value: JSON.parse(content.map((block) => block.text).join('')) };
+}
+
 /** 宿主拒绝 undefined/function/symbol 等非 lossless JSON，并核对往返不丢值。 */
 function assertLosslessJson(value, path = '$') {
   if (value === null || typeof value === 'string' || typeof value === 'boolean') return;
@@ -144,6 +159,93 @@ test('子代理身份调 work_plan 必须被拒（只允许根 Lead），且不�
     assert.equal(asRoot.ok, true, '根会话必须能用 work_plan');
     // 拒掉之后账本必须是空的：拒绝不能留下半条记录
     assert.deepEqual(asRoot.plans, []);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('真实注册对象：work_plan 的 plan/list/show 渲染为 content 数组、可无损读回且不重复建计划', async () => {
+  const h = boot();
+  try {
+    const tool = h.tools.get('work_plan');
+    assert.ok(tool, 'apply 必须注册 work_plan');
+
+    // list（空库）：原报错在 list 上就触发，渲染结果必须是宿主可消费的数组
+    const empty = await tool.execute({ action: 'list' }, ROOT_LEAD);
+    assert.equal(empty.ok, true, empty.reason);
+    const emptyRead = hostRead(tool, { action: 'list' }, empty);
+    assert.equal(emptyRead.content[0].type, 'text');
+    assert.deepEqual(emptyRead.value, empty);
+    assert.deepEqual(emptyRead.value.plans, []);
+
+    // plan：根 Lead 照常可建，渲染后读回的业务值与 execute 返回值逐字段一致
+    const planned = await tool.execute({
+      action: 'plan',
+      goal: '真实注册对象渲染回归',
+      slices: [{ title: '单文件修复', route: 'self', m0_reason: '单写者自验' }],
+    }, ROOT_LEAD);
+    assert.equal(planned.ok, true, planned.reason);
+    const plannedRead = hostRead(tool, { action: 'plan', goal: '真实注册对象渲染回归' }, planned);
+    assert.deepEqual(plannedRead.value, planned);
+    assert.equal(plannedRead.value.action, 'plan');
+    assert.match(plannedRead.value.planId, /^wp_/);
+
+    // show：按 id 回查，文本无损还原
+    const shown = await tool.execute({ action: 'show', plan_id: planned.planId }, ROOT_LEAD);
+    assert.equal(shown.ok, true, shown.reason);
+    const shownRead = hostRead(tool, { action: 'show', plan_id: planned.planId }, shown);
+    assert.deepEqual(shownRead.value, shown);
+    assert.equal(shownRead.value.plan.id, planned.planId);
+
+    // list + 多次渲染是只读的：不得重复创建计划，也不能改坏返回对象
+    const listed = await tool.execute({ action: 'list' }, ROOT_LEAD);
+    assert.equal(listed.ok, true, listed.reason);
+    const listedRead = hostRead(tool, { action: 'list' }, listed);
+    assert.deepEqual(listedRead.value, listed);
+    assert.equal(listedRead.value.plans.length, 1);
+    assert.equal(listedRead.value.plans[0].id, planned.planId);
+    const againRead = hostRead(tool, { action: 'list' }, listed);
+    assert.deepEqual(againRead.value, listed);
+    const after = await tool.execute({ action: 'list' }, ROOT_LEAD);
+    assert.equal(after.plans.length, 1, '渲染不得产生新记录');
+    assert.equal(after.plans[0].id, planned.planId);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('真实注册对象：work_plan 的拒绝结果（非根 Lead、未知 action、缺 plan_id）也能按 content 数组读取', async () => {
+  const h = boot();
+  try {
+    const tool = h.tools.get('work_plan');
+    const child = { agent: { session: { id: 'session-fixture-child', header: { origin: 'subagent' } } } };
+    const denied = await tool.execute({
+      action: 'plan', goal: '不应写入', slices: [{ title: 'x', route: 'self', m0_reason: 'y' }],
+    }, child);
+    assert.equal(denied.ok, false);
+    assert.match(String(denied.reason), /根 Lead/);
+    const deniedRead = hostRead(tool, { action: 'plan' }, denied);
+    assert.deepEqual(deniedRead.value, denied);
+    assert.equal(deniedRead.value.ok, false);
+    assert.match(deniedRead.value.reason, /只允许/);
+    assertLosslessJson(deniedRead.value, 'denied');
+
+    for (const [args, pattern] of [
+      [{ action: 'drop_table' }, /未知 action/],
+      [{ action: 'show' }, /需要 plan_id/],
+    ]) {
+      const rejected = await tool.execute(args, ROOT_LEAD);
+      assert.equal(rejected.ok, false);
+      assert.match(rejected.reason, pattern);
+      const read = hostRead(tool, args, rejected);
+      assert.deepEqual(read.value, rejected);
+      assertLosslessJson(read.value, `rejected:${args.action}`);
+    }
+
+    // 拒绝与渲染之后账本仍为空：没有半条记录
+    const listed = await tool.execute({ action: 'list' }, ROOT_LEAD);
+    assert.equal(listed.ok, true);
+    assert.deepEqual(hostRead(tool, { action: 'list' }, listed).value.plans, []);
   } finally {
     h.cleanup();
   }

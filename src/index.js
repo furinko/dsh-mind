@@ -1191,6 +1191,8 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
       async execute(args = {}, args2) {
         const a = args ?? {};
         const caller = { callerIsLead: callerIsRoot(args2), callerSessionId: callerSessionId(args2) };
+        // intent 错误回执：缺失的 id（undefined）不写入，避免宿主 render 前拒绝非 lossless JSON；提供过的 id 原样保留。
+        const errorReceipt = (action, id, reason) => ({ ok: false, action, ...(id === undefined ? {} : { id }), reason });
         if (a.action === 'open') {
           try {
             return {
@@ -1228,7 +1230,7 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
               }),
             };
           } catch (e) {
-            return { ok: false, action: 'delegate', id: a.id, reason: e.message };
+            return errorReceipt('delegate', a.id, e.message);
           }
         }
         if (a.action === 'submit') {
@@ -1245,7 +1247,7 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
               }),
             };
           } catch (e) {
-            return { ok: false, action: 'submit', id: a.id, reason: e.message };
+            return errorReceipt('submit', a.id, e.message);
           }
         }
         if (a.action === 'reopen') {
@@ -1255,7 +1257,7 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
               ...reopenIntent(db, { id: a.id, callerIsLead: caller.callerIsLead }),
             };
           } catch (e) {
-            return { ok: false, action: 'reopen', id: a.id, reason: e.message };
+            return errorReceipt('reopen', a.id, e.message);
           }
         }
         if (a.action === 'block' || a.action === 'unblock') {
@@ -1268,7 +1270,7 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
               }),
             };
           } catch (e) {
-            return { ok: false, action: a.action, id: a.id, reason: e.message };
+            return errorReceipt(a.action, a.id, e.message);
           }
         }
         if (a.action === 'team_links') {
@@ -1277,12 +1279,12 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
             if (!access.ok) return { action: a.action, ...access };
             return { ok: true, action: a.action, id: a.id, links: listIntentTeamLinks(db, a.id) };
           } catch (e) {
-            return { ok: false, action: a.action, id: a.id, reason: e.message };
+            return errorReceipt(a.action, a.id, e.message);
           }
         }
         if (a.action === 'team_link') {
           if (!callerIsRoot(args2)) {
-            return { ok: false, action: a.action, id: a.id, reason: 'Team 引用关联只允许当前根会话 Lead' };
+            return errorReceipt(a.action, a.id, 'Team 引用关联只允许当前根会话 Lead');
           }
           try {
             return {
@@ -1292,14 +1294,14 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
               }),
             };
           } catch (e) {
-            return { ok: false, action: a.action, id: a.id, reason: e.message };
+            return errorReceipt(a.action, a.id, e.message);
           }
         }
         if (a.action === 'show') {
           try {
             return { action: 'show', ...getIntent(db, a.id, caller) };
           } catch (e) {
-            return { ok: false, action: 'show', id: a.id, reason: e.message };
+            return errorReceipt('show', a.id, e.message);
           }
         }
         if (a.action === 'close') {
@@ -1312,7 +1314,7 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
               }),
             };
           } catch (e) {
-            return { ok: false, action: 'close', id: a.id, reason: e.message };
+            return errorReceipt('close', a.id, e.message);
           }
         }
         if (a.action === 'list') {

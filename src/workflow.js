@@ -1417,7 +1417,7 @@ export function workflowTool(db) {
     },
     output: {
       schema: { type: 'object' },
-      render: (_a, v) => JSON.stringify(v),
+      render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }],
     },
     async execute(args, args2) {
       const a = isObj(args) ? args : {};

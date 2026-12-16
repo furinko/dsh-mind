@@ -66,8 +66,9 @@ export const FULL_COLUMNS = `
  * @returns {{items:object[], denied?:string[], missing?:string[]}}
  */
 export function recall(db, q) {
-  const rows = q.ids?.length ? byIds(db, q.ids) : byQuery(db, q);
-  const enforceIds = q.enforceScope === true && Boolean(q.ids?.length);
+  const byIdRequest = Boolean(q.ids?.length);
+  const rows = byIdRequest ? byIds(db, q.ids) : byQuery(db, q);
+  const enforceIds = q.enforceScope === true && byIdRequest;
   const access = enforceIds
     ? authorizeIds(db, rows, q.viewer)
     : { rows, deniedIds: new Set() };
@@ -76,42 +77,55 @@ export function recall(db, q) {
   const lookup = (id) => db.prepare('SELECT state, outcome FROM b_items WHERE id = ?').get(id);
   const weightOf = weightTable(q.kinds);
 
-  const items = access.rows.map((r) => {
+  // row 与 item 在同一个 map 里成对产生，排序时不再靠两个平行数组的下标对齐。
+  const entries = access.rows.map((r) => {
     const m = maturity(r, lookup);
     const stale = isStale(r);
     return {
-      id: r.id,
-      kind: r.kind,
-      title: r.title,
-      body: r.body,
-      scope: scopeKey(r.scope_kind, r.scope_id),
-      trust: r.trust,
-      sourceType: r.source_type,
-      evidence: r.evidence,
-      sourceRef: r.source_ref,
-      ifWrong: r.if_wrong ?? null,        // v4 前的老条目是 NULL，正常返回
-      state: r.state,
-      stage: m.stage,                 // 对外契约不变：仍是字符串
-      ...(stale ? { stale: true, staleReason: '工具复验期已过' } : {}),
-      why: explain(r, m.stage, stale, m.because, hitsOf(r, qbis)),
+      row: r,
+      item: {
+        id: r.id,
+        kind: r.kind,
+        title: r.title,
+        body: r.body,
+        scope: scopeKey(r.scope_kind, r.scope_id),
+        trust: r.trust,
+        sourceType: r.source_type,
+        evidence: r.evidence,
+        sourceRef: r.source_ref,
+        ifWrong: r.if_wrong ?? null,        // v4 前的老条目是 NULL，正常返回
+        state: r.state,
+        stage: m.stage,                 // 对外契约不变：仍是字符串
+        ...(stale ? { stale: true, staleReason: '工具复验期已过' } : {}),
+        why: explain(r, m.stage, stale, m.because, hitsOf(r, qbis)),
+      },
     };
   });
 
   // **成熟度权重只挪位置，不改内容：`why` 里那句已经说了它「单次观察 / 结论级 / 可执行」。**
   // 没给 `kinds` 就完全不排序 —— 现状一字不改（同分也不重排，靠 sort 的稳定性）。
-  const ranked = weightOf ? rankByMaturity(items, weightOf) : items;   // 全量候选已排好
+  // 给了 `kinds` 也只重排**已有候选**：活跃、未被否定的精确标题先于其它条目；
+  // 非精确条目完全沿用原有成熟度权重序；不新增查询、不绕过 scope/state。
+  const { limit } = limits(q);
+  const ranked = weightOf
+    ? rankEntries(entries, weightOf, byIdRequest ? null : q.query)
+    : entries.map((entry) => entry.item);
   // **不在返回结果上再按 scope 分配名额**：实测过，配额会把 project 条目压到 4~6 条、
   // 把 post 的强相关条目挤出去（真实组 72% → 64%），释义组涨的那点补不回来。
   // 席位取不回的真因是可见集漏了 seat（见 db.js viewerScopes），不是名额分配。
-  const ordered = q.kinds ? ranked.slice(0, limits(q).limit) : ranked;  // **排序之后才截断**
+  // **排序之后才截断**：query 路径（无论是否重排）统一按归一化 limit 截断；
+  // 按 ids 显式取正文且**未传 limit** 时保留原「取全」约定，不默默缩到默认 8。
+  const ordered = byIdRequest && q.limit === undefined ? ranked : ranked.slice(0, limit);
 
   // 体检用：记一次命中。**不参与任何打分**——常用 ≠ 重要。
   // 只记**真正返回出去**的那几条：没交到模型手里的召回不算"被用上"。
   if (ordered.length) touch(db, ordered.map((x) => x.id));
 
-  const found = new Set(ordered.map((x) => x.id));
+  // missing 看截断前「真实存在且可见」的候选：被 limit 截掉的 id 只是未返回，不是不存在；
+  // denied 永远单独列出，不混进 missing。
+  const present = new Set(access.rows.map((x) => x.id));
   const denied = enforceIds ? q.ids.filter((id) => access.deniedIds.has(id)) : [];
-  const missing = (q.ids ?? []).filter((id) => !found.has(id) && !access.deniedIds.has(id));
+  const missing = (q.ids ?? []).filter((id) => !present.has(id) && !access.deniedIds.has(id));
   return {
     items: ordered,
     ...(denied.length ? { denied } : {}),
@@ -158,16 +172,20 @@ function mergeByScore(primary, extra) {
  * `limit` 的两个口径由这一处算出来：**返回多少条**（`limit`，天花板 32）
  * 与**候选取多少条**（`fetch`）。
  *
- * `fetch = limit × 4`（上限 32）原本只是给"成熟度重排"留余量。现在还要在候选集上
+ * `fetch = limit × 6`（上限 48）是给"成熟度/相关性重排"与候选集
  * 还要做**按 scope 冷启动取样**（`coldScopeRows`），
  * 窗口太小会把高频 scope 的条目灌满、低频 scope 连参与分配的机会都没有
  * （真库实测：limit=8 时 32 条候选里 project 14 条 + post 18 条，post:plugin-eng 的
  * 强相关条目被 project 的配额挤掉，真实组 -2）。所以口径拆成两处：
  * `limit` 是**返回给模型多少条**，`fetch` 是**我们要看多少条才敢分配**。
+ * `limit` 只接受有效正整数：非法值（非整数、非数、≤ 0 等）回到默认 8，超过上限截到 32。
+ * query 路径的返回条数**一律**由这个 `limit` 截断，无论本次是否发生重排；
+ * 按 ids 显式取正文且未传 `limit` 时取全（见 `recall`）。
  * @param {{limit?:number}} q
  */
 function limits(q) {
-  const limit = Math.min(q.limit ?? 8, 32);
+  const raw = q.limit;
+  const limit = Number.isInteger(raw) && raw > 0 ? Math.min(raw, 32) : 8;
   // 按 scope 冷启动取样需要比"返回条数"宽一点的视野，但不该无限放宽：
   // `limit × 4 / 上限 32` 原口径在真库上（post 65 条、project 77 条）会把席位条目挤出候选集。
   return { limit, fetch: Math.min(limit * 6, 48) };
@@ -197,24 +215,46 @@ function weightTable(kinds) {
 }
 
 /**
- * 按成熟度权重**稳定**降序；权重查不到的条目排在最后（原序）。
+ * 检索候选按「精确标题优先、其余仍按成熟度权重」**稳定**重排；权重查不到的条目排在最后（原序）。
  *
  * 为什么重排而不只是拼进 SQL：权重要先算 `maturity()`（要查证据边），
  * 而 SQL 只取到 `limit` 条 —— 若在 SQL 里排，权重低的条目会把名额占掉后再被丢掉。
  * 所以是"先在候选集里排，再截断"。`limit` 由 `byQuery` 限量，这里不截。
  *
- * @param {object[]} items
+ * **为什么不能只按权重全局排**：只命中一个查询词的结论级条目权重更高，会挤掉标题精确命中
+ * 的观察级事实；`limit=1` 时甚至只剩前者。因此只在**已有、已授权、已过 state 过滤**的候选上：
+ * - 精确标题（忽略首尾空白、连续空白归一、全半角与大小写差异）排最前，但只保护 active 且
+ *   未被 `failure` / `corrected` 否定的条目：disputed 或已被否定的条目不享受提升；
+ * - 非精确条目（以及同为精确标题的条目）仍按原成熟度权重稳定降序，权重相同保持原 bm25 序；
+ *   不额外按词覆盖度重排非精确项，也不新增或删除候选。
+ * 没有 query（按 ids 取）或没有 kinds 时行为不变：前者只看权重，后者完全不重排。
+ *
+ * @param {{row:object, item:object}[]} entries 同一 map 成对产出的原始行与对外条目
  * @param {(x:object)=>number|null} weightOf
+ * @param {string|null} query null = 非 query 路径，只按权重
  */
-function rankByMaturity(items, weightOf) {
-  const keyed = items.map((it, i) => ({ it, i, w: weightOf(it) }));
+function rankEntries(entries, weightOf, query) {
+  const normalizedQuery = query ? normalizeTitle(query) : '';
+  const keyed = entries.map(({ row, item }, i) => {
+    const w = weightOf(item);
+    // 只给仍有效、未被负证据否定的 active 条目匹配优先；不改变候选集本身。
+    const eligible = row.state === 'active' && row.outcome !== 'failure' && row.outcome !== 'corrected';
+    const exact = Boolean(normalizedQuery) && eligible && normalizeTitle(row.title) === normalizedQuery;
+    return { it: item, i, w, exact };
+  });
   keyed.sort((a, b) => {
+    if (a.exact !== b.exact) return a.exact ? -1 : 1;
     if (a.w === b.w) return a.i - b.i;          // 稳定：同分保持原序（bm25 序）
     if (a.w === null) return 1;                 // 无权重 → 最后
     if (b.w === null) return -1;
     return b.w - a.w;
   });
   return keyed.map((x) => x.it);
+}
+
+/** 标题/查询做精确比较前的归一化：仅抹掉空白、全半角、大小写这类排版差异，不做同义改写。 */
+function normalizeTitle(text) {
+  return String(text ?? '').normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase();
 }
 
 /**

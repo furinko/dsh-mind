@@ -1080,7 +1080,7 @@ test('promote：active 必填 projectId/reason；promoted 后 close 直接 done 
   looseCheck(closed);
 });
 
-test('workflowTool：仅根 Lead 可用；output.render 产出合法 JSON；snake/camel 入参都接受', async (t) => {
+test('workflowTool：仅根 Lead 可用；output.render 产出宿主 content 数组（文本为合法 JSON）；snake/camel 入参都接受', async (t) => {
   const db = memoryDb(t);
   const tool = workflowTool(db);
   assert.equal(tool.name, 'work_plan');
@@ -1127,8 +1127,13 @@ test('workflowTool：仅根 Lead 可用；output.render 产出合法 JSON；snak
   assert.match(sliceId, /^ws_/);
   assert.deepEqual(planned.gaps.map((g) => g.code), ['delegate-unassigned']);
   looseCheck(planned);
-  assert.equal(tool.output.render({}, planned), JSON.stringify(planned));
-  assert.deepEqual(JSON.parse(tool.output.render({}, planned)), planned);
+  const blocks = tool.output.render({}, planned);
+  assert.ok(Array.isArray(blocks), 'output.render 必须返回 content 数组');
+  assert.equal(blocks.length, 1);
+  assert.equal(blocks[0].type, 'text');
+  assert.equal(typeof blocks[0].text, 'string');
+  assert.equal(blocks[0].text, JSON.stringify(planned));
+  assert.deepEqual(JSON.parse(blocks[0].text), planned);
 
   // add_slice：self 平铺 snake_case，assignee_ref 取宿主 callerSessionId
   const added = await tool.execute({

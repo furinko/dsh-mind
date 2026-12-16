@@ -42,6 +42,9 @@ function recordingTools(calls, { failSeat = null } = {}) {
   };
 }
 
+/** 宿主拒绝非 lossless JSON（含显式 undefined 属性）：整对象 JSON 往返必须逐字段相等。 */
+const assertJsonRoundTrip = (value, label) => assert.deepEqual(JSON.parse(JSON.stringify(value)), value, `${label} JSON 往返后发生值丢失或篡改`);
+
 async function post(db, body) {
   return executeDiscussion(db, { action: 'post', project_id: 'p', body }, envWith(undefined), ROOT);
 }
@@ -68,12 +71,19 @@ test('多 Peer：一次指定多个 ready 席位，每个席位各自唯一 disp
     assert.equal(result.multi, true);
     assert.equal(result.results.length, 3);
     assert.equal(calls.length, 3, '每个席位各派一次');
+    assertJsonRoundTrip(result, 'partial-failure');
+    assert.equal(typeof result.reason, 'string');
 
     const bySeat = Object.fromEntries(result.results.map((r) => [r.seatId, r]));
     assert.equal(bySeat['peer-a'].ok, true, bySeat['peer-a'].reason);
     assert.equal(bySeat['peer-b'].ok, false, '单个席位失败必须如实可见');
-    assert.ok(bySeat['peer-b'].reason);
+    assert.equal(typeof bySeat['peer-b'].reason, 'string');
+    assert.match(bySeat['peer-b'].reason, /模拟 peer-b 派发失败/, '失败行不得丢原因详情');
+    assert.ok(result.reason.includes(bySeat['peer-b'].reason), '失败汇总不得丢失败行的原因详情');
     assert.equal(bySeat['peer-c'].ok, true, bySeat['peer-c'].reason);
+    for (const seat of ['peer-a', 'peer-c']) {
+      assert.equal(Object.hasOwn(bySeat[seat], 'reason'), false, '成功行不得带 reason 字段（旧版显式写 undefined）');
+    }
     assert.equal(typeof bySeat['peer-a'].dispatchSeq, 'number');
     assert.equal(typeof bySeat['peer-c'].dispatchSeq, 'number');
 
@@ -93,11 +103,14 @@ test('多 Peer：一次指定多个 ready 席位，每个席位各自唯一 disp
       action: 'reply', project_id: 'p', seq: posted.entry.seq, seat_ids: ['peer-a', 'peer-c'],
     }, env, ROOT);
     assert.equal(replay.ok, true, replay.reason);
+    assertJsonRoundTrip(replay, 'replay');
+    assert.equal(Object.hasOwn(replay, 'reason'), false, '全成功汇总不得带 reason 字段（旧版显式写 undefined）');
     assert.equal(calls.length, 3, '同 seq+同 seat 重放不得再次调用宿主派发');
     for (const row of replay.results) {
       assert.equal(row.existing, true);
       assert.equal(row.ok, true);
       assert.equal(row.dispatchSeq, bySeat[row.seatId].dispatchSeq);
+      assert.equal(Object.hasOwn(row, 'reason'), false, '重放成功行不得带 reason 字段');
     }
 
     // 两个席位各自交卷 → 两条独立 receipt，正文都来自 b_attempts，行本身不存正文。
@@ -135,6 +148,9 @@ test('多 Peer：after 增量能看到每个席位各自的 receipt，重开库�
     action: 'reply', project_id: 'p', seq: posted.entry.seq, seat_ids: ['peer-a', 'peer-b'],
   }, envWith(recordingTools(calls)), ROOT);
   assert.equal(first.ok, true, first.reason);
+  assertJsonRoundTrip(first, 'all-success');
+  assert.equal(Object.hasOwn(first, 'reason'), false, '全成功汇总不得带 reason 字段（旧版显式写 undefined）');
+  for (const row of first.results) assert.equal(Object.hasOwn(row, 'reason'), false, '全成功行不得带 reason 字段');
   const intentOf = Object.fromEntries(first.results.map((r) => [r.seatId, r.intentId]));
   const taskA = db.prepare('SELECT submit_token FROM b_intents WHERE id = ?').get(intentOf['peer-a']);
   assert.equal(submitIntent(db, { id: intentOf['peer-a'], result: 'peer-a 回复', token: taskA.submit_token, now: 10 }).ok, true);
@@ -166,6 +182,9 @@ test('多 Peer：after 增量能看到每个席位各自的 receipt，重开库�
       action: 'reply', project_id: 'p', seq: posted.entry.seq, seat_ids: ['peer-a', 'peer-b'],
     }, envWith(recordingTools(callsAfter)), ROOT);
     assert.equal(replay.ok, true, replay.reason);
+    assertJsonRoundTrip(replay, 'replay-after-reload');
+    assert.equal(Object.hasOwn(replay, 'reason'), false);
+    for (const row of replay.results) assert.equal(Object.hasOwn(row, 'reason'), false);
     assert.equal(callsAfter.length, 0);
     assert.equal(db.prepare("SELECT COUNT(*) AS n FROM b_project_discussion WHERE kind='dispatch'").get().n, 2);
   } finally { db.close(); }
@@ -202,6 +221,9 @@ test('多 Peer：坏席位整批拒发；同一席位重复列出只派一次；
       action: 'reply', project_id: 'p', seq: posted.entry.seq, seat_ids: ['peer-a', 'peer-a'],
     }, env, ROOT);
     assert.equal(once.ok, true, once.reason);
+    assertJsonRoundTrip(once, 'dedup-all-success');
+    assert.equal(Object.hasOwn(once, 'reason'), false);
+    assert.equal(Object.hasOwn(once.results[0], 'reason'), false);
     assert.equal(once.results.length, 1, '同一席位重复列出只算一次');
     assert.equal(calls.length, 1);
 

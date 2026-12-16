@@ -41,7 +41,8 @@ const WIN_RATE_FLOOR = 2;
  * **极性在边上，不在条目上**：同一条观察可以支持一个结论、同时削弱另一个
  * （「A 段在十万行时耗时 3 秒」支持"该重构"、削弱"够用"）。
  * 条目只有一个 outcome，装不下两个方向，所以 `derived_from` 里的每条边可以自带
- * `polarity`；没带时才从条目 outcome 继承（见 polarityOf）。
+ * `polarity`；没带时才从条目 outcome 继承（见 resolvePolarity）。
+ * 例外：被引用观察本身转为 failure/corrected 时是负证据，显式 supports 不能继续撑住结论。
  *
  * 中性边（neutral）**不计入分子也不计入分母**：`outcome=null` 意味着"没表态"，
  * 不该被当成支持票。代价是：没有极性声明的证据永远推不出结论——这是要接受的。
@@ -108,12 +109,14 @@ function parseEdges(json) {
 }
 
 /**
- * 解析一条边的极性：**边上有就用边上的**，没有才从条目 outcome 继承。
+ * 解析一条边的极性：通常边上有就用边上的，没有才从条目 outcome 继承；
+ * 但被引用观察已转为 failure/corrected 时，除显式 neutral 外一律算 refutes。
  *
  * 名字里带 resolve 是因为它将来可能不只从 outcome 推（还可能有人工标注、任务回执、
  * 提炼管线的推断），所以它是"求出一个极性"，不是"读一个字段"。
  *
  * 「边上的压过条目属性」是这套模型的核心：同一条目可以在甲的结论里支持、在乙里削弱。
+ * 观察后来转为 failure/corrected 时，负证据压过显式 supports（显式 neutral 仍不表态）。
  * `outcome=null` → neutral：没表态不等于支持，不计入分子分母。
  *
  * @param {{polarity?:string}} edge
@@ -121,8 +124,12 @@ function parseEdges(json) {
  * @returns {'supports'|'refutes'|'neutral'}
  */
 function resolvePolarity(edge, hit) {
+  // 被引用观察后来转为 failure/corrected：它已是负证据，显式 supports 不能继续撑住结论。
+  // 显式 neutral 仍表示不表态；保留原有反对边。
+  if (hit.outcome === 'failure' || hit.outcome === 'corrected') {
+    return edge.polarity === 'neutral' ? 'neutral' : 'refutes';
+  }
   if (edge.polarity && POLARITIES.includes(edge.polarity)) return edge.polarity;
-  if (hit.outcome === 'failure' || hit.outcome === 'corrected') return 'refutes';
   if (hit.outcome === 'success') return 'supports';
   return 'neutral';
 }
@@ -135,6 +142,9 @@ function resolvePolarity(edge, hit) {
  * 把它写成 `edges.filter(e => resolvePolarity(e) === 'supports').length` 就会把这层
  * 判据弄丢，而现有测试仍会是绿的（老测试走的是旧格式），所以这里先 continue 掉死证据。
  *
+ * 同一条目（有效来源 ID）只计一票；历史数据里同源重复边、甚至正反并存，
+ * 都按最保守的一票处理（有反对即计反对），既不重复计票也不丢掉反对证据。
+ *
  * @param {{id:string, polarity?:string}[]} edges
  * @param {(id:string)=>{state:string, outcome?:string}|undefined} lookup
  * @returns {{wins:number, losses:number, neutrals:number, active:number}}
@@ -143,17 +153,24 @@ function tallyEdges(edges, lookup) {
   let wins = 0;
   let losses = 0;
   let neutrals = 0;
-  let active = 0;
+  const bySource = new Map();
   for (const edge of edges) {
     const hit = lookup(edge.id);
     if (!hit || hit.state !== 'active') continue;   // ← liveness 必须先判
-    active++;
     const p = resolvePolarity(edge, hit);
-    if (p === 'supports') wins++;
-    else if (p === 'refutes') losses++;
+    let seen = bySource.get(edge.id);
+    if (!seen) {
+      seen = new Set();
+      bySource.set(edge.id, seen);
+    }
+    seen.add(p);
+  }
+  for (const seen of bySource.values()) {
+    if (seen.has('refutes')) losses++;
+    else if (seen.has('supports')) wins++;
     else neutrals++;
   }
-  return { wins, losses, neutrals, active };
+  return { wins, losses, neutrals, active: bySource.size };
 }
 
 /**

@@ -123,6 +123,18 @@ function assertLosslessJson(value, path = '$') {
   assert.deepEqual(JSON.parse(JSON.stringify(value)), value, `${path} JSON 往返后发生值丢失或篡改`);
 }
 
+/** 通过真实注册的渲染器读取结果：必须是 content 块数组，text 块的文本可还原为同一业务值。 */
+function readRendered(def, args, value) {
+  const blocks = def.output.render(args, value);
+  assert.ok(Array.isArray(blocks), `${def.name} 的 render 必须返回 content 数组`);
+  assert.equal(blocks.length, 1, `${def.name} 的 render 应产出单个 text 块`);
+  assert.equal(blocks[0]?.type, 'text', `${def.name} 的 content 块类型必须是 text`);
+  assert.equal(typeof blocks[0].text, 'string', `${def.name} 的 text 块必须有 string text`);
+  const parsed = JSON.parse(blocks[0].text);
+  assert.deepEqual(parsed, value, `${def.name} 的渲染文本往返后必须等于 execute 结果`);
+  return parsed;
+}
+
 test('apply 注册 15 个原语，且都带 output {schema, render}', () => {
   const h = boot();
   assert.equal(h.tools.size, 15, '工具面含 discussion/document/promote/report/skill_mine/work_plan');
@@ -130,11 +142,50 @@ test('apply 注册 15 个原语，且都带 output {schema, render}', () => {
     assert.equal(typeof def.output.render, 'function', `${n} 缺 render`);
     assert.ok(def.output.schema, `${n} 缺 schema`);
     assert.ok(def.parameters, `${n} 缺 parameters`);
+    // 不止测"render 是函数"：逐个真调用 render，核对宿主 content 数组契约与 JSON 无损往返。
+    const sample = { ok: true, action: n, probe: '文本块与 JSON 往返', nested: { list: [1, '二', null, false] } };
+    readRendered(def, {}, sample);
   }
   assert.deepEqual([...h.tools.keys()].sort(), [
     'artifact', 'correct', 'delegate', 'discussion', 'document', 'forget', 'intent', 'org',
     'promote', 'recall', 'remember', 'report', 'skill_mine', 'status', 'work_plan',
   ]);
+});
+
+test('【生产入口】intent 九个需 id 的操作缺 id 时错误回执无损、可渲染，原理由与权限不变', async () => {
+  const h = boot();
+  const intent = h.tools.get('intent');
+  const child = { agent: { session: { id: 'session-fixture-child', header: { origin: 'subagent' } } } };
+  for (const action of ['delegate', 'submit', 'reopen', 'block', 'unblock', 'team_link', 'team_links', 'show', 'close']) {
+    const r = await intent.execute({ action }, ROOT_LEAD);
+    assert.equal(r.ok, false, action);
+    assert.equal(r.action, action);
+    assert.match(r.reason, /id/i, `${action} 原有 id 错误提示应保留`);
+    assert.equal(Object.hasOwn(r, 'id'), false, `${action} 缺 id 时回执不得带 id: undefined`);
+    readRendered(intent, { action }, r);
+  }
+
+  // 提供过的 id 一律保留（包括空串/空白），不新增校验、不改原有理由。
+  for (const id of ['i_missing_fixture', '', '  ']) {
+    const r = await intent.execute({ action: 'show', id }, ROOT_LEAD);
+    assert.equal(r.ok, false);
+    assert.equal(Object.hasOwn(r, 'id'), true, '提供过的 id 必须保留');
+    assert.equal(r.id, id);
+    assert.match(r.reason, id.trim() ? /无此任务/ : /需要 id/);
+    readRendered(intent, { action: 'show', id }, r);
+  }
+
+  // 子代理被拒的 team_link：缺 id 不写 undefined；提供过的 id 保留；权限理由不变。
+  const denied = await intent.execute({ action: 'team_link' }, child);
+  assert.equal(denied.ok, false);
+  assert.equal(Object.hasOwn(denied, 'id'), false);
+  assert.match(denied.reason, /只允许.*根会话|只允许.*Lead/);
+  readRendered(intent, { action: 'team_link' }, denied);
+  const deniedWithId = await intent.execute({ action: 'team_link', id: 'i_team_fixture' }, child);
+  assert.equal(deniedWithId.ok, false);
+  assert.equal(deniedWithId.id, 'i_team_fixture');
+  assert.match(deniedWithId.reason, /只允许.*根会话|只允许.*Lead/);
+  readRendered(intent, { action: 'team_link', id: 'i_team_fixture' }, deniedWithId);
 });
 
 test('导出 name / inject 供宿主识别', () => {

@@ -87,6 +87,9 @@ export function executeBoardAction(db, input = {}, args2 = {}, env = {}) {
           const written = writeDoc(db, {
             title: input.title, body: input.body, scope: input.scope ?? 'org',
             sourceRef: input.source_ref, owner: input.owner ?? 'lead',
+            editor: caller.callerSessionId ?? 'lead',
+            // 看板「新建」遇同 scope 同名必须拒绝并引导按 id 编辑；标题 upsert 仍归 writeDoc 工具/导入路径。
+            createOnly: true,
           });
           out = { ok: true, action, ...written };
         }

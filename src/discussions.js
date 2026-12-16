@@ -137,21 +137,26 @@ async function replyMany(db, input, env, args2, base) {
       projectId: base.projectId, anchor: base.anchor, seatId, source: base.source,
       input, env, args2, sessionId: base.sessionId,
     });
-    results.push({
-      seatId, ok: one.ok === true, reason: one.ok === true ? undefined : one.reason,
+    const row = {
+      seatId, ok: one.ok === true,
       intentId: one.intentId ?? null, dispatchSeq: one.entry?.seq ?? null,
       attempt: one.entry?.attempt ?? null, existing: one.existing === true,
       dispatched: one.dispatched === true, state: one.state ?? null,
-    });
+    };
+    // reason 只在失败行出现；成功行不写 undefined（宿主在 render 前拒绝非 lossless JSON）。
+    if (!row.ok) row.reason = String(one.reason ?? '席位派发失败（宿主未给出原因）');
+    results.push(row);
   }
   const failed = results.filter((row) => !row.ok);
-  return {
+  const summary = {
     ok: failed.length === 0, action: 'reply', projectId: base.projectId, multi: true,
     seatIds, results, created: results.filter((row) => row.ok && !row.existing).length,
-    reason: failed.length === 0
-      ? undefined
-      : `${failed.length}/${results.length} 个席位派发失败：${failed.map((row) => `${row.seatId} ${row.reason}`).join('；')}`,
   };
+  // 全成功同样省略 reason；部分失败时汇总保留每个失败席位的原因详情。
+  if (failed.length > 0) {
+    summary.reason = `${failed.length}/${results.length} 个席位派发失败：${failed.map((row) => `${row.seatId} ${row.reason}`).join('；')}`;
+  }
+  return summary;
 }
 
 /** 单席位派发的唯一实现；单席位 reply 与多席位 reply 都调用它。 */
