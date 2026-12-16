@@ -1,0 +1,18 @@
+{
+  "schema": 2,
+  "userVersion": 8,
+  "source": "synthetic.db",
+  "tables": ["b_evolve", "b_items", "b_orphan_scope", "b_posts", "b_vocab", "b_watermark"],
+  "counts": { "b_evolve": 2, "b_items": 2, "b_orphan_scope": 0, "b_posts": 0, "b_vocab": 2, "b_watermark": 1 },
+  "items": [
+    { "id": "sample-b", "title": "Blue square", "state": "active", "scopeKind": "project", "scopeId": "shapes", "updatedAt": "2", "kind": "fact", "toolVersion": null },
+    { "id": "sample-a", "title": "Red circle", "state": "active", "scopeKind": "org", "scopeId": "", "updatedAt": "1", "kind": "fact", "toolVersion": null }
+  ],
+  "itemsHashCols": ["id", "title", "state", "scopeKind", "scopeId", "updatedAt"],
+  "itemsHash": { "algo": "json-lines-sha256/v1", "value": "a58e72ef1e2519ed8b78650073001f3cd59205913e9c08358a57c08820ef621d" },
+  "itemsHashLegacy": { "algo": "legacy-join-sha256/v0", "value": "c4eacdd6770c27cc8c00212ec200f44728dd7836c8ca5f0085f595a5f8f79a9b" },
+  "vocab": [
+    { "scopeKind": "org", "scopeId": "", "dim": "type", "value": "fact", "cnt": 1 },
+    { "scopeKind": "project", "scopeId": "shapes", "dim": "type", "value": "fact", "cnt": 1 }
+  ]
+}

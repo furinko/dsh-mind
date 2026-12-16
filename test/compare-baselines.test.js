@@ -43,16 +43,29 @@ const b2 = (over = {}) => ({
 
 const failedItems = (r) => r.rows.filter((x) => !x.ok).map((x) => x.item);
 
-test('跨实现对照（仓库内夹具）：历史口径 vs 本仓采集 → 全绿，且行里点名用的是哪套算法', () => {
-  const read = (f) => JSON.parse(readFileSync(new URL(`./fixtures/${f}`, import.meta.url), 'utf8'));
-  const legacy = read('baseline-v8-legacy.json');
-  const repo = read('baseline-v8-repo.json');
+const readFixture = (f) => JSON.parse(readFileSync(new URL(`./fixtures/${f}`, import.meta.url), 'utf8'));
+
+test('合成对照：历史格式 vs 本仓格式 → 全绿，且行里点名用的是哪套算法', () => {
+  const legacy = readFixture('synthetic-v8-legacy.json');
+  const repo = readFixture('synthetic-v8-repo.json');
   const r = compareBaselines(legacy, repo);
   assert.equal(r.state, 'pass', r.rows.filter((x) => !x.ok).map((x) => `${x.item}: ${x.detail}`).join(' | '));
   const row = r.rows.find((x) => x.item.startsWith('逐条内容指纹'));
   assert.match(row.item, /legacy-join-sha256\/v0/, '必须落在共同算法上比，不能跨算法');
   assert.equal(repo.itemsHash.algo, 'json-lines-sha256/v1', '本仓夹具带的是 shared 口径');
-  assert.ok(repo.itemsHashLegacy, '本仓夹具是 --legacy 采的，才有一方可比');
+  // 对账会优先从条目重算，另核对夹具中独立计算的已知值，防止存档指纹漂移。
+  assert.deepEqual(repo.itemsHashLegacy, { algo: 'legacy-join-sha256/v0', value: legacy.itemsHash });
+  assert.equal(legacyMultisetHash(repo.items), legacy.itemsHash);
+  assert.equal(itemsMultisetHash(repo.items), repo.itemsHash.value);
+});
+
+test('合成对照：只改条目一个字节、保留存档指纹 → 共同算法报不符', () => {
+  const legacy = readFixture('synthetic-v8-legacy.json');
+  const repo = readFixture('synthetic-v8-repo.json');
+  repo.items[0].title += '!';
+  const r = compareBaselines(legacy, repo);
+  assert.equal(r.state, 'fail');
+  assert.deepEqual(failedItems(r), ['逐条内容指纹（legacy-join-sha256/v0）']);
 });
 
 test('两侧不是同一个库 → state=source-mismatch（判不了）/ exit 2，并指名两条路径', () => {
