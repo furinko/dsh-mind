@@ -24,8 +24,9 @@ import {
 import { runMaintain, summarize } from './maintain.js';
 import { headlines, renderHeadlines } from './headlines.js';
 import { replaySession } from './replay.js';
-import { sessionBlock, markAllSkillRefsStale, refreshSkillRefs, noteSkillsSeen,
-  openSeat, archiveSeat, bindSeat, unbindSeat, clearSeatBinding, setSkillRefs, seatStatus } from './org.js';
+import { sessionBlock, skillEpoch, markAllSkillRefsStale, noteSkillsSeen, liveReadiness, prepareProject, ownerReady,
+  openSeat, archiveSeat, bindSeat, unbindSeat, clearSeatBinding, seatStatus } from './org.js';
+import { catalogSkillResults, forgetSkillScope, requiresSkillScope, skillView } from './skill-view.js';
 import { openIntent, submitIntent, closeIntent, reopenIntent, setIntentBlocked,
   getIntent, listIntents, delegateIntent, authorizeIntentRead, rollbackDelegatedIntent, INTENT_STATES } from './intents.js';
 import { openProject, listProjects, closeProject, reopenProject, listProjectEvents, recordHandoff } from './projects.js';
@@ -853,7 +854,7 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
           'project_close', 'project_reopen', 'project_events', 'project_handoff'],
           },
           seat_id: { type: 'string' },
-        owner_seat_id: { type: 'string', description: 'project_open / project_bootstrap 用：同项目 active 负责人席位' },
+        owner_seat_id: { type: 'string', description: 'project_open / project_bootstrap 用：同项目 active 且岗位和有效技能现场核验就绪的负责人席位' },
           goal: { type: 'string', description: 'project_open 用：项目要达成的结果' },
           verdict: { type: 'string', enum: ['done', 'cancelled'], description: 'project_close 用' },
           note: { type: 'string', description: 'project_close 用：可选关闭说明，写入项目历史' },
@@ -910,7 +911,7 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
           try {
             const r = await createPostCard(db, {
               post_id: a.post_id, name: a.name, identity: a.identity, rules: a.rules, skills: a.skills,
-            }, { skills: env.get?.('skills') });
+            }, { skills: skillView(env, args2) });
             return { action: 'post_create', ...r };
           } catch (e) {
             return { ok: false, action: 'post_create', post_id: a.post_id ?? null, reason: e?.message ?? String(e) };
@@ -924,15 +925,19 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
             if (!pid || !seatId || !goal) {
               return { ok: false, action: 'project_bootstrap', reason: 'project_bootstrap 需要 project_id、owner_seat_id 与 goal' };
             }
-            let existingSeat = null;
-            try { existingSeat = db.prepare('SELECT seat_id, post_id, project_id, state FROM b_seats WHERE seat_id = ?').get(seatId); } catch { /* 老库 */ }
-            if (existingSeat && existingSeat.project_id !== pid && existingSeat.state === 'active') {
+            const existingProject = db.prepare('SELECT goal, owner_seat_id FROM b_projects WHERE project_id = ?').get(pid);
+            if (existingProject && (existingProject.goal !== goal || existingProject.owner_seat_id !== seatId)) {
+              throw new Error(`项目 ${pid} 已存在且目标或负责人不同，不能通过 bootstrap 覆盖`);
+            }
+            const existingSeat = db.prepare('SELECT post_id, project_id, state FROM b_seats WHERE seat_id = ?').get(seatId);
+            if (existingSeat && existingSeat.state !== 'active') throw new Error(`负责人席位 ${seatId} 已归档；请先用 org open 恢复席位`);
+            if (existingSeat && existingSeat.project_id !== pid) {
               return { ok: false, action: 'project_bootstrap', project_id: pid, reason: `负责人席位 ${seatId} 已属于项目 ${existingSeat.project_id}，拒绝挪项目` };
             }
-            if (existingSeat && existingSeat.state === 'active' && a.post_id && String(a.post_id).trim() && String(a.post_id).trim() !== existingSeat.post_id) {
+            if (existingSeat && a.post_id && String(a.post_id).trim() && String(a.post_id).trim() !== existingSeat.post_id) {
               return { ok: false, action: 'project_bootstrap', project_id: pid, reason: `负责人席位 ${seatId} 已存在但岗位是 ${existingSeat.post_id}，与传入 post_id=${a.post_id} 不一致` };
             }
-            let postId = String(a.post_id ?? existingSeat?.post_id ?? '').trim();
+            const postId = String(a.post_id ?? existingSeat?.post_id ?? '').trim();
             let postCreated = false;
             if (!existingSeat) {
               if (!postId) return { ok: false, action: 'project_bootstrap', project_id: pid, reason: '负责人席位不存在时需要 post_id（可同时提供 name/identity/rules 新建岗位卡）' };
@@ -944,20 +949,19 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
                 }
                 const made = await createPostCard(db, {
                   post_id: postId, name: a.name, identity: a.identity, rules: a.rules, skills: a.skills,
-                }, { skills: env.get?.('skills') });
+                }, { skills: skillView(env, args2) });
                 if (!made.ok) return { action: 'project_bootstrap', ...made };
                 postCreated = true;
               }
-              if (existingSeat && existingSeat.state === 'active' && postId && existingSeat.post_id !== postId) {
-                return { ok: false, action: 'project_bootstrap', project_id: pid, reason: `负责人席位 ${seatId} 已存在但岗位是 ${existingSeat.post_id}，与传入 post_id=${postId} 不一致` };
-              }
             }
             try {
-              openSeat(db, { seat_id: seatId, post_id: postId, project_id: pid, roles: a.roles ?? [] });
+              if (!existingSeat) openSeat(db, { seat_id: seatId, post_id: postId, project_id: pid, roles: a.roles ?? [] });
             } catch (e) {
               return { ok: false, action: 'project_bootstrap', project_id: pid, reason: `开负责人席位失败：${e?.message ?? e}` };
             }
-            const project = openProject(db, { project_id: pid, goal, owner_seat_id: seatId, actor_session_id: callerSessionId(args2) });
+            prepareProject(db, pid, seatId);
+            const project = openProject(db, { project_id: pid, goal, owner_seat_id: seatId,
+              readiness: await liveReadiness(db, env, args2, { seatIds: [seatId] }), actor_session_id: callerSessionId(args2) });
             return {
               ok: true, action: 'project_bootstrap', project_id: pid,
               postCreated, post_id: postId,
@@ -1033,7 +1037,7 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
             return { ok: false, action: 'reindex', reason: '岗位卡重索引只允许同一 Lead 的根会话窗口' };
           }
           try {
-            const r = await indexPosts(db, { skills: env.get?.('skills') });
+            const r = await indexPosts(db, { skills: skillView(env, args2) });
             // indexPosts.ok 是数字计数，展开必须先于 ok:true，否则会把成功状态覆盖成数字。
             return { ...r, ok: true, action: 'reindex' };
           } catch (e) {
@@ -1064,7 +1068,10 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
           }
         }
         if (a.action === 'project_list') {
-          return { ok: true, action: a.action, projects: listProjects(db, { state: a.state }) };
+          const projects = listProjects(db, { state: a.state });
+          const view = await liveReadiness(db, env, args2, { seatIds: projects.map(p => p.owner) });
+          const seats = seatStatus(db, view);
+          return { ok: true, action: a.action, projects: projects.map(p => ({ ...p, ownerReady: ownerReady(p, seats) })) };
         }
         if (['project_open', 'project_close', 'project_reopen'].includes(a.action)) {
           if (!callerIsRoot(args2)) {
@@ -1072,10 +1079,12 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
           }
           try {
             if (a.action === 'project_open') {
+              if (a.project_id && a.owner_seat_id && a.goal?.trim()) prepareProject(db, a.project_id.trim(), a.owner_seat_id.trim());
               return {
                 ok: true, action: a.action,
                 ...openProject(db, {
                   project_id: a.project_id, goal: a.goal, owner_seat_id: a.owner_seat_id,
+                  readiness: await liveReadiness(db, env, args2, { seatIds: [a.owner_seat_id] }),
                   actor_session_id: callerSessionId(args2),
                 }),
               };
@@ -1085,6 +1094,7 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
                 ok: true, action: a.action,
                 ...reopenProject(db, {
                   project_id: a.project_id, reason: a.reason,
+                  readiness: await liveReadiness(db, env, args2, { projectId: a.project_id }),
                   actor_session_id: callerSessionId(args2),
                 }),
               };
@@ -1103,12 +1113,11 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
         if (a.action === 'open') {
           try {
             openSeat(db, { seat_id: a.seat_id, post_id: a.post_id, project_id: a.project_id, roles: a.roles ?? [] });
+            if (env.get?.('skills')?.snapshot) await liveReadiness(db, env, args2, { seatIds: [a.seat_id] });
           } catch (e) {
             return { ok: false, action: 'open', reason: e.message };   // 缺参 = 响亮，不建半条
           }
-          // **不在这里写技能引用**：新席位的引用表先留空，seatStatus 会按
-          // 「卡声明了 N 条 > 引用 0 行」判成「待复验」；真正的解析在扫描 / skills/change 后由
-          // indexPosts → setSkillRefs 写入（技能引用只有那一处写入实现）。
+          // 开席位是准备动作，允许待修复；立项和派单另做现场核验。
           return { ok: true, action: 'open', seat_id: a.seat_id };
         }
         if (a.action === 'archive') {
@@ -1122,10 +1131,12 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
           }
         }
         if (a.action === 'list') {
+          const view = env.get?.('skills') && requiresSkillScope(env, args2) ? await liveReadiness(db, env, args2) : null;
           return {
             ok: true, action: 'list',
             seats: seatStatus(db, {
               hasSkills: Boolean(env.get?.('skills')),
+              ...view,
               isSessionLive: (id) => sessionLiveOf(env, id),
             }),
           };
@@ -1199,6 +1210,7 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
               action: 'open',
               ...openIntent(db, {
                 title: a.title, criteria: a.criteria, projectId: a.project_id, ...caller,
+                readiness: a.project_id && caller.callerIsLead ? await liveReadiness(db, env, args2, { projectId: a.project_id }) : undefined,
               }),
             };
           } catch (e) {
@@ -1215,6 +1227,7 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
                 // 父会话与根 Lead 身份只从第二参读：args 里传的不采信
                 callerSession: caller.callerSessionId,
                 callerIsLead: caller.callerIsLead,
+                readiness: caller.callerIsLead ? await liveReadiness(db, env, args2, { intentId: a.id, seatIds: [a.seat_id] }) : undefined,
                 // 技能服务可能晚于插件加载，派活这一刻现场探测；blocked 判定不使用启动时旧快照。
                 hasSkills: Boolean(env.get?.('skills')),
                 // **走官方 `subagent` 工具**，不再自己 `agents.create`（手搓的必然缺 cwd）
@@ -1254,7 +1267,8 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
           try {
             return {
               ok: true, action: 'reopen',
-              ...reopenIntent(db, { id: a.id, callerIsLead: caller.callerIsLead }),
+              ...reopenIntent(db, { id: a.id, callerIsLead: caller.callerIsLead,
+                readiness: caller.callerIsLead ? await liveReadiness(db, env, args2, { intentId: a.id }) : undefined }),
             };
           } catch (e) {
             return errorReceipt('reopen', a.id, e.message);
@@ -1690,7 +1704,7 @@ export function apply(ctx) {
       name: 'mind-board',
       description: '心智看板写操作（JSON：close / reopen；验收通过、打回、重开任务）',
       input: { hint: '{"action":"close","id":"t-…","verdict":"done","note":""}' },
-      async handler({ agent, rawInput }) {
+      async handler({ agent, rawInput, signal }) {
         let input;
         try {
           input = JSON.parse(String(rawInput ?? '').trim());
@@ -1700,7 +1714,7 @@ export function apply(ctx) {
             text: JSON.stringify({ ok: false, action: null, reason: `mind-board 需要 JSON：${error?.message ?? error}` }),
           };
         }
-        const result = await executeBoardAction(db, input, { agent }, env);
+        const result = await executeBoardAction(db, input, { agent, signal }, env);
         return { kind: result.ok ? 'success' : 'error', text: JSON.stringify(result) };
       },
     }), 'mind-board-command');
@@ -1747,8 +1761,7 @@ export function apply(ctx) {
    */
   const refreshPosts = async () => {
     try {
-      const skills = typeof ctx.get === 'function' ? ctx.get('skills') : undefined;
-      const r = await indexPosts(db, { skills });
+      const r = await indexPosts(db, { skills: skillView(env) });
       ctx.logger?.info?.(
         `[mind] 岗位卡 ${r.total} 张（ok ${r.ok} / invalid ${r.invalid}）· 席位 ${r.seats}`
         + ` · 技能 resolved ${r.resolved} / unresolved ${r.unresolved}`
@@ -1785,7 +1798,14 @@ export function apply(ctx) {
   // **不碰 `/api`**——那条通道被 `dsh-api-*` 官方插件占着，一个通道只容一个拦截器。
   // 失败不许让插件不加载：看板是补充，记忆才是主功能。
   try {
-    const r = registerBoardRoute(ctx, db, { isSessionLive: (id) => sessionLiveOf(env, id) });
+    const r = registerBoardRoute(ctx, db, {
+      isSessionLive: (id) => sessionLiveOf(env, id),
+      // 会话只用来选技能视图，绝不替换 webServer 认证出的操作者。
+      skillViewFor: id => {
+        const agent = env.get('agents')?.get?.(id);
+        if (agent?.session?.id === id && callerIsRoot({ agent })) return skillView(env, { agent });
+      },
+    });
     if (r.registered) ctx.logger?.info?.(`[mind] 看板路由 ${BOARD_PATH}`);
     else if (r.reason) ctx.logger?.warn?.(`[mind] 看板未启用：${r.reason}`);
   } catch (e) {
@@ -1822,12 +1842,13 @@ export function apply(ctx) {
         let sessionId = null;
         try { sessionId = context?.agent?.session?.id ?? null; } catch { sessionId = null; }
         try {
-          const live = Boolean(typeof ctx.get === 'function' ? ctx.get('skills') : undefined);
+          const skills = env.get('skills');
           const header = context?.agent?.session?.header;
           const isRoot = Boolean(sessionId && header && header.origin !== 'subagent');
           const projectHint = projectOfCwd(header?.cwd);
           const base = sessionBlock(db, {
-            hasSkills: live, sessionId, isRoot, projectHint,
+            hasSkills: Boolean(skills), sessionId, isRoot, projectHint,
+            results: requiresSkillScope(env, context) ? catalogSkillResults(env, context, skillEpoch(db)) : undefined,
             isSessionLive: (id) => sessionLiveOf(env, id),
           });
           // 标题层：只在这一轮有用户原话时给，且收窄到「当前项目 + org」。
@@ -1928,6 +1949,8 @@ export function apply(ctx) {
   // 归档席位和任务保持原样；无法取到会话 id 时不清，避免误伤别人的绑定。
   ctx.on('agent/disposed', (payload) => {
     try {
+      forgetSkillScope(env, payload?.agent);
+      skillEpoch(db).delete(payload?.agent?.session);
       const id = payload?.agent?.session?.id ?? payload?.agent?.id ?? null;
       const dispose = readOnlyGuards.get(id);
       if (dispose) { readOnlyGuards.delete(id); dispose(); }
@@ -1945,6 +1968,9 @@ export function apply(ctx) {
 
   // 订阅会话事件流，增量折叠进索引。只认 mind/* 类型。
   ctx.on('session/event', (session, event) => {
+    if (event?.type === 'workspace-root/change' || (event?.type === 'user/message' && event.data?.source?.kind === 'skill-catalog')) {
+      skillEpoch(db).delete(session);
+    }
     // 文档候选：只做轻量计数，**不生成、不写库**（写库只在 turn/end 且命中阈值时一次）。
     // 整段裹 try：候选只是提醒，任何异常都不许影响会话主路径。
     try {
@@ -2036,12 +2062,7 @@ export function apply(ctx) {
       ctx.logger?.warn?.(`[mind] 技能失效标记失败：${e?.message ?? e}`);
     }
     try {
-      reparseSkills(ctx, db);          // 内部有 try/catch；这里是防同步抛
-    } catch (e) {
-      ctx.logger?.warn?.(`[mind] 技能复验启动失败：${e?.message ?? e}`);
-    }
-    try {
-      void refreshPosts();             // 技能变了，卡里的引用要重新解析
+      void refreshPosts();             // 只发起一次重扫，避免无 scope 的复验覆盖当前结论
     } catch (e) {
       ctx.logger?.warn?.(`[mind] 岗位卡重扫启动失败：${e?.message ?? e}`);
     }
@@ -2151,26 +2172,6 @@ function writeBatch(db, items, rejectMemory) {
       else summary.added++;
   }
   return { results, summary };
-}
-
-/**
- * 后台重解析技能引用。**装配期绝不调用**——装配是同步、零 await 的硬约束。
- * 没有技能服务时什么都不假装：引用保持「待复验」，目录层继续显示「?」。
- * @param {any} ctx
- * @param {import('node:sqlite').DatabaseSync} db
- */
-async function reparseSkills(ctx, db) {
-  try {
-    const skills = typeof ctx.get === 'function' ? ctx.get('skills') : undefined;
-    const r = await refreshSkillRefs(db, skills);
-    if (r.refreshed) {
-      ctx.logger?.info?.(
-        `[mind] 技能复验 ${r.refreshed} 条 · resolved ${r.resolved} · unresolved ${r.unresolved}`,
-      );
-    }
-  } catch (e) {
-    ctx.logger?.warn?.(`[mind] 技能复验失败：${e?.message ?? e}`);
-  }
 }
 
 export { headlines, renderHeadlines };

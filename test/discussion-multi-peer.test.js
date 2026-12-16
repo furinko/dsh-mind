@@ -16,6 +16,8 @@ const MEMBER = { agent: { session: { id: 'member-session', header: { origin: 'su
 function project(db, id = 'p') {
   openSeat(db, { seat_id: `${id}-owner`, post_id: 'plugin-eng', project_id: id });
   openProject(db, { project_id: id, goal: `验证 ${id} 多席位讨论`, owner_seat_id: `${id}-owner`, now: 1 });
+  db.exec(`INSERT OR IGNORE INTO b_evolve(key,value,updated_at) VALUES('posts.scanned',1,1),('skills.seen',1,1);
+    INSERT OR IGNORE INTO b_posts(post_id,status,skills,scanned_at) VALUES('plugin-eng','ok','[]',1)`);
 }
 
 function envWith(tools) {

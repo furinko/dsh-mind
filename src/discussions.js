@@ -3,7 +3,7 @@
  * 不在 UI、HTTP 路由或工具里各写一份 SQL/权限判断。
  */
 import { callerIsRoot, callerSessionId } from './caller.js';
-import { seatStatus } from './org.js';
+import { liveReadiness, projectProblem, seatProblem } from './org.js';
 import { openIntent, delegateIntent } from './intents.js';
 import {
   appendDiscussionInTx, listDiscussionEntries, readDiscussionEntry, withDiscussionTx,
@@ -83,6 +83,12 @@ async function reply(db, input, env, args2) {
   if (!source || source.kind !== 'discussion') {
     return failure('reply', projectId, `项目 ${projectId} 没有讨论消息 seq=${anchor}；只能回复 discussion，不能回复 dispatch/receipt`);
   }
+  const readiness = await liveReadiness(db, env, args2, {
+    projectId, seatIds: Array.isArray(input.seat_ids) ? input.seat_ids : [input.seat_id],
+  });
+  const problem = projectProblem(db, projectId, readiness);
+  if (problem) return failure('reply', projectId, problem);
+  env = { ...env, readiness };
   if (input.seat_ids !== undefined) {
     return replyMany(db, input, env, args2, { projectId, anchor, source, sessionId: auth.sessionId });
   }
@@ -101,12 +107,7 @@ function seatRejection(db, projectId, seatId, env) {
   if (seat.project_id !== projectId) {
     return `席位 ${seatId} 属于 ${seat.project_id}，不能回复项目 ${projectId}`;
   }
-  const readiness = seatStatus(db, { hasSkills: Boolean(env.get?.('skills')) })
-    .find((item) => item.seatId === seatId);
-  if (!readiness?.ready) {
-    return `席位 ${seatId} 不是 ready（当前 ${readiness?.state ?? '未知'}）：${readiness?.reasons?.join('；') || readiness?.unverifiedReason || '未通过就绪校验'}`;
-  }
-  return null;
+  return seatProblem(db, projectId, seatId, env.readiness);
 }
 
 /**
@@ -200,6 +201,7 @@ async function dispatchReplyToSeat(db, { projectId, anchor, seatId, source, inpu
         ].join('\n'),
         projectId,
         callerIsLead: true,
+        readiness: env.readiness,
         callerSessionId: sessionId,
         now: input.now,
       });
@@ -235,6 +237,7 @@ async function dispatchReplyToSeat(db, { projectId, anchor, seatId, source, inpu
     seatId,
     callerSession: sessionId,
     callerIsLead: true,
+    readiness: env.readiness,
     hasSkills: Boolean(env.get?.('skills')),
     tools: env.get?.('tools'),
     exec: args2 ?? {},

@@ -14,6 +14,8 @@
 import { catalog, orphans, postsUsable, scopeKey, viewerScopes } from './db.js';
 import { duplicateMemoryGroups } from './health.js';
 import { applySeatSkillOverrides, effectiveSeatSkills, getSeatSkillOverrides } from './skill-mounts.js';
+import { resolveSkills, skillView } from './skill-view.js';
+import { callerIsRoot } from './caller.js';
 /** 席位状态枚举。 */
 export const SEAT_STATES = ['active', 'archived'];
 
@@ -52,6 +54,11 @@ export function openSeat(db, seat) {
   if (!seat.seat_id) throw new Error('seat_id 必填');
   if (!seat.post_id) throw new Error(`席位 ${seat.seat_id} 缺 post_id`);
   if (!seat.project_id) throw new Error(`席位 ${seat.seat_id} 缺 project_id`);
+  const owner = db.prepare(`SELECT p.project_id, s.post_id FROM b_projects p JOIN b_seats s ON s.seat_id = p.owner_seat_id
+    WHERE p.owner_seat_id = ? AND p.state = 'active'`).get(seat.seat_id);
+  if (owner && (owner.project_id !== seat.project_id || owner.post_id !== seat.post_id)) {
+    throw new Error(`席位 ${seat.seat_id} 是项目 ${owner.project_id} 的负责人，不能用开席位换岗或挪项目；请修复原岗位后重扫`);
+  }
   db.prepare(`
     INSERT INTO b_seats(seat_id, post_id, project_id, roles, state, created_at, updated_at)
     VALUES (?,?,?,?, 'active', ?, ?)
@@ -215,13 +222,112 @@ export function syncSeatEdge(db, seatId) {
  * 解析（`ctx.skills.get`）是异步的，只能在装配之外做；结果落库后装配期只读表。
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {string} seatId
- * @param {{name:string, resolved:boolean}[]} refs
+ * @param {{name:string, resolved?:boolean}[]} refs
  * @param {number} [now]
  */
 export function setSkillRefs(db, seatId, refs, now = Date.now()) {
   db.prepare('DELETE FROM b_skill_refs WHERE seat_id = ?').run(seatId);
   const ins = db.prepare('INSERT INTO b_skill_refs(seat_id, name, resolved, checked_at) VALUES (?,?,?,?)');
-  for (const r of refs) ins.run(seatId, r.name, r.resolved ? 1 : 0, now);
+  for (const r of refs) ins.run(seatId, r.name, r.resolved ? 1 : 0, r.resolved == null ? 0 : now);
+}
+
+// 失效事件令在途结论作废；并发窗口各用各的现场结果，较旧扫描不得覆盖较新投影。
+const epochs = new WeakMap();
+const latest = new WeakMap();
+// 每代弱引用会话核验证据；换代丢弃全部旧窗口结论，不把身份写入共享索引。
+export function skillEpoch(db) {
+  if (!epochs.has(db)) epochs.set(db, new WeakMap());
+  return epochs.get(db);
+}
+export async function verifySeatSkills(db, source, { seatIds, publish = true, now = Date.now() } = {}) {
+  const epoch = skillEpoch(db);
+  const seats = seatIds ?? db.prepare("SELECT seat_id FROM b_seats WHERE state = 'active'").all().map(s => s.seat_id);
+  const wanted = new Map(seats.map(id => [id, effectiveSeatSkills(db, id).effective]));
+  const token = {};
+  if (publish) {
+    if (!latest.has(db)) latest.set(db, new Map());
+    for (const id of seats) latest.get(db).set(id, token);
+  }
+  const results = await resolveSkills(source, new Set([...wanted.values()].flat()), epoch);
+  const current = () => epoch === epochs.get(db);
+  if (!current()) results.clear();
+  let resolved = 0, unresolved = 0, pending = 0;
+  for (const [id, names] of wanted) {
+    const refs = names.map(name => {
+      const hit = results.get(name);
+      if (hit) resolved++; else unresolved++;
+      if (hit == null) pending++;
+      return { name, resolved: hit };
+    });
+    if (publish && current() && token === latest.get(db)?.get(id)) {
+      setSkillRefs(db, id, refs, now);
+      latest.get(db).delete(id);
+    }
+  }
+  return { resolved, unresolved, pending, view: { results, current, hasSkills: Boolean(source) } };
+}
+
+/** 项目列表和看板使用同一口径；可读投影不是写操作的授权依据。 */
+export function ownerReady(project, seats) {
+  return seats.some(s => s.project === project.projectId && s.seatId === project.owner && s.ready && s.postChecked);
+}
+
+/** 指定动作只查负责人和目标席位；不加载其他项目的技能正文。无 Agent 的网页和成员不发布到根视图。 */
+export async function liveReadiness(db, env, exec, target) {
+  let seatIds;
+  if (target) {
+    const ids = new Set((target.seatIds ?? []).map(id => String(id ?? '').trim()).filter(Boolean));
+    const project = String(target.projectId ?? '').trim()
+      || (target.intentId && db.prepare('SELECT project_id FROM b_intents WHERE id = ?').get(String(target.intentId).trim())?.project_id)
+      || (ids.size && db.prepare('SELECT project_id FROM b_seats WHERE seat_id = ?').get([...ids][0])?.project_id);
+    const owner = project && db.prepare('SELECT owner_seat_id FROM b_projects WHERE project_id = ?').get(project)?.owner_seat_id;
+    if (owner) ids.add(owner);
+    const active = db.prepare("SELECT 1 FROM b_seats WHERE seat_id = ? AND state = 'active'");
+    seatIds = [...ids].filter(id => active.get(id));
+  }
+  // 只有后台失效重扫能借最近根视图；无调用方的 list 不能沿用上一个窗口。
+  const source = skillView(env, exec ?? {});
+  const { view } = await verifySeatSkills(db, source, { seatIds, publish: (!env.withoutAgent || !!source) && callerIsRoot(exec) });
+  if (env.withoutAgent && !source && env.get?.('skills')) view.missingRoot = true;
+  exec?.signal?.throwIfAborted?.();
+  return view;
+}
+
+/** 正式开工只认当前动作核验；库内原语在没有岗位投影的离线夹具中仍可构造历史数据。 */
+export function seatProblem(db, projectId, seatId, view, role = '席位') {
+  if (!view && !db.prepare("SELECT 1 FROM b_evolve WHERE key = 'posts.scanned' AND value > 0").get()
+    && db.prepare("SELECT 1 FROM b_seats WHERE seat_id = ? AND project_id = ? AND state = 'active'").get(seatId, projectId)
+    && (!db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'b_skill_refs'").get()
+      || !db.prepare('SELECT 1 FROM b_skill_refs WHERE seat_id = ?').get(seatId))) return null;
+  const row = seatStatus(db, view).find(s => s.seatId === seatId && s.project === projectId);
+  if (row?.ready && row.postChecked && (view?.results || !row.checks.length)) return null;
+  if (view?.missingRoot && row?.state === 'unverified') {
+    return `${role} ${seatId} 未核验：未取得在线根会话的技能视图。请回到对应根会话执行 org reindex，再点看板顶部「刷新」后重试`;
+  }
+  const pending = row?.checks.filter(r => !view?.results || r.resolved == null).map(r => r.name).join(' ');
+  const why = !row ? '不存在、已归档或不属于本项目' : row.reasons.join('；') || row.unverifiedReason
+    || (row.skillsUnreadable ? '岗位卡技能声明损坏' : row.postChecked ? `技能待复验 ${pending}` : '岗位卡尚未校验');
+  const status = !row || !row.postChecked ? '未校验' : row.ready ? 'pending' : row.state;
+  const fix = !row ? '请先用 org open 恢复本项目席位，' : row.state === 'blocked' ? '请检查岗位卡或当前预设的技能调用权限，' : '';
+  return `${role} ${seatId} 不可用（${status}）：${why}；${fix}在对应根会话执行 org reindex 后重试`;
+}
+
+/** 已进入正式立项准备的项目不能再当成独立派单。标记先于异步探测，重启或失败后仍可原参重试。 */
+export function prepareProject(db, projectId, ownerSeatId) {
+  db.prepare(`INSERT OR IGNORE INTO b_evolve(key,value,updated_at)
+    SELECT ?,1,? WHERE NOT EXISTS (SELECT 1 FROM b_projects WHERE project_id = ?)
+    AND EXISTS (SELECT 1 FROM b_seats WHERE seat_id = ? AND project_id = ? AND state = 'active')`)
+    .run(`project.preparing:${projectId}`, Date.now(), projectId, ownerSeatId, projectId);
+}
+
+/** 没有登记 Project 的独立任务不凭空附加负责人；已登记项目必须检查真实 Owner，不能借其他 ready 席位。 */
+export function projectProblem(db, projectId, view) {
+  if (!projectId) return null;
+  const project = db.prepare('SELECT state, owner_seat_id FROM b_projects WHERE project_id = ?').get(projectId);
+  if (!project) return db.prepare('SELECT 1 FROM b_evolve WHERE key = ?').get(`project.preparing:${projectId}`)
+    ? `项目 ${projectId} 负责人尚未完成立项校验；执行 org reindex 并重试 project_bootstrap 或 project_open` : null;
+  if (project.state !== 'active') return `项目 ${projectId} 为 ${project.state}，请先通过 org project_reopen 重开`;
+  return seatProblem(db, projectId, project.owner_seat_id, view, '负责人席位');
 }
 
 /**
@@ -232,20 +338,8 @@ export async function recomputeSeatSkillRefs(db, seatId, skills, now = Date.now(
   const seat = db.prepare('SELECT seat_id, post_id FROM b_seats WHERE seat_id = ?').get(seatId);
   if (!seat) return { ok: false, reason: `席位不存在：${seatId}` };
   const { effective } = effectiveSeatSkills(db, seatId);
-  const canAsk = Boolean(skills && typeof skills.get === 'function');
-  const refs = [];
-  let resolved = 0, unresolved = 0;
-  for (const name of effective) {
-    let hit;
-    if (canAsk) {
-      try { hit = await skills.get(name); } catch { hit = undefined; }
-    }
-    const ok = Boolean(hit);
-    if (ok) resolved += 1; else unresolved += 1;
-    refs.push({ name, resolved: ok });
-  }
-  setSkillRefs(db, seatId, refs, canAsk ? now : 0);
-  return { ok: true, seatId, skills: effective, resolved, unresolved, checked: canAsk };
+  const { resolved, unresolved, pending } = await verifySeatSkills(db, skills, { seatIds: [seatId], now });
+  return { ok: true, seatId, skills: effective, resolved, unresolved, checked: Boolean(skills) && pending === 0 };
 }
 
 /**
@@ -258,6 +352,8 @@ export async function recomputeSeatSkillRefs(db, seatId, skills, now = Date.now(
  * @returns {{stale:number}}
  */
 export function markAllSkillRefsStale(db) {
+  epochs.delete(db);
+  latest.delete(db);
   const r = db.prepare('UPDATE b_skill_refs SET checked_at = 0 WHERE checked_at != 0').run();
   return { stale: r.changes };
 }
@@ -276,23 +372,21 @@ export function markAllSkillRefsStale(db) {
 export async function refreshSkillRefs(db, skills, now = Date.now()) {
   const rows = db.prepare('SELECT seat_id, name FROM b_skill_refs WHERE checked_at = 0').all();
   if (rows.length === 0) return { refreshed: 0, resolved: 0, unresolved: 0 };
-  if (!skills || typeof skills.get !== 'function') {
+  if (!skills || (!skills.get && !skills.resolve)) {
     return { refreshed: 0, resolved: 0, unresolved: rows.length };
   }
 
-  const upd = db.prepare('UPDATE b_skill_refs SET resolved = ?, checked_at = ? WHERE seat_id = ? AND name = ?');
+  const epoch = skillEpoch(db);
+  const results = await resolveSkills(skills, new Set(rows.map(r => r.name)));
+  if (epoch !== epochs.get(db)) return { refreshed: 0, resolved: 0, unresolved: rows.length };
+  const upd = db.prepare('UPDATE b_skill_refs SET resolved = ?, checked_at = ? WHERE seat_id = ? AND name = ? AND checked_at = 0');
   let resolved = 0;
   let unresolved = 0;
   for (const r of rows) {
-    let hit;
-    try {
-      hit = await skills.get(r.name);
-    } catch {
-      hit = undefined;          // 抛错按"不存在"处理，但会被算进 unresolved 而非静默通过
-    }
+    const hit = results.get(r.name);
     const ok = hit ? 1 : 0;
     if (ok) resolved++; else unresolved++;
-    upd.run(ok, now, r.seat_id, r.name);
+    if (hit != null) upd.run(ok, now, r.seat_id, r.name);
   }
   return { refreshed: rows.length, resolved, unresolved };
 }
@@ -378,9 +472,7 @@ export function seatStatus(db, opts = {}) {
     SELECT seat_id, post_id, project_id, session_id, bound_at FROM b_seats WHERE state = 'active'
     ORDER BY project_id, seat_id
   `).all();
-  const missing = db.prepare('SELECT name FROM b_skill_refs WHERE seat_id = ? AND resolved = 0 ORDER BY name');
-  const pending = db.prepare('SELECT COUNT(*) AS n FROM b_skill_refs WHERE seat_id = ? AND checked_at = 0 AND resolved = 1');
-  const refCount = db.prepare('SELECT COUNT(*) AS n FROM b_skill_refs WHERE seat_id = ?');
+  const refs = db.prepare('SELECT name, resolved, checked_at FROM b_skill_refs WHERE seat_id = ? ORDER BY name');
 
   // 只要宿主曾经有过 skills 服务（或本轮探到了），才谈得上"校验过/过期"。
   const everChecked = Number(db.prepare('SELECT COUNT(*) AS n FROM b_skill_refs WHERE checked_at != 0').get().n) > 0;
@@ -407,20 +499,16 @@ export function seatStatus(db, opts = {}) {
     }
     // 还没扫过（老库/测试）：保持"未接入"的老行为——不判死，只留一行声明
 
-    const lost = missing.all(s.seat_id).map((r) => `\`${r.name}\``);
-    if (lost.length) reasons.push({ code: 'skill-missing', text: `缺少技能 ${lost.join(' ')}` });
-    const pendingN = Number(pending.get(s.seat_id).n);
-    // **「还没查过」要占一位**：卡声明了 N 条技能、引用表只有 refRows 行 → 剩下的就是没解析。
-    // 不这么做的后果：新席位一条引用都没有 ⇒ 四个理由全为零 ⇒ 落 ready（**空集合被读成"没有问题"**）。
-    // 用 `declared > refRows` 而不是 `refRows === 0`：卡里一条技能都没声明时，它本来就该是 ✅。
+    // 按有效名字逐个核对；同样行数的旧引用、失效的负结论都不构成证据。
     const card = postsInfo.posts.get(s.post_id);
-    // **不用哨兵数值表示"读不出来"**（Infinity 会漏进文案，而个数本来就未知）：
-    // 声明条数按 1 计（保证落 pending），真相由 skillsUnreadable 这个布尔带到渲染层。
     const skillsUnreadable = Boolean(card && card.skills == null);
-    const declared = card == null ? 0
-      : (skillsUnreadable ? 1 : applySeatSkillOverrides(card.skills, getSeatSkillOverrides(db, s.seat_id)).length);
-    const unparsed = canVerify ? Math.max(0, declared - Number(refCount.get(s.seat_id).n)) : 0;
-    const pendingCount = pendingN + unparsed;
+    const stored = new Map(refs.all(s.seat_id).map(r => [r.name, r.checked_at ? Boolean(r.resolved) : null]));
+    const names = card?.skills ? applySeatSkillOverrides(card.skills, getSeatSkillOverrides(db, s.seat_id)) : [...stored.keys()];
+    const checks = names.map(name => ({ name, resolved: !canVerify || opts.current?.() === false ? null
+      : (opts.results ?? stored).get(name) ?? null }));
+    const lost = checks.filter(r => r.resolved === false).map(r => `\`${r.name}\``);
+    if (lost.length) reasons.push({ code: 'skill-missing', text: `缺少技能 ${lost.join(' ')}（当前不可调用）` });
+    const pendingCount = skillsUnreadable ? 1 : checks.filter(r => r.resolved == null).length;
 
     // 相遇次序取 SEAT_STATE_RANK 里 rank 最小者；**判据只认 code，不认文案**
     if (!canVerify && !unverifiedReason) unverifiedReason = '技能未校验（宿主无 skills 服务）';
@@ -454,6 +542,7 @@ export function seatStatus(db, opts = {}) {
       bindingLive,
       state,
       ready: state === 'ready',
+      checks,
       pending: pendingCount,
       skillsUnreadable,
       postChecked: Boolean(knownPosts) || (postsInfo.scanned && !postsInfo.dirMissing),

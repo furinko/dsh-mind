@@ -212,7 +212,10 @@ function mountBoard({ handler, clientSource = CLIENT, t: hostT = null, boardActi
     return React;
   });
   const registered = [];
+  let locales;
   plugin.apply({
+    get: key => key === 'locale' ? { register(_id, strings) { locales = strings; } } : undefined,
+    effect: fn => fn(),
     slots: {
       inject(_name, register) { register(); },
       register(def, component) { registered.push([def, component]); return () => {}; },
@@ -262,7 +265,7 @@ const mount = () => {
     sessionSnapshot = { byId: { [id]: { id, retainedBy: { mainView: 1 } } } };
     mount();
   };
-  return { document, host, run, t: localT, window, swapRun, swapSession, snap, fetchLog, mount };
+  return { document, host, run, t: localT, window, swapRun, swapSession, snap, fetchLog, mount, locales };
 }
 
 const q = (root, selector) => root.querySelector(selector);
@@ -274,6 +277,16 @@ const isChecked = (box) => box.checked === true;
 const replyButtons = (host) => qa(host, 'button[data-mind-discussion-reply]');
 // 刷新按钮文案经桩 t 已翻成中文，按中文找；找不到再退回 key 形式（断言定位用）。
 const refreshButton = (host) => qa(host, 'button').find((b) => /刷新并对账|读取讨论|discussion\.(refresh|loading)/.test(b.textContent ?? ''));
+
+// 另一窗口更新项目；当前页只点看板顶部刷新，不触发讨论对账。
+async function refreshProject(board, patch) {
+  const { now } = board.snap;
+  board.snap.now = { ...now, projects: now.projects.map(p => p.projectId === 'repos' ? { ...p, ...patch } : p) };
+  const before = board.fetchLog.length;
+  q(board.host, 'header button').click();
+  await tick();
+  assert.deepEqual(board.fetchLog.slice(before), ['/mind-board/snapshot']);
+}
 
 /** 打开讨论页并等首次 list 回执落地。 */
 async function openDiscussion(opts = {}) {
@@ -525,6 +538,158 @@ test('字典：宿主 t 未收录词条（原样返回 key）时用本地字典�
   const status = statusText(board.host);
   assert.doesNotMatch(status, /discussion\./, '不得把 key 露给用户');
   assert.match(status, /已派发过/, '兜底后应显示字典里的中文');
+});
+
+test('总览和讨论：只取本项目负责人的核验结果，故障、待核验、无活跃席位分别提示恢复', async () => {
+  for (const [state, detail, expected] of [
+    ['pending', { skills: [{ name: 'need-review', resolved: null }] }, /待复验.*need-review/],
+    ['blocked', { reasons: ['缺少技能 blocked-name'], skills: [{ name: 'blocked-name', resolved: false }] }, /不可用.*blocked-name/],
+    ['unverified', { reasons: ['技能未校验（宿主无 skills 服务）'] }, /未校验.*skills 服务/],
+    ['archived', {}, /无活跃席位.*org open/],
+  ]) {
+    const snap = snapshot({ projects: [{ projectId: 'repos', state: 'active', owner: 'planner', ownerReady: false }] });
+    snap.people.seats = [{ project: 'other', seatId: 'planner', state: 'blocked', reasons: ['wrong-project'] }];
+    if (state !== 'archived') snap.people.seats.push({ project: 'repos', seatId: 'planner', state, ...detail });
+    const overview = mountBoard({ snapshotData: snap });
+    await tick();
+    const discussion = await openDiscussion({ snapshotData: snap });
+    for (const { host } of [overview, discussion]) {
+      assert.match(host.textContent, /负责人.*planner/);
+      assert.match(host.textContent, expected, state);
+      assert.match(host.textContent, /根会话.*org reindex.*看板顶部.*刷新/);
+      assert.match(host.textContent, /最近一次核验.*派单.*所在会话.*复查/);
+      assert.doesNotMatch(host.textContent, /wrong-project/);
+    }
+    assert.equal(seatBoxes(discussion.host).length, 0);
+    assert.equal(replyButtons(discussion.host)[0].disabled, true);
+    assert.equal(q(discussion.host, '[data-mind-discussion-input]').disabled, false, '允许发诊断信息');
+  }
+});
+
+test('关闭项目讨论只提示只读，不误导修复负责人', async () => {
+  const snap = snapshot({ projects: [{ projectId: 'repos', state: 'done', owner: 'planner', ownerReady: false }] });
+  const { host, locales } = await openDiscussion({ snapshotData: snap });
+  for (const suffix of ['snapshot', 'ownerAbsent', 'ownerPending', 'ownerUnverified', 'ownerBlocked', 'recheck']) {
+    const key = `discussion.${suffix}`;
+    assert.match(locales.zh[key], /[\u4e00-\u9fff]/);
+    assert.match(locales.en[key], /^[A-Za-z]/);
+  }
+  assert.match(host.textContent, /项目已关闭.*只读/);
+  assert.doesNotMatch(host.textContent, /org reindex|本项目没有 ready 席位|修复岗位/);
+});
+
+test('顶部刷新：派单拒绝后同页关闭、重开及负责人恢复，不残留重试提示或丢失草稿', async () => {
+  const board = await openDiscussion({ handler: input => input.action === 'list'
+    ? listOk([discussion(1)]) : { ok: false, reason: '请执行 org reindex 后重试' } });
+  const { host, window, run } = board;
+  const draft = () => q(host, '[data-mind-discussion-input]');
+  draft().value = '尚未发出的草稿';
+  draft().dispatchEvent(new window.Event('change'));
+  for (const patch of [{ state: 'done' }, { owner: 'art-p1', ownerReady: false }]) {
+    replyButtons(host)[0].click();
+    await tick();
+    assert.match(alertText(host), /org reindex 后重试/);
+    await refreshProject(board, patch);
+    assert.equal(replyButtons(host)[0].disabled, true);
+    if (patch.state === 'done') {
+      assert.match(host.textContent, /项目已关闭.*只读/);
+      assert.doesNotMatch(host.textContent, /org reindex/);
+    } else assert.match(host.textContent, /暂停派单/);
+    await refreshProject(board, { state: 'active', ownerReady: true });
+    assert.equal(alertText(host), '');
+    assert.equal(draft().value, '尚未发出的草稿');
+    assert.equal(replyButtons(host)[0].disabled, false);
+  }
+  assert.deepEqual(run.calls.map(c => c.input.action), ['list', 'reply', 'reply']);
+});
+
+test('顶部刷新：只读和恢复都保留讨论读取错误，读成功才消除', async () => {
+  let failed = true;
+  const board = await openDiscussion({ handler: () => failed
+    ? { ok: false, reason: '讨论读取失败' } : listOk([discussion(1)]) });
+  for (const state of ['done', 'active']) {
+    await refreshProject(board, { state });
+    assert.equal(alertText(board.host), '讨论读取失败');
+  }
+  assert.equal(board.run.calls.length, 1);
+  failed = false;
+  refreshButton(board.host).click();
+  await tick();
+  assert.equal(alertText(board.host), '');
+});
+
+test('顶部刷新：在途回复跨关闭，迟到的逐席拒绝不能带回重试提示，仍由原请求释放忙态', async () => {
+  let finish;
+  const board = await openDiscussion({ handler: input => input.action === 'list'
+    ? listOk([discussion(1)]) : new Promise(resolve => { finish = resolve; }) });
+  replyButtons(board.host)[0].click();
+  await tick();
+  await refreshProject(board, { state: 'done' });
+  assert.equal(refreshButton(board.host).disabled, true);
+  finish({ ok: false, results: [{ seatId: 'art-p1', ok: false, reason: '请重试' }] });
+  await tick();
+  assert.equal(refreshButton(board.host).disabled, false);
+  assert.equal(alertText(board.host), '');
+  await refreshProject(board, { state: 'active' });
+  assert.equal(alertText(board.host), '');
+  assert.deepEqual(board.run.calls.map(c => c.input.action), ['list', 'reply']);
+});
+
+test('顶部刷新：已恢复时才到达的旧拒绝不能覆盖并发对账的读取错误', async () => {
+  let finish;
+  const board = await openDiscussion({ handler: (input, calls) => {
+    if (input.action === 'reply') return new Promise(resolve => { finish = resolve; });
+    return calls.length === 1 ? listOk([discussion(1)]) : { ok: false, reason: '对账失败' };
+  } });
+  replyButtons(board.host)[0].click();
+  await tick();
+  await refreshProject(board, { ownerReady: false, discussionSeq: 4 });
+  await refreshProject(board, { ownerReady: true });
+  assert.equal(alertText(board.host), '对账失败');
+  finish({ ok: false, reason: '上次派发被拒，请重试' });
+  await tick();
+  assert.equal(alertText(board.host), '对账失败');
+  assert.equal(replyButtons(board.host)[0].disabled, false);
+  assert.deepEqual(board.run.calls.map(c => c.input.action), ['list', 'reply', 'list']);
+});
+
+test('顶部刷新：负责人已在别处恢复，重开卡清除旧拒绝，不自动重开', async () => {
+  const snap = snapshot({ projects: [{ projectId: 'repos', state: 'active', owner: 'art-p1', ownerReady: true }] });
+  snap.now.rejected = [{ id: 'first', title: '待补证据', project: 'repos', lastNote: '补证据' }];
+  let attempts = 0;
+  const board = mountBoard({ snapshotData: snap, boardAction: async () => {
+    attempts++;
+    return { ok: false, reason: '负责人不可用，请执行 org reindex 后重试' };
+  } });
+  await tick();
+  const card = () => q(board.host, '[data-mind-rejected-task="first"]');
+  q(card(), '[data-mind-action="reopen"]').click();
+  await tick();
+  assert.match(alertText(card()), /org reindex 后重试/);
+  // 现场核验失败和恢复可能都发生在两次 GET 之间，前后快照均为 ready。
+  await refreshProject(board, { ownerReady: true });
+  assert.equal(alertText(card()), '');
+  assert.match(card().textContent, /打回理由：补证据/);
+  assert.equal(attempts, 1);
+});
+
+test('重新打开拒绝只落在本次对应的卡片上；换任务或重试不残留', async () => {
+  const snap = snapshot();
+  snap.now.rejected = ['first', 'second'].map(id => ({ id, title: id, project: 'repos' }));
+  let success = false;
+  const { host } = mountBoard({ snapshotData: snap, boardAction: async () => success
+    ? { ok: true } : { ok: false, reason: '切换至在线根会话' } });
+  await tick();
+  const card = id => q(host, `[data-mind-rejected-task="${id}"]`);
+  const reopen = async id => { q(card(id), '[data-mind-action="reopen"]').click(); await tick(); };
+  for (const id of ['first', 'second']) {
+    await reopen(id);
+    assert.match(alertText(card(id)), new RegExp(`${id}.*切换至在线根会话`));
+    assert.equal(alertText(card(id === 'first' ? 'second' : 'first')), '');
+  }
+  success = true;
+  await reopen('second');
+  assert.equal(alertText(host), '');
 });
 
 test('看板重做·总览：待验收卡片显示验收标准/说明/产物，验收通过走认证动作回调并刷新', async () => {

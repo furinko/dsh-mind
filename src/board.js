@@ -15,7 +15,7 @@
  * @module mind/board
  */
 import { catalog, stats, orphans } from './db.js';
-import { seatStatus } from './org.js';
+import { ownerReady, seatStatus } from './org.js';
 import { listProjects } from './projects.js';
 import { memoryHealth } from './health.js';
 import { listDocs, docCount } from './docs.js';
@@ -40,7 +40,7 @@ const TITLE_LIMIT = 40;
 /**
  * 24 位、只读：给看板看的库视图（不暴露可变句柄）。
  * @param {import('node:sqlite').DatabaseSync} db
- * @param {{query?:string, isSessionLive?:(sessionId:string)=>boolean|undefined}} [opts]
+ * @param {{query?:string, hasSkills?:boolean, isSessionLive?:(sessionId:string)=>boolean|undefined}} [opts]
  */
 export function boardSnapshot(db, opts = {}) {
   const now = Date.now();
@@ -53,7 +53,7 @@ export function boardSnapshot(db, opts = {}) {
 
   // ① 现在：席位在做什么、哪些等验收、哪些派出去没回
   let seats = [];
-  try { seats = seatStatus(db, { isSessionLive: opts.isSessionLive }); } catch (e) { notices.push(`读不到席位状态：${e?.message ?? e}`); }
+  try { seats = seatStatus(db, { isSessionLive: opts.isSessionLive, hasSkills: opts.hasSkills }); } catch (e) { notices.push(`读不到席位状态：${e?.message ?? e}`); }
   const projects = listProjects(db, { state: 'all' });
   // 只读失效信号：正文仍由认证 discussion 命令读取；无活动变化时 UI 不执行命令。
   const discussionActivity = new Map(db.prepare(`
@@ -67,6 +67,7 @@ export function boardSnapshot(db, opts = {}) {
   }]));
   const projectsWithActivity = projects.map((project) => ({
     ...project,
+    ownerReady: ownerReady(project, seats),
     discussionSeq: discussionActivity.get(project.projectId)?.seq ?? 0,
     discussionActivityAt: discussionActivity.get(project.projectId)?.activityAt ?? 0,
   }));
@@ -114,11 +115,6 @@ export function boardSnapshot(db, opts = {}) {
 
   // ③ 谁：席位 × 岗位；岗位卡是否就绪由 seatStatus 给（与目录层同一处来源）
   const posts = db.prepare('SELECT post_id, status, reason, skills FROM b_posts').all();
-  // 技能引用表：席位"能不能装配"的另一半（岗位卡里引用的技能在不在）
-  let skillRefs = [];
-  try {
-    skillRefs = db.prepare('SELECT seat_id, name, resolved FROM b_skill_refs').all();
-  } catch { /* 老库没有这张表：当成"没有引用"，不报错 */ }
   // 无主 scope：写了、数得出、谁也取不回
   let orphanRows = [];
   try { orphanRows = orphans(db); } catch { /* 同上 */ }
@@ -319,11 +315,10 @@ export function boardSnapshot(db, opts = {}) {
     people: {
       seats: seats.map((s) => ({
         seatId: s.seatId, project: s.project, post: s.post, state: s.state,
-        reasons: s.reasons, bound: Boolean(s.bound),
+        reasons: s.unverifiedReason ? [...s.reasons, s.unverifiedReason] : s.reasons, bound: Boolean(s.bound),
         bindingStale: s.bindingStale, bindingLive: s.bindingLive,
         // 这个席位引用了哪些技能、解析成功没有：装配前就能看出"缺哪一条"
-        skills: skillRefs.filter((k) => k.seat_id === s.seatId)
-          .map((k) => ({ name: k.name, resolved: Boolean(k.resolved) })),
+        skills: s.checks,
         effectiveSkills: (() => {
           try { return effectiveSeatSkills(db, s.seatId).effective; } catch { return []; }
         })(),
@@ -349,7 +344,7 @@ export function boardSnapshot(db, opts = {}) {
  *
  * @param {any} ctx
  * @param {any} db
- * @param {{isSessionLive?:(sessionId:string)=>boolean|undefined}} [opts]
+ * @param {{isSessionLive?:(sessionId:string)=>boolean|undefined, skillViewFor?:(sessionId:string)=>object|undefined}} [opts]
  * @returns {{registered:boolean, reason?:string}}
  */
 export function registerBoardRoute(ctx, db, opts = {}) {
@@ -382,6 +377,7 @@ export function registerBoardRoute(ctx, db, opts = {}) {
           const url = new URL(req.url ?? BOARD_PATH, 'http://local');
           body = JSON.stringify(boardSnapshot(db, {
             query: url.searchParams.get('q') ?? '', isSessionLive: opts.isSessionLive,
+            hasSkills: Boolean(ctx.get?.('skills')),
           }));
         } catch (e) {
           body = JSON.stringify({ ok: false, error: String(e?.message ?? e) });
@@ -419,7 +415,11 @@ export function registerBoardRoute(ctx, db, opts = {}) {
         try { input = JSON.parse(raw || '{}'); }
         catch { send(400, { ok: false, reason: '看板动作需要 JSON 请求体' }); return; }
         // 认证由 webServer auth:'required' + peer.principal==='owner' 完成；根 Lead 身份由内部固定提供。
-        const env = { get: (n) => { try { return typeof ctx.get === 'function' ? ctx.get(n) : undefined; } catch { return undefined; } } };
+        const env = { withoutAgent: true, get: (n) => { try { return typeof ctx.get === 'function' ? ctx.get(n) : undefined; } catch { return undefined; } } };
+        if (typeof input?.skillSessionId === 'string' && input.skillSessionId &&
+          (input.action === 'reopen' || /^(post|seat)_skill_(mount|unmount)$/.test(input.action))) {
+          try { env.boardSkillView = opts.skillViewFor?.(input.skillSessionId); } catch { /* 无在线根视图：不借用其他窗口 */ }
+        }
         const result = await executeBoardAction(db, input, {
           agent: { session: { id: `mind-board-web:${peer.id ?? 'owner'}`, header: {} } },
         }, env);

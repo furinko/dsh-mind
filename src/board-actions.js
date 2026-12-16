@@ -13,7 +13,8 @@ import { saveSkillDraft, getSkillDraft, deleteSkillDraft, exportDraft, listDraft
 import { setCandidateStatus, prepareCandidate } from './doc-candidates.js';
 import { updatePostSkills } from './posts.js';
 import { setSeatSkillMounted } from './skill-mounts.js';
-import { recomputeSeatSkillRefs } from './org.js';
+import { liveReadiness, recomputeSeatSkillRefs } from './org.js';
+import { skillView } from './skill-view.js';
 
 function rootDocViewer(db) {
   // 根 Lead 可以看到所有文档：把文档里出现过的 project scope 也并入 viewer，
@@ -56,6 +57,10 @@ export function executeBoardAction(db, input = {}, args2 = {}, env = {}) {
     }
     if (action === 'reopen') {
       if (!id) return { ok: false, action, reason: '看板操作缺少任务 id' };
+      if (env.get && caller.callerIsLead) {
+        return liveReadiness(db, env, args2, { intentId: id }).then(readiness => ({ action, ...reopenIntent(db, { id, ...caller, readiness }) }))
+          .catch(e => ({ ok: false, action, id, reason: e.message }));
+      }
       return { action, ...reopenIntent(db, { id, ...caller }) };
     }
 
@@ -179,7 +184,7 @@ export function executeBoardAction(db, input = {}, args2 = {}, env = {}) {
       const skill = String(input.name ?? input.skill ?? '').trim();
       if (!postId) return { ok: false, action, reason: '需要 post_id' };
       if (!skill) return { ok: false, action, postId, reason: '需要技能 id（name）' };
-      return runPostSkillAction(db, action, postId, skill, env);
+      return runPostSkillAction(db, action, postId, skill, skillView(env, args2));
     }
     if (action === 'seat_skill_mount' || action === 'seat_skill_unmount') {
       if (!caller.callerIsLead) return denied();
@@ -187,7 +192,7 @@ export function executeBoardAction(db, input = {}, args2 = {}, env = {}) {
       const skill = String(input.name ?? input.skill ?? '').trim();
       if (!seatId) return { ok: false, action, reason: '需要 seat_id' };
       if (!skill) return { ok: false, action, seatId, reason: '需要技能 id（name）' };
-      return runSeatSkillAction(db, action, seatId, skill, env);
+      return runSeatSkillAction(db, action, seatId, skill, skillView(env, args2));
     }
 
     return { ok: false, action, id: id || undefined, reason: `未知看板动作：${action || '(空)'}` };
@@ -196,22 +201,22 @@ export function executeBoardAction(db, input = {}, args2 = {}, env = {}) {
   }
 }
 
-async function runPostSkillAction(db, action, postId, skill, env) {
+async function runPostSkillAction(db, action, postId, skill, skills) {
   const args = action === 'post_skill_mount' ? { postId, mount: [skill] } : { postId, unmount: [skill] };
   try {
-    const result = await updatePostSkills(db, args, { skills: env.get?.('skills') });
+    const result = await updatePostSkills(db, args, { skills });
     return { action, ...result };
   } catch (e) {
     return { ok: false, action, post_id: postId, reason: String(e?.message ?? e) };
   }
 }
 
-async function runSeatSkillAction(db, action, seatId, skill, env) {
+async function runSeatSkillAction(db, action, seatId, skill, skills) {
   try {
     const r = setSeatSkillMounted(db, { seatId, name: skill, mounted: action === 'seat_skill_mount' });
     if (!r.ok) return { action, ...r };
     if (r.changed) {
-      const refs = await recomputeSeatSkillRefs(db, seatId, env.get?.('skills'));
+      const refs = await recomputeSeatSkillRefs(db, seatId, skills);
       return { action, ok: true, ...r, refs };
     }
     return { action, ...r };

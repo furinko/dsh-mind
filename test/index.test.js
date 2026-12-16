@@ -220,10 +220,13 @@ test('生产入口：apply 同步执行看板注册，并把 disposer 交给 eff
   assert.deepEqual(disposed.sort(), ['/mind-board/action', '/mind-board/snapshot'], '两条路由各自的 disposer 都已交给 effect 并在卸载时调用');
 });
 
-test('生产入口：discussion 工具与 mind-discussion 命令共用操作，且不新增无鉴权写路由', async () => {
+test('生产入口：discussion 工具与 mind-discussion 命令共用操作，且不新增无鉴权写路由', async t => {
   const commands = [];
   const routes = [];
-  const h = boot({ services: {
+  const postsDir = mkPostsDir([{ id: 'plugin-eng' }]);
+  t.after(() => rmSync(postsDir, { recursive: true, force: true }));
+  const h = boot({ postsDir, services: {
+    skills: { get: async () => undefined },
     commands: { register(def) { commands.push(def); return () => {}; } },
     webServer: { register(route) { routes.push(route); return () => {}; } },
   } });
@@ -1714,7 +1717,8 @@ test('生产入口：P3 写矩阵拒绝子代理与缺会话，根 Lead 可 open
 
 test('生产入口：P3 show/team_links/list 共用 Lead、责任席位与项目 owner 读域', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'mind-p3-read-'));
-  const h = boot({ db: join(dir, 'idx.db'), postsDir: join(dir, 'no-posts') });
+  writeFileSync(join(dir, 'plugin-eng.md'), cardText({ id: 'plugin-eng' }));
+  const h = boot({ db: join(dir, 'idx.db'), postsDir: dir, services: { skills: { get: async () => undefined } } });
   const org = h.tools.get('org');
   const intent = h.tools.get('intent');
   const asRoot = { agent: { session: { id: 'session-p3-read-root', header: {} } } };
@@ -2571,8 +2575,10 @@ test('生产入口：新增或修改岗位卡经 org reindex 后无需重启即�
   }
 });
 
-test('生产入口：Project、控制面阻塞与一对多 Team 引用走通工具层', async () => {
-  const h = boot({ db: ':memory:', postsDir: join(tmpdir(), 'mind-project-no-posts') });
+test('生产入口：Project、控制面阻塞与一对多 Team 引用走通工具层', async t => {
+  const postsDir = mkPostsDir([{ id: 'plugin-eng' }]);
+  t.after(() => rmSync(postsDir, { recursive: true, force: true }));
+  const h = boot({ db: ':memory:', postsDir, services: { skills: { get: async () => undefined } } });
   const org = h.tools.get('org');
   const intent = h.tools.get('intent');
   const asRoot = { agent: { session: { id: 'session-project-lead', header: {} } } };
@@ -2633,7 +2639,8 @@ test('生产入口：Project、控制面阻塞与一对多 Team 引用走通工�
 test('生产入口：owner 审成员提交，Lead 审 owner 综合交卷并分别留审计', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'mind-owner-review-'));
   const dbFile = join(dir, 'idx.db');
-  const h = boot({ db: dbFile, postsDir: join(dir, 'no-posts') });
+  writeFileSync(join(dir, 'plugin-eng.md'), cardText({ id: 'plugin-eng' }));
+  const h = boot({ db: dbFile, postsDir: dir, services: { skills: { get: async () => undefined } } });
   const org = h.tools.get('org');
   const intent = h.tools.get('intent');
   const asRoot = { agent: { session: { id: 'session-review-lead', header: {} } } };
@@ -3258,7 +3265,7 @@ test('生产入口：根 Lead 可用 org post_create 按模板创建成员卡并
 test('生产入口：org project_bootstrap 一步创建岗位卡+负责人席位并开立项目；只允许根 Lead；可幂等重入', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'mind-bootstrap-'));
   const postsDir = join(dir, 'posts');
-  const h = boot({ db: join(dir, 'idx.db'), postsDir });
+  const h = boot({ db: join(dir, 'idx.db'), postsDir, services: { skills: { get: async () => undefined } } });
   t.after(() => { try { rmSync(dir, { recursive: true, force: true }); } catch { /* 句柄清理 */ } });
   await settle();
   const org = h.tools.get('org');

@@ -360,6 +360,9 @@ test('可达性：六个 code 每一个都能被真实输入造出来（集合�
   db.prepare("UPDATE b_skill_refs SET checked_at = 0 WHERE seat_id = 's-pending'").run();
   openSeat(db, { seat_id: 's-skill', post_id: 'post-ok', project_id: 'p' });
   setSkillRefs(db, 's-skill', [{ name: 'gone', resolved: 0 }]);
+  // 引用表是投影，必须同步准备真实声明；不能把附加的陈旧行当作有效挂载。
+  db.exec(`INSERT INTO b_seat_skill_overrides(seat_id,name,mounted,updated_at) VALUES
+    ('s-ready','draw',1,1), ('s-pending','draw',1,1), ('s-skill','gone',1,1)`);
   openSeat(db, { seat_id: 's-post', post_id: 'post-ghost', project_id: 'p' });
   openSeat(db, { seat_id: 's-bad', post_id: 'post-bad', project_id: 'p' });
 
@@ -515,13 +518,15 @@ test('四态重叠时的优先级：岗位缺失 > 无 skills 服务 > 缺技能
     '岗位不存在与 skills 服务无关，必须先判——否则确定缺陷会被"— 不知道"吞掉');
   assert.match(s1.reasons.join(), /岗位 `post-ghost` 不存在/);
 
-  // 有 skills 服务：resolved=0 且 checked_at=0 同时命中 ⚠️ 与 ?
+  // 有 skills 服务：一条已确认缺失、另一条待复验，同时命中 ⚠️ 与 ?
   noteSkillsSeen(db);
   openSeat(db, { seat_id: 'b', post_id: 'post-b', project_id: 'gameX' });
-  setSkillRefs(db, 'b', [{ name: 'gone', resolved: 0 }]);
-  db.prepare("UPDATE b_skill_refs SET checked_at = 0 WHERE seat_id = 'b'").run();
+  setSkillRefs(db, 'b', [{ name: 'gone', resolved: 0 }, { name: 'stale', resolved: 0 }]);
+  db.prepare("UPDATE b_skill_refs SET checked_at = 0 WHERE seat_id = 'b' AND name = 'stale'").run();
   const s2 = pick(seatStatus(db, { knownPosts: new Set(['post-ghost', 'post-b']) }), 'b');
   assert.equal(s2.state, 'blocked', '⚠️ 压过 ?：知道坏了强于不知道新旧');
+  assert.equal(s2.pending, 1);
+  assert.doesNotMatch(s2.reasons.join(), /stale/, '过期的负结论不继续冒充缺失');
 
   // 只有"曾校验通过且已失效"才是 ?
   openSeat(db, { seat_id: 'c', post_id: 'post-c', project_id: 'gameX' });

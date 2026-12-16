@@ -16,8 +16,7 @@ import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'n
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { rebuildOrphans } from './db.js';
-import { setSkillRefs } from './org.js';
-import { allSeatSkillOverrides, applySeatSkillOverrides } from './skill-mounts.js';
+import { markAllSkillRefsStale, verifySeatSkills } from './org.js';
 
 /**
  * 模板要求的**必需**段落。
@@ -490,42 +489,19 @@ export async function indexPosts(db, opts = {}) {
   // 低频道（扫描时），不在装配期。
   const healed = dirMissing ? 0 : rebuildOrphans(db);
 
-  // 席位 → 技能引用：席位引用的岗位卡若存在，就用卡里的 skills 重写它的引用表
-  const byId = new Map(cards.map((c) => [c.post_id, c]));
-  const seats = db.prepare("SELECT seat_id, post_id FROM b_seats WHERE state = 'active'").all();
-
-  let resolved = 0;
-  let unresolved = 0;
-  const canAsk = Boolean(opts.skills && typeof opts.skills.get === 'function');
-  const overridesBySeat = allSeatSkillOverrides(db);
-
-  for (const s of seats) {
-    const card = byId.get(s.post_id);
-    if (!card || !card.ok) { setSkillRefs(db, s.seat_id, [], 0); continue; }   // 卡缺失/坏了：清空，理由由 b_posts 表达
-    // 岗位卡技能是默认清单；席位级覆盖（追加/停用）只影响该席位。
-    const effective = applySeatSkillOverrides(card.skills, overridesBySeat.get(s.seat_id) ?? []);
-    const refs = [];
-    for (const name of effective) {
-      let hit;
-      if (canAsk) {
-        try { hit = await opts.skills.get(name); } catch { hit = undefined; }
-      }
-      const okSkill = Boolean(hit);
-      if (okSkill) resolved++; else unresolved++;
-      refs.push({ name, resolved: okSkill });
-    }
-    // **技能引用只有一处写入实现**：setSkillRefs（工具面开席位也走它，别在这里另写 SQL）
-    setSkillRefs(db, s.seat_id, refs, canAsk ? now : 0);
-  }
+  markAllSkillRefsStale(db);
+  const seats = db.prepare("SELECT COUNT(*) AS n FROM b_seats WHERE state = 'active'").get().n;
+  const { resolved, unresolved, pending } = await verifySeatSkills(db, opts.skills, { now });
 
   return {
     dirMissing,
     total: cards.length,
     ok: cards.filter((c) => c.ok).length,
     invalid: cards.filter((c) => !c.ok).length,
-    seats: seats.length,
+    seats,
     resolved,
     unresolved,
+    pending,
     healedOrphans: healed,
   };
 }

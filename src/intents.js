@@ -19,8 +19,9 @@
  * @module mind/intents
  */
 import { randomBytes, randomUUID } from 'node:crypto';
-import { loadPostBody, loadPostSkills } from './posts.js';
-import { seatStatus } from './org.js';
+import { loadPostBody } from './posts.js';
+import { projectProblem, seatProblem, seatStatus } from './org.js';
+import { effectiveSeatSkills } from './skill-mounts.js';
 import { projectDiscussionReceipt } from './discussion-store.js';
 
 /**
@@ -113,6 +114,8 @@ export function openIntent(db, input = {}) {
     if (project.state !== 'active') {
       throw new Error(`项目 ${projectId} 当前状态是 ${project.state}，只有 active 项目能挂新任务`);
     }
+    const problem = projectProblem(db, projectId, input.readiness);
+    if (problem) throw new Error(problem);
   }
   const now = input.now ?? Date.now();
   const id = nextIntentId(db);
@@ -599,7 +602,7 @@ export function rollbackDelegatedIntent(db, input = {}) {
  * 失败归属（三种，不许自己发明第四种）：
  * | 失败 | state | 清理 |
  * |---|---|---|
- * | 拿不到 `tools.execute` / `execute` 抛 / 结果 `isError !== false` | 回 `open` + `last_error` | 痕迹清空（`child_session_id`、`submit_token` 归 NULL） |
+ * | 无调用环境 / 抛错且无已提交成功回执 / 回执不可靠 | 保持或回 `open` | 已预占则清空 `child_session_id`、`submit_token` 并记录原因 |
  * | 派发成功但宿主未回传会话 id | **停在 `delegated`** + `last_error` | 无（已派发，只是不知道它是谁） |
  * | 子代理跑失败 / 不回 | **停在 `delegated`** | 无（我们知道派出去了，只是不知结果） |
  *
@@ -645,12 +648,16 @@ export async function delegateIntent(db, input = {}) {
   // 未显式挂项目的任务采用责任席位项目；已有项目归属时绝不随改派漂移。
   const projectId = task.project_id ?? seat.project_id ?? null;
 
-  // 席位状态必须作用于真实动作：确定的 blocked 才拦；pending/unverified 是校验能力或时效问题，不误伤派活。
-  const readiness = seatStatus(db, { hasSkills: input.hasSkills }).find((s) => s.seatId === seatId);
-  if (readiness?.state === 'blocked') {
+  // 在预占与官方 subagent 调用之前检查；未指定项目也必须检查继承的项目。
+  const ownerProblem = projectProblem(db, projectId, input.readiness);
+  if (ownerProblem) return { ok: false, id: key, state: 'open', woken: false, reason: ownerProblem };
+  const readiness = seatStatus(db, input.readiness ?? { hasSkills: input.hasSkills }).find(s => s.seatId === seatId);
+  // 无正式项目、也没有任何技能声明的独立 M1 任务沿用旧行为。正式项目和技能声明都不能用未知顶替。
+  const formal = db.prepare('SELECT 1 FROM b_projects WHERE project_id = ?').get(projectId);
+  if (readiness?.state === 'blocked' || readiness?.state === 'pending' || (input.readiness && (formal || readiness?.checks.length) && !readiness?.ready)) {
     return {
       ok: false, id: key, state: 'open', woken: false,
-      reason: `席位 ${seatId} 不可用：${readiness.reasons.join('；') || '未通过装配校验'}`,
+      reason: seatProblem(db, projectId, seatId, input.readiness) ?? `席位 ${seatId} 不可用，请执行 org reindex 后重试`,
     };
   }
 
@@ -663,12 +670,19 @@ export async function delegateIntent(db, input = {}) {
    *   兜底 `args2.agent.session.header.cwd`）——不是"信息只在宿主工具实现里"。
    *   仍然走官方 `subagent` 工具，是因为它一并包了 descriptor / catalog 投影 / preset / 模型 /
    *   权限 / 完成后自动投递回执；`cwd` 只是其中一项。
-   *   形状照抄 v1.10 跑通过的那一次（`archived/v1.10/src/host-creation-bridge.js:127`）。
    */
   const tools = input.tools;
   const exec = input.exec ?? {};
   if (!tools || typeof tools.execute !== 'function') {
     return { ok: false, id: key, state: 'open', woken: false, reason: '宿主未提供 tools.execute（无法走官方 subagent 工具）' };
+  }
+  // DSH 根注册表取代了旧执行器。命令入口没有模型步骤，仍由 setRoot 识别批次。
+  // 旧版 selectExecutor 批次和更早的平铺接口只在调用前区分，绝不失败换形重试。
+  const registryBatch = typeof tools.setRoot === 'function' || exec.toolStep !== undefined;
+  const batchApi = registryBatch || typeof tools.selectExecutor === 'function';
+  if (registryBatch && (!exec.agent || !(exec.signal instanceof AbortSignal) || exec.signal.aborted)) {
+    return { ok: false, id: key, state: 'open', woken: false,
+      reason: '宿主 subagent 需要调用方 agent 和未取消的 AbortSignal' };
   }
 
   // 4 生成交卷备路凭据（主路仍是 `callerSessionId === child_session_id`）。
@@ -676,12 +690,15 @@ export async function delegateIntent(db, input = {}) {
   const token = (input.makeToken ?? newSubmitToken)();
 
   // 5 **先写库再派发**：派发成功而库没写，子代理交卷时会找不到任务。
-  db.prepare(`
+  const claim = db.prepare(`
     UPDATE b_intents SET state = 'delegated', seat_id = ?, project_id = ?, child_session_id = NULL,
       submit_token = ?, submit_auth = NULL, last_error = NULL, delegated_at = ?, last_activity_at = ?,
       blocked_reason = NULL, blocked_at = NULL
     WHERE id = ? AND state = 'open'
   `).run(seatId, projectId, token, now, now, key);
+  if (!claim.changes) {
+    return { ok: false, id: key, woken: false, reason: `任务 ${key} 已不在 open 状态，未重复派发` };
+  }
 
   /**
    * 失败收口：回 `open` + `last_error`。这一跳**没有真派出去**，所以把痕迹清掉
@@ -700,15 +717,9 @@ export async function delegateIntent(db, input = {}) {
   };
 
   // 6 派发：**只给 description + prompt**。`cwd` 由宿主工具自己填，我们给了反而是第二次猜。
-  //
-  // ⚠ **两种形状都要会**：v1.10 那次调用是二选一的（`archived/v1.10/src/host-creation-bridge.js:127`）：
-  //   batch 分支 `{ calls: [{ id, name, arguments: JSON.stringify(args) }], agent, signal, toolSet? }`
-  //   非 batch  `{ callId, rootCallId, parent, agent, name, arguments: args, signal }`
-  //   差别是**致命的**（`calls[]` vs 平铺；`arguments` 是字符串 vs 对象），判定照抄 v1.10：
-  //   `typeof tools?.selectExecutor === 'function'`。抄一半等于没抄——另一半决定这一半什么时候用。
   // 岗位卡的身份部分：只读库（扫描时已投影），**这里不做文件 IO**
   const card = seat.post_id ? loadPostBody(db, seat.post_id) : null;
-  const cardSkills = seat.post_id ? loadPostSkills(db, seat.post_id) : null;
+  const cardSkills = effectiveSeatSkills(db, seatId).effective;
   const isProjectOwner = projectId
     ? Boolean(db.prepare(
       'SELECT 1 AS ok FROM b_projects WHERE project_id = ? AND owner_seat_id = ?',
@@ -723,8 +734,6 @@ export async function delegateIntent(db, input = {}) {
     isProjectOwner,
     rework: latestReworkContext(db, key),
   });
-  // 判定也要抄：v1.10 是 `typeof tools?.selectExecutor === 'function'`
-  const batchApi = typeof tools.selectExecutor === 'function';
   const callId = `mind-delegate-${randomUUID()}`;
   const dispatchArgs = {
     description: `${seatId} · ${task.title}`.slice(0, 200),
@@ -735,10 +744,11 @@ export async function delegateIntent(db, input = {}) {
   try {
     raw = await tools.execute(batchApi
       ? {
-        calls: [{ id: callId, name: 'subagent', arguments: JSON.stringify(dispatchArgs) }],
+        calls: [{ type: 'tool-call', id: callId, name: 'subagent', arguments: JSON.stringify(dispatchArgs) }],
         agent: exec.agent,
         signal: exec.signal,
-        ...(exec.toolSet !== undefined ? { toolSet: exec.toolSet } : {}),
+        ...(exec.toolStep !== undefined ? { toolStep: exec.toolStep } : {}),
+        ...(!registryBatch && exec.toolSet !== undefined ? { toolSet: exec.toolSet } : {}),
       }
       : {
         callId,
@@ -750,7 +760,11 @@ export async function delegateIntent(db, input = {}) {
         signal: exec.signal,
       });
   } catch (e) {
-    return fail('dispatch', `派发失败：${e?.message ?? e}`);
+    // SDK 的 partial 只含已提交的回执；已有本次启动结果不能回 open 造成二次派单。
+    if (!registryBatch || e?.name !== 'ToolBatchExecutionError' || !e.partial?.results?.length) {
+      return fail('dispatch', `派发失败：${e?.message ?? e}`);
+    }
+    raw = e.partial;
   }
 
   // batch 分支要**按 callId 认领自己那一条**——形状不符（长度≠1 / callId 对不上）就是不可靠回执，
@@ -766,7 +780,8 @@ export async function delegateIntent(db, input = {}) {
    * 探针把整份回执的形状落盘（截断 1500 字、只进 host-probe.json）：下一次要扩候选时，
    * 靠的是这份实测形状，而不是再猜一轮。
    */
-  const picked = pickChildSessionId(result?.value);
+  // 当前官方工具只回传 activation 名字，不能把它当作子会话身份。
+  const picked = registryBatch ? { id: null, path: null } : pickChildSessionId(result?.value);
   try {
     input.probeResult?.({
       batchApi,
@@ -788,6 +803,10 @@ export async function delegateIntent(db, input = {}) {
         : (typeof result === 'object' && result ? JSON.stringify(result).slice(0, 160) : result)),
     ).slice(0, 200);
     return fail('dispatch', `宿主 subagent 工具未返回可靠成功：${why}`);
+  }
+  if (registryBatch && (result.value?.kind !== 'activation'
+    || typeof result.value.name !== 'string' || !result.value.name.trim())) {
+    return fail('dispatch', '宿主 subagent 工具未返回可靠成功：缺少有效的 activation 回执');
   }
 
   /*
@@ -949,7 +968,7 @@ export function closeIntent(db, input = {}) {
 export function reopenIntent(db, input = {}) {
   const key = String(input.id ?? '').trim();
   if (!key) throw new Error('intent reopen 需要 id');
-  const row = db.prepare('SELECT state FROM b_intents WHERE id = ?').get(key);
+  const row = db.prepare('SELECT state, project_id FROM b_intents WHERE id = ?').get(key);
   if (!row) return { ok: false, id: key, reason: `无此任务：${key}` };
   if (input.callerIsLead !== true) {
     return { ok: false, id: key, state: row.state, reason: `授权失败：任务 ${key} 只能由 Lead 重开` };
@@ -957,6 +976,8 @@ export function reopenIntent(db, input = {}) {
   if (row.state !== 'rejected') {
     return { ok: false, id: key, state: row.state, reason: `任务 ${key} 当前状态是 ${row.state}，只有 rejected 能重开` };
   }
+  const problem = projectProblem(db, row.project_id, input.readiness);
+  if (problem) return { ok: false, id: key, state: row.state, reason: problem };
   const now = input.now ?? Date.now();
   const r = db.prepare(`
     UPDATE b_intents SET state = 'open', closed_at = NULL, blocked_reason = NULL, blocked_at = NULL,

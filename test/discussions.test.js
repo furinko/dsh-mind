@@ -185,6 +185,8 @@ test('指定就绪席位：delegate/submit 自动投影，同一 attempt 幂等�
     project(db);
     openSeat(db, { seat_id: 'reader', post_id: 'plugin-eng', project_id: 'p' });
     openSeat(db, { seat_id: 'other-project', post_id: 'plugin-eng', project_id: 'q' });
+    db.exec(`INSERT INTO b_evolve(key,value,updated_at) VALUES('posts.scanned',1,1),('skills.seen',1,1);
+      INSERT INTO b_posts(post_id,status,skills,scanned_at) VALUES('plugin-eng','ok','[]',1)`);
     const posted = await post(db, '请只读评估这条项目讨论');
     const calls = [];
     const env = envWith(successfulSubagent(calls));
