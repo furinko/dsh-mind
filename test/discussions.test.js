@@ -12,6 +12,7 @@ import {
 } from '../src/intents.js';
 import { executeDiscussion } from '../src/discussions.js';
 import { DDL_DISCUSSION_V15 } from '../src/discussion-store.js';
+import { invokeSubagent } from '../src/host/delegate.js';
 
 const ROOT = { agent: { session: { id: 'root-lead', header: {} } } };
 const MEMBER = { agent: { session: { id: 'member-session', header: { origin: 'subagent' } } } };
@@ -40,13 +41,10 @@ function successfulSubagent(calls) {
   };
 }
 
-function envWith(tools) {
+function envWith(tools, { hasSkills = true } = {}) {
   return {
-    get(name) {
-      if (name === 'tools') return tools;
-      if (name === 'skills') return {};
-      return undefined;
-    },
+    hasSkills: () => hasSkills,
+    invokeSubagent: (payload, options) => invokeSubagent(tools, payload, options),
   };
 }
 
@@ -312,6 +310,64 @@ test('reply 只接受 active 且 ready 的本项目席位，非 Lead 与归档�
       action: 'reply', project_id: 'p', seq: 1, seat_id: 'reader',
     }, env, ROOT)).ok, false);
     assert.equal(calls.length, 0);
+  } finally { db.close(); }
+});
+
+test('reply 能力端口：hasSkills 缺失/false 按未就绪拒绝；缺或抛错的 invokeSubagent 归一为可读失败', async () => {
+  const db = openIndex(':memory:');
+  try {
+    project(db);
+    openSeat(db, { seat_id: 'reader', post_id: 'plugin-eng', project_id: 'p' });
+    await post(db, '能力端口讨论');
+    const calls = [];
+    const noSkills = await executeDiscussion(db, {
+      action: 'reply', project_id: 'p', seq: 1, seat_id: 'reader',
+    }, envWith(successfulSubagent(calls), { hasSkills: false }), ROOT);
+    assert.equal(noSkills.ok, false);
+    assert.match(noSkills.reason, /不是 ready/);
+    assert.equal(calls.length, 0, '没有 skills 能力时不得派发');
+
+    // 旧 env.get('skills') 形态不再被当作能力来源：缺 hasSkills 等价于没有 skills。
+    const legacyOnly = await executeDiscussion(db, {
+      action: 'reply', project_id: 'p', seq: 1, seat_id: 'reader',
+    }, { get: () => ({}) }, ROOT);
+    assert.equal(legacyOnly.ok, false);
+    assert.match(legacyOnly.reason, /不是 ready/);
+    assert.equal(calls.length, 0);
+
+    // 能力对象缺 invokeSubagent：返回可读失败而不是抛，任务回滚到 open 且不留 delegated 痕迹。
+    const missing = await executeDiscussion(db, {
+      action: 'reply', project_id: 'p', seq: 1, seat_id: 'reader',
+    }, { hasSkills: () => true }, ROOT);
+    assert.equal(missing.ok, false);
+    assert.match(missing.reason, /宿主适配器未提供 invokeSubagent/);
+    assert.equal(missing.state, 'open');
+    const row = db.prepare('SELECT state, submit_token, last_error FROM b_intents WHERE id = ?').get(missing.intentId);
+    assert.equal(row.state, 'open');
+    assert.equal(row.submit_token, null);
+    assert.match(row.last_error, /宿主适配器未提供 invokeSubagent/);
+
+    // 同步抛错的 invokeSubagent 也被归一为可读失败。
+    const throwing = await executeDiscussion(db, {
+      action: 'reply', project_id: 'p', seq: 1, seat_id: 'reader',
+    }, {
+      hasSkills: () => true,
+      invokeSubagent() { throw new Error('端口同步爆炸'); },
+    }, ROOT);
+    assert.equal(throwing.ok, false);
+    assert.match(throwing.reason, /宿主适配器 invokeSubagent 调用失败：端口同步爆炸/);
+    assert.equal(throwing.state, 'open');
+    const throwingRow = db.prepare('SELECT state, submit_token, last_error FROM b_intents WHERE id = ?').get(throwing.intentId);
+    assert.equal(throwingRow.state, 'open');
+    assert.equal(throwingRow.submit_token, null);
+    assert.match(throwingRow.last_error, /宿主适配器 invokeSubagent 调用失败：端口同步爆炸/);
+
+    // 同一席位重试随后正常派发：失败没有留下假在途。
+    const ok = await executeDiscussion(db, {
+      action: 'reply', project_id: 'p', seq: 1, seat_id: 'reader',
+    }, envWith(successfulSubagent(calls)), ROOT);
+    assert.equal(ok.ok, true, ok.reason);
+    assert.equal(calls.length, 1);
   } finally { db.close(); }
 });
 

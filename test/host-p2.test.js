@@ -1,8 +1,9 @@
 /**
- * P2a 宿主适配器核心回归：
- * A. createHostAdapter 的最小接口（registerTools/registerPromptSections/registerSkills/hasSkills/log）
- *    逐项独立单测：顺序与计数、缺失/抛错降级、单卡失败不中断、现场软取不缓存、日志安全。
- * B. 组合根静态不变式：index.js / skills.js 不再直接持有已收口的宿主调用点。
+ * P2a/P2b1 宿主适配器核心回归：
+ * A. createHostAdapter 的 8 个公开成员（registerTools/registerPromptSections/registerSkills/hasSkills/
+ *    invokeSubagent/isSessionLive/listAgents/log）逐项独立单测：顺序与计数、缺失/抛错降级、单卡失败不中断、
+ *    现场软取不缓存、日志安全、batch 派活透传与归一化、会话活性/Agent 列表探测。
+ * B. 组合根静态不变式：index.js / skills.js / discussions.js 不再直接持有已收口的宿主调用点。
  * C. 隔离装配：缺 systemPrompt、ctx.get 抛错时插件仍能启动并留下日志。
  *
  * 全部使用内存对象或临时目录；不触碰真实数据根、真库与真实插件加载。
@@ -318,6 +319,273 @@ test('host-p2 hasSkills：每次现场软取不缓存；晚到/消失即时反�
   assert.equal(createHostAdapter(undefined).hasSkills(), false);
 });
 
+const okBatchReceipt = (input) => ({
+  results: input.calls.map((call) => ({
+    callId: call.id,
+    result: { isError: false, value: { kind: 'activation', name: 'activation-fixture' } },
+  })),
+});
+
+test('host-p2 invokeSubagent：通过 tools 服务发 batch 调用，agent/signal/callId/arguments 正确并返回成功', async () => {
+  const seen = [];
+  const tools = {
+    async execute(input) {
+      seen.push({ self: this, input });
+      return okBatchReceipt(input);
+    },
+  };
+  const gets = [];
+  const host = createHostAdapter({
+    get(name) { gets.push(name); return name === 'tools' ? tools : undefined; },
+  });
+  const agent = { session: { id: 'parent-session' } };
+  const signal = new AbortController().signal;
+  const payload = { description: 'reader · 只读回复', prompt: '只依据原文回复' };
+
+  const out = await host.invokeSubagent(payload, { agent, signal, callId: 'call-fixed-1' });
+  assert.deepEqual(out, { ok: true, value: { kind: 'activation', name: 'activation-fixture' } });
+  assert.deepEqual(gets, ['tools'], '每次调用现场软取一次 tools');
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].self, tools, '必须保留 tools 作为 execute 的 this');
+  const input = seen[0].input;
+  assert.deepEqual(Object.keys(input).sort(), ['agent', 'calls', 'signal'], '只发当前 ToolBatchInput 形状');
+  assert.equal(input.agent, agent, 'agent 原样透传');
+  assert.equal(input.signal, signal, 'signal 原样透传');
+  assert.equal(input.calls.length, 1);
+  const call = input.calls[0];
+  assert.deepEqual(Object.keys(call).sort(), ['arguments', 'id', 'name']);
+  assert.equal(call.id, 'call-fixed-1', 'callId 原样生效');
+  assert.equal(call.name, 'subagent');
+  assert.equal(typeof call.arguments, 'string');
+  assert.deepEqual(JSON.parse(call.arguments), {
+    description: payload.description,
+    prompt: payload.prompt,
+  });
+
+  // 未给 callId 时生成可识别的默认 id；每次调用生成新的批次。
+  await host.invokeSubagent(payload, {});
+  assert.equal(seen.length, 2);
+  assert.match(seen[1].input.calls[0].id, /^mind-delegate-/);
+  assert.deepEqual(gets, ['tools', 'tools']);
+});
+
+test('host-p2 invokeSubagent：缺 tools/ctx.get 抛错/execute 抛错/畸形回执均归一为 {ok:false,error} 不 reject；不缓存 tools', async () => {
+  const payload = { description: 'd', prompt: 'p' };
+  const missingToolsCtxs = [
+    undefined,
+    null,
+    {},
+    { get: () => undefined },
+    { get: () => null },
+    { get: () => ({}) },
+    { get: () => ({ execute: null }) },
+    { get: () => ({ execute: 'not-a-function' }) },
+    { get() { throw new Error('cannot get property "tools" without inject'); } },
+  ];
+  for (const ctx of missingToolsCtxs) {
+    const host = createHostAdapter(ctx);
+    let out;
+    await assert.doesNotReject(async () => { out = await host.invokeSubagent(payload, {}); });
+    assert.equal(out.ok, false);
+    assert.match(out.error, /宿主未提供 tools\.execute/);
+  }
+
+  const throwingTools = [
+    { execute() { throw new Error('execute exploded'); } },
+    { async execute() { throw new Error('execute exploded'); } },
+  ];
+  for (const tools of throwingTools) {
+    const host = createHostAdapter({ get: () => tools });
+    let out;
+    await assert.doesNotReject(async () => { out = await host.invokeSubagent(payload, {}); });
+    assert.equal(out.ok, false);
+    assert.match(out.error, /^派发失败：execute exploded/);
+  }
+
+  // tools/回执是抛错 getter 或 Proxy 时，delegate.js 可能 reject；适配器层必须归一为可读失败，不 reject。
+  const hostileTools = new Proxy({}, {
+    get() { throw new Error('tools proxy execute trap'); },
+  });
+  const proxyHost = createHostAdapter({ get: () => hostileTools });
+  let proxyOut;
+  await assert.doesNotReject(async () => { proxyOut = await proxyHost.invokeSubagent(payload, {}); });
+  assert.equal(proxyOut.ok, false);
+  assert.match(proxyOut.error, /^派发失败：tools proxy execute trap/);
+
+  const receiptGetterThrows = {
+    async execute() {
+      return {
+        get results() { throw new Error('receipt results getter down'); },
+      };
+    },
+  };
+  const receiptHost = createHostAdapter({ get: () => receiptGetterThrows });
+  let receiptOut;
+  await assert.doesNotReject(async () => { receiptOut = await receiptHost.invokeSubagent(payload, {}); });
+  assert.equal(receiptOut.ok, false);
+  assert.match(receiptOut.error, /^派发失败：receipt results getter down/);
+
+  const malformed = [
+    async () => ({}),
+    async () => null,
+    async () => ({ results: [] }),
+    async () => ({ results: [{ callId: 'wrong-call-id', result: { isError: false, value: {} } }] }),
+    async (input) => ({ results: [{ callId: input.calls[0].id, result: { isError: true, error: { message: 'denied' } } }] }),
+    async (input) => ({ results: [{ callId: input.calls[0].id, result: { isError: 'no', value: {} } }] }),
+  ];
+  for (const execute of malformed) {
+    const host = createHostAdapter({ get: () => ({ execute }) });
+    let out;
+    await assert.doesNotReject(async () => { out = await host.invokeSubagent(payload, {}); });
+    assert.equal(out.ok, false);
+    assert.match(out.error, /^宿主 subagent 工具未返回可靠成功：/);
+  }
+  const denied = createHostAdapter({
+    get: () => ({
+      execute: async (input) => ({
+        results: [{ callId: input.calls[0].id, result: { isError: true, error: { message: 'denied' } } }],
+      }),
+    }),
+  });
+  assert.match((await denied.invokeSubagent(payload, {})).error, /denied/);
+
+  // 不缓存 tools：服务晚到、替换、消失都在下一次调用立即生效。
+  const services = {};
+  const gets = [];
+  const host = createHostAdapter({ get(name) { gets.push(name); return services[name]; } });
+  assert.equal((await host.invokeSubagent(payload, {})).ok, false);
+  const firstCalls = [];
+  services.tools = {
+    async execute(input) { firstCalls.push(input); return okBatchReceipt(input); },
+  };
+  assert.equal((await host.invokeSubagent(payload, {})).ok, true);
+  assert.equal(firstCalls.length, 1);
+  const secondCalls = [];
+  services.tools = {
+    async execute(input) { secondCalls.push(input); return okBatchReceipt(input); },
+  };
+  assert.equal((await host.invokeSubagent(payload, {})).ok, true);
+  assert.equal(firstCalls.length, 1, '被替换的旧 tools 不再被调用');
+  assert.equal(secondCalls.length, 1, '新 tools 立即生效');
+  delete services.tools;
+  assert.equal((await host.invokeSubagent(payload, {})).ok, false, '服务消失后回缺 tools 失败');
+  assert.deepEqual(gets, ['tools', 'tools', 'tools', 'tools']);
+});
+
+test('host-p2 isSessionLive：缺服务/无 get/任一抛错均 undefined；存在 true/不存在 false；动态即时反映且保留 this', () => {
+  const broken = [
+    undefined,
+    null,
+    {},
+    { get: () => undefined },
+    { get: () => null },
+    { get: () => ({}) },
+    { get: () => ({ get: null }) },
+    { get: () => ({ get: 'not-a-function' }) },
+    { get() { throw new Error('cannot get property "agents" without inject'); } },
+    { get: () => ({ get() { throw new Error('agents service down'); } }) },
+    { get: () => ({ get get() { throw new Error('agents.get getter down'); } }) },
+    { get: () => new Proxy({}, { get() { throw new Error('agents proxy get trap'); } }) },
+  ];
+  for (const ctx of broken) {
+    const host = createHostAdapter(ctx);
+    assert.doesNotThrow(() => assert.equal(host.isSessionLive('s-live'), undefined));
+  }
+
+  const live = new Set(['s-live']);
+  const calls = [];
+  const agents = {
+    get(id) {
+      calls.push({ self: this, id });
+      return live.has(id) ? { id } : undefined;
+    },
+  };
+  const services = { agents };
+  const gets = [];
+  const host = createHostAdapter({ get(name) { gets.push(name); return services[name]; } });
+
+  assert.equal(host.isSessionLive('s-live'), true);
+  assert.equal(host.isSessionLive('s-gone'), false);
+  assert.deepEqual(calls.map((call) => call.id), ['s-live', 's-gone']);
+  assert.ok(calls.every((call) => call.self === agents), '必须保留 agents 作为 get 的 this');
+  assert.deepEqual(gets, ['agents', 'agents'], '每次调用现场软取 agents');
+
+  // 动态变化即时反映：会话集、agents 服务替换、服务消失都不缓存。
+  live.delete('s-live');
+  live.add('s-new');
+  assert.equal(host.isSessionLive('s-live'), false);
+  assert.equal(host.isSessionLive('s-new'), true);
+  services.agents = { get: (id) => (id === 's-new' ? { id } : undefined) };
+  assert.equal(host.isSessionLive('s-live'), false);
+  assert.equal(host.isSessionLive('s-new'), true);
+  delete services.agents;
+  assert.equal(host.isSessionLive('s-new'), undefined);
+  assert.equal(gets.length, 7);
+  assert.ok(gets.every((name) => name === 'agents'));
+});
+
+test('host-p2 listAgents：缺服务/非函数/list 抛错返回 []；正常原样返回同一数组并保留 this；动态不缓存', () => {
+  const broken = [
+    undefined,
+    null,
+    {},
+    { get: () => undefined },
+    { get: () => null },
+    { get: () => ({}) },
+    { get: () => ({ list: null }) },
+    { get: () => ({ list: 'not-a-function' }) },
+    { get() { throw new Error('cannot get property "agents" without inject'); } },
+    { get: () => ({ list() { throw new Error('agents service down'); } }) },
+    { get: () => ({ get list() { throw new Error('agents.list getter down'); } }) },
+    { get: () => new Proxy({}, { get() { throw new Error('agents proxy get trap'); } }) },
+  ];
+  for (const ctx of broken) {
+    const host = createHostAdapter(ctx);
+    assert.doesNotThrow(() => assert.deepEqual(host.listAgents(), []));
+  }
+
+  const a1 = { id: 'a1' };
+  const listRef = [a1];
+  const calls = [];
+  const agents = {
+    list() {
+      calls.push(this);
+      return listRef;
+    },
+  };
+  const services = { agents };
+  const gets = [];
+  const host = createHostAdapter({ get(name) { gets.push(name); return services[name]; } });
+
+  const returned = host.listAgents();
+  assert.equal(returned, listRef, '原样返回同一数组引用（不复制、不修改）');
+  assert.deepEqual(returned, [a1]);
+  assert.equal(listRef.length, 1);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0], agents, '必须保留 agents 作为 list 的 this');
+
+  // list 返回 null/undefined 归一为 []；替换服务/数组、服务消失都即时反映。
+  services.agents = { list: () => null };
+  assert.deepEqual(host.listAgents(), []);
+  services.agents = { list: () => undefined };
+  assert.deepEqual(host.listAgents(), []);
+  services.agents = { list: () => 'not-an-array' };
+  assert.deepEqual(host.listAgents(), [], 'truthy 非数组不得原样返回（否则 for-of 会抛）');
+  services.agents = { list: () => ({ length: 1, 0: a1 }) };
+  assert.deepEqual(host.listAgents(), [], '类数组/普通对象同样归一为 []');
+  const next = [a1, { id: 'a2' }];
+  services.agents = { list() { calls.push(this); return next; } };
+  assert.equal(host.listAgents(), next);
+  assert.equal(next.length, 2);
+  const empty = [];
+  services.agents = { list: () => empty };
+  assert.equal(host.listAgents(), empty);
+  delete services.agents;
+  assert.deepEqual(host.listAgents(), []);
+  assert.equal(gets.length, 8);
+  assert.ok(gets.every((name) => name === 'agents'), '每次调用现场软取 agents');
+});
+
 test('host-p2 log：缺 logger 不抛；有 logger 原样转发并保留 this；logger 抛错被吞且不影响后续', () => {
   for (const ctx of [{}, { logger: null }, { logger: {} }, { logger: { info: null, warn: undefined } }]) {
     const host = createHostAdapter(ctx);
@@ -366,7 +634,8 @@ test('host-p2 createHostAdapter：只暴露最小能力对象，不泄漏 raw ct
   };
   const host = createHostAdapter(ctx);
   assert.deepEqual(Object.keys(host).sort(), [
-    'hasSkills', 'log', 'registerPromptSections', 'registerSkills', 'registerTools',
+    'hasSkills', 'invokeSubagent', 'isSessionLive', 'listAgents', 'log',
+    'registerPromptSections', 'registerSkills', 'registerTools',
   ]);
   assert.deepEqual(Object.keys(host.log).sort(), ['info', 'warn']);
   assert.equal(host.ctx, undefined);
@@ -378,27 +647,52 @@ test('host-p2 createHostAdapter：只暴露最小能力对象，不泄漏 raw ct
   assert.notEqual(host.log, ctx.logger);
 });
 
-test('host-p2 静态不变式：注册与日志调用点已从 index.js / skills.js 收口', () => {
+test('host-p2 静态不变式：注册、日志与宿主能力调用点已从 index.js / skills.js / discussions.js 收口', () => {
   const indexSource = readFileSync(new URL('../src/index.js', import.meta.url), 'utf8');
   for (const token of ['ctx.tools.register(', 'ctx.logger', 'systemPrompt.section', 'registerMindSkills']) {
+    assert.equal(indexSource.includes(token), false, `src/index.js 仍含：${token}`);
+  }
+  for (const token of [
+    'sessionLiveOf',
+    "env.get?.('agents')", "env.get?.('tools')",
+    "env.get('agents')", "env.get('tools')",
+    "Boolean(env.get?.('skills'))",
+    "from './host/delegate.js'",
+  ]) {
     assert.equal(indexSource.includes(token), false, `src/index.js 仍含：${token}`);
   }
   const skillsSource = readFileSync(new URL('../src/skills.js', import.meta.url), 'utf8');
   for (const token of ['ctx.get', 'ctx.logger', 'registerMindSkills']) {
     assert.equal(skillsSource.includes(token), false, `src/skills.js 仍含：${token}`);
   }
-  // 业务定义留在组合根：一次工具批注册、一次提示段批注册、一次自产技能注册、两处现场 hasSkills。
+  // 业务定义留在组合根：一次工具批注册、一次提示段批注册、一次自产技能注册；
+  // 现场 hasSkills 4 次调用 + env 注入引用 1 次；派活/活性/Agent 列表全部经 host 能力。
   assert.equal((indexSource.match(/host\.registerTools\(/g) ?? []).length, 1);
   assert.equal((indexSource.match(/host\.registerPromptSections\(/g) ?? []).length, 1);
   assert.equal((indexSource.match(/host\.registerSkills\(/g) ?? []).length, 1);
-  assert.equal((indexSource.match(/host\.hasSkills\(\)/g) ?? []).length, 2);
+  assert.equal((indexSource.match(/host\.hasSkills\(\)/g) ?? []).length, 4);
+  assert.equal((indexSource.match(/host\.hasSkills\b/g) ?? []).length, 5);
+  assert.equal((indexSource.match(/host\.invokeSubagent\(/g) ?? []).length, 1);
+  assert.equal((indexSource.match(/host\.invokeSubagent\b/g) ?? []).length, 2);
+  assert.equal((indexSource.match(/host\.isSessionLive\(/g) ?? []).length, 3);
+  assert.equal((indexSource.match(/host\.listAgents\(/g) ?? []).length, 1);
+  assert.match(indexSource, /hasSkills: host\.hasSkills,/);
+  assert.match(indexSource, /invokeSubagent: host\.invokeSubagent,/);
+  assert.equal((indexSource.match(/ctx\.inject\(/g) ?? []).length, 1, 'agents 注入订阅结构保持不动');
+
+  const discussionsSource = readFileSync(new URL('../src/discussions.js', import.meta.url), 'utf8');
+  for (const token of ['env.get', 'host/delegate.js', 'invokeSubagent }']) {
+    assert.equal(discussionsSource.includes(token), false, `src/discussions.js 仍含：${token}`);
+  }
+  assert.ok(discussionsSource.includes('env.hasSkills()'), '讨论层能力只来自 env.hasSkills()');
+  assert.ok(discussionsSource.includes('env.invokeSubagent('), '讨论层派活只来自 env.invokeSubagent 端口');
   // skills.js 只保留纯数据（5 张卡 + 来源常量）。
   assert.equal(Object.keys(SKILLS).length, 5);
   assert.equal(SKILL_SOURCE, 'runtime');
 });
 
 /** 隔离假宿主：捕获日志、工具、section、effect；可配置缺 systemPrompt / get 全抛。 */
-function createHost({ withSystemPrompt = true, getThrows = false } = {}) {
+function createHost({ withSystemPrompt = true, getThrows = false, agents, inject } = {}) {
   const tools = new Map();
   const sections = [];
   const logs = [];
@@ -412,6 +706,7 @@ function createHost({ withSystemPrompt = true, getThrows = false } = {}) {
       },
     };
   }
+  if (agents !== undefined) services.agents = agents;
   const ctx = {
     get(name) {
       if (getThrows) throw new Error(`cannot get property "${name}" without inject`);
@@ -425,7 +720,9 @@ function createHost({ withSystemPrompt = true, getThrows = false } = {}) {
       },
     },
     on() { return () => {}; },
-    inject() {},
+    inject(names, cb) {
+      if (typeof inject === 'function') inject(names, cb);
+    },
     effect(fn) {
       const dispose = fn();
       if (typeof dispose === 'function') effects.push(dispose);
@@ -495,6 +792,29 @@ test('host-p2 组合根：缺 systemPrompt 且 ctx.get 全部抛错时仍能启�
       'ctx.get 抛错按无 skills 服务降级，并如实说明');
     assert.equal(b.host.logs.some((msg) => msg.includes('自产技能 5 张')), false);
     assert.ok(b.host.logs.some((msg) => msg.includes('[mind] ready')), '装配应走完并留下 ready 日志');
+  } finally {
+    await sleep(30);
+    b.cleanup();
+  }
+});
+
+test('host-p2 组合根：agents 注入回调经 host.listAgents 恢复扫描；list 抛错按 [] 降级不炸回调', async () => {
+  let injectedNames = null;
+  let callbackRan = false;
+  const b = isolatedBoot({
+    withSystemPrompt: false,
+    agents: { list() { throw new Error('agents list down'); } },
+    inject(names, cb) {
+      injectedNames = names;
+      cb();
+      callbackRan = true;
+    },
+  });
+  try {
+    await sleep(40);
+    assert.deepEqual(injectedNames, ['agents']);
+    assert.equal(callbackRan, true, '注入回调必须执行完（list 抛错已被适配器归一为 []）');
+    assert.ok(b.host.logs.some((msg) => msg.includes('[mind] ready')));
   } finally {
     await sleep(30);
     b.cleanup();

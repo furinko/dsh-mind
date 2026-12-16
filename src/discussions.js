@@ -5,7 +5,6 @@
 import { callerIsRoot, callerSessionId } from './caller.js';
 import { seatStatus } from './org.js';
 import { openIntent, delegateIntent } from './intents.js';
-import { invokeSubagent } from './host/delegate.js';
 import {
   appendDiscussionInTx, listDiscussionEntries, readDiscussionEntry, withDiscussionTx,
 } from './discussion-store.js';
@@ -102,7 +101,8 @@ function seatRejection(db, projectId, seatId, env) {
   if (seat.project_id !== projectId) {
     return `席位 ${seatId} 属于 ${seat.project_id}，不能回复项目 ${projectId}`;
   }
-  const readiness = seatStatus(db, { hasSkills: Boolean(env.get?.('skills')) })
+  const skillsAvailable = typeof env?.hasSkills === 'function' ? env.hasSkills() : false;
+  const readiness = seatStatus(db, { hasSkills: skillsAvailable })
     .find((item) => item.seatId === seatId);
   if (!readiness?.ready) {
     return `席位 ${seatId} 不是 ready（当前 ${readiness?.state ?? '未知'}）：${readiness?.reasons?.join('；') || readiness?.unverifiedReason || '未通过就绪校验'}`;
@@ -231,11 +231,23 @@ async function dispatchReplyToSeat(db, { projectId, anchor, seatId, source, inpu
     seatId,
     callerSession: sessionId,
     callerIsLead: true,
-    hasSkills: Boolean(env.get?.('skills')),
-    delegate: (payload) => invokeSubagent(env.get?.('tools'), payload, {
-      agent: args2?.agent,
-      signal: args2?.signal,
-    }),
+    hasSkills: typeof env?.hasSkills === 'function' ? env.hasSkills() : false,
+    delegate: (payload) => {
+      if (typeof env?.invokeSubagent !== 'function') {
+        return Promise.resolve({ ok: false, error: '宿主适配器未提供 invokeSubagent' });
+      }
+      try {
+        return Promise.resolve(env.invokeSubagent(payload, {
+          agent: args2?.agent,
+          signal: args2?.signal,
+        }));
+      } catch (error) {
+        return Promise.resolve({
+          ok: false,
+          error: `宿主适配器 invokeSubagent 调用失败：${error?.message ?? error}`,
+        });
+      }
+    },
     log: (message) => env.log?.(message),
   });
   entry = readDiscussionEntry(db, projectId, entry.seq);

@@ -9,6 +9,7 @@ import { openSeat, archiveSeat } from '../src/org.js';
 import { openProject } from '../src/projects.js';
 import { submitIntent } from '../src/intents.js';
 import { executeDiscussion } from '../src/discussions.js';
+import { invokeSubagent } from '../src/host/delegate.js';
 
 const ROOT = { agent: { session: { id: 'root-lead', header: {} } } };
 const MEMBER = { agent: { session: { id: 'member-session', header: { origin: 'subagent' } } } };
@@ -18,13 +19,10 @@ function project(db, id = 'p') {
   openProject(db, { project_id: id, goal: `验证 ${id} 多席位讨论`, owner_seat_id: `${id}-owner`, now: 1 });
 }
 
-function envWith(tools) {
+function envWith(tools, { hasSkills = true } = {}) {
   return {
-    get(name) {
-      if (name === 'tools') return tools;
-      if (name === 'skills') return {};
-      return undefined;
-    },
+    hasSkills: () => hasSkills,
+    invokeSubagent: (payload, options) => invokeSubagent(tools, payload, options),
   };
 }
 

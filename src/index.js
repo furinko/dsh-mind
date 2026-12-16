@@ -44,7 +44,6 @@ import { continuationContext } from './continuation.js';
 import { callerIsRoot, callerSessionId } from './caller.js';
 import { executeDiscussion } from './discussions.js';
 import { toolOutput as out } from './host/tool-contract.js';
-import { invokeSubagent } from './host/delegate.js';
 import { createHostAdapter } from './host/index.js';
 import {
   discussionIntentFromMessage, discussionIntentFromPendingInbox, discussionReadOnlyGuard,
@@ -195,23 +194,6 @@ const WORKFLOW_HINT = [
   '',
   '路由记录一行：`M?｜依据：…｜承接：…｜写域：…｜验收/证据：…｜回退/阻塞：…`。',
 ].join('\n');
-
-/**
- * 活性只做现场只读探测。没有 agents 服务或 get 失败都返回 undefined（未知），
- * 不把历史绑定判死，也不把未知冒充在线。
- * @param {{get?:(name:string)=>any}} env
- * @param {string} sessionId
- * @returns {boolean|undefined}
- */
-function sessionLiveOf(env, sessionId) {
-  try {
-    const agents = env.get?.('agents');
-    if (!agents || typeof agents.get !== 'function') return undefined;
-    return agents.get(sessionId) ? true : false;
-  } catch {
-    return undefined;
-  }
-}
 
 /**
  * 本会话的**默认视角**——「我现在在哪个项目、戴的是哪个席位」。
@@ -470,7 +452,7 @@ function promoteTool(db, env = {}) {
   };
 }
 
-function buildTools(db, rejectMemory, hasSkills = false, indexPath = '', env = {}) {
+function buildTools(db, rejectMemory, hasSkills = false, indexPath = '', env = {}, host) {
   return [
     {
       name: 'recall',
@@ -1040,8 +1022,8 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '', env = {
           return {
             ok: true, action: 'list',
             seats: seatStatus(db, {
-              hasSkills: Boolean(env.get?.('skills')),
-              isSessionLive: (id) => sessionLiveOf(env, id),
+              hasSkills: host.hasSkills(),
+              isSessionLive: (id) => host.isSessionLive(id),
             }),
           };
         }
@@ -1129,10 +1111,10 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '', env = {
                 callerSession: caller.callerSessionId,
                 callerIsLead: caller.callerIsLead,
                 // 技能服务可能晚于插件加载，派活这一刻现场探测；blocked 判定不使用启动时旧快照。
-                hasSkills: Boolean(env.get?.('skills')),
-                // **走官方 `subagent` 工具**（唯一适配入口 src/host/delegate.js）；不再自己 `agents.create`。
+                hasSkills: host.hasSkills(),
+                // **走官方 `subagent` 工具**（经宿主适配器收口到 src/host/delegate.js）；不再自己 `agents.create`。
                 // 发送形状、callId/agent/signal 由宿主适配函数负责；这里只注入业务端口。
-                delegate: (payload) => invokeSubagent(env.get?.('tools'), payload, {
+                delegate: (payload) => host.invokeSubagent(payload, {
                   agent: args2?.agent,
                   signal: args2?.signal,
                 }),
@@ -1350,9 +1332,12 @@ export function apply(ctx) {
     get: (n) => { try { return typeof ctx.get === 'function' ? ctx.get(n) : undefined; } catch { return undefined; } },
     log: (m) => log.warn(m),
     embed: embeddingScheduler,
+    // 讨论等业务只拿能力端口，不直接接触宿主服务（函数闭包不依赖 this，可解构调用）。
+    hasSkills: host.hasSkills,
+    invokeSubagent: host.invokeSubagent,
   };
   host.registerTools([
-    ...buildTools(db, rejectMemory, hasSkills, indexPath, env),
+    ...buildTools(db, rejectMemory, hasSkills, indexPath, env, host),
     documentTool(db),
     promoteTool(db, env),
     reportTool(db),
@@ -1448,7 +1433,7 @@ export function apply(ctx) {
   // **不碰 `/api`**——那条通道被 `dsh-api-*` 官方插件占着，一个通道只容一个拦截器。
   // 失败不许让插件不加载：看板是补充，记忆才是主功能。
   try {
-    const r = registerBoardRoute(ctx, db, { isSessionLive: (id) => sessionLiveOf(env, id) });
+    const r = registerBoardRoute(ctx, db, { isSessionLive: (id) => host.isSessionLive(id) });
     if (r.registered) log.info(`[mind] 看板路由 ${BOARD_PATH}`);
     else if (r.reason) log.warn(`[mind] 看板未启用：${r.reason}`);
   } catch (e) {
@@ -1493,7 +1478,7 @@ export function apply(ctx) {
           const projectHint = projectOfCwd(header?.cwd);
           const base = sessionBlock(db, {
             hasSkills: live, sessionId, isRoot, projectHint,
-            isSessionLive: (id) => sessionLiveOf(env, id),
+            isSessionLive: (id) => host.isSessionLive(id),
           });
           // 标题层：只在这一轮有用户原话时给，且收窄到「当前项目 + org」。
           const titles = turnHeadlines(db, {
@@ -1585,8 +1570,7 @@ export function apply(ctx) {
   // 插件重载不会给现存 Agent 再发 created；依赖激活时扫描一次真实注册表。
   if (typeof ctx.inject === 'function') {
     ctx.inject(['agents'], () => {
-      const agents = env.get('agents');
-      for (const agent of agents?.list?.() ?? []) restoreDiscussionGuard(agent);
+      for (const agent of host.listAgents()) restoreDiscussionGuard(agent);
     });
   }
 

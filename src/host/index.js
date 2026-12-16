@@ -7,9 +7,11 @@
  * - 服务缺失或软取抛错时返回明确的失败/降级结果，不假装注册成功；
  * - 日志失败不影响插件行为。
  *
- * 本轮只覆盖工具/提示段/自产技能注册与日志；事件、命令、路由、身份、派活等仍由
- * 组合根或既有模块处理，后续批次再迁入。
+ * P2b1 追加三个能力方法（invokeSubagent / isSessionLive / listAgents），其余公开成员
+ * 保持 P2a 语义；事件、命令、路由、身份等仍由组合根或既有模块处理，后续批次再迁入。
  */
+
+import { invokeSubagent as delegateSubagent } from './delegate.js';
 
 const NO_SKILLS_SERVICE = '宿主无 skills 服务';
 const NO_SYSTEM_PROMPT_SERVICE = '宿主无 systemPrompt 服务';
@@ -22,6 +24,9 @@ const DEFAULT_SKILL_SOURCE = 'runtime';
  *   registerPromptSections: (sections: any[]) => {registered:number, reason?:string},
  *   registerSkills: (skillsDefs: Record<string, any>, source?: string) => {registered:number, reason?:string},
  *   hasSkills: () => boolean,
+ *   invokeSubagent: (payload: any, options?: any) => Promise<{ok:boolean, value?:any, error?:string}>,
+ *   isSessionLive: (sessionId: string) => boolean|undefined,
+ *   listAgents: () => any[],
  *   log: {info:(msg:string)=>void, warn:(msg:string)=>void},
  * }}
  */
@@ -46,6 +51,16 @@ export function createHostAdapter(ctx) {
   const log = {
     info: (msg) => writeLog('info', msg),
     warn: (msg) => writeLog('warn', msg),
+  };
+
+  /** 派活异常归一化文案：即使异常对象的 message/toString 再抛，也不把失败变成 reject。 */
+  const dispatchFailure = (error) => {
+    let detail = '未知错误';
+    try {
+      const raw = error?.message ?? error;
+      detail = typeof raw === 'string' ? raw : String(raw);
+    } catch { /* 保留占位说明 */ }
+    return { ok: false, error: `派发失败：${detail}` };
   };
 
   return {
@@ -130,6 +145,56 @@ export function createHostAdapter(ctx) {
      */
     hasSkills() {
       return Boolean(softGet('skills'));
+    },
+
+    /**
+     * 派活唯一宿主的调用口：每次现场软取 tools，原样透传 payload/options 给 delegate.js。
+     * 缺 tools 或回执异常都由 delegate.js 归一为 `{ok:false,error}`；宿主方法层再兜底
+     * 任何同步抛错或 Promise reject（如 tools/回执是抛错 getter 的 Proxy），永不 reject、不缓存服务。
+     * @param {any} payload
+     * @param {any} [options]
+     * @returns {Promise<{ok:boolean, value?:any, error?:string}>}
+     */
+    invokeSubagent(payload, options) {
+      try {
+        return Promise.resolve(delegateSubagent(softGet('tools'), payload, options))
+          .catch((error) => dispatchFailure(error));
+      } catch (error) {
+        return Promise.resolve(dispatchFailure(error));
+      }
+    },
+
+    /**
+     * 现场只读探测会话是否活：无 agents 服务/无 get/调用抛错都返回 undefined（未知），
+     * 不把历史绑定判死，也不把未知冒充在线。每次重新软取，不缓存；保留 agents 作为 this。
+     * @param {string} sessionId
+     * @returns {boolean|undefined}
+     */
+    isSessionLive(sessionId) {
+      const agents = softGet('agents');
+      try {
+        if (!agents || typeof agents.get !== 'function') return undefined;
+        return agents.get(sessionId) ? true : false;
+      } catch {
+        return undefined;
+      }
+    },
+
+    /**
+     * 现场列出宿主 Agent：无 agents 服务/无 list/调用抛错都返回 []；每次重新软取，不缓存。
+     * 仅当 `agents.list()` 返回真正的数组时原样返回同一引用（不复制、不修改），其余值归一为 `[]`；
+     * 保留 agents 作为 this。属性读取本身抛错（getter/Proxy）也按 `[]` 处理。
+     * @returns {any[]}
+     */
+    listAgents() {
+      const agents = softGet('agents');
+      try {
+        if (!agents || typeof agents.list !== 'function') return [];
+        const result = agents.list();
+        return Array.isArray(result) ? result : [];
+      } catch {
+        return [];
+      }
     },
 
     log,
