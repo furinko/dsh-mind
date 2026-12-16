@@ -95,8 +95,8 @@ test('按 query 检索（中文 bigram 生效）', () => {
   db.close();
 });
 
-test('生产入口：带标点尾巴的真实查询不许让 recall 抛 FTS 语法错（P10 基线实测崩溃）', () => {
-  // 「现在应该做什么~」是 P10 从真实会话挖到的原话：selectQueryTerms 清洗后只剩 [做*, ~*]，
+test('生产入口：带尾部标点的查询不应让 recall 抛 FTS 语法错', () => {
+  // 若保留单字符标点，selectQueryTerms 清洗首个用例后会生成 [做*, ~*]，
   // ~* 不是合法 MATCH 片段 → byQuery 直接抛错（recall 这一路没有 catch 兜底）。
   // 函数级测试测不到这条——必须从 recall() 进。撤销 db.js queryTerms 的单字过滤必红。
   const db = fresh();
@@ -341,12 +341,10 @@ test('长查询末尾的意图词能进入真实召回路径', () => {
   db.close();
 });
 
-// ── 岗位级经验（`post:`）在项目视图里数得到、召回得到 ──
+// ── 岗位级经验（`post:`）投影到所属项目的计数，不扩大召回范围 ──
 //
-// 起因（2026-11-30 真库实测）：64 条里 27 条是 `post:plugin-eng`，而 `viewerScopes` 只给
-// 「org + 本项目 + 本席位 + 所属岗位」。栖息在某个项目、没绑席位的会话，**一条岗位级记忆都看不见**。
-// 修法是把 post 条目按 `owner` 额外投影进它所属项目（`vocabScopes`），**不动可见性规则**：
-// 「我的记忆分布」是经 viewer 过滤的视图，它必须数得到这些条目，否则会告诉模型"你没有这类记忆"。
+// `viewerScopes` 不因项目归属而授予岗位权限。`vocabScopes` 单独按 `owner` 补充项目计数，
+// 让项目视图能统计归属于本项目的岗位经验。
 
 test('岗位级经验按 owner 投影进所属项目：分布数得到它（可见性规则本身不改）', () => {
   const db = fresh();
@@ -357,9 +355,7 @@ test('岗位级经验按 owner 投影进所属项目：分布数得到它（可�
     kind: 'lesson', scope: 'post:plugin-eng', owner: 'project:repos', title: '部署前先跑回滚脚本',
   }).id;
 
-  // ⚠ **召回这条路径没有变**：按 `viewerScopes` 过滤，没绑席位的会话取不到 `post:` 条目
-  //   （那条规则是"项目内不串味"的地基，本次不动）。变的是**计数视图**——它是经 viewer
-  //   过滤的"我的记忆分布"，漏掉这 27 条就等于告诉模型"你没有这类记忆"。
+  // 该 viewer 未绑定席位且未开启组织级视角，查询仍按 `viewerScopes` 过滤岗位条目。
   const viaQuery = recall(db, { query: '部署', viewer }).items.map((x) => x.id);
   assert.ok(!viaQuery.includes(orgOwned), '没绑定席位的会话仍看不到岗位级条目（可见性规则未改）');
 

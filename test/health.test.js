@@ -217,7 +217,7 @@ test('长期零命中：live + hit_count=0 + created_at<=cutoff，边界包含�
 test('orphan 复用 db.js orphans()，保留 scope 数与条目总数并触发 attention', (t) => {
   const db = fresh(t);
   // 前提：岗位目录**扫过一次** —— 没扫过时 b_posts 只是空投影，"查不到"不等于"岗位不存在"，
-  // 那时体检把它算成异常就是假的 attention（真库曾因此对 art-p1 挂了 3 条）。
+  // 否则体检会把尚未扫描的岗位误报为无主，错误触发 attention。
   const mark = (key, value) => db.prepare('INSERT INTO b_evolve(key, value, updated_at) VALUES(?,?,1)').run(key, value);
   mark('posts.scanned', 1);
   mark('posts.dir_missing', 0);

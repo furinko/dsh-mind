@@ -110,9 +110,8 @@ export function recall(db, q) {
   const ranked = weightOf
     ? rankEntries(entries, weightOf, byIdRequest ? null : q.query)
     : entries.map((entry) => entry.item);
-  // **不在返回结果上再按 scope 分配名额**：实测过，配额会把 project 条目压到 4~6 条、
-  // 把 post 的强相关条目挤出去（真实组 72% → 64%），释义组涨的那点补不回来。
-  // 席位取不回的真因是可见集漏了 seat（见 db.js viewerScopes），不是名额分配。
+  // **不在返回结果上再按 scope 分配名额**：固定配额可能挤掉相关性更强的条目。
+  // 席位条目能否参与检索先由可见集决定（见 db.js viewerScopes），配额不能补救遗漏。
   // **排序之后才截断**：query 路径（无论是否重排）统一按归一化 limit 截断；
   // 按 ids 显式取正文且**未传 limit** 时保留原「取全」约定，不默默缩到默认 8。
   const ordered = byIdRequest && q.limit === undefined ? ranked : ranked.slice(0, limit);
@@ -172,12 +171,8 @@ function mergeByScore(primary, extra) {
  * `limit` 的两个口径由这一处算出来：**返回多少条**（`limit`，天花板 32）
  * 与**候选取多少条**（`fetch`）。
  *
- * `fetch = limit × 6`（上限 48）是给"成熟度/相关性重排"与候选集
- * 还要做**按 scope 冷启动取样**（`coldScopeRows`），
- * 窗口太小会把高频 scope 的条目灌满、低频 scope 连参与分配的机会都没有
- * （真库实测：limit=8 时 32 条候选里 project 14 条 + post 18 条，post:plugin-eng 的
- * 强相关条目被 project 的配额挤掉，真实组 -2）。所以口径拆成两处：
- * `limit` 是**返回给模型多少条**，`fetch` 是**我们要看多少条才敢分配**。
+ * `fetch = limit × 6`（上限 48）给成熟度和相关性重排留出候选空间。
+ * 高频 scope 仍可能占满全局窗口，因此另按 scope 冷启动取样（`coldScopeRows`）。
  * `limit` 只接受有效正整数：非法值（非整数、非数、≤ 0 等）回到默认 8，超过上限截到 32。
  * query 路径的返回条数**一律**由这个 `limit` 截断，无论本次是否发生重排；
  * 按 ids 显式取正文且未传 `limit` 时取全（见 `recall`）。
@@ -186,8 +181,7 @@ function mergeByScore(primary, extra) {
 function limits(q) {
   const raw = q.limit;
   const limit = Number.isInteger(raw) && raw > 0 ? Math.min(raw, 32) : 8;
-  // 按 scope 冷启动取样需要比"返回条数"宽一点的视野，但不该无限放宽：
-  // `limit × 4 / 上限 32` 原口径在真库上（post 65 条、project 77 条）会把席位条目挤出候选集。
+  // 候选窗口比返回条数宽，但限制上限以控制重排成本。
   return { limit, fetch: Math.min(limit * 6, 48) };
 }
 
@@ -304,7 +298,7 @@ function byQuery(db, q) {
   const cond = scopes.map(() => '(i.scope_kind = ? AND i.scope_id = ?)').join(' OR ');
   // ⚠ **`state` 必须写 `i.state`**：`b_fts` 自己有一列 `search_text`，写裸的 `state` 会
   //   直接抛 "no such column: state"——而这里被一个 `catch` 兜成空数组，于是**召回永远返回 0 条**，
-  //   不报错、不告警。这一处 2026-11-30 靠调试脚本才翻出来（`recall(ids)` 是好的，所以没人发现）。
+  //   按 ids 取回正常也不能证明 query 路径可用。
   //   `recall(ids)` 那条路读的正是 `state`（退役条目也要能按 id 取回），少了它会直接抛。
   let rows = db.prepare(`
     SELECT ${FULL_COLUMNS}, i.search_text AS search_text, bm25(b_fts) AS score
@@ -313,10 +307,8 @@ function byQuery(db, q) {
     ORDER BY bm25(b_fts) LIMIT ?
   `).all(expr, ...scopes.flatMap((s) => [s.kind, s.id]), fetch);
 
-  // ⚠ **按 scope 冷启动要额外取样**：`fetch` 是 bm25 全局前 N，密度大的 scope（`post:` 65 条）
-  //   会把名额占满，低频 scope 的强相关条目**根本进不了候选集**——真库实测 seat 条目在 bm25
-  //   40 名之外，连内容完全对得上的那条也取不回。这一步只扩大"谁有机会参与排序"，
-  //   不改 bm25 名次（合并且按 score 重排，全局序不变）。
+  // ⚠ **按 scope 冷启动要额外取样**：高频 scope 可能占满 bm25 全局前 N，
+  //   让低频 scope 的强相关条目进不了候选集。补样只增加候选，合并后仍按 score 排序。
   //   只在**有多个 scope** 时做：单 scope 库不该多付这份查询。
   const cold = scopes.length > 1 ? coldScopeRows(db, expr, scopes, COLD_SCOPE_FETCH) : [];
   if (cold.length) rows = mergeByScore(rows, cold);

@@ -738,8 +738,7 @@ test('扫描状态不可信时不发 orphan 告警：truncate 之后 / dir_missi
     assert.equal(db.prepare('SELECT COUNT(*) AS n FROM b_items').get().n, 1, 'b_items 仍有那条 lesson');
     assert.ok(!sessionBlock(db).includes('## 待处理'),
       'truncate 清掉了扫描标记 → b_posts 不可信 → 不许报 orphan');
-    // **光栅栏不算**：目录层与体检不再展示，但写侧还在往 b_orphan_scope 记账的话，
-    // 下一个读到这张内部接口的人 / 报表会把"3 条挂在 art-p1"当真（真库就是这么攒出 3 条的）。
+    // 仅在目录层和体检里隐藏告警还不够：写侧也不能把不可信的计数写到 b_orphan_scope。
     assert.deepEqual(orphans(db), [], '扫描标记不在 → 内部接口也不许编出无主岗位');
     const h = memoryHealth(db);
     assert.equal(h.summary.orphans, 0, '体检同样不许把不可信投影算成异常');
@@ -797,8 +796,7 @@ test('## 待处理：无主岗位那一行写明补的是**岗位卡**，不是�
   const empty = mkdtempSync(join(tmpdir(), 'mind-empty-card-'));
   try {
     await indexPosts(db, { dir: empty, skills: { get: async () => undefined } });
-    // 真库现场：art-p1 是 b_seats 里的**席位**，b_posts 里没有这张卡。
-    // 只报 id 会被照着去建/改座席位，建了照样不消警。
+    // 岗位和席位可共用同一编号，告警必须点明缺的是岗位卡。
     write(db, {
       kind: 'lesson', title: '挂在 art-p1 岗位上的经验', sourceType: 'verified',
       evidence: '核对过', supports: [], ifWrong: '行为会不同', scope: 'post:art-p1',
@@ -811,7 +809,7 @@ test('## 待处理：无主岗位那一行写明补的是**岗位卡**，不是�
   }
 });
 
-test('无主岗位只数 live：取代掉的历史行不许让序号停在旧值（真库 art-p1 就是这么卡住的）', async () => {
+test('无主岗位只数 live：活动条目全部改挂后，已被取代的历史行不再触发告警', async () => {
   const db = fresh();
   const empty = mkdtempSync(join(tmpdir(), 'mind-empty-live-'));
   try {

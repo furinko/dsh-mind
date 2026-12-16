@@ -701,8 +701,7 @@ function renderPending(db) {
     seat: list.filter((x) => x.kind === 'seat'),
   };
   // 两行两份文案：处置动作不同（去补岗位卡 / 去开席位或改 scope），合并成一个数就没法照着做。
-  // post: 的 id **就是岗位卡名**（卡文件 id / 文件名），真要补的是卡而不是同名座席位——
-  // 真库现场 art-p1 既是 b_seats 里的席位、又是无主 post: 的 id，只报 id 会被照着建错东西。
+  // 岗位卡与席位可能同名。`post:` 告警要明确缺的是岗位卡，开同名席位无法消除告警。
   for (const [kind, text] of [
     ['post', '条经验挂在未登记的岗位上'],
     ['seat', '条记忆挂在未开的席位上'],

@@ -146,11 +146,8 @@ const EXTRACT_HINT = [
   '填不出 ifWrong 就别记。过程性细节、你的猜测、没有验证过的，都不记。',
   '',
   // ── 沉淀：从"两条观察"到"一条结论" ──
-  // 为什么这一节必须存在：成熟度是**算**出来的，输入是证据边；而在加这一节之前，
-  // 真库 71 条里 `derived_from` 是 **0 条** —— 也就是说三档成熟度从来没有真正升过级，
-  // 「结论级会排在单次观察前面」这条排序规则只被测试证明过，没被真实数据证明过。
-  // 2026-11-30 手动造了一条（两条 supports 边 → 立刻升到「结论级」并排到第一），
-  // 证明机制是好的，缺的只是"模型不知道什么时候该这么写"。
+  // 成熟度由证据边计算。只写平行观察、不用 `derivedFrom` 关联证据，
+  // 条目就无法升为结论，因此这里要明确何时建边。
   '## 什么时候把观察升级成结论',
   '单独一条观察只能是「单次观察」。当你手里**已有两条各自验证过、且指向同一判断**的观察时，',
   '不要再写第三条平行观察——用 `derivedFrom` 把它们收成一条结论（`kind` 用 lesson / method）：',
@@ -189,9 +186,8 @@ const EXTRACT_HINT = [
  *
  * 为什么必须常驻在这里，而不是只写在按需加载的 `mind-workflow` 技能里：
  * 这条判断发生在任何技能被加载、任何工具被调用之前。放进技能会形成自举缺口——
- * 模型要先想到去读它，才会知道该先判活；2026-12-16 实测：一次「要不要继续推进」
- * 被直接答成自己读码、复跑全套验证并给施工清单，流程一步没进。所以入口纪律
- * 住这里（根会话每轮必见，子代理不注入），路由表 / 岗位模板等细则留在技能里按需查。
+ * 模型要先想到去读它，才会知道该先判断请求类型，容易把咨询误当成执行授权。
+ * 所以根会话每轮都能看到入口规则（子代理不注入），路由表、岗位模板等细则按需查。
  */
 const WORKFLOW_HINT = [
   '## 接到需求先过 Lead 路由闸',
@@ -218,7 +214,7 @@ const WORKFLOW_HINT = [
  * 任何一步失败都只是"没找到"，不影响主路径。
  *
  * 读法：session store 是 `<DSH_HOME>/sessions/<cwd slug>/<uuid>/session.v*.jsonl[.zstd]`，
- * `.zstd` 用 `node:zlib.zstdDecompressSync`（本机 node v26 有）。
+ * `.zstd` 用 `node:zlib.zstdDecompressSync`。
  *
  * @param {{limit?:number, maxBytes?:number}} [opts] limit=最多看几个文件（按 mtime 新→旧）
  * @returns {{scanned:number, total:number, found?:{type:string, seq?:number,
@@ -296,10 +292,8 @@ function sessionLiveOf(env, sessionId) {
 /**
  * 本会话的**默认视角**——「我现在在哪个项目、戴的是哪个席位」。
  *
- * 为什么需要它：`recall` 的 `projects` 一旦缺省成 `[]`，可见集就只剩 `org` + `seat:lead`；
- * 而真库里 64/70 条不在这个集合里（`project:*` 28 + `post:*` 33 + `seat:<项目>/<席位>` 3）。
- * 结果是最糟的一种：**目录层顶部写着「记忆存量（全部 scope）…」，模型一搜却是空，且不报错。**
- * 2026-11-30 真机实测：同一个查询「记忆」，不带 projects 得 0 条，带 `["repos"]` 得 3 条。
+ * 为什么需要它：若把缺省的 `projects` 直接当作 `[]`，忽略会话绑定，
+ * 目录层虽然能列出项目记忆，`recall` 却可能查不到，也不会报错。
  *
  * 取值顺序（**会话 id 只认宿主**，不从 args 读）：
  * 1. `member`：本会话在 `b_seats` 里绑定的活跃席位（没有就 `lead`）
@@ -1450,7 +1444,7 @@ export function apply(ctx) {
   // 探一次「宿主有没有 skills 服务」：工具面 list 与目录层都要用它（取不到不是错误）。
   const hasSkills = Boolean(typeof ctx.get === 'function' ? ctx.get('skills') : undefined);
   // ── host-probe（临时探针）：只报事实，不注册工具、不碰 b_*、不做任何降级判断 ──
-  // 为什么用动态 import：`@deepseek-ai/dsh-*` 本机没装、靠宿主 runtime 进程内解析。
+  // 为什么用动态 import：`@deepseek-ai/dsh-*` 可能只能由宿主 runtime 进程内解析。
   // 若普通插件解析不到，**静态 import 会让整个插件加载失败（连日志都没有）**——那是比 false 更糟的结果。
   // apply() 是同步的，所以用 .then() 而不是 await。
   // 探针（**诊断用，无产品消费者**）：delegateLast 记录真实失败的阶段名；
@@ -1564,8 +1558,8 @@ export function apply(ctx) {
     },
     /**
      * 派活时把真实 API 面落盘（**只写 host-probe.json，不进模型可见字段**）。
-     * 为什么需要：真机上 `create` 成功、`followup` 收下了消息，但宿主里**没有那个会话**
-     * （打开它报 `session/not-found`）——缺的那一步只能在服务原型上找。
+     * `create` 成功、`followup` 收下消息并不保证宿主能打开会话。
+     * 遇到 `session/not-found` 时可据此核对服务接口。
      */
     probeApi: (handles = {}) => {
       try {
@@ -1590,7 +1584,7 @@ export function apply(ctx) {
      *
      * 为什么换时机：`AgentPresetRegistry` / `SessionController` / `SubagentRuntime` 都靠
      * `async [Service.init]()` 才挂到 ctx 上；`apply()` 的第一拍微任务里它们还是 undefined。
-     * 同机 `team-routes.ts` 注释原话：不能在装配期捕获 `ctx.get(...)`，必须每次调用时现场取，
+     * 不能在装配期捕获 `ctx.get(...)`，必须每次调用时现场取，
      * 或 `ctx.inject([...], cb)`。所以"`agentPresets: undefined`"很可能是**问得太早 + 名字不对**，
      * 不是宿主没给。
      *
@@ -1637,9 +1631,8 @@ export function apply(ctx) {
      * 它决定路线：取得到 ⇒ "投给真实会话"不要求用户开着那个窗口；
      * 取不到 ⇒ 只能等它下次打开时读库，或走 `subagents` 的冷恢复。
      *
-     * 目标从 `b_intents` 最近一条 `child_session_id` 取（真库现状是两个畸形子会话，都不在前台）。
-     * ⚠ **`followup` 不真发**：那个子会话现在是畸形状态（本体在 `_no-cwd` 桶里），
-     *   真发一条测试消息进去，谁也不知道会发生什么。第一步只测"取不取得到"。
+     * 从 `b_intents` 取最近的非空 `child_session_id`，只探测能否取得 agent。
+     * ⚠ **不调用 `followup`**：诊断不应向既有会话发送测试消息。
      */
     probeOfflineAgent: () => {
       try {
@@ -1865,8 +1858,7 @@ export function apply(ctx) {
 
     // 第二个段：**何时该写记忆**。与目录层并列但生命周期不同——
     // 目录层是每轮算出来的数据，这是固定指令；所以它是静态常量、不读库、不做 IO。
-    // 实测教训：真任务跑了 20 分 37 秒、调的全是文件工具，`remember` 一次没调——
-    // **工具在，但没有任何一句话告诉它"该记"**。这一段的职责就是那一句。
+    // 注册 `remember` 只说明工具可用，这一段明确何时应当调用。
     systemPrompt.section({
       name: 'mind:extract',
       order: 60,                            // 排在目录层之后：先看有什么，再决定记什么

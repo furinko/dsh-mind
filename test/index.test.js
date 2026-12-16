@@ -191,7 +191,7 @@ test('【生产入口】intent 九个需 id 的操作缺 id 时错误回执无�
 test('导出 name / inject 供宿主识别', () => {
   assert.equal(name, 'dsh-mind');
   // `webServer` 必进 inject：看板路由要经过它，未 inject 的服务 ctx.get() 拿不到，
-  // 而且不报错——看板会静默地"没挂上"（2026-12-01 真机 404 就是这么来的）。
+  // 而且不报错——看板路由未注册，访问时才会返回 404。
   assert.deepEqual(inject, ['tools', 'webServer']);
   // `skills` 仍**不许**进 inject：没装 dsh-skill 的 profile 会整个插件不加载
   assert.ok(!inject.includes('skills'), 'skills 必须软取，不许硬依赖');
@@ -422,7 +422,7 @@ test('生产入口：有 skills 服务时，apply 把五张自产技能登记进
     assert.equal(typeof d.content, 'string');
     assert.ok(d.content.length > 100, `${d.name} 正文太短，等于没写`);
     // ⚠ **`source` 必填**，而且这条只有加载期才炸——列表期不校验，所以少了它
-    //   表现是"目录里有、点开报 source must be a string"。2026-11-30 真机撞过一次。
+    //   表现是"目录里有、点开报 source must be a string"。
     assert.equal(typeof d.source, 'string', `${d.name} 缺 source（宿主加载时会抛 source must be a string）`);
     assert.ok(d.source.length > 0, `${d.name} 的 source 是空串`);
   }
@@ -1846,9 +1846,8 @@ test('生产入口：P3 show/team_links/list 共用 Lead、责任席位与项目
  */
 // ── recall 的默认视角：不传 projects 时按本会话（席位 + 所在项目）补 ──
 //
-// 真机事故（2026-11-30）：同一个查询「记忆」，不带 projects 得 0 条、带 ["repos"] 得 3 条。
-// 原因是缺省 `projects: []` ⇒ 可见集只剩 org + seat:lead，而真库 64/70 条不在这两个集合里。
-// 最糟的是它**不报错**：目录层写着「记忆存量（全部 scope）…」，模型一搜却是空。
+// 忽略席位绑定、把缺省 projects 当成空数组，会导致目录层有项目记忆而查询结果为空。
+// 同一查询分别验证自动补全、显式覆盖和未绑定会话的可见范围。
 
 test('【生产入口】recall 不传 projects：已绑席位的会话自动补上席位与所属项目', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'mind-view-'));
@@ -1888,8 +1887,7 @@ test('【生产入口】recall 不传 projects：已绑席位的会话自动补�
 
 // ── 钉住（pinned）：从"列上有、入口没有"到"真的钉得住" ──
 //
-// 之前真库 pinned 恒为 0：`b_items.pinned` 有列、`headlines` 有渲染分支，
-// 但 `remember` 收不到这个参数，INSERT 里也写死 0 ⇒ 标题层「你钉住的」永远不出现。
+// 只有 `b_items.pinned` 列和 `headlines` 渲染分支还不够，`remember` 也必须接收并写入该参数。
 //
 // ⚠ 标题层走的是 `headlines(db, …)`（装配期同步函数），这里用 `h.dbFile` 另开一条只读连接
 //    去调它：不去改 `boot()` 的形状，也不假装那条路径是工具入口。
