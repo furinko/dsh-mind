@@ -177,13 +177,10 @@ function normalizeArtifacts(list) {
  *
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {{id?:string, result?:string, token?:string, artifacts?:object[], callerSessionId?:string|null,
- *   now?:number, callerSessionHeader?:object|null, probeHeader?:(header:object|null)=>void}} [input]
+ *   now?:number}} [input]
  * @returns {{ok:boolean, id:string, state?:string, auth?:'session'|'owner'|'seat'|'token', reason?:string}}
  */
 export function submitIntent(db, input = {}) {
-  // **只记一次探针**（不参与任何判断）：交卷方会话的 `header` 长什么样。
-  // 只用于诊断宿主 header 形状；交卷授权只认下方四种显式路径，不让探针字段参与判定。
-  try { input.probeHeader?.(input.callerSessionHeader ?? null); } catch { /* 探针不许影响主路径 */ }
   const key = String(input.id ?? '').trim();
   if (!key) throw new Error('intent submit 需要 id');
   const result = String(input.result ?? '').trim();
@@ -473,7 +470,7 @@ function latestReworkContext(db, intentId) {
 }
 
 /**
- * 派活时注入的首条消息。**形状是实测的**（`messageSample.data.message`）：
+ * 派活时注入的首条消息。**形状来自真机实测**：
  * `{ role, content: [{ type: 'text', text }] }`，不是字符串。
  *
  * 内容照 `docs/delegate-shape.md` §五：席位 / 任务 id / 判据 / 交卷契约 / 收尾行 / 别静默结束。
@@ -540,12 +537,12 @@ export function firstContactMessage(v) {
 /**
  * 从宿主 `subagent` 工具的 `result.value` 里找**会话 id**：按嵌套候选，取第一个非空字符串。
  *
- * 真机实测（`host-probe.json.delegateResult`）：这个工具**不回传会话 id**，所以这里通常返回
+ * 真机实测：这个工具**不回传会话 id**，所以这里通常返回
  * `{ id: null, path: null }`。**那不是缺陷，是事实**——所以绝不能为了主路"看起来可用"编一个 id。
  * 候选顺序照派单：`childSessionId / sessionId / session_id / id` → `child.*` → `agent.*` → `session.id`。
  *
  * @param {any} value `result.value`
- * @returns {{id:string|null, path:string|null}} 命中的值与其路径（写进探针，供下次扩候选）
+ * @returns {{id:string|null, path:string|null}} 命中的值与其路径
  */
 function pickChildSessionId(value) {
   const candidates = [
@@ -607,9 +604,7 @@ export function rollbackDelegatedIntent(db, input = {}) {
  * @param {{id?:string, seatId?:string, callerSession?:string|null, callerIsLead?:boolean,
  *   hasSkills?:boolean, now?:number,
  *   tools?:any, exec?:any, makeToken?:()=>string,
- *   onFail?:(stage:'dispatch', message:string)=>void, log?:(m:string)=>void,
- *   probeApi?:(handles:Record<string, any>)=>void,
- *   probeResult?:(payload:Record<string, any>)=>void}} [input]
+ *   log?:(m:string)=>void}} [input]
  * @returns {Promise<{ok:boolean, id:string, state?:string, woken?:boolean, child?:string|null,
  *   stage?:string, reason?:string}>}
  */
@@ -688,8 +683,6 @@ export async function delegateIntent(db, input = {}) {
    * （`child_session_id` / `submit_token` 都归 NULL，让重派从干净状态开始）。
    */
   const fail = (stage, message) => {
-    try { input.onFail?.(stage, message); } catch { /* 探针不许影响主路径 */ }
-    try { input.probeApi?.({}); } catch { /* 探针不许影响主路径 */ }
     try {
       rollbackDelegatedIntent(db, {
         id: key, reason: message, now,
@@ -763,22 +756,8 @@ export async function delegateIntent(db, input = {}) {
   /*
    * **会话 id 只从宿主回执里取**，候选按嵌套逐层找（真机实测：`subagent` 工具**不回传会话 id**，
    * 所以这里大概率是 null——那是事实，不是缺陷）。
-   * 探针把整份回执的形状落盘（截断 1500 字、只进 host-probe.json）：下一次要扩候选时，
-   * 靠的是这份实测形状，而不是再猜一轮。
    */
   const picked = pickChildSessionId(result?.value);
-  try {
-    input.probeResult?.({
-      batchApi,
-      rawKeys: Object.keys(raw ?? {}).slice(0, 30),
-      resultKeys: Object.keys(result ?? {}).slice(0, 30),
-      valueType: typeof result?.value,
-      valueKeys: Object.keys(result?.value ?? {}).slice(0, 30),
-      valueSample: JSON.stringify(result?.value ?? null)?.slice(0, 1500) ?? null,
-      idPath: picked.path,
-      id: picked.id ? String(picked.id).slice(-8) : null,
-    });
-  } catch { /* 探针不许影响主路径 */ }
 
   if (result === undefined || result?.isError !== false) {
     const why = String(

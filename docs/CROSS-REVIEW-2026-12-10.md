@@ -84,7 +84,7 @@
 
 | 环节 | 判断 | 依据 |
 |---|---|---|
-| 宿主耦合 | **已被正确对待，继续这么做** | `docs/技术规格/host-subagent-contract/` 把宿主 lib 抽成接口真源；`index.js` 9 处 host-probe 把"宿主给不给"变成可观测事实；README 那条「照抄一个已在真机跑通的同类调用」正是 `{ id }` vs `{ name: 'mind:catalog' }` 事故的沉淀 |
+| 宿主耦合 | **已被正确对待，继续这么做** | `docs/技术规格/host-subagent-contract/` 把宿主 lib 抽成接口真源；`index.js` 9 处 host-probe 把"宿主给不给"变成可观测事实（注：这些 host-probe 写盘与探测已于 2026-12-16 P0 整体移除，本行是当时评审记录）；README 那条「照抄一个已在真机跑通的同类调用」正是 `{ id }` vs `{ name: 'mind:catalog' }` 事故的沉淀 |
 | 性能 | **余量充足** | 5k 条中文库 recall P50 8ms / 写 0.4ms（`README.md` 五，W1 口径）；`recall.js:26` `MAX_KIND_SLOTS`、`:33` `COLD_SCOPE_FETCH` 都给了定这个数的理由 |
 | 迁移与数据安全 | 🔴 **唯一会让插件整体不可用的路径，应高于一切功能** | 梯子只看 `user_version`、无结构证明（**转述**，`DESIGN-REVIEW-FULL` §五）；`index.js` 的"开库失败即抛"只是止损，不是判据 |
 | 召回评测 | 可复跑性不足 | `scripts/eval-recall.mjs:9` 明写 golden 不入仓（真实原话涉隐私，理由正当）⇒ P10 的 80%/70% 别人无法复现 |
@@ -97,9 +97,11 @@
 
 ### 宿主耦合的风险点：探针住在入口里
 
-`src/index.js:1277-1308` 的 llm/services 扫描、`probe.agentsShape`、14 个服务名的存在性探测，都是**长期代码**，不是临时脚手架。
+> **2026-12-16 P0 更新**：下文说的 `host-probe` 探针、llm/services 扫描、`probe.agentsShape` 与动态 `import('@deepseek-ai/dsh-llm')` 已从 `src/index.js` 整体删除（连同 `host-probe.json` 写盘）。本段保留为当时评审记录，不再代表现状。
+
+`src/index.js:1277-1308` 的 llm/services 扫描、`probe.agentsShape`、14 个服务名的存在性探测，当时都是**长期代码**，不是临时脚手架。
 它们有价值（它是"宿主到底给了什么"的唯一证据链），但**住在入口文件里**意味着：入口先坏，插件整体不加载——而入口恰恰是最不该臃肿的地方。
-建议拆到 `src/probe.js`，入口只留 `apply()` 与注册。这是纯搬移，零语义变更。
+当时建议拆到 `src/probe.js`，入口只留 `apply()` 与注册（纯搬移、零语义变更）。该探针已于 2026-12-16 P0 整体删除，不再有 `src/probe.js` 拆分动作；此句仅保留为当时评审记录。
 
 ---
 
@@ -116,7 +118,7 @@
 | # | 缺口 | 实测证据 | 建议 |
 |---|---|---|---|
 | 1 | **无 lint / format / 类型门禁** | `package.json` devDeps 只有 `linkedom`；`file-find` 查 `.prettierrc*` / `*eslint*` **各 0 命中**；CI 只跑 `npm test` | 加 ESLint（`no-undef` / `no-unused-vars` / `no-floating-promises` / `no-empty`）+ CI 门禁。**`STATUS.md` 六的八条纪律里至少四条可机械化成规则**（①生产入口测 之外的 ④并列状态有序、⑦照抄同类调用、⑧catch 要有出路 可部分机检） |
-| 2 | `index.js` 1692 行，与自身第 4 行"这是**薄壳**…任何业务判断都不该出现在这里"冲突 | 内含 host-probe、服务名扫描、看板路由注册、command 注册、岗位卡扫描、`sessionBlock` 装配 | 至少拆出 `probe`；入口保留 `apply()` + 注册点 |
+| 2 | `index.js` 1692 行，与自身第 4 行"这是**薄壳**…任何业务判断都不该出现在这里"冲突 | 内含 host-probe、服务名扫描、看板路由注册、command 注册、岗位卡扫描、`sessionBlock` 装配（其中 host-probe 与服务名扫描已于 2026-12-16 P0 整体删除） | 当时建议至少拆出 `probe`；入口保留 `apply()` + 注册点。该 probe 已随 2026-12-16 P0 整体删除，不再实施拆分 |
 | 3 | 注释错别字 | `src/index.js:40`「要**経**过它」（日文汉字 `経`，应为 `经`） | 顺手修 |
 | 4 | CI 工作目录可疑 | `.github/workflows/compatibility.yml:19` `working-directory: workspace-中文 空格`，checkout 也落在这个路径 | 若是**刻意的"中文 + 空格路径"压力测试**，加一行注释说明意图；否则是模板残留，读者会当 bug |
 
@@ -175,7 +177,7 @@
 | 2 | **迁移加结构证明**：`user_version === SCHEMA_VERSION` 时不直返，校验 `sqlite_master` 的关键表/索引集合，不符则重建或拒载并给可执行提示 | 造一个"版本号正确但缺索引"的库，`openIndex` 必须报错而不是随后在 `catalog()` 抛 `no such index` | 半天 |
 | 3 | **给 `derived_from` 一条稳定写入路径**，在此之前停止堆条目 | 新写入的条目里 `derived_from` 非空比例可统计且不为 0；`maturity()` 不再对全库返回 `observed` | 1–2 天 |
 | 4 | **组织卡补解析 `doesNot` / `selfCheck` / `accepts`**（先解析进 `b_posts` 与目录层，不急着做 Lint 五条） | 岗位卡里写了 `doesNot` 的，派活首条消息里能看见它 | 1–2 天 |
-| 5 | **加机械门禁**：ESLint + CI；拆 `probe` 出 `index.js`；删 `memory-spec.md:11` 与 README 的 43 条 | CI 上 lint 失败会红；`index.js` < 1000 行 | 半天–1 天 |
+| 5 | **加机械门禁**：ESLint + CI；删 `memory-spec.md:11` 与 README 的 43 条（原“拆 `probe` 出 `index.js`”随 2026-12-16 P0 整体删除探针而不再需要） | CI 上 lint 失败会红；`index.js` < 1000 行 | 半天–1 天 |
 
 **一句话总评**：这版的设计骨架值得继续投。它现在缺的不是"再多设计一点"，而是**把已拍板但没接线的三处（预注入 / 成熟度输入 / 岗位卡字段）接上，并且用机器而不是注释去守纪律。**
 

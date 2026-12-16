@@ -504,7 +504,7 @@ test('【生产入口】常驻工作流闸 mind:workflow：根会话可见、子
   // 仅根会话注入：子代理收到的是岗位卡与任务判据，不该被要求再做 Lead 路由
   assert.equal(wf.text({ agent: { session: { header: { origin: 'subagent' } } } }), '');
   assert.equal(wf.text({ agent: { session: { header: { origin: 'interactive' } } } }), t, '非子代理照常可见');
-  assert.equal(wf.text(), t, '探针/无上下文时默认按根会话给出');
+  assert.equal(wf.text(), t, '无上下文时默认按根会话给出');
   // 静态段：库关掉后照样返回同一段文本，不读库不抛
   h.effects[0]();
   assert.equal(wf.text(), t);

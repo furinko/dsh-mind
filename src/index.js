@@ -6,10 +6,9 @@
  *
  * @module mind
  */
-import { mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { mkdirSync } from 'node:fs';
+import { dirname } from 'node:path';
 import { homedir } from 'node:os';
-import { zstdDecompressSync } from 'node:zlib';
 import { openIndex, stats, catalog, scopeKey } from './db.js';
 import { recall } from './recall.js';
 import { MATURITY_WEIGHT } from './maturity.js';
@@ -207,75 +206,6 @@ const WORKFLOW_HINT = [
 ].join('\n');
 
 /**
- * 在 session store 里找**一条现成的** `subagent/descriptor` 事件，供照抄 data 的形状。
- *
- * 为什么要它：sidebar 用 `snapshotSubagentDescriptor()`（`@deepseek-ai/dsh-subagent`）造这个事件，
- * 而那个包在模块面拿不到（v1 探针已证 `Cannot find package`）。于是"自己造"只能手搓形状=猜；
- * 而"找一条别人造好的"=照抄=零猜测。**两者成本差一个数量级，后者可能免费。**
- *
- * 只在**工具调用路径**（delegate 的探针）里跑，绝不在装配期；每个文件都 try/catch，
- * 任何一步失败都只是"没找到"，不影响主路径。
- *
- * 读法：session store 是 `<DSH_HOME>/sessions/<cwd slug>/<uuid>/session.v*.jsonl[.zstd]`，
- * `.zstd` 用 `node:zlib.zstdDecompressSync`（本机 node v26 有）。
- *
- * @param {{limit?:number, maxBytes?:number}} [opts] limit=最多看几个文件（按 mtime 新→旧）
- * @returns {{scanned:number, total:number, found?:{type:string, seq?:number,
- *   dataKeys:string[], file:string, sample:string}|null, err?:string}}
- */
-export function findDescriptorSample(opts = {}) {
-  const limit = opts.limit ?? 60;
-  const maxBytes = opts.maxBytes ?? 4 * 1024 * 1024;
-  try {
-    const root = process.env.DSH_HOME ?? `${homedir()}/.dsh`;
-    const base = join(root, 'sessions');
-    const files = [];
-    const walk = (dir, depth) => {
-      if (depth < 0) return;
-      let entries = [];
-      try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
-      for (const e of entries) {
-        const p = join(dir, e.name);
-        if (e.isDirectory()) { walk(p, depth - 1); continue; }
-        if (!/\.jsonl(\.zstd)?$/.test(e.name)) continue;
-        try { files.push({ p, mtime: statSync(p).mtimeMs }); } catch { /* 读不到就跳过 */ }
-      }
-    };
-    walk(base, 2);
-    files.sort((a, b) => b.mtime - a.mtime);
-    let scanned = 0;
-    for (const f of files.slice(0, limit)) {
-      scanned++;
-      try {
-        const raw = readFileSync(f.p);
-        if (raw.length > maxBytes) continue;
-        const text = f.p.endsWith('.zstd')
-          ? zstdDecompressSync(raw).toString('utf8')
-          : raw.toString('utf8');
-        for (const line of text.split('\n')) {
-          if (!line.includes('subagent/descriptor')) continue;
-          const ev = JSON.parse(line);
-          return {
-            scanned,
-            total: files.length,
-            found: {
-              type: ev.type,
-              seq: ev.seq,
-              dataKeys: Object.keys(ev.data ?? {}),
-              file: String(f.p).replace(/\\/g, '/').split('/sessions/')[1] ?? String(f.p),
-              sample: line.slice(0, 1500),
-            },
-          };
-        }
-      } catch { /* 单文件失败不影响其他 */ }
-    }
-    return { scanned, total: files.length, found: null };
-  } catch (e) {
-    return { scanned: 0, total: 0, found: null, err: e?.message ?? String(e) };
-  }
-}
-
-/**
  * 活性只做现场只读探测。没有 agents 服务或 get 失败都返回 undefined（未知），
  * 不把历史绑定判死，也不把未知冒充在线。
  * @param {{get?:(name:string)=>any}} env
@@ -364,12 +294,11 @@ function viewerOf(db, args2, args = {}) {
 /**
  * 9 个原语。前四个实装，后四件如实标未实现。
  *
- * `env` 是**宿主的三个可选项**（都软取，拿不到也不装做有）：
+ * `env` 是**宿主的两个可选项**（都软取，拿不到也不装做有）：
  * - `get(name)`：服务软取（`agents` 只能走它——未 inject 的硬访问会抛）
  * - `log(msg)`：失败也要 log，别让 dispose 失败静默
- * - `probeDelegate(stage, message)`：真机诊断，每一次真实失败都把**阶段名**落盘
  * @param {import('node:sqlite').DatabaseSync} db
- * @param {{get?:(n:string)=>any, log?:(m:string)=>void, probeDelegate?:(s:string, m:string)=>void}} [env]
+ * @param {{get?:(n:string)=>any, log?:(m:string)=>void}} [env]
  * @returns {object[]}
  */
 /**
@@ -550,8 +479,7 @@ function promoteTool(db, env = {}) {
   };
 }
 
-function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
-  probeCaller = () => ({ callerSession: null }), env = {}) {
+function buildTools(db, rejectMemory, hasSkills = false, indexPath = '', env = {}) {
   return [
     {
       name: 'recall',
@@ -782,12 +710,8 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
         // `db` = 真的打开了哪个文件。dbPath() 有三级回退（MIND_INDEX_DB → DSH_HOME → 默认），
         // 回退结果必须可见，否则"我查的库 = 插件读的库"只能靠猜。
         // `callerSession` = 工具执行时能看到的调用方会话；null 表示这一路拿不到（不猜）。
-        const { callerSession } = probeCaller(args2);
-        // **现场取**服务面（`apply()` 那一拍取太早：`async [Service.init]()` 还没跑完）。
-        // 只写 host-probe.json，返回值不变。
-        env.probeServicesLive?.();
-        // 顺手：离线会话取不取得到 live agent（只测 get，**不真发 followup**）
-        env.probeOfflineAgent?.();
+        // 只从第二参 `args2.agent.session.id` 取，不做任何身份候选探测。
+        const callerSession = callerSessionId(args2);
         return {
           ok: true, ...stats(db), catalog: catalog(db), db: indexPath, callerSession,
           health: memoryHealth(db),
@@ -1218,12 +1142,6 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
                 // **走官方 `subagent` 工具**，不再自己 `agents.create`（手搓的必然缺 cwd）
                 tools: env.get?.('tools'),
                 exec: args2 ?? {},
-                // 每一次真实失败都带**阶段名**落盘：真机第一次派活就是我们的探针
-                onFail: (stage, message) => env.probeDelegate?.(stage, message),
-                // 回执**形状**落盘（含 idPath）：下一次要扩 id 候选时靠实测，不再猜一轮
-                probeResult: (payload) => env.probeDelegateResult?.(payload),
-                // 把服务原型面落盘（只写 host-probe.json，不进模型可见字段）
-                probeApi: (handles) => env.probeApi?.(handles),
                 log: (m) => env.log?.(m),
               }),
             };
@@ -1239,9 +1157,6 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '',
               ...submitIntent(db, {
                 id: a.id, result: a.result, token: a.token, callerSessionId: caller.callerSessionId,
                 artifacts: a.artifacts,
-                // 探针入参（**只传不判**）：交卷方会话的 header 形状，用来判"主路能不能当场恢复"
-                callerSessionHeader: (() => { try { return args2?.agent?.session?.header ?? null; } catch { return null; } })(),
-                probeHeader: (header) => env.probeSubmitHeader?.(header),
               }),
             };
           } catch (e) {
@@ -1433,228 +1348,14 @@ export function apply(ctx) {
   const lastUserText = new Map();
   // 探一次「宿主有没有 skills 服务」：工具面 list 与目录层都要用它（取不到不是错误）。
   const hasSkills = Boolean(typeof ctx.get === 'function' ? ctx.get('skills') : undefined);
-  // ── host-probe（临时探针）：只报事实，不注册工具、不碰 b_*、不做任何降级判断 ──
-  // 为什么用动态 import：`@deepseek-ai/dsh-*` 本机没装、靠宿主 runtime 进程内解析。
-  // 若普通插件解析不到，**静态 import 会让整个插件加载失败（连日志都没有）**——那是比 false 更糟的结果。
-  // apply() 是同步的，所以用 .then() 而不是 await。
-  // 探针（**诊断用，无产品消费者**）：delegateLast 记录真实失败的阶段名；
-  //   descriptorSample / servicesLive / offlineAgent 是排查"宿主到底要哪几步才认子会话"时用的读数，
-  //   产品路径不读它们，删掉不影响任何行为。
-  const probe = { at: new Date().toISOString(), llm: 'pending', createUserMessage: 'pending', agents: 'pending', sessionController: 'pending', toolCall: null, agentsShape: null, services: null, eventShape: null, messageSample: null, sessionsSeen: [], eventTypes: [], delegateLast: null, delegateResult: null, callerHeader: null, eventHeaderKeys: null, eventHeaderSample: null, eventSessionKeys: null, descriptorSample: 'pending', servicesLive: null, offlineAgent: null };
-  const probePath = indexPath === ':memory:' ? null : join(dirname(indexPath), 'host-probe.json');
-  const flushProbe = () => {
-    try { if (probePath) writeFileSync(probePath, JSON.stringify(probe, null, 2), 'utf8'); } catch { /* 写不进去不影响装配 */ }
-    ctx.logger?.info?.(`[mind] host-probe ${JSON.stringify(probe)}`);
-  };
-  /**
-   * 工具侧身份探测：**调一次工具才会有内容**（启动时 `toolCall` 是 null）。
-   * 取不到就 null——不猜、不降级。失效形态很难查：取不到 id 时"会话 == 子会话"的校验
-   * 要么恒真（谁都能替别人交卷），要么恒假（子代理永远交不了卷），两者都不报错。
-   */
-  const probeCaller = (args2) => {
-    const hits = [];
-    const take = (path, fn) => {
-      try { const v = fn(); if (v == null || v === '') return; hits.push({ path, value: String(v).slice(0, 80) }); }
-      catch (e) { hits.push({ path, value: `throw:${e?.message ?? e}` }); }
-    };
-    take('args2.sessionId', () => args2?.sessionId);
-    take('args2.session?.id', () => args2?.session?.id);
-    take('args2.context?.sessionId', () => args2?.context?.sessionId);
-    take('args2.ctx?.sessionId', () => args2?.ctx?.sessionId);
-    take('args2.agent?.sessionId', () => args2?.agent?.sessionId);
-    take('args2.agent?.session?.id', () => args2?.agent?.session?.id);
-    take('ctx.session?.id', () => ctx.session?.id);
-    take('ctx.sessionId', () => ctx.sessionId);
-    take('ctx.agent?.session?.id', () => ctx.agent?.session?.id);
-    take("ctx.get('sessions')?.current?.()", () => ctx.get('sessions')?.current?.());
-    take("ctx.get('sessionController')?.current?.()", () => ctx.get('sessionController')?.current?.());
-    let secondArgKeys = [];
-    try { secondArgKeys = args2 && typeof args2 === 'object' ? Object.keys(args2).slice(0, 20) : []; } catch { secondArgKeys = ['<throw>']; }
-    probe.toolCall = { secondArgType: typeof args2, secondArgKeys, hits };
-    const callerSession = hits.length ? hits[0].value : null;
-    // v3：拿到会话 id 后，把它在当前 agents 注册表里的 **live agent** 摊开
-    if (callerSession) {
-      try {
-        const a = ctx.get('agents')?.get?.(callerSession);
-        probe.agentsShape = { ...(probe.agentsShape ?? {}), liveAgent: {
-          type: typeof a, keys: Object.keys(a ?? {}).slice(0, 30),
-          inject: typeof a?.inject, injectArity: a?.inject?.length,
-          followup: typeof a?.followup, followupArity: a?.followup?.length,
-          inbox: typeof a?.inbox, inboxKeys: a?.inbox ? Object.keys(a.inbox).slice(0, 20) : null,
-          inboxFns: a?.inbox ? Object.fromEntries(['push', 'append', 'add', 'enqueue', 'claim', 'drain', 'clear'].map((k) => [k, typeof a.inbox[k]])) : null,
-          session: typeof a?.session, sessionKeys: a?.session ? Object.keys(a.session).slice(0, 20) : null,
-          // 下一单要给 child 拼 `agentOptions` —— 先把它现在长什么样落盘，别靠猜
-          options: typeof a?.options, optionsKeys: a?.options ? Object.keys(a.options).slice(0, 30) : null,
-        } };
-      } catch (e) { probe.agentsShape = { ...(probe.agentsShape ?? {}), liveAgent: { err: e?.message ?? String(e) } }; }
-    }
-    flushProbe();
-    return { callerSession };
-  };
-  /**
-   * 把一个对象真正的"面"摊开。**原型方法才是 API**：`Object.keys` 只看自有属性，
-   * 我们前几轮"这个服务没有那个方法"很可能就是这么误判的（`sessions.openSubagent` 之类都在原型上）。
-   * @param {string} label
-   * @param {any} obj
-   */
-  const dumpFace = (label, obj) => {
-    try {
-      if (obj == null) return { label, value: String(obj) };
-      const own = Object.keys(obj).slice(0, 30);
-      let proto = [];
-      try { proto = Object.getOwnPropertyNames(Object.getPrototypeOf(obj)).slice(0, 40); } catch { proto = ['<no-proto>']; }
-      const types = {};
-      for (const k of own) { try { types[k] = typeof obj[k]; } catch { types[k] = '<throw>'; } }
-      const protoTypes = {};
-      for (const k of proto) { try { protoTypes[k] = typeof obj[k]; } catch { protoTypes[k] = '<throw>'; } }
-      return { label, own, proto, types, protoTypes };
-    } catch (e) { return { label, err: e?.message ?? String(e) }; }
-  };
 
   const env = {
     // `agents` 只能软取：未 inject 的服务硬访问会抛 `cannot get property … without inject`
     get: (n) => { try { return typeof ctx.get === 'function' ? ctx.get(n) : undefined; } catch { return undefined; } },
     log: (m) => ctx.logger?.warn?.(m),
     embed: embeddingScheduler,
-    // 真机第一次 delegate 失败就是我们的探针——只回一句"失败了"等于白跑一次
-    probeDelegate: (stage, message) => {
-      probe.delegateLast = { stage, message: String(message).slice(0, 300), at: new Date().toISOString() };
-      flushProbe();
-    },
-    /**
-     * 派活回执的**形状**（只写 `host-probe.json`，不进模型可见字段）。
-     * 真机实测 `subagent` 工具不回传会话 id —— 这份读数就是为了"下一次要扩候选时靠实测，不再猜一轮"。
-     */
-    probeDelegateResult: (payload) => {
-      probe.delegateResult = payload;
-      flushProbe();
-    },
-    /**
-     * 交卷方会话 `header` 的形状（只记**第一次**，只写 `host-probe.json`）。
-     * 判读：`parentSessionTail` 有值 ⇒ 活体 session 暴露父字段 ⇒ 主路可"当场"恢复（加一列 `parent_session_id` 即可）；
-     * 恒为 null ⇒ 活体不暴露，只能走事件认领。**本单只读不判。**
-     */
-    probeSubmitHeader: (header) => {
-      if (probe.callerHeader !== null) return;
-      try {
-        probe.callerHeader = {
-          has: Boolean(header),
-          keys: header ? Object.keys(header).slice(0, 20) : [],
-          parentSessionTail: header?.parentSession ? String(header.parentSession).slice(-8) : null,
-          delegationDepth: header?.delegationDepth ?? null,
-        };
-      } catch (e) { probe.callerHeader = { err: String(e?.message ?? e) }; }
-      flushProbe();
-    },
-    /**
-     * 派活时把真实 API 面落盘（**只写 host-probe.json，不进模型可见字段**）。
-     * 为什么需要：真机上 `create` 成功、`followup` 收下了消息，但宿主里**没有那个会话**
-     * （打开它报 `session/not-found`）——缺的那一步只能在服务原型上找。
-     */
-    probeApi: (handles = {}) => {
-      try {
-        probe.apiSurface = [
-          dumpFace('sessions', env.get('sessions')),
-          dumpFace('agents', env.get('agents')),
-          dumpFace('sessionPersistence', env.get('sessionPersistence')),
-          dumpFace('sessionTitle', env.get('sessionTitle')),
-          dumpFace('workingDirectory', env.get('workingDirectory')),
-          ...Object.entries(handles ?? {}).map(([k, v]) => dumpFace(k, v)),
-        ];
-        // 顺带：session store 里有没有**现成**的 `subagent/descriptor` 样本（有就照抄，没有才谈"自己造"）。
-        // 只在宿主有 `sessions` 服务时才扫（= 真机；测试环境没有这个服务，不会去翻真实目录）。
-        if (probe.descriptorSample === 'pending' && env.get('sessions')) {
-          probe.descriptorSample = findDescriptorSample();
-        }
-        flushProbe();
-      } catch { /* 探针不许影响主路径 */ }
-    },
-    /**
-     * **现场取**服务面（`status` 里调，**不是** `apply()` 那一拍）。
-     *
-     * 为什么换时机：`AgentPresetRegistry` / `SessionController` / `SubagentRuntime` 都靠
-     * `async [Service.init]()` 才挂到 ctx 上；`apply()` 的第一拍微任务里它们还是 undefined。
-     * 同机 `team-routes.ts` 注释原话：不能在装配期捕获 `ctx.get(...)`，必须每次调用时现场取，
-     * 或 `ctx.inject([...], cb)`。所以"`agentPresets: undefined`"很可能是**问得太早 + 名字不对**，
-     * 不是宿主没给。
-     *
-     * 只写 `host-probe.json`，`status` 的返回值一个字不变。
-     */
-    probeServicesLive: () => {
-      try {
-        const face = (name, methods) => {
-          const v = env.get(name);
-          const d = dumpFace(name, v);
-          if (Array.isArray(methods) && d && !d.err) {
-            const m = {};
-            for (const k of methods) { try { m[k] = typeof v?.[k]; } catch { m[k] = '<throw>'; } }
-            d.methods = m;
-          }
-          return d;
-        };
-        probe.servicesLive = [
-          // 复数名（外部审阅给出的名字）
-          face('subagents', ['startActivation', 'sendMessage', 'listDescendants', 'resolveName', 'interrupt']),
-          // 反证对照：单数旧名——若它也有东西，说明两个名字并存，判断要改
-          face('subagent', ['startActivation', 'sendMessage']),
-          face('agentPresets', ['get', 'list', 'resolve']),
-          face('sessionController', ['resolveAgent', 'commands', 'fork']),
-          face('sessionPersistence'),
-          face('sessionQuery'),
-          face('agentTeams'),
-          face('agents', ['create', 'get', 'resume', 'list']),
-          // 「会话工作目录」的官方入口：以后派活 / 建会话可能要用。
-          // **只记 typeof 与原型方法名，不真调 `get()`**——那要一个 session 对象，代价与副作用都不明。
-          face('workingDirectory'),
-          face('sessions'),
-          face('llm'),
-          face('systemPrompt'),
-          face('tools'),
-          face('skills'),
-        ];
-        flushProbe();
-      } catch { /* 探针不许影响主路径 */ }
-    },
-    /**
-     * **离线会话能不能取到 live agent**——两份外部审阅唯一一致、而我们一直没做的实验。
-     *
-     * 它决定路线：取得到 ⇒ "投给真实会话"不要求用户开着那个窗口；
-     * 取不到 ⇒ 只能等它下次打开时读库，或走 `subagents` 的冷恢复。
-     *
-     * 目标从 `b_intents` 最近一条 `child_session_id` 取（真库现状是两个畸形子会话，都不在前台）。
-     * ⚠ **`followup` 不真发**：那个子会话现在是畸形状态（本体在 `_no-cwd` 桶里），
-     *   真发一条测试消息进去，谁也不知道会发生什么。第一步只测"取不取得到"。
-     */
-    probeOfflineAgent: () => {
-      try {
-        const id = db.prepare(
-          'SELECT child_session_id AS id FROM b_intents WHERE child_session_id IS NOT NULL ORDER BY created_at DESC LIMIT 1',
-        ).get()?.id ?? null;
-        const out = {
-          targetId: id ? String(id).slice(-8) : null,
-          got: null, keys8: [], hasFollowup: false, hasInject: false,
-          getError: null, followupTried: false, followupError: null,
-        };
-        if (id) {
-          try {
-            const a = env.get('agents')?.get?.(id);
-            out.got = typeof a;
-            if (a && typeof a === 'object') {
-              out.keys8 = Object.keys(a).slice(0, 8);
-              out.hasFollowup = typeof a.followup === 'function';
-              out.hasInject = typeof a.inject === 'function';
-            }
-          } catch (e) {
-            out.got = 'throw';
-            out.getError = String(e?.message ?? e).slice(0, 200);
-          }
-        }
-        probe.offlineAgent = out;
-        flushProbe();
-      } catch { /* 探针不许影响主路径 */ }
-    },
   };
-  for (const tool of buildTools(db, rejectMemory, hasSkills, indexPath, probeCaller, env)) ctx.tools.register(tool);
+  for (const tool of buildTools(db, rejectMemory, hasSkills, indexPath, env)) ctx.tools.register(tool);
   ctx.tools.register(documentTool(db));
   ctx.tools.register(promoteTool(db, env));
   ctx.tools.register(reportTool(db));
@@ -1705,39 +1406,6 @@ export function apply(ctx) {
   } else {
     ctx.logger?.info?.('[mind] 讨论命令未注册：宿主无 commands 服务；agent discussion 工具仍可用');
   }
-
-  import('@deepseek-ai/dsh-llm').then((m) => {
-    probe.llm = 'ok';
-    probe.createUserMessage = typeof m.createUserMessage;
-  }).catch((e) => {
-    probe.llm = `err: ${e?.message ?? e}`;
-    probe.createUserMessage = 'n/a';
-  }).finally(() => {
-    try { probe.agents = typeof ctx.get('agents'); } catch { probe.agents = 'throw'; }
-    try { probe.sessionController = typeof ctx.get('sessionController'); } catch { probe.sessionController = 'throw'; }
-    // v2 追加：agents 的可用面 + 服务名扫描（模块面拿不到时的替代方案地基）
-    try {
-      const a = ctx.get('agents');
-      probe.agentsShape = {
-        type: typeof a, keys: Object.keys(a ?? {}).slice(0, 20),
-        create: typeof a?.create, createArity: a?.create?.length,
-        get: typeof a?.get, list: typeof a?.list,
-      };
-    } catch (e) { probe.agentsShape = { err: e?.message ?? String(e) }; }
-    probe.services = {};
-    for (const n of ['llm', 'models', 'conversation', 'sessions', 'sessionController', 'systemPrompt',
-      'tools', 'skills', 'subagent', 'agents', 'providers', 'message', 'events', 'workspace',
-      'agentPresets']) {
-      try {
-        const v = ctx.get(n);
-        probe.services[n] = n === 'llm' && v && typeof v === 'object'
-          ? { keys: Object.keys(v).slice(0, 30), types: Object.fromEntries(Object.keys(v).slice(0, 30).map((k) => [k, typeof v[k]])) }
-          : v === undefined ? 'undefined'
-            : `${typeof v}${typeof v === 'object' && v ? `(${Object.keys(v).slice(0, 12).join(',')})` : ''}`;
-      } catch (e) { probe.services[n] = `throw:${e?.message ?? e}`; }
-    }
-    flushProbe();
-  });
 
   /**
    * 扫岗位卡目录 → 落 `b_posts` + 重写席位技能引用。
@@ -1796,6 +1464,7 @@ export function apply(ctx) {
     systemPrompt.section({
       name: 'mind:workflow',
       order: 45,                            // 三段的入口：先判活路由，再看有什么、该记什么
+      interpolate: false,
       text: (context) => {
         try {
           return context?.agent?.session?.header?.origin === 'subagent' ? '' : WORKFLOW_HINT;
@@ -1808,6 +1477,7 @@ export function apply(ctx) {
     systemPrompt.section({
       name: 'mind:catalog',
       order: 50,
+      interpolate: false,                    // 标题/偏好来自库内数据：{{…}} 必须原样呈现，不能让宿主严格插值抛错
       // 目录层是**每轮**同步执行的：它抛一次就把用户整轮主干弄崩。
       // 但"吞掉错误返回空串"又等于静默消失，所以失败要留一行字。
       // ⚠ `skills` 服务要**现场探**，不能用 apply() 时的快照：dsh-skill 可能晚于本插件加载，
@@ -1847,6 +1517,7 @@ export function apply(ctx) {
     systemPrompt.section({
       name: 'mind:extract',
       order: 60,                            // 排在目录层之后：先看有什么，再决定记什么
+      interpolate: false,
       text: () => EXTRACT_HINT,
     });
   }
@@ -1971,48 +1642,6 @@ export function apply(ctx) {
         }
       }
     } catch { /* 候选只是提醒，不许影响主路径 */ }
-    // v3 追加：只记「见过哪几个会话 / 哪些事件类型」——eventShape 必然有值（我们自己的 replay 一直在跑、
-    // watermark 一直在涨），第一次收到的一定是**当前会话**的事件，所以它答不了「子代理的事件是否流经我们的
-    // hook」。判读：sessionsSeen 只有 1 个 id（派活之后仍是 1 个）→ 不流经；出现第 2 个 id → 流经。
-    // sid 的取法与下面 replaySession 那行严格一致（session.header?.id ?? session.id）——同一件事不写两种取法。
-    // v4 追加：只记**一次**事件 `session` 的形状 —— 用来回答「谁是孩子的父」能不能由孩子自带。
-    // 若 `header` 里有 `parentSession` / `delegationDepth`，delegate 的入参就不用再数人头（diff），
-    // 并发也不会串：每条事件自带自己的父。反之才回到"diff + 串行化"那条贵路。
-    try {
-      if (probe.eventHeaderKeys === null) {
-        probe.eventHeaderKeys = Object.keys(session?.header ?? {}).slice(0, 30);
-        probe.eventHeaderSample = (JSON.stringify(session?.header ?? null) ?? 'null').slice(0, 800);
-        // 顺手：万一 header 没有、别处有（session 本体的其余键）
-        probe.eventSessionKeys = Object.keys(session ?? {}).filter((k) => k !== 'header').slice(0, 20);
-        flushProbe();
-      }
-    } catch { /* 探针不许影响主路径 */ }
-    try {
-      const sid = session?.header?.id ?? session?.id;
-      if (sid && Array.isArray(probe.sessionsSeen) && probe.sessionsSeen.length < 20
-          && !probe.sessionsSeen.includes(sid)) {
-        probe.sessionsSeen.push(sid); flushProbe();
-      }
-      const t = String(event?.type ?? '');
-      if (t && Array.isArray(probe.eventTypes) && probe.eventTypes.length < 20
-          && !probe.eventTypes.includes(t)) {
-        probe.eventTypes.push(t); flushProbe();
-      }
-    } catch { /* 探针不许影响主路径 */ }
-    // v2 追加：只记第一次收到的事件形状（不刷屏），用来反推 agent.inject 该塞什么
-    if (!probe.eventShape) {
-      try {
-        probe.eventShape = { keys: Object.keys(event ?? {}), sample: JSON.stringify(event).slice(0, 1500) };
-      } catch (e) { probe.eventShape = { err: e?.message ?? String(e) }; }
-      flushProbe();
-    }
-    // v3：首个**消息类**事件（type 含 message，或 data 带 role）——用来反推消息形状
-    if (!probe.messageSample) {
-      try {
-        const isMsg = String(event?.type ?? '').includes('message') || Boolean(event?.data && 'role' in event.data);
-        if (isMsg) { probe.messageSample = { type: event.type, dataKeys: Object.keys(event.data ?? {}), sample: JSON.stringify(event).slice(0, 1500) }; flushProbe(); }
-      } catch (e) { probe.messageSample = { err: e?.message ?? String(e) }; flushProbe(); }
-    }
     try {
       replaySession(db, { id: session.header?.id ?? session.id, events: [event] });
     } catch (e) {

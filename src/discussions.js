@@ -233,9 +233,6 @@ async function dispatchReplyToSeat(db, { projectId, anchor, seatId, source, inpu
     hasSkills: Boolean(env.get?.('skills')),
     tools: env.get?.('tools'),
     exec: args2 ?? {},
-    onFail: (stage, message) => env.probeDelegate?.(stage, message),
-    probeResult: (payload) => env.probeDelegateResult?.(payload),
-    probeApi: (handles) => env.probeApi?.(handles),
     log: (message) => env.log?.(message),
   });
   entry = readDiscussionEntry(db, projectId, entry.seq);

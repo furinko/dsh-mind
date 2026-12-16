@@ -73,9 +73,9 @@ CREATE TABLE b_intents (
 · 1 条已交卷待验收：t-3 整理 docs 过期步骤
 ```
 
-**第二行「已派发、目标会话尚无事件」→ 删除，不实现。** 原判据要用 `child_session_id` 查 `b_watermark`，而它**恒为 NULL**（见三）——输入不存在，判据永远不会触发。若将来真要做，得先让 id 有第二个来源（事件流的 `sessionsSeen` 增量），并把那个探针字段升成产品数据。
+**第二行「已派发、目标会话尚无事件」→ 删除，不实现。** 原判据要用 `child_session_id` 查 `b_watermark`，而它**恒为 NULL**（见三）——输入不存在，判据永远不会触发。若将来真要做，得先让 id 有第二个来源（例如在事件流里自行归集会话 id 并作为产品数据落库；原 `sessionsSeen` 只是诊断探针字段，已随 2026-12-16 P0 整体移除，不复活）。
 ## 七、依赖（实测）
-1. `import('@deepseek-ai/dsh-llm')` → **证伪**：`Cannot find package`。模块面拿不到，helper 要自己造或从服务面取。
+1. `import('@deepseek-ai/dsh-llm')` → **证伪**：`Cannot find package`。模块面拿不到，helper 要自己造或从服务面取。（该动态 import 只存在于原 host-probe 诊断，已随 2026-12-16 P0 整体删除；此条为当时实测结论。）
 2. 工具侧会话 id → **成立**：`args2.agent.session.id`；其它路径一律抛 `without inject`。
 3. 事件流经 hook → 成立（收到 `permission/preset`）；子代理事件是否也流经已实测为**是**。
 4. **宿主 `subagent` 工具不回传会话 id** → 成立（`t-2`：`child_session_id=null`、`submit_auth='token'`，闭环仍跑通）。
