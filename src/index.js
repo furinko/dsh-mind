@@ -12,7 +12,7 @@ import { homedir } from 'node:os';
 import { openIndex, stats, catalog, scopeKey } from './db.js';
 import { recall } from './recall.js';
 import { MATURITY_WEIGHT } from './maturity.js';
-import { registerMindSkills } from './skills.js';
+import { SKILLS, SKILL_SOURCE } from './skills.js';
 import { registerBoardRoute, BOARD_PATH } from './board.js';
 import { workflowTool } from './workflow.js';
 import { executeBoardAction } from './board-actions.js';
@@ -45,6 +45,7 @@ import { callerIsRoot, callerSessionId } from './caller.js';
 import { executeDiscussion } from './discussions.js';
 import { toolOutput as out } from './host/tool-contract.js';
 import { invokeSubagent } from './host/delegate.js';
+import { createHostAdapter } from './host/index.js';
 import {
   discussionIntentFromMessage, discussionIntentFromPendingInbox, discussionReadOnlyGuard,
 } from './discussion-readonly.js';
@@ -1280,6 +1281,8 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '', env = {
  * @param {any} ctx - cordis Context
  */
 export function apply(ctx) {
+  const host = createHostAdapter(ctx);
+  const { log } = host;
   // 索引库打不开就**报错**，不降级。
   //
   // 之前这里退到内存库（`db = openIndex(':memory:')`），结果是：
@@ -1292,7 +1295,7 @@ export function apply(ctx) {
   try {
     mkdirSync(dirname(indexPath), { recursive: true });
     db = openIndex(indexPath);
-    ctx.logger?.info?.(`[mind] 索引库: ${indexPath}`);
+    log.info(`[mind] 索引库: ${indexPath}`);
   } catch (e) {
     // 响亮地失败：宿主会把这个插件标成异常，而不是让它带病运行
     throw new Error(`[mind] 索引库无法打开（${indexPath}）：${e?.message ?? e}`);
@@ -1311,15 +1314,15 @@ export function apply(ctx) {
     configureEmbedder(embedder);
     if (embedder) {
       // 启动回填 + 写完立刻增量补 + 周期重试都在调度器里；不阻塞装配，失败不影响工具可用性。
-      embeddingScheduler = createEmbeddingScheduler(db, embedder, { logger: ctx.logger });
+      embeddingScheduler = createEmbeddingScheduler(db, embedder, { logger: log });
       embeddingScheduler.start();
-      ctx.logger?.info?.(`[mind] 语义通道已启用（model=${embedder.model}），开始后台补向量`);
+      log.info(`[mind] 语义通道已启用（model=${embedder.model}），开始后台补向量`);
       embeddingScheduler.backfill().then((r) => {
         if (!r) return;
-        ctx.logger?.info?.(`[mind] 向量补齐：${r.embedded} 条，失败 ${r.failed}，剩余 ${r.remaining}`);
+        log.info(`[mind] 向量补齐：${r.embedded} 条，失败 ${r.failed}，剩余 ${r.remaining}`);
       });
     } else {
-      ctx.logger?.info?.('[mind] 语义通道未配置（MIND_EMBED_ENDPOINT/MODEL 为空），召回走词面');
+      log.info('[mind] 语义通道未配置（MIND_EMBED_ENDPOINT/MODEL 为空），召回走词面');
     }
   }
 
@@ -1328,9 +1331,9 @@ export function apply(ctx) {
   // 在每次启动时可见——否则一个只在脚本里存在的机制，等于没有调用点。
   try {
     const report = runMaintain(db);
-    if (report.summary.total > 0) ctx.logger?.info?.(`[mind] ${summarize(report)}`);
+    if (report.summary.total > 0) log.info(`[mind] ${summarize(report)}`);
   } catch (e) {
-    ctx.logger?.warn?.(`[mind] 巩固体检失败：${e?.message ?? e}`);
+    log.warn(`[mind] 巩固体检失败：${e?.message ?? e}`);
   }
 
   // [会话内、可丢] 拒绝计数：供 dropped[].attempt 用。重启归零是设计（见 bumpReject 注释）。
@@ -1340,21 +1343,23 @@ export function apply(ctx) {
   // 每条会话最后一句用户原话：标题层要用它当查询词（宿主不给"当前用户消息"）
   const lastUserText = new Map();
   // 探一次「宿主有没有 skills 服务」：工具面 list 与目录层都要用它（取不到不是错误）。
-  const hasSkills = Boolean(typeof ctx.get === 'function' ? ctx.get('skills') : undefined);
+  const hasSkills = host.hasSkills();
 
   const env = {
     // `agents` 只能软取：未 inject 的服务硬访问会抛 `cannot get property … without inject`
     get: (n) => { try { return typeof ctx.get === 'function' ? ctx.get(n) : undefined; } catch { return undefined; } },
-    log: (m) => ctx.logger?.warn?.(m),
+    log: (m) => log.warn(m),
     embed: embeddingScheduler,
   };
-  for (const tool of buildTools(db, rejectMemory, hasSkills, indexPath, env)) ctx.tools.register(tool);
-  ctx.tools.register(documentTool(db));
-  ctx.tools.register(promoteTool(db, env));
-  ctx.tools.register(reportTool(db));
-  ctx.tools.register(skillTool(db));
-  // 工作流账本：与 org / intent 同一套组织控制面，动作全在一个工具里（见 src/workflow.js）。
-  ctx.tools.register(workflowTool(db));
+  host.registerTools([
+    ...buildTools(db, rejectMemory, hasSkills, indexPath, env),
+    documentTool(db),
+    promoteTool(db, env),
+    reportTool(db),
+    skillTool(db),
+    // 工作流账本：与 org / intent 同一套组织控制面，动作全在一个工具里（见 src/workflow.js）。
+    workflowTool(db),
+  ]);
 
   // UI 写操作走宿主认证 commands Remote，与 agent discussion 工具共用 executeDiscussion。
   // 不在现有无鉴权 /mind-board/snapshot 旁再开任何 POST 路由。
@@ -1397,7 +1402,7 @@ export function apply(ctx) {
       },
     }), 'mind-board-command');
   } else {
-    ctx.logger?.info?.('[mind] 讨论命令未注册：宿主无 commands 服务；agent discussion 工具仍可用');
+    log.info('[mind] 讨论命令未注册：宿主无 commands 服务；agent discussion 工具仍可用');
   }
 
   /**
@@ -1408,13 +1413,13 @@ export function apply(ctx) {
     try {
       const skills = typeof ctx.get === 'function' ? ctx.get('skills') : undefined;
       const r = await indexPosts(db, { skills });
-      ctx.logger?.info?.(
+      log.info(
         `[mind] 岗位卡 ${r.total} 张（ok ${r.ok} / invalid ${r.invalid}）· 席位 ${r.seats}`
         + ` · 技能 resolved ${r.resolved} / unresolved ${r.unresolved}`
         + (r.dirMissing ? ' · 目录不存在（未接入）' : ''),
       );
     } catch (e) {
-      ctx.logger?.warn?.(`[mind] 岗位卡扫描失败：${e?.message ?? e}`);
+      log.warn(`[mind] 岗位卡扫描失败：${e?.message ?? e}`);
     }
   };
   void refreshPosts();
@@ -1423,7 +1428,6 @@ export function apply(ctx) {
   // ⚠ 必须用 ctx.get() 软取：cordis 对未 inject 的服务是**硬访问即抛错**
   //   （`cannot get property "systemPrompt" without inject`）。
   //   而 systemPrompt 对我们是可选的，不该因为它没装就让整个插件不加载。
-  const systemPrompt = typeof ctx.get === 'function' ? ctx.get('systemPrompt') : undefined;
   if (hasSkills) {
     try { noteSkillsSeen(db); } catch { /* 只是个标记，写失败不影响装配 */ }
   }
@@ -1433,11 +1437,11 @@ export function apply(ctx) {
   //   晚于本插件加载。挂在快照下面 = 迟到的技能服务永远拿不到这两张卡，而且没有任何信号。
   //   注册函数自己会现场软取服务，取不到就如实说一句。
   try {
-    const r = registerMindSkills(ctx);
-    if (r.registered) ctx.logger?.info?.(`[mind] 自产技能 ${r.registered} 张`);
-    else if (r.reason) ctx.logger?.info?.(`[mind] 自产技能未注册：${r.reason}`);
+    const r = host.registerSkills(SKILLS, SKILL_SOURCE);
+    if (r.registered) log.info(`[mind] 自产技能 ${r.registered} 张`);
+    else if (r.reason) log.info(`[mind] 自产技能未注册：${r.reason}`);
   } catch (e) {
-    ctx.logger?.warn?.(`[mind] 自产技能注册失败：${e?.message ?? e}`);
+    log.warn(`[mind] 自产技能注册失败：${e?.message ?? e}`);
   }
 
   // 心智看板：一条只读路由 `/mind-board/snapshot`（`ui/client.js` 去 fetch 它）。
@@ -1445,16 +1449,16 @@ export function apply(ctx) {
   // 失败不许让插件不加载：看板是补充，记忆才是主功能。
   try {
     const r = registerBoardRoute(ctx, db, { isSessionLive: (id) => sessionLiveOf(env, id) });
-    if (r.registered) ctx.logger?.info?.(`[mind] 看板路由 ${BOARD_PATH}`);
-    else if (r.reason) ctx.logger?.warn?.(`[mind] 看板未启用：${r.reason}`);
+    if (r.registered) log.info(`[mind] 看板路由 ${BOARD_PATH}`);
+    else if (r.reason) log.warn(`[mind] 看板未启用：${r.reason}`);
   } catch (e) {
-    ctx.logger?.warn?.(`[mind] 看板路由注册失败：${e?.message ?? e}`);
+    log.warn(`[mind] 看板路由注册失败：${e?.message ?? e}`);
   }
-  if (systemPrompt?.section) {
+  host.registerPromptSections([
     // 第三段：**接到需求先过 Lead 路由闸**。与目录层/记忆指令段并列的固定指令，
     // 静态常量、不读库、不做 IO。只对根会话注入：子代理收到的是岗位卡与任务判据，
     // 不该被要求再做派活/立项/路由，所以 `header.origin === 'subagent'` 返回空串。
-    systemPrompt.section({
+    {
       name: 'mind:workflow',
       order: 45,                            // 三段的入口：先判活路由，再看有什么、该记什么
       interpolate: false,
@@ -1465,9 +1469,9 @@ export function apply(ctx) {
           return WORKFLOW_HINT;
         }
       },
-    });
+    },
 
-    systemPrompt.section({
+    {
       name: 'mind:catalog',
       order: 50,
       interpolate: false,                    // 标题/偏好来自库内数据：{{…}} 必须原样呈现，不能让宿主严格插值抛错
@@ -1483,7 +1487,7 @@ export function apply(ctx) {
         let sessionId = null;
         try { sessionId = context?.agent?.session?.id ?? null; } catch { sessionId = null; }
         try {
-          const live = Boolean(typeof ctx.get === 'function' ? ctx.get('skills') : undefined);
+          const live = host.hasSkills();
           const header = context?.agent?.session?.header;
           const isRoot = Boolean(sessionId && header && header.origin !== 'subagent');
           const projectHint = projectOfCwd(header?.cwd);
@@ -1501,19 +1505,19 @@ export function apply(ctx) {
           return `⚠️ 目录层暂不可用：${e?.message ?? e}`;
         }
       },
-    });
+    },
 
     // 第二个段：**何时该写记忆**。与目录层并列但生命周期不同——
     // 目录层是每轮算出来的数据，这是固定指令；所以它是静态常量、不读库、不做 IO。
     // 实测教训：真任务跑了 20 分 37 秒、调的全是文件工具，`remember` 一次没调——
     // **工具在，但没有任何一句话告诉它"该记"**。这一段的职责就是那一句。
-    systemPrompt.section({
+    {
       name: 'mind:extract',
       order: 60,                            // 排在目录层之后：先看有什么，再决定记什么
       interpolate: false,
       text: () => EXTRACT_HINT,
-    });
-  }
+    },
+  ]);
 
   // 讨论子代理的同一套只读接线：首条 inbox、创建/恢复、插件重载后的 live 扫描。
   // 只认真实 dispatch 链接；不使用时间窗口，不误伤同根下的其他并发子代理。
@@ -1537,7 +1541,7 @@ export function apply(ctx) {
     // 两个所有者都能拆：Agent 销毁或本插件卸载都不留权限副作用。
     agent.ctx.effect?.(() => release, 'mind-discussion-readonly');
     ctx.effect(() => release, 'mind-discussion-readonly');
-    ctx.logger?.info?.(`[mind] 讨论子代理只读 guard 已接线：${intentId}`);
+    log.info(`[mind] 讨论子代理只读 guard 已接线：${intentId}`);
   }
   function restoreDiscussionGuard(agent) {
     const sessionId = agent?.session?.id ?? agent?.id ?? null;
@@ -1557,7 +1561,7 @@ export function apply(ctx) {
       installDiscussionGuard(payload?.agent, intentId);
     } catch (e) {
       const reason = `讨论只读 guard 安装失败：${e?.message ?? e}`;
-      ctx.logger?.warn?.(`[mind] ${reason}`);
+      log.warn(`[mind] ${reason}`);
       if (intentId) rollbackDelegatedIntent(db, { id: intentId, reason });
       // emit 会吞 listener 异常，不能靠 throw；宿主在 emit 后仍 wakeDriver()。
       // 必须在同一同步窗口撤回消息；remove 未命中时用宿主 clear 清掉待执行项。
@@ -1566,7 +1570,7 @@ export function apply(ctx) {
         const removed = inbox?.remove?.(payload?.message?.id);
         if (!removed && typeof inbox?.clear === 'function') inbox.clear();
       } catch (removeError) {
-        ctx.logger?.warn?.(`[mind] 讨论消息撤回失败：${removeError?.message ?? removeError}`);
+        log.warn(`[mind] 讨论消息撤回失败：${removeError?.message ?? removeError}`);
       }
     }
   });
@@ -1574,7 +1578,7 @@ export function apply(ctx) {
     try {
       restoreDiscussionGuard(payload?.agent);
     } catch (e) {
-      ctx.logger?.warn?.(`[mind] 讨论子代理恢复只读 guard 失败：${e?.message ?? e}`);
+      log.warn(`[mind] 讨论子代理恢复只读 guard 失败：${e?.message ?? e}`);
       throw e; // agent/created 串行闸会阻止创建/恢复发布
     }
   });
@@ -1595,10 +1599,10 @@ export function apply(ctx) {
       if (dispose) { readOnlyGuards.delete(id); dispose(); }
       const result = clearSeatBinding(db, id);
       if (result.cleared) {
-        ctx.logger?.info?.(`[mind] agent/disposed → 清理 ${result.cleared} 个席位绑定：${result.seatIds.join(', ')}`);
+        log.info(`[mind] agent/disposed → 清理 ${result.cleared} 个席位绑定：${result.seatIds.join(', ')}`);
       }
     } catch (e) {
-      ctx.logger?.warn?.(`[mind] agent/disposed 清理席位绑定失败：${e?.message ?? e}`);
+      log.warn(`[mind] agent/disposed 清理席位绑定失败：${e?.message ?? e}`);
     }
   });
 
@@ -1638,7 +1642,7 @@ export function apply(ctx) {
     try {
       replaySession(db, { id: session.header?.id ?? session.id, events: [event] });
     } catch (e) {
-      ctx.logger?.warn?.(`[mind] replay failed: ${e?.message ?? e}`);
+      log.warn(`[mind] replay failed: ${e?.message ?? e}`);
     }
   });
 
@@ -1651,19 +1655,19 @@ export function apply(ctx) {
     try {
       noteSkillsSeen(db);              // 能收到这个事件，就说明 skills 服务在
       const { stale } = markAllSkillRefsStale(db);
-      if (stale) ctx.logger?.info?.(`[mind] skills/change → ${stale} 条技能引用转「待复验」`);
+      if (stale) log.info(`[mind] skills/change → ${stale} 条技能引用转「待复验」`);
     } catch (e) {
-      ctx.logger?.warn?.(`[mind] 技能失效标记失败：${e?.message ?? e}`);
+      log.warn(`[mind] 技能失效标记失败：${e?.message ?? e}`);
     }
     try {
-      reparseSkills(ctx, db);          // 内部有 try/catch；这里是防同步抛
+      reparseSkills(ctx, db, log);     // 内部有 try/catch；这里是防同步抛
     } catch (e) {
-      ctx.logger?.warn?.(`[mind] 技能复验启动失败：${e?.message ?? e}`);
+      log.warn(`[mind] 技能复验启动失败：${e?.message ?? e}`);
     }
     try {
       void refreshPosts();             // 技能变了，卡里的引用要重新解析
     } catch (e) {
-      ctx.logger?.warn?.(`[mind] 岗位卡重扫启动失败：${e?.message ?? e}`);
+      log.warn(`[mind] 岗位卡重扫启动失败：${e?.message ?? e}`);
     }
   });
 
@@ -1671,7 +1675,7 @@ export function apply(ctx) {
   if (embeddingScheduler) ctx.effect(() => () => embeddingScheduler.stop());
   ctx.effect(() => () => db.close());
 
-  ctx.logger?.info?.(`[mind] ready · ${JSON.stringify(stats(db))}`);
+  log.info(`[mind] ready · ${JSON.stringify(stats(db))}`);
 }
 
 /**
@@ -1778,18 +1782,19 @@ function writeBatch(db, items, rejectMemory) {
  * 没有技能服务时什么都不假装：引用保持「待复验」，目录层继续显示「?」。
  * @param {any} ctx
  * @param {import('node:sqlite').DatabaseSync} db
+ * @param {{info:(msg:string)=>void, warn:(msg:string)=>void}} log
  */
-async function reparseSkills(ctx, db) {
+async function reparseSkills(ctx, db, log) {
   try {
     const skills = typeof ctx.get === 'function' ? ctx.get('skills') : undefined;
     const r = await refreshSkillRefs(db, skills);
     if (r.refreshed) {
-      ctx.logger?.info?.(
+      log.info(
         `[mind] 技能复验 ${r.refreshed} 条 · resolved ${r.resolved} · unresolved ${r.unresolved}`,
       );
     }
   } catch (e) {
-    ctx.logger?.warn?.(`[mind] 技能复验失败：${e?.message ?? e}`);
+    log.warn(`[mind] 技能复验失败：${e?.message ?? e}`);
   }
 }
 

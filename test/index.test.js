@@ -457,7 +457,7 @@ test('生产入口：有 skills 服务时，apply 把五张自产技能登记进
 });
 
 test('宿主注册期的校验真能咬人：把 source 删掉，这条断言必须变红（负对照）', async () => {
-  // 用真实的 registerMindSkills 跑一遍，再按宿主的 validateDefinition 复刻那一条检查
+  // 用真实的 SKILLS / SKILL_SOURCE 构造宿主注册形状，再按宿主的 validateDefinition 复刻那一条检查
   const { SKILLS, SKILL_SOURCE } = await import('../src/skills.js');
   const validate = (d) => {
     if (typeof d.source !== 'string') throw new TypeError(`loaded skill "${d.name}" source must be a string`);
