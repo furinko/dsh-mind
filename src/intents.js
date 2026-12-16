@@ -18,7 +18,7 @@
  *
  * @module mind/intents
  */
-import { randomBytes, randomUUID } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import { loadPostBody, loadPostSkills } from './posts.js';
 import { seatStatus } from './org.js';
 import { projectDiscussionReceipt } from './discussion-store.js';
@@ -534,37 +534,6 @@ export function firstContactMessage(v) {
   return { role: 'user', content: [{ type: 'text', text }] };
 }
 
-/**
- * 从宿主 `subagent` 工具的 `result.value` 里找**会话 id**：按嵌套候选，取第一个非空字符串。
- *
- * 真机实测：这个工具**不回传会话 id**，所以这里通常返回
- * `{ id: null, path: null }`。**那不是缺陷，是事实**——所以绝不能为了主路"看起来可用"编一个 id。
- * 候选顺序照派单：`childSessionId / sessionId / session_id / id` → `child.*` → `agent.*` → `session.id`。
- *
- * @param {any} value `result.value`
- * @returns {{id:string|null, path:string|null}} 命中的值与其路径
- */
-function pickChildSessionId(value) {
-  const candidates = [
-    ['value.childSessionId', () => value?.childSessionId],
-    ['value.sessionId', () => value?.sessionId],
-    ['value.session_id', () => value?.session_id],
-    ['value.id', () => value?.id],
-    ['value.child.session.id', () => value?.child?.session?.id],
-    ['value.child.id', () => value?.child?.id],
-    ['value.agent.session.id', () => value?.agent?.session?.id],
-    ['value.agent.id', () => value?.agent?.id],
-    ['value.session.id', () => value?.session?.id],
-  ];
-  for (const [path, get] of candidates) {
-    try {
-      const v = get();
-      if (typeof v === 'string' && v) return { id: v, path };
-    } catch { /* 单个候选抛错不影响其余 */ }
-  }
-  return { id: null, path: null };
-}
-
 /** 派发失败的唯一回滚实现；讨论只读 guard 接线失败也复用，不能留下 delegated 假在途。 */
 export function rollbackDelegatedIntent(db, input = {}) {
   const id = String(input.id ?? '').trim();
@@ -593,17 +562,18 @@ export function rollbackDelegatedIntent(db, input = {}) {
  * 派发成功后 `child_session_id` 很可能是 NULL，`last_error` 会写明这件事；**不许编 id**。
  * 走官方工具，descriptor / catalog / preset / 模型 / 权限 / 完成后回执都由宿主包办。
  *
- * 失败归属（三种，不许自己发明第四种）：
+ * 失败归属（不许自己发明新种类）：
  * | 失败 | state | 清理 |
  * |---|---|---|
- * | 拿不到 `tools.execute` / `execute` 抛 / 结果 `isError !== false` | 回 `open` + `last_error` | 痕迹清空（`child_session_id`、`submit_token` 归 NULL） |
+ * | 缺 `delegate` 端口（写库前拒绝） | 保持 `open` | 无（尚未写库） |
+ * | 派发抛错 / 回执形状不可靠或 `isError !== false` | 回 `open` + `last_error` | 痕迹清空（`child_session_id`、`submit_token` 归 NULL） |
  * | 派发成功但宿主未回传会话 id | **停在 `delegated`** + `last_error` | 无（已派发，只是不知道它是谁） |
  * | 子代理跑失败 / 不回 | **停在 `delegated`** | 无（我们知道派出去了，只是不知结果） |
  *
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {{id?:string, seatId?:string, callerSession?:string|null, callerIsLead?:boolean,
- *   hasSkills?:boolean, now?:number,
- *   tools?:any, exec?:any, makeToken?:()=>string,
+ *   hasSkills?:boolean, now?:number, makeToken?:()=>string,
+ *   delegate?:(payload:{description:string,prompt:string})=>Promise<{ok:boolean,value?:any,error?:string}>,
  *   log?:(m:string)=>void}} [input]
  * @returns {Promise<{ok:boolean, id:string, state?:string, woken?:boolean, child?:string|null,
  *   stage?:string, reason?:string}>}
@@ -650,19 +620,16 @@ export async function delegateIntent(db, input = {}) {
   }
 
   /*
-   * 3' 宿主工具面。**先查再写**：比"写进去再改回来"少一次假状态。
+   * 3' 派发端口。**先查再写**：比"写进去再改回来"少一次假状态。
    *
    * ⚠ 这一版**不再自己 `agents.create`**：真机实测那样造出来的会话体落在 `sessions/_no-cwd/`，
    *   打不开（`session/not-found`）、删不掉。
-   *   理由写准：**缺 `cwd` 是可修的**（`ctx.get('workingDirectory').get(args2.agent.session)`，
-   *   兜底 `args2.agent.session.header.cwd`）——不是"信息只在宿主工具实现里"。
    *   仍然走官方 `subagent` 工具，是因为它一并包了 descriptor / catalog 投影 / preset / 模型 /
    *   权限 / 完成后自动投递回执；`cwd` 只是其中一项。
-   *   形状照抄 v1.10 跑通过的那一次（`archived/v1.10/src/host-creation-bridge.js:127`）。
+   *   宿主批调用形状（ToolBatchInput、callId、agent、signal）只在注入的 `delegate` 端口的
+   *   唯一实现里组装（src/host/delegate.js）；业务这里只给 `{ description, prompt }`。
    */
-  const tools = input.tools;
-  const exec = input.exec ?? {};
-  if (!tools || typeof tools.execute !== 'function') {
+  if (typeof input.delegate !== 'function') {
     return { ok: false, id: key, state: 'open', woken: false, reason: '宿主未提供 tools.execute（无法走官方 subagent 工具）' };
   }
 
@@ -693,12 +660,6 @@ export async function delegateIntent(db, input = {}) {
   };
 
   // 6 派发：**只给 description + prompt**。`cwd` 由宿主工具自己填，我们给了反而是第二次猜。
-  //
-  // ⚠ **两种形状都要会**：v1.10 那次调用是二选一的（`archived/v1.10/src/host-creation-bridge.js:127`）：
-  //   batch 分支 `{ calls: [{ id, name, arguments: JSON.stringify(args) }], agent, signal, toolSet? }`
-  //   非 batch  `{ callId, rootCallId, parent, agent, name, arguments: args, signal }`
-  //   差别是**致命的**（`calls[]` vs 平铺；`arguments` 是字符串 vs 对象），判定照抄 v1.10：
-  //   `typeof tools?.selectExecutor === 'function'`。抄一半等于没抄——另一半决定这一半什么时候用。
   // 岗位卡的身份部分：只读库（扫描时已投影），**这里不做文件 IO**
   const card = seat.post_id ? loadPostBody(db, seat.post_id) : null;
   const cardSkills = seat.post_id ? loadPostSkills(db, seat.post_id) : null;
@@ -716,64 +677,29 @@ export async function delegateIntent(db, input = {}) {
     isProjectOwner,
     rework: latestReworkContext(db, key),
   });
-  // 判定也要抄：v1.10 是 `typeof tools?.selectExecutor === 'function'`
-  const batchApi = typeof tools.selectExecutor === 'function';
-  const callId = `mind-delegate-${randomUUID()}`;
   const dispatchArgs = {
     description: `${seatId} · ${task.title}`.slice(0, 200),
     prompt: contact.content[0].text,
   };
 
-  let raw;
+  let dispatched;
   try {
-    raw = await tools.execute(batchApi
-      ? {
-        calls: [{ id: callId, name: 'subagent', arguments: JSON.stringify(dispatchArgs) }],
-        agent: exec.agent,
-        signal: exec.signal,
-        ...(exec.toolSet !== undefined ? { toolSet: exec.toolSet } : {}),
-      }
-      : {
-        callId,
-        rootCallId: exec.rootCallId,
-        parent: exec.token,
-        agent: exec.agent,
-        name: 'subagent',
-        arguments: dispatchArgs,
-        signal: exec.signal,
-      });
+    dispatched = await input.delegate(dispatchArgs);
   } catch (e) {
     return fail('dispatch', `派发失败：${e?.message ?? e}`);
   }
-
-  // batch 分支要**按 callId 认领自己那一条**——形状不符（长度≠1 / callId 对不上）就是不可靠回执，
-  // 不能拿 undefined 当成功（v1.10 的原文在这一点上是抛 RESULT_UNKNOWN）。
-  const result = batchApi
-    ? (Array.isArray(raw?.results) && raw.results.length === 1 && raw.results[0]?.callId === callId
-      ? raw.results[0].result : undefined)
-    : raw;
-
-  /*
-   * **会话 id 只从宿主回执里取**，候选按嵌套逐层找（真机实测：`subagent` 工具**不回传会话 id**，
-   * 所以这里大概率是 null——那是事实，不是缺陷）。
-   */
-  const picked = pickChildSessionId(result?.value);
-
-  if (result === undefined || result?.isError !== false) {
-    const why = String(
-      result?.error?.message
-      ?? (result === undefined
-        ? '回执形状不可靠（results 长度不为 1 或 callId 对不上）'
-        : (typeof result === 'object' && result ? JSON.stringify(result).slice(0, 160) : result)),
-    ).slice(0, 200);
-    return fail('dispatch', `宿主 subagent 工具未返回可靠成功：${why}`);
+  if (!dispatched || dispatched.ok !== true) {
+    const reason = typeof dispatched?.error === 'string' && dispatched.error
+      ? dispatched.error
+      : '宿主 subagent 工具未返回可靠成功：回执形状不可靠（results 长度不为 1 或 callId 对不上）';
+    return fail('dispatch', reason);
   }
 
   /*
-   * 7 会话 id **只能来自宿主返回值**（`pickChildSessionId` 按嵌套候选取第一个非空字符串）。
-   *   拿得到就写；拿不到留 NULL + `last_error`，并按"已派发、未回"处理——**停在 `delegated`**：
+   * 7 派发成功：官方 `subagent` 工具当前只回传 `{ kind:'activation', name }`，不回传子会话 id。
+   *   即使端口回执的 value 里夹带 id 类字段也不采用、不猜测；`child_session_id` 只由子代理
+   *   `org bind`（凭任务 id + token）写入。这里停在 `delegated` 并写下"宿主未回传会话 id"的事实，
    *   回 `open` 会抹掉"有人试过"，重派会第二次投进同一个地方。
-   *   **绝不为了主路"看起来可用"去编一个 id**——那会让 `submit_auth` 的统计变成假话。
    */
   const afterDispatch = db.prepare('SELECT state, last_error FROM b_intents WHERE id = ?').get(key);
   if (afterDispatch?.state === 'open') {
@@ -783,18 +709,12 @@ export async function delegateIntent(db, input = {}) {
     };
   }
 
-  const childId = picked.id;
-  if (childId) {
-    db.prepare('UPDATE b_intents SET child_session_id = ?, last_activity_at = ? WHERE id = ?')
-      .run(childId, now, key);
-  } else {
-    db.prepare('UPDATE b_intents SET last_error = ?, last_activity_at = ? WHERE id = ?')
-      .run('已派发；宿主未回传会话 id（子代理先绑定席位，之后按 seat 或 token 交卷）', now, key);
-  }
+  db.prepare('UPDATE b_intents SET last_error = ?, last_activity_at = ? WHERE id = ?')
+    .run('已派发；宿主未回传会话 id（子代理先绑定席位，之后按 seat 或 token 交卷）', now, key);
 
   return {
     ok: true, id: key, state: 'delegated', woken: true,
-    child: childId ? childId.slice(-8) : null,
+    child: null,
   };
 }
 

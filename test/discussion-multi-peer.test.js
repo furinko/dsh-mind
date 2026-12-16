@@ -32,12 +32,29 @@ function envWith(tools) {
 function recordingTools(calls, { failSeat = null } = {}) {
   return {
     async execute(input) {
+      // faithful 桩：当前宿主只认 ToolBatchInput.calls；旧平铺对象会在这里立刻 TypeError。
+      const results = input.calls.map((call) => {
+        assert.equal(typeof call.arguments, 'string', 'ToolCallBlock.arguments 必须是 JSON 字符串');
+        let payload;
+        try {
+          payload = JSON.parse(call.arguments);
+        } catch (error) {
+          throw new TypeError(`call.arguments 不是合法 JSON 字符串：${error?.message ?? error}`);
+        }
+        const description = String(payload?.description ?? '');
+        if (failSeat && description.includes(`${failSeat} ·`)) {
+          return {
+            callId: call.id,
+            result: { isError: true, error: { message: `模拟 ${failSeat} 派发失败` } },
+          };
+        }
+        return {
+          callId: call.id,
+          result: { isError: false, value: { kind: 'activation', name: 'activation-fixture' } },
+        };
+      });
       calls.push(input);
-      const description = String(input?.arguments?.description ?? '');
-      if (failSeat && description.includes(`${failSeat} ·`)) {
-        return { isError: true, error: { message: `模拟 ${failSeat} 派发失败` } };
-      }
-      return { isError: false, value: {} };
+      return { results };
     },
   };
 }
@@ -68,6 +85,27 @@ test('多 Peer：一次指定多个 ready 席位，每个席位各自唯一 disp
     assert.equal(result.multi, true);
     assert.equal(result.results.length, 3);
     assert.equal(calls.length, 3, '每个席位各派一次');
+    const parsedCalls = calls.map((input) => {
+      assert.deepEqual(Object.keys(input).sort(), ['agent', 'calls', 'signal']);
+      assert.equal(input.agent, ROOT.agent, 'agent 必须来自 execute 第二参');
+      assert.equal(input.signal, ROOT.signal);
+      assert.equal(input.calls.length, 1);
+      assert.equal(input.calls[0].name, 'subagent');
+      assert.equal(typeof input.calls[0].arguments, 'string');
+      return {
+        callId: input.calls[0].id,
+        ...JSON.parse(input.calls[0].arguments),
+      };
+    });
+    assert.equal(new Set(parsedCalls.map((item) => item.callId)).size, 3, '每个席位各自生成一个 callId');
+    assert.deepEqual(parsedCalls.map((item) => item.description).sort(), [
+      'peer-a · 只读回复项目 p 的讨论 #1',
+      'peer-b · 只读回复项目 p 的讨论 #1',
+      'peer-c · 只读回复项目 p 的讨论 #1',
+    ], '每个 call 的 arguments 都是 JSON 字符串，解析后 description 按席位区分');
+    for (const item of parsedCalls) {
+      assert.match(item.prompt, /只读回复项目 p 的讨论 #1/);
+    }
 
     const bySeat = Object.fromEntries(result.results.map((r) => [r.seatId, r]));
     assert.equal(bySeat['peer-a'].ok, true, bySeat['peer-a'].reason);
@@ -135,6 +173,11 @@ test('多 Peer：after 增量能看到每个席位各自的 receipt，重开库�
     action: 'reply', project_id: 'p', seq: posted.entry.seq, seat_ids: ['peer-a', 'peer-b'],
   }, envWith(recordingTools(calls)), ROOT);
   assert.equal(first.ok, true, first.reason);
+  assert.deepEqual(
+    calls.map((input) => JSON.parse(input.calls[0].arguments).description),
+    ['peer-a · 只读回复项目 p 的讨论 #1', 'peer-b · 只读回复项目 p 的讨论 #1'],
+    '多席位逐个派发时每个 call 的 arguments 解析后 description 各不相同',
+  );
   const intentOf = Object.fromEntries(first.results.map((r) => [r.seatId, r.intentId]));
   const taskA = db.prepare('SELECT submit_token FROM b_intents WHERE id = ?').get(intentOf['peer-a']);
   assert.equal(submitIntent(db, { id: intentOf['peer-a'], result: 'peer-a 回复', token: taskA.submit_token, now: 10 }).ok, true);

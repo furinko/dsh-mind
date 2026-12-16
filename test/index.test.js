@@ -265,7 +265,18 @@ test('生产入口：讨论子代理首条任务入队即装只读 guard，普�
   await org.execute({ action: 'open', seat_id: 'reader', post_id: 'plugin-eng', project_id: 'p' }, ROOT_LEAD);
   await org.execute({ action: 'project_open', project_id: 'p', goal: '验证只读回复', owner_seat_id: 'reader' }, ROOT_LEAD);
   const calls = [];
-  h.services.tools = { async execute(input) { calls.push(input); return { isError: false, value: {} }; } };
+  const dispatchPayloads = [];
+  h.services.tools = {
+    async execute(input) {
+      const results = input.calls.map((call) => {
+        assert.equal(typeof call.arguments, 'string');
+        dispatchPayloads.push(JSON.parse(call.arguments));
+        return { callId: call.id, result: { isError: false, value: { kind: 'activation', name: 'readonly-child' } } };
+      });
+      calls.push(input);
+      return { results };
+    },
+  };
   const guards = [];
   const child = {
     id: 'readonly-child',
@@ -281,9 +292,11 @@ test('生产入口：讨论子代理首条任务入队即装只读 guard，普�
   }, ROOT_LEAD);
   assert.equal(reply.ok, true, reply.reason);
   assert.equal(calls.length, 1);
+  assert.equal(typeof calls[0].calls[0].arguments, 'string');
+  assert.deepEqual(Object.keys(dispatchPayloads[0]).sort(), ['description', 'prompt']);
   const inbox = h.handlers.get('agent/inbox/inserted');
   assert.ok(inbox, '必须利用宿主已有首条任务入队事件接线');
-  inbox({ agent: child, message: { content: calls[0].arguments.prompt ? [{ type: 'text', text: calls[0].arguments.prompt }] : [] } });
+  inbox({ agent: child, message: { content: dispatchPayloads[0].prompt ? [{ type: 'text', text: dispatchPayloads[0].prompt }] : [] } });
   assert.equal(guards.length, 1, '只有携带真实 discussion intent 的 child 装 guard');
   const guard = guards[0];
   assert.equal(guard({ name: 'read', arguments: {} }), undefined);
@@ -297,7 +310,7 @@ test('生产入口：讨论子代理首条任务入队即装只读 guard，普�
   assert.match(guard({ name: 'run_code', arguments: {} }), /只读/);
 
   // 绑定责任席位时把宿主 child id 写回既有历史字段，供重载/冷恢复重建 guard。
-  const token = /交卷凭据：([^（\s]+)/.exec(calls[0].arguments.prompt)?.[1];
+  const token = /交卷凭据：([^（\s]+)/.exec(dispatchPayloads[0].prompt)?.[1];
   assert.ok(token);
   const restored = {
     ...child, id: 'restored-child', session: { id: 'restored-child', header: { origin: 'subagent' } },
@@ -314,7 +327,7 @@ test('生产入口：讨论子代理首条任务入队即装只读 guard，普�
   // 尚未绑定的冷恢复可从宿主 pending inbox 找回首条任务，不需要伪造会话关系。
   const cold = {
     ...child, id: 'cold-child', session: { id: 'cold-child', header: { origin: 'subagent' } },
-    inbox: { nextTurn: [{ content: [{ type: 'text', text: calls[0].arguments.prompt }] }], nextStep: [] },
+    inbox: { nextTurn: [{ content: [{ type: 'text', text: dispatchPayloads[0].prompt }] }], nextStep: [] },
   };
   created({ agent: cold, source: 'resume' });
   assert.equal(guards.length, 3);
@@ -325,7 +338,7 @@ test('生产入口：讨论子代理首条任务入队即装只读 guard，普�
   };
   inbox({
     agent: failedAgent,
-    message: { id: 'message-no-guard', content: [{ type: 'text', text: calls[0].arguments.prompt }] },
+    message: { id: 'message-no-guard', content: [{ type: 'text', text: dispatchPayloads[0].prompt }] },
   });
   assert.equal(removed, 'message-no-guard', 'emit 会吞异常；必须在 wake 前撤回不受控讨论消息');
   const failedTask = await h.tools.get('intent').execute({ action: 'show', id: reply.intentId }, ROOT_LEAD);
@@ -1616,9 +1629,12 @@ test('生产入口：P3 写矩阵拒绝子代理与缺会话，根 Lead 可 open
   const asChild = { agent: { session: { id: 'session-p3-write-child', header: { origin: 'subagent' } } } };
   let hostCalls = 0;
   h.services.tools = {
-    execute: async () => {
-      hostCalls += 1;
-      return { isError: false, value: {} };
+    execute: async (input) => {
+      const results = input.calls.map((call) => {
+        hostCalls += 1;
+        return { callId: call.id, result: { isError: false, value: {} } };
+      });
+      return { results };
     },
   };
 
@@ -1674,7 +1690,11 @@ test('生产入口：P3 show/team_links/list 共用 Lead、责任席位与项目
   const asDevB = asChild('session-p3-dev-b');
   const asUnbound = asChild('session-p3-unbound');
   const side = new DatabaseSync(h.dbFile);
-  h.services.tools = { execute: async () => ({ isError: false, value: {} }) };
+  h.services.tools = {
+    execute: async (input) => ({
+      results: input.calls.map((call) => ({ callId: call.id, result: { isError: false, value: {} } })),
+    }),
+  };
 
   const openDelegated = async (title, projectId, seatId) => {
     const opened = await intent.execute({
@@ -1939,9 +1959,13 @@ test('派活首条消息带上身份核心与规则（子代理读不到卡，�
   const h = boot({ db: dbFile, postsDir });
   const captured = [];
   h.services.tools = {
-    execute: async (args) => {
-      captured.push(args);
-      return { isError: false, value: { ok: true } };
+    execute: async (input) => {
+      const results = input.calls.map((call) => {
+        assert.equal(typeof call.arguments, 'string');
+        captured.push({ input, call, payload: JSON.parse(call.arguments) });
+        return { callId: call.id, result: { isError: false, value: { ok: true } } };
+      });
+      return { results };
     },
   };
   await settle();   // 等岗位卡扫描（apply 之后异步跑的）
@@ -1952,7 +1976,12 @@ test('派活首条消息带上身份核心与规则（子代理读不到卡，�
   const d = await h.tools.get('intent').execute({ action: 'delegate', id: t.id, seat_id: 's1' }, asHost);
   assert.equal(d.ok, true, `派活失败：${d.reason ?? ''}`);
 
-  const prompt = String(captured.at(-1)?.arguments?.prompt ?? JSON.stringify(captured.at(-1)));
+  const last = captured.at(-1);
+  assert.ok(last, '应捕获一次派发');
+  assert.deepEqual(Object.keys(last.input).sort(), ['agent', 'calls', 'signal']);
+  assert.equal(last.input.agent, asHost.agent, 'agent 必须来自 execute 第二参');
+  assert.deepEqual(Object.keys(last.payload).sort(), ['description', 'prompt']);
+  const prompt = String(last.payload.prompt);
   assert.match(prompt, /我是art-lead/, '必须把身份核心带过去');
   assert.match(prompt, /你的作业规则/, '必须把规则带过去');
   assert.match(prompt, /提交前跑测试/, '规则正文要在');
@@ -1965,13 +1994,25 @@ test('岗位卡不存在 / 卡被删 → 不带身份，也不冒充（不许塞
   const dir = mkdtempSync(join(tmpdir(), 'mind-card-'));
   const h = boot({ db: join(dir, 'idx.db'), postsDir: join(dir, 'no-posts') });
   const captured = [];
-  h.services.tools = { execute: async (args) => { captured.push(args); return { isError: false, value: {} }; } };
+  h.services.tools = {
+    execute: async (input) => {
+      const results = input.calls.map((call) => {
+        assert.equal(typeof call.arguments, 'string');
+        captured.push({ input, call, payload: JSON.parse(call.arguments) });
+        return { callId: call.id, result: { isError: false, value: {} } };
+      });
+      return { results };
+    },
+  };
   await settle();
   const asHost = { agent: { session: { id: 'session-card-2' } } };
   await h.tools.get('org').execute({ action: 'open', seat_id: 's2', post_id: 'ghost-post', project_id: 'repos' }, ROOT_LEAD);
   const t = await h.tools.get('intent').execute({ action: 'open', title: '无卡任务', criteria: '任意' }, asHost);
   await h.tools.get('intent').execute({ action: 'delegate', id: t.id, seat_id: 's2' }, asHost);
-  const prompt = String(captured.at(-1)?.arguments?.prompt ?? '');
+  const last = captured.at(-1);
+  assert.ok(last, '应捕获一次派发');
+  assert.deepEqual(Object.keys(last.payload).sort(), ['description', 'prompt']);
+  const prompt = String(last.payload.prompt ?? '');
   assert.doesNotMatch(prompt, /身份核心/, '没有卡就不许编一段身份');
   assert.match(prompt, /岗位 ghost-post/, '但要说清它是哪个岗位（未知也是信息）');
 });
@@ -2059,12 +2100,20 @@ test('【生产入口】org bind / intent submit / intent delegate（共用一�
       const opened = await intent.execute({ action: 'open', title: '责任席位交卷', criteria: '判据' }, asHost);
       // 走真实 delegate 工具路径生成 delegated 状态和 token；宿主 canonical value 只含 kind/name。
       h.services.tools = {
-        execute: async () => ({ isError: false, value: { kind: 'activation', name: 'child-seat-auth' } }),
+        execute: async (input) => ({
+          results: input.calls.map((call) => ({
+            callId: call.id,
+            result: { isError: false, value: { kind: 'activation', name: 'child-seat-auth' } },
+          })),
+        }),
       };
       const delegated = await intent.execute(
         { action: 'delegate', id: opened.id, seat_id: 'art-p2' }, asHost,
       );
       assert.equal(delegated.ok, true, delegated.reason);
+      assert.equal(delegated.child, null);
+      assert.equal(one('SELECT child_session_id, last_error FROM b_intents WHERE id = ?', opened.id).child_session_id, null,
+        '宿主 subagent 只回 kind/name，成功派发不猜也不写 child_session_id');
       const token = one('SELECT submit_token AS token FROM b_intents WHERE id = ?', opened.id).token;
       assert.ok(token);
 
@@ -2190,174 +2239,221 @@ test('【生产入口】org bind / intent submit / intent delegate（共用一�
       assert.equal(c2.auth, 'session');
     });
 
-    await t.test('intent delegate：会话 id 以宿主为准、消息形状、三种失败的状态归属', async () => {
-      // 承重结论：走**官方 `subagent` 工具**（`tools.execute`），不自己 `agents.create`；
-      // `arguments` 里**只许 description + prompt**——`cwd` 由宿主工具内部填，我们给就是第二次猜。
+    await t.test('intent delegate：只走当前宿主 batch 契约、回执不猜会话 id、失败一律回 open 清痕迹', async () => {
+      // 承重结论：走**官方 `subagent` 工具**（`tools.execute`），发当前宿主 ToolBatchInput 形状：
+      // `{ calls:[{ id, name:'subagent', arguments:<JSON 字符串> }], agent, signal }`；
+      // 不再自己 `agents.create`，也不再有旧平铺分支。`arguments` 里**只许 description + prompt**。
       const hostCalls = [];
       const parent = 'session-parent-1111-2222-333344445555';
+      const outerSignal = new AbortController().signal;
       const outerExec = {
         token: Symbol('outer-token'), callId: 'outer-1', rootCallId: 'root-1',
-        agent: { session: { id: parent } }, signal: new AbortController().signal, name: 'mind',
+        toolSet: { set: 'legacy-should-not-be-sent' },
+        agent: { session: { id: parent } }, signal: outerSignal, name: 'mind',
       };
+      // 回执 value 故意夹带各种 id 字段：业务一律不采用，child_session_id 保持 NULL。
       h.services.tools = {
-        execute: async (call) => {
-          hostCalls.push(call);
-          return { isError: false, value: { sessionId: 'session-host-aaaabbbb' } };
+        async execute(input) {
+          const results = input.calls.map((call) => ({
+            callId: call.id,
+            result: {
+              isError: false,
+              value: {
+                kind: 'activation', name: 'host-child',
+                sessionId: 'session-host-aaaabbbb',
+                childSessionId: 'child-session-ignored', childId: 'child-id-ignored',
+                session_id: 'child-session-ignored-2', id: 'id-ignored',
+                session: { id: 'session-nested-ignored' },
+                child: { id: 'child-nested-ignored', session: { id: 'child-session-nested-ignored' } },
+                agent: { id: 'agent-id-ignored', session: { id: 'agent-session-ignored' } },
+              },
+            },
+          }));
+          hostCalls.push(input);
+          return { results };
         },
       };
 
-      // ① 成功路径
+      // ① 成功路径：只认 batch 回执；即使 value 带 id 也不写 child_session_id。
       const a = await intent.execute({ action: 'open', title: '整理 docs', criteria: '过期步骤删掉' }, ROOT_LEAD);
       const r = await intent.execute({ action: 'delegate', id: a.id, seat_id: 'dg-p1' }, outerExec);
       assert.equal(r.ok, true, r.reason);
       assert.equal(r.state, 'delegated');
       assert.equal(r.woken, true);
-      assert.equal(r.child, 'session-host-aaaabbbb'.slice(-8), 'child 只回末 8 位（完整 id 不进上下文）');
+      assert.equal(r.child, null, '宿主不回传会话 id，child 必须是 null，不许从 value 猜');
 
       assert.equal(hostCalls.length, 1, '一次派发只许发一次');
-      const call = hostCalls[0];
-      // **没有 `selectExecutor` 的桩 → 平铺形状**（`arguments` 是对象，`parent` 是外层 token）
+      const batch = hostCalls[0];
+      assert.deepEqual(Object.keys(batch).sort(), ['agent', 'calls', 'signal'], '只发送当前 ToolBatchInput 形状');
+      assert.ok(Array.isArray(batch.calls), '必须发 { calls:[…] }，旧平铺形状没有 calls');
+      assert.equal(batch.calls.length, 1);
+      const call = batch.calls[0];
+      assert.deepEqual(Object.keys(call).sort(), ['arguments', 'id', 'name']);
+      assert.match(String(call.id), /^mind-delegate-/, '自己的调用 id 要能认出来');
       assert.equal(call.name, 'subagent', '必须叫官方 subagent 工具');
-      assert.equal(call.parent, outerExec.token, 'parent 必须是本次外层执行的 token');
-      assert.equal(call.agent, outerExec.agent, 'agent 必须是调用方的 live agent');
-      assert.equal(call.signal, outerExec.signal, 'signal 必须透传（宿主内部会 AbortSignal.any 校验）');
-      assert.equal(call.rootCallId, outerExec.rootCallId);
-      assert.equal(typeof call.arguments, 'object', '非 batch 分支的 arguments 是对象');
-      assert.deepEqual(Object.keys(call.arguments).sort(), ['description', 'prompt'], 'arguments 只许这两个键');
-      assert.ok(!('cwd' in call.arguments), 'cwd 由宿主工具自己填——我们给了就是第二次猜');
-      assert.ok(!('calls' in call), '没有 selectExecutor 就不许用 batch 形状');
-      assert.match(String(call.callId), /^mind-delegate-/, '自己的调用 id 要能认出来');
-      assert.match(call.arguments.description, /dg-p1/, 'description 带席位');
-      assert.match(call.arguments.description, /整理 docs/, 'description 带任务标题');
-      assert.match(call.arguments.prompt, new RegExp(a.id), 'prompt 带任务 id');
-      assert.match(call.arguments.prompt, /过期步骤删掉/, 'prompt 带判据');
-      assert.match(call.arguments.prompt, /intent submit/, 'prompt 带交卷契约');
+      assert.equal(typeof call.arguments, 'string', 'ToolCallBlock.arguments 必须是 JSON 字符串');
+      const args = JSON.parse(call.arguments);
+      assert.deepEqual(Object.keys(args).sort(), ['description', 'prompt'], 'arguments 只许这两个键');
+      assert.ok(!('cwd' in args), 'cwd 由宿主工具自己填——我们给了就是第二次猜');
+      assert.equal(batch.agent, outerExec.agent, 'agent 必须是调用方的 live agent（来自 execute 第二参）');
+      assert.equal(batch.signal, outerSignal, 'signal 必须透传（宿主内部会 AbortSignal.any 校验）');
+      assert.ok(!('toolSet' in batch), 'ToolBatchInput 不再传递 toolSet');
+      assert.ok(!('parent' in batch) && !('rootCallId' in batch) && !('callId' in batch),
+        '旧平铺字段 parent/rootCallId/callId 一个都不许出现');
+      assert.match(args.description, /dg-p1/, 'description 带席位');
+      assert.match(args.description, /整理 docs/, 'description 带任务标题');
+      assert.match(args.prompt, new RegExp(a.id), 'prompt 带任务 id');
+      assert.match(args.prompt, /过期步骤删掉/, 'prompt 带判据');
+      assert.match(args.prompt, /intent submit/, 'prompt 带交卷契约');
 
-      const row = one('SELECT state, seat_id, child_session_id, submit_token, submit_auth, last_error FROM b_intents WHERE id = ?', a.id);
+      const row = one('SELECT state, seat_id, child_session_id, submit_token, submit_auth, last_error, delegated_at FROM b_intents WHERE id = ?', a.id);
       assert.equal(row.state, 'delegated');
       assert.equal(row.seat_id, 'dg-p1');
-      assert.equal(row.child_session_id, 'session-host-aaaabbbb', '会话 id 只能来自宿主返回值');
+      assert.equal(row.child_session_id, null, '回执里的 sessionId/childId 等干扰 id 一律不采用');
+      assert.ok(row.delegated_at > 0, '成功派发写入 delegated_at');
       assert.ok(row.submit_token, '交卷备路凭据仍然发');
       assert.equal(row.submit_auth, null, 'submit_auth 只在交卷那一刻写');
-      assert.equal(row.last_error, null);
+      assert.equal(row.last_error, '已派发；宿主未回传会话 id（子代理先绑定席位，之后按 seat 或 token 交卷）');
 
-      // ①' 宿主没回传会话 id（**真机实测就是这种**）→ 停在 delegated + last_error，绝不自己编一个；
-      //    此时交卷只能走 token 备路，且 `auth` 必须如实记成 'token'。
-      h.services.tools = { execute: async () => ({ isError: false, value: {} }) };
-      const dId = await intent.execute({ action: 'open', title: '宿主不回 id', criteria: '判据' }, ROOT_LEAD);
-      const rd = await intent.execute({ action: 'delegate', id: dId.id, seat_id: 'dg-p1' }, outerExec);
-      assert.equal(rd.ok, true, rd.reason);
-      assert.equal(rd.state, 'delegated', '已派发未回 → 停在 delegated，不回 open');
-      assert.equal(rd.child, null);
-      const rowD = one('SELECT child_session_id, last_error, submit_token FROM b_intents WHERE id = ?', dId.id);
-      assert.equal(rowD.child_session_id, null, '不许再自己生成会话 id');
-      assert.match(rowD.last_error, /已派发；宿主未回传会话 id（子代理先绑定席位，之后按 seat 或 token 交卷）/);
-      const byToken = await intent.execute(
-        { action: 'submit', id: dId.id, result: '按口令交卷', token: rowD.submit_token }, {},
-      );
-      assert.equal(byToken.ok, true, byToken.reason);
-      assert.equal(byToken.auth, 'token', '拿不到会话 id 时，备路是实际生效的那条，且必须如实标出');
-
-      // ①'' 宿主**回传了** sessionId → 落库，且主路授权可用（用它调 submit → auth:'session'）
-      h.services.tools = { execute: async () => ({ isError: false, value: { sessionId: 'session-from-host-7777' } }) };
-      const withId = await intent.execute({ action: 'open', title: '宿主回传 id', criteria: '判据' }, ROOT_LEAD);
-      const rw = await intent.execute({ action: 'delegate', id: withId.id, seat_id: 'dg-p1' }, outerExec);
-      assert.equal(rw.ok, true, rw.reason);
-      assert.equal(rw.child, 'session-from-host-7777'.slice(-8), 'child 回末 8 位');
-      assert.equal(one('SELECT child_session_id FROM b_intents WHERE id = ?', withId.id).child_session_id,
-        'session-from-host-7777', '宿主给了 id 就落库');
-      const bySession = await intent.execute(
-        { action: 'submit', id: withId.id, result: '按会话交卷' }, { agent: { session: { id: 'session-from-host-7777' } } },
-      );
-      assert.equal(bySession.ok, true, bySession.reason);
-      assert.equal(bySession.auth, 'session', '会话 id 对得上 → 主路生效');
-
-
-
-      // ①'' **batch 分支**：桩带 `selectExecutor` ⇒ 形状必须变成 `{ calls:[{id,name,arguments:<string>}] }`，
-      //    `arguments` 是**字符串**、`toolSet` 透传。判定与形状必须一致——抄评测两支里的一支就是没抄。
-      const batchCalls = [];
-      h.services.tools = {
-        selectExecutor: () => ({ batch: true }),
-        execute: async (b) => {
-          batchCalls.push(b);
-          const id = b.calls?.[0]?.id;
-          return { results: [{ callId: id, result: { isError: false, value: { sessionId: 'session-batch-cccc' } } }] };
-        },
-      };
-      const bTask = await intent.execute({ action: 'open', title: 'batch 派发', criteria: '判据' }, ROOT_LEAD);
-      const rB = await intent.execute({ action: 'delegate', id: bTask.id, seat_id: 'dg-p1' },
-        { ...outerExec, toolSet: { set: 'main' } });
-      assert.equal(rB.ok, true, rB.reason);
-      const bCall = batchCalls[0];
-      assert.ok(Array.isArray(bCall.calls), '带 selectExecutor ⇒ 必须用 { calls:[…] } 形状');
-      assert.equal(bCall.calls.length, 1);
-      assert.equal(bCall.calls[0].name, 'subagent');
-      assert.equal(typeof bCall.calls[0].arguments, 'string', 'batch 分支的 arguments 必须是字符串（JSON）');
-      assert.deepEqual(Object.keys(JSON.parse(bCall.calls[0].arguments)).sort(), ['description', 'prompt']);
-      assert.ok(!('cwd' in JSON.parse(bCall.calls[0].arguments)), 'batch 分支同样不许带 cwd');
-      assert.deepEqual(bCall.toolSet, { set: 'main' }, 'toolSet 必须透传');
-      assert.equal(bCall.agent, outerExec.agent);
-      assert.ok(!('parent' in bCall), 'batch 分支没有 parent 字段（它没有父/根输入）');
-      assert.equal(one('SELECT child_session_id FROM b_intents WHERE id = ?', bTask.id).child_session_id, 'session-batch-cccc');
-
-      // ①''' batch 回执形状不合规（results 长度 ≠ 1 / callId 对不上）→ 失败，且点明"回执形状不可靠"
-      h.services.tools = {
-        selectExecutor: () => ({}),
-        execute: async () => ({ results: [{ callId: 'not-mine', result: { isError: false, value: { childId: 'x' } } }] }),
-      };
-      const badShape = await intent.execute({ action: 'open', title: '回执形状不对', criteria: '判据' }, ROOT_LEAD);
-      const rBad = await intent.execute({ action: 'delegate', id: badShape.id, seat_id: 'dg-p1' }, outerExec);
-      assert.equal(rBad.ok, false, '形状不可靠不许当成功');
-      assert.equal(rBad.state, 'open');
-      assert.match(one('SELECT last_error FROM b_intents WHERE id = ?', badShape.id).last_error, /回执形状不可靠/);
-
-      // 恢复成非 batch 桩，供后面的用例使用
-      h.services.tools = { execute: async () => ({ isError: false, value: { childId: 'session-restore' } }) };
-
-
+      // 已在 delegated 的任务不能再次派发。
       const again = await intent.execute({ action: 'delegate', id: a.id, seat_id: 'dg-p1' }, outerExec);
       assert.equal(again.ok, false);
       assert.equal(again.state, 'delegated');
       assert.match(again.reason, /delegated/);
 
-      // ③ 没有 `tools.execute` → ok:false + 理由点名，库留在 open
-      const b = await intent.execute({ action: 'open', title: '第二个任务', criteria: '判据写清了' }, ROOT_LEAD);
-      h.services.tools = undefined;
-      const noTools = await intent.execute({ action: 'delegate', id: b.id, seat_id: 'dg-p1' }, outerExec);
-      assert.equal(noTools.ok, false);
-      assert.equal(noTools.state, 'open');
-      assert.match(noTools.reason, /tools\.execute/);
-      assert.equal(one('SELECT state FROM b_intents WHERE id = ?', b.id).state, 'open', '拿不到工具面时库要留在 open');
+      // 不写 child_session_id ⇒ 拿回执里的 id 直接交卷不成立；实际生效的是 token 备路。
+      const byFakeId = await intent.execute(
+        { action: 'submit', id: a.id, result: '尝试按回执 id 交卷' },
+        { agent: { session: { id: 'session-host-aaaabbbb' } } },
+      );
+      assert.equal(byFakeId.ok, false, '回执里夹带的 sessionId 不得成为交卷授权依据');
+      assert.match(byFakeId.reason, /授权失败/);
+      const byToken = await intent.execute(
+        { action: 'submit', id: a.id, result: '按口令交卷', token: row.submit_token }, {},
+      );
+      assert.equal(byToken.ok, true, byToken.reason);
+      assert.equal(byToken.auth, 'token', '拿不到会话 id 时，备路是实际生效的那条，且必须如实标出');
 
-      // ④ `execute` 抛 → 回 open + last_error + woken:false + stage:'dispatch'，痕迹清空
+      // ② 失败回执：一律先写库再派发，失败经 rollback 回 open + last_error，并清空痕迹字段。
+      const expectRolledBack = (failedRow, reasonPattern) => {
+        assert.equal(failedRow.state, 'open');
+        assert.equal(failedRow.child_session_id, null);
+        assert.equal(failedRow.submit_token, null);
+        assert.equal(failedRow.delegated_at, null);
+        assert.match(failedRow.last_error, reasonPattern);
+      };
+      const openTask = async (title) => {
+        const opened = await intent.execute({ action: 'open', title, criteria: '判据写清了' }, ROOT_LEAD);
+        assert.equal(opened.ok, true, opened.reason);
+        return opened.id;
+      };
+      const taskRow = (id) => one(
+        'SELECT state, child_session_id, submit_token, delegated_at, last_error FROM b_intents WHERE id = ?', id,
+      );
+
+      // ②' tools.execute 抛错
+      const b = await openTask('抛错任务');
       h.services.tools = { execute: async () => { throw new Error('宿主拒绝'); } };
-      const boom = await intent.execute({ action: 'delegate', id: b.id, seat_id: 'dg-p1' }, outerExec);
+      const boom = await intent.execute({ action: 'delegate', id: b, seat_id: 'dg-p1' }, outerExec);
       assert.equal(boom.ok, false);
       assert.equal(boom.woken, false);
       assert.equal(boom.state, 'open');
       assert.equal(boom.stage, 'dispatch');
-      const rb = one('SELECT state, last_error, child_session_id, submit_token FROM b_intents WHERE id = ?', b.id);
-      assert.equal(rb.state, 'open');
-      assert.match(rb.last_error, /派发失败：宿主拒绝/);
-      assert.equal(rb.child_session_id, null, '没真派出去就不许留 child_session_id');
-      assert.equal(rb.submit_token, null, '回 open 时备路凭据也要清掉（重派会换新的）');
+      assert.match(boom.reason, /派发失败：宿主拒绝/);
+      expectRolledBack(taskRow(b), /派发失败：宿主拒绝/);
 
-      // ⑤ 结果 `isError !== false` → 同样回 open（宿主说没成，我们不能当它成了）
-      h.services.tools = { execute: async () => ({ isError: true, error: { message: 'permission denied' } }) };
-      const denied = await intent.execute({ action: 'delegate', id: b.id, seat_id: 'dg-p1' }, outerExec);
+      // ②'' 缺 tools.execute（服务缺失 / execute 不是函数）→ 适配端口失败，同样回滚到 open
+      for (const missing of [undefined, {}, { execute: 'not-a-function' }]) {
+        const id = await openTask('缺工具任务');
+        h.services.tools = missing;
+        const noTools = await intent.execute({ action: 'delegate', id, seat_id: 'dg-p1' }, outerExec);
+        assert.equal(noTools.ok, false);
+        assert.equal(noTools.state, 'open');
+        assert.equal(noTools.stage, 'dispatch');
+        assert.equal(noTools.reason, '宿主未提供 tools.execute（无法走官方 subagent 工具）');
+        expectRolledBack(taskRow(id), /宿主未提供 tools\.execute（无法走官方 subagent 工具）/);
+      }
+
+      // ②''' 回执形状不可靠：results 长度≠1 / callId 对不上 / 顶层旧对象 / result undefined
+      const malformed = [
+        ['results 长度为 0', { results: [] }],
+        ['results 长度为 2', (input) => ({
+          results: [
+            { callId: input.calls[0].id, result: { isError: false, value: { sessionId: 'ignored-a' } } },
+            { callId: input.calls[0].id, result: { isError: false, value: { sessionId: 'ignored-b' } } },
+          ],
+        })],
+        ['callId 对不上', () => ({
+          results: [{ callId: 'not-mine', result: { isError: false, value: { sessionId: 'ignored-c' } } }],
+        })],
+        ['旧的顶层回执形状', { isError: false, value: { sessionId: 'ignored-d' } }],
+        ['匹配 callId 但 result 为 undefined', (input) => ({
+          results: [{ callId: input.calls[0].id, result: undefined }],
+        })],
+      ];
+      for (const [label, raw] of malformed) {
+        const id = await openTask(`畸形回执：${label}`);
+        h.services.tools = {
+          execute: async (input) => (typeof raw === 'function' ? raw(input) : raw),
+        };
+        const bad = await intent.execute({ action: 'delegate', id, seat_id: 'dg-p1' }, outerExec);
+        assert.equal(bad.ok, false, `${label} 不许当成功`);
+        assert.equal(bad.state, 'open');
+        assert.equal(bad.stage, 'dispatch');
+        assert.match(bad.reason, /宿主 subagent 工具未返回可靠成功：回执形状不可靠（results 长度不为 1 或 callId 对不上）/);
+        expectRolledBack(taskRow(id), /回执形状不可靠/);
+      }
+
+      // ②'''' 匹配 callId 的 isError:true → 取 error.message 原文，回滚清痕迹
+      const deniedTask = await openTask('宿主拒绝授权');
+      h.services.tools = {
+        execute: async (input) => ({
+          results: input.calls.map((call) => ({
+            callId: call.id,
+            result: { isError: true, error: { message: 'permission denied' } },
+          })),
+        }),
+      };
+      const denied = await intent.execute({ action: 'delegate', id: deniedTask, seat_id: 'dg-p1' }, outerExec);
       assert.equal(denied.ok, false);
       assert.equal(denied.state, 'open');
-      assert.match(one('SELECT last_error FROM b_intents WHERE id = ?', b.id).last_error, /宿主 subagent 工具未返回可靠成功：permission denied/);
+      assert.equal(denied.stage, 'dispatch');
+      assert.match(denied.reason, /宿主 subagent 工具未返回可靠成功：permission denied/);
+      expectRolledBack(taskRow(deniedTask), /宿主 subagent 工具未返回可靠成功：permission denied/);
 
-      // ⑥ 席位不存在 / 已归档 → 拒
+      // ②''''' 匹配 callId 但 isError 不为 false（例如没有 isError 字段）→ 不当成功，错误摘要可读
+      const weirdTask = await openTask('缺 isError 字段');
+      h.services.tools = {
+        execute: async (input) => ({
+          results: input.calls.map((call) => ({
+            callId: call.id,
+            result: { value: { sessionId: 'ignored-e' } },
+          })),
+        }),
+      };
+      const weird = await intent.execute({ action: 'delegate', id: weirdTask, seat_id: 'dg-p1' }, outerExec);
+      assert.equal(weird.ok, false);
+      assert.equal(weird.state, 'open');
+      assert.match(weird.reason, /宿主 subagent 工具未返回可靠成功：/);
+      expectRolledBack(taskRow(weirdTask), /宿主 subagent 工具未返回可靠成功：/);
+
+      // ③ 席位不存在 / 已归档 → 拒，且不叫宿主
       //   ⚠ 用**没有未结任务**的席位做归档样本：`archiveSeat` 现在会拦"还有未结任务的席位"，
       //     拿 dg-p1（它名下有 delegated 任务）来归档会被闸挡住。
-      h.services.tools = { execute: async () => ({ isError: false, value: { childId: 'session-y' } }) };
-      assert.match((await intent.execute({ action: 'delegate', id: b.id, seat_id: 'no-such' }, outerExec)).reason, /不存在/);
+      let seatCheckCalls = 0;
+      h.services.tools = {
+        execute: async (input) => {
+          seatCheckCalls += 1;
+          return {
+            results: input.calls.map((call) => ({ callId: call.id, result: { isError: false, value: {} } })),
+          };
+        },
+      };
+      assert.match((await intent.execute({ action: 'delegate', id: b, seat_id: 'no-such' }, outerExec)).reason, /不存在/);
       await openSeat('dg-p2');
       assert.equal((await org.execute({ action: 'archive', seat_id: 'dg-p2' }, asHost)).ok, true);
-      assert.match((await intent.execute({ action: 'delegate', id: b.id, seat_id: 'dg-p2' }, outerExec)).reason, /已归档/);
+      assert.match((await intent.execute({ action: 'delegate', id: b, seat_id: 'dg-p2' }, outerExec)).reason, /已归档/);
+      assert.equal(seatCheckCalls, 0, '席位校验不过不得调用宿主工具');
 
       // ⑦ 防漂移：首条消息里反引号包住的字段名，每个都必须是 intent 的参数
       const props = new Set(Object.keys(intent.parameters.properties));
@@ -2425,9 +2521,12 @@ test('生产入口：新增或修改岗位卡经 org reindex 后无需重启即�
   ]));
   const prompts = [];
   h.services.tools = {
-    execute: async (call) => {
-      prompts.push(call.arguments.prompt);
-      return { isError: false, value: { kind: 'activation', name: 'reindexed-child' } };
+    execute: async (input) => {
+      const results = input.calls.map((call) => {
+        prompts.push(JSON.parse(call.arguments).prompt);
+        return { callId: call.id, result: { isError: false, value: { kind: 'activation', name: 'reindexed-child' } } };
+      });
+      return { results };
     },
   };
 
@@ -2589,7 +2688,12 @@ test('生产入口：owner 审成员提交，Lead 审 owner 综合交卷并分�
   const asOwner = { agent: { session: { id: 'session-owner-window', header: { origin: 'subagent' } } } };
   const side = new DatabaseSync(dbFile);
   h.services.tools = {
-    execute: async () => ({ isError: false, value: { kind: 'activation', name: 'review-child' } }),
+    execute: async (input) => ({
+      results: input.calls.map((call) => ({
+        callId: call.id,
+        result: { isError: false, value: { kind: 'activation', name: 'review-child' } },
+      })),
+    }),
   };
   try {
     await org.execute({ action: 'open', seat_id: 'owner', post_id: 'plugin-eng', project_id: 'gameX' }, ROOT_LEAD);
@@ -2648,9 +2752,12 @@ test('生产入口：delegate 拦 blocked 席位，但不误伤 unverified 席�
   const asRoot = { agent: { session: { id: 'session-gate-root', header: {} } } };
   let hostCalls = 0;
   h.services.tools = {
-    execute: async () => {
-      hostCalls += 1;
-      return { isError: false, value: { kind: 'activation', name: 'gate-child' } };
+    execute: async (input) => {
+      const results = input.calls.map((call) => {
+        hostCalls += 1;
+        return { callId: call.id, result: { isError: false, value: { kind: 'activation', name: 'gate-child' } } };
+      });
+      return { results };
     },
   };
   try {

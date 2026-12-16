@@ -11,7 +11,9 @@ import {
 } from '../src/intents.js';
 
 const fresh = () => openIndex(':memory:');
-const toolsStub = () => ({ async execute() { return { isError: false, value: {} }; } });
+const delegateStub = () => ({
+  async delegate() { return { ok: true, value: { kind: 'activation', name: 'activation-fixture' } }; },
+});
 
 function addProject(db, projectId, ownerSeatId) {
   db.prepare(`
@@ -38,8 +40,7 @@ async function submitted(db, {
   const dispatched = await delegateIntent(db, { callerIsLead: true,
     id: opened.id,
     seatId: workerSeat,
-    tools: toolsStub(),
-    exec: {},
+    delegate: delegateStub().delegate,
     makeToken: () => token,
     hasSkills: false,
     now: 110,

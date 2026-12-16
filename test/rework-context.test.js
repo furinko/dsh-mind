@@ -11,12 +11,11 @@ import {
 } from '../src/intents.js';
 
 const fresh = () => openIndex(':memory:');
-const captureTools = (prompts) => ({
-  async execute(call) {
-    prompts.push(call.arguments.prompt);
-    return { isError: false, value: {} };
-  },
-});
+const captureDelegate = (prompts) => async (payload) => {
+  assert.deepEqual(Object.keys(payload).sort(), ['description', 'prompt']);
+  prompts.push(payload.prompt);
+  return { ok: true, value: { kind: 'activation', name: 'activation-fixture' } };
+};
 
 function addProject(db, projectId, ownerSeat) {
   db.prepare(`
@@ -36,8 +35,7 @@ test('普通席位自动携带 duties；首次派发不编造返工段，并保�
     const dispatched = await delegateIntent(db, {
       id: opened.id,
       seatId: 'dev',
-      tools: captureTools(prompts),
-      exec: {},
+      delegate: captureDelegate(prompts),
       makeToken: () => 'FIRST-TOKEN',
       hasSkills: false,
       now: 110,
@@ -67,8 +65,7 @@ test('项目 owner 派单自动携带分层验收边界', async () => {
     const dispatched = await delegateIntent(db, {
       id: opened.id,
       seatId: 'owner',
-      tools: captureTools(prompts),
-      exec: {},
+      delegate: captureDelegate(prompts),
       makeToken: () => 'OWNER-TOKEN',
       hasSkills: false,
       now: 210,
@@ -90,12 +87,11 @@ test('rejected→reopen→delegate 自动带最近拒收、refs 与新 token，�
     openSeat(db, { seat_id: 'dev', post_id: 'plugin-eng', project_id: 'gameX', roles: ['返工实现'] });
     const opened = openIntent(db, { title: '两轮交付', criteria: '解决拒收意见', now: 300 });
     const prompts = [];
-    const tools = captureTools(prompts);
+    const delegate = captureDelegate(prompts);
     const firstDispatch = await delegateIntent(db, {
       id: opened.id,
       seatId: 'dev',
-      tools,
-      exec: {},
+      delegate,
       makeToken: () => 'OLD-SECRET',
       hasSkills: false,
       now: 310,
@@ -128,8 +124,7 @@ test('rejected→reopen→delegate 自动带最近拒收、refs 与新 token，�
     const secondDispatch = await delegateIntent(db, {
       id: opened.id,
       seatId: 'dev',
-      tools,
-      exec: {},
+      delegate,
       makeToken: () => 'NEW-SECRET',
       hasSkills: false,
       now: 350,
@@ -163,8 +158,7 @@ test('坏 roles JSON 不让派活失败，也不伪造职责段', async () => {
     const dispatched = await delegateIntent(db, {
       id: opened.id,
       seatId: 'dev',
-      tools: captureTools(prompts),
-      exec: {},
+      delegate: captureDelegate(prompts),
       makeToken: () => 'SAFE-TOKEN',
       hasSkills: false,
       now: 410,

@@ -43,6 +43,8 @@ import { memoryHealth } from './health.js';
 import { continuationContext } from './continuation.js';
 import { callerIsRoot, callerSessionId } from './caller.js';
 import { executeDiscussion } from './discussions.js';
+import { toolOutput as out } from './host/tool-contract.js';
+import { invokeSubagent } from './host/delegate.js';
 import {
   discussionIntentFromMessage, discussionIntentFromPendingInbox, discussionReadOnlyGuard,
 } from './discussion-readonly.js';
@@ -77,18 +79,6 @@ function dbPath(ctx) {
   const home = process.env.DSH_HOME ?? `${homedir()}/.dsh`;
   return `${home}/mind-data/mind-index.db`;
 }
-
-/**
- * 转成宿主内容块。形状取自 `dsh-llm` 的 TextBlock：`{ type:'text', text }`。
- * @param {unknown} v
- * @returns {{type:'text', text:string}[]}
- */
-function text(v) {
-  return [{ type: 'text', text: typeof v === 'string' ? v : JSON.stringify(v, null, 2) }];
-}
-
-/** @param {object} schema */
-const out = (schema) => ({ schema, render: (_a, v) => text(v) });
 
 /**
  * 证据边的唯一工具 schema：字符串沿用旧格式，对象显式携带证据方向。
@@ -1139,9 +1129,12 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '', env = {
                 callerIsLead: caller.callerIsLead,
                 // 技能服务可能晚于插件加载，派活这一刻现场探测；blocked 判定不使用启动时旧快照。
                 hasSkills: Boolean(env.get?.('skills')),
-                // **走官方 `subagent` 工具**，不再自己 `agents.create`（手搓的必然缺 cwd）
-                tools: env.get?.('tools'),
-                exec: args2 ?? {},
+                // **走官方 `subagent` 工具**（唯一适配入口 src/host/delegate.js）；不再自己 `agents.create`。
+                // 发送形状、callId/agent/signal 由宿主适配函数负责；这里只注入业务端口。
+                delegate: (payload) => invokeSubagent(env.get?.('tools'), payload, {
+                  agent: args2?.agent,
+                  signal: args2?.signal,
+                }),
                 log: (m) => env.log?.(m),
               }),
             };

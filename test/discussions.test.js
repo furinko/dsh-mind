@@ -25,8 +25,17 @@ function project(db, id = 'p') {
 function successfulSubagent(calls) {
   return {
     async execute(input) {
+      // 当前宿主 ToolsService.execute 只接受 ToolBatchInput：直接解构 calls.map，
+      // 旧的平铺形状会在这里立刻抛 TypeError，而不是被测试桩放行。
+      const results = input.calls.map((call) => {
+        assert.equal(typeof call.arguments, 'string', 'ToolCallBlock.arguments 必须是 JSON 字符串');
+        return {
+          callId: call.id,
+          result: { isError: false, value: { kind: 'activation', name: 'activation-fixture' } },
+        };
+      });
       calls.push(input);
-      return { isError: false, value: {} };
+      return { results };
     },
   };
 }
@@ -200,10 +209,27 @@ test('指定就绪席位：delegate/submit 自动投影，同一 attempt 幂等�
     }, env, ROOT);
     assert.equal(reply.ok, true, reply.reason);
     assert.equal(reply.state, 'delegated');
+    assert.equal(reply.child, null);
     assert.equal(calls.length, 1);
-    assert.equal(calls[0].name, 'subagent');
-    assert.match(calls[0].arguments.prompt, /只读/);
-    assert.match(calls[0].arguments.prompt, /请只读评估这条项目讨论/);
+    const batch = calls[0];
+    assert.deepEqual(Object.keys(batch).sort(), ['agent', 'calls', 'signal']);
+    assert.equal(batch.agent, ROOT.agent, 'agent 必须来自 execute 第二参，不是工具 args 自报');
+    assert.equal(batch.signal, ROOT.signal);
+    assert.ok(Array.isArray(batch.calls));
+    assert.equal(batch.calls.length, 1);
+    assert.equal(batch.calls[0].name, 'subagent');
+    assert.equal(typeof batch.calls[0].arguments, 'string');
+    const payload = JSON.parse(batch.calls[0].arguments);
+    assert.deepEqual(Object.keys(payload).sort(), ['description', 'prompt']);
+    assert.match(payload.description, /^reader · /);
+    assert.match(payload.prompt, /只读/);
+    assert.match(payload.prompt, /请只读评估这条项目讨论/);
+    const dispatchedRow = db.prepare(
+      'SELECT state, child_session_id, last_error FROM b_intents WHERE id = ?',
+    ).get(reply.intentId);
+    assert.equal(dispatchedRow.state, 'delegated');
+    assert.equal(dispatchedRow.child_session_id, null, '成功派发也不从回执猜会话 id');
+    assert.match(dispatchedRow.last_error, /已派发；宿主未回传会话 id（子代理先绑定席位，之后按 seat 或 token 交卷）/);
 
     let view = await executeDiscussion(db, { action: 'list', project_id: 'p' }, env, ROOT);
     assert.deepEqual(view.entries.map((e) => [e.seq, e.kind, e.intentState]), [

@@ -5,6 +5,7 @@
 import { callerIsRoot, callerSessionId } from './caller.js';
 import { seatStatus } from './org.js';
 import { openIntent, delegateIntent } from './intents.js';
+import { invokeSubagent } from './host/delegate.js';
 import {
   appendDiscussionInTx, listDiscussionEntries, readDiscussionEntry, withDiscussionTx,
 } from './discussion-store.js';
@@ -231,8 +232,10 @@ async function dispatchReplyToSeat(db, { projectId, anchor, seatId, source, inpu
     callerSession: sessionId,
     callerIsLead: true,
     hasSkills: Boolean(env.get?.('skills')),
-    tools: env.get?.('tools'),
-    exec: args2 ?? {},
+    delegate: (payload) => invokeSubagent(env.get?.('tools'), payload, {
+      agent: args2?.agent,
+      signal: args2?.signal,
+    }),
     log: (message) => env.log?.(message),
   });
   entry = readDiscussionEntry(db, projectId, entry.seq);

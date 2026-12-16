@@ -14,6 +14,7 @@
  */
 import { randomBytes } from 'node:crypto';
 import { callerIsRoot, callerSessionId } from './caller.js';
+import { toolOutput } from './host/tool-contract.js';
 
 /** 工具 action 全集（顺序即 schema enum）。 */
 export const WORKFLOW_ACTIONS = [
@@ -1415,11 +1416,8 @@ export function workflowTool(db) {
       },
       required: ['action'],
     },
-    output: {
-      schema: { type: 'object' },
-      // 宿主契约：render 返回模型内容块数组；裸字符串会在 post-execute 钩子里被当数组调用 .some()。
-      render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }],
-    },
+    // 宿主契约唯一实现：render 返回模型内容块数组（见 src/host/tool-contract.js）。
+    output: toolOutput({ type: 'object' }),
     async execute(args, args2) {
       const a = isObj(args) ? args : {};
       const action = txt(a.action).toLowerCase();

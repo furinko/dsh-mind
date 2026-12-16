@@ -16,13 +16,16 @@ import {
 } from '../src/intents.js';
 
 const fresh = () => openIndex(':memory:');
-const toolsStub = () => ({
-  calls: 0,
-  async execute() {
-    this.calls++;
-    return { isError: false, value: {} };
-  },
-});
+const portStub = () => {
+  const port = {
+    calls: 0,
+    async delegate() {
+      port.calls += 1;
+      return { ok: true, value: { kind: 'activation', name: 'activation-fixture' } };
+    },
+  };
+  return port;
+};
 
 function addProject(db, projectId = 'gameX', ownerSeatId = 'owner', state = 'active') {
   db.prepare(`
@@ -37,12 +40,12 @@ function addSeat(db, seatId, projectId = 'gameX') {
 
 async function openAndDelegate(db, { title = '工作包', projectId, seatId = 'dev', now = 100, token = 'tok-1' } = {}) {
   const opened = openIntent(db, { callerIsLead: true, title, criteria: '可验收', projectId, now });
-  const tools = toolsStub();
+  const port = portStub();
   const delegated = await delegateIntent(db, { callerIsLead: true,
-    id: opened.id, seatId, tools, exec: {}, makeToken: () => token, hasSkills: false, now: now + 1,
+    id: opened.id, seatId, delegate: port.delegate, makeToken: () => token, hasSkills: false, now: now + 1,
   });
   assert.equal(delegated.ok, true, delegated.reason);
-  return { id: opened.id, token, tools };
+  return { id: opened.id, token };
 }
 
 test('完整返工链：open→delegate→submit→rejected→reopen→delegate→owner submit→Lead done', async () => {
@@ -65,9 +68,9 @@ test('完整返工链：open→delegate→submit→rejected→reopen→delegate�
     assert.equal(blocked.ok, true);
     assert.equal(blocked.state, 'open');
 
-    const tools = toolsStub();
+    const port = portStub();
     const firstDispatch = await delegateIntent(db, { callerIsLead: true,
-      id: opened.id, seatId: 'dev', tools, exec: {}, makeToken: () => 'tok-first', hasSkills: false, now: 1200,
+      id: opened.id, seatId: 'dev', delegate: port.delegate, makeToken: () => 'tok-first', hasSkills: false, now: 1200,
     });
     assert.equal(firstDispatch.ok, true, firstDispatch.reason);
     let current = getIntent(db, opened.id, { callerIsLead: true });
@@ -132,7 +135,7 @@ test('完整返工链：open→delegate→submit→rejected→reopen→delegate�
     assert.equal(current.attempts.length, 1, '重开不抹除上一轮');
 
     const secondDispatch = await delegateIntent(db, { callerIsLead: true,
-      id: opened.id, seatId: 'dev', tools, exec: {}, makeToken: () => 'tok-second', hasSkills: false, now: 1700,
+      id: opened.id, seatId: 'dev', delegate: port.delegate, makeToken: () => 'tok-second', hasSkills: false, now: 1700,
     });
     assert.equal(secondDispatch.ok, true, secondDispatch.reason);
 
@@ -221,13 +224,13 @@ test('项目校验、跨项目派单拒绝，以及 cancelled 与 rejected 的�
     assert.throws(() => openIntent(db, { callerIsLead: true, title: 'x', criteria: 'x', projectId: 'closedGame' }), /只有 active/);
 
     const opened = openIntent(db, { callerIsLead: true, title: '项目任务', criteria: 'x', projectId: 'gameX', now: 400 });
-    const tools = toolsStub();
+    const port = portStub();
     const mismatch = await delegateIntent(db, { callerIsLead: true,
-      id: opened.id, seatId: 'other', tools, exec: {}, hasSkills: false, now: 401,
+      id: opened.id, seatId: 'other', delegate: port.delegate, hasSkills: false, now: 401,
     });
     assert.equal(mismatch.ok, false);
     assert.match(mismatch.reason, /不能跨项目派发/);
-    assert.equal(tools.calls, 0, '项目不一致时不能叫宿主');
+    assert.equal(port.calls, 0, '项目不一致时不能叫宿主');
     assert.equal(getIntent(db, opened.id, { callerIsLead: true }).state, 'open');
 
     const cancelled = closeIntent(db, {
@@ -281,18 +284,127 @@ test('正交阻塞要求 Lead 与原因，block/unblock 不复制 Team 执行状
     const failed = await delegateIntent(db, { callerIsLead: true,
       id: opened.id,
       seatId: 'dev',
-      tools: { async execute() { throw new Error('host down'); } },
-      exec: {},
+      delegate: async () => { throw new Error('host down'); },
       hasSkills: false,
       now: 504,
     });
     assert.equal(failed.ok, false);
+    assert.equal(failed.woken, false);
+    assert.equal(failed.stage, 'dispatch');
+    assert.match(failed.reason, /派发失败：host down/);
     shown = getIntent(db, opened.id, { callerIsLead: true });
     assert.equal(shown.state, 'open');
     assert.equal(shown.delegatedAt, null);
     assert.equal(shown.blockedReason, '资源仍未准备好');
     assert.equal(shown.blockedAt, 503);
     assert.equal(shown.lastActivityAt, 504);
+    const failedRow = db.prepare(
+      'SELECT state, child_session_id, submit_token, delegated_at, last_error FROM b_intents WHERE id = ?',
+    ).get(opened.id);
+    assert.equal(failedRow.state, 'open');
+    assert.equal(failedRow.child_session_id, null);
+    assert.equal(failedRow.submit_token, null);
+    assert.equal(failedRow.delegated_at, null);
+    assert.match(failedRow.last_error, /派发失败：host down/);
+  } finally { db.close(); }
+});
+
+test('delegate 端口：成功只认 {ok:true}，回执夹带的 id 一律不采用，旧 tools/exec 入参不被读取', async () => {
+  const db = fresh();
+  try {
+    addSeat(db, 'dev', 'repos');
+    const opened = openIntent(db, {
+      callerIsLead: true, title: '不采信回执 id', criteria: '只信 bind/token', now: 700,
+    });
+    let called = 0;
+    let payload = null;
+    const result = await delegateIntent(db, {
+      callerIsLead: true,
+      id: opened.id,
+      seatId: 'dev',
+      makeToken: () => 'tok-ignore-id',
+      hasSkills: false,
+      now: 701,
+      // 旧机制字段即使被误传也无处可用：业务只认 delegate 端口。
+      tools: { async execute() { throw new Error('不得读取 tools'); } },
+      exec: { sessionId: 'session-fake', agent: { session: { id: 'session-fake' } } },
+      delegate: async (received) => {
+        called += 1;
+        payload = received;
+        return {
+          ok: true,
+          value: {
+            kind: 'activation', name: 'child-1',
+            sessionId: 'session-ignored-a', childSessionId: 'session-ignored-b', session_id: 'session-ignored-c',
+            childId: 'session-ignored-d', id: 'session-ignored-e',
+            child: { id: 'session-ignored-f', session: { id: 'session-ignored-g' } },
+            agent: { id: 'session-ignored-h', session: { id: 'session-ignored-i' } },
+            session: { id: 'session-ignored-j' },
+          },
+        };
+      },
+    });
+    assert.equal(result.ok, true, result.reason);
+    assert.equal(result.state, 'delegated');
+    assert.equal(result.woken, true);
+    assert.equal(result.child, null);
+    assert.equal(called, 1);
+    assert.deepEqual(Object.keys(payload).sort(), ['description', 'prompt']);
+    assert.match(payload.description, /^dev · /);
+    const row = db.prepare(
+      'SELECT state, child_session_id, delegated_at, submit_token, last_error FROM b_intents WHERE id = ?',
+    ).get(opened.id);
+    assert.equal(row.state, 'delegated');
+    assert.equal(row.child_session_id, null);
+    assert.equal(row.delegated_at, 701);
+    assert.equal(row.submit_token, 'tok-ignore-id');
+    assert.equal(row.last_error, '已派发；宿主未回传会话 id（子代理先绑定席位，之后按 seat 或 token 交卷）');
+  } finally { db.close(); }
+});
+
+test('delegate 端口缺失与失败返回：都给出可读失败并保持/回滚为 open', async () => {
+  const db = fresh();
+  try {
+    addSeat(db, 'dev', 'repos');
+    const opened = openIntent(db, {
+      callerIsLead: true, title: '端口失败收口', criteria: '回 open 且痕迹清空', now: 800,
+    });
+    const missing = await delegateIntent(db, {
+      callerIsLead: true, id: opened.id, seatId: 'dev', hasSkills: false, now: 801,
+    });
+    assert.equal(missing.ok, false);
+    assert.equal(missing.state, 'open');
+    assert.equal(missing.reason, '宿主未提供 tools.execute（无法走官方 subagent 工具）');
+    let row = db.prepare(
+      'SELECT state, child_session_id, submit_token, delegated_at, last_error FROM b_intents WHERE id = ?',
+    ).get(opened.id);
+    assert.equal(row.state, 'open');
+    assert.equal(row.last_error, null);
+    assert.equal(row.submit_token, null);
+
+    const reason = '宿主 subagent 工具未返回可靠成功：回执形状不可靠（results 长度不为 1 或 callId 对不上）';
+    const rejected = await delegateIntent(db, {
+      callerIsLead: true,
+      id: opened.id,
+      seatId: 'dev',
+      delegate: async () => ({ ok: false, error: reason }),
+      makeToken: () => 'tok-fail',
+      hasSkills: false,
+      now: 802,
+    });
+    assert.equal(rejected.ok, false);
+    assert.equal(rejected.state, 'open');
+    assert.equal(rejected.woken, false);
+    assert.equal(rejected.stage, 'dispatch');
+    assert.equal(rejected.reason, reason);
+    row = db.prepare(
+      'SELECT state, child_session_id, submit_token, delegated_at, last_error FROM b_intents WHERE id = ?',
+    ).get(opened.id);
+    assert.equal(row.state, 'open');
+    assert.equal(row.child_session_id, null);
+    assert.equal(row.submit_token, null);
+    assert.equal(row.delegated_at, null);
+    assert.equal(row.last_error, reason);
   } finally { db.close(); }
 });
 
