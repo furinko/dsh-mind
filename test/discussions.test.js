@@ -43,6 +43,7 @@ function successfulSubagent(calls) {
 
 function envWith(tools, { hasSkills = true } = {}) {
   return {
+    get: name => name === 'skills' && hasSkills ? { get: async () => undefined } : undefined,
     hasSkills: () => hasSkills,
     invokeSubagent: (payload, options) => invokeSubagent(tools, payload, options),
   };
@@ -192,6 +193,8 @@ test('指定就绪席位：delegate/submit 自动投影，同一 attempt 幂等�
     project(db);
     openSeat(db, { seat_id: 'reader', post_id: 'plugin-eng', project_id: 'p' });
     openSeat(db, { seat_id: 'other-project', post_id: 'plugin-eng', project_id: 'q' });
+    db.exec(`INSERT INTO b_evolve(key,value,updated_at) VALUES('posts.scanned',1,1),('skills.seen',1,1);
+      INSERT INTO b_posts(post_id,status,skills,scanned_at) VALUES('plugin-eng','ok','[]',1)`);
     const posted = await post(db, '请只读评估这条项目讨论');
     const calls = [];
     const env = envWith(successfulSubagent(calls));
@@ -319,6 +322,8 @@ test('reply 能力端口：hasSkills 缺失/false 按未就绪拒绝；缺或抛
     project(db);
     openSeat(db, { seat_id: 'reader', post_id: 'plugin-eng', project_id: 'p' });
     await post(db, '能力端口讨论');
+    db.exec(`INSERT INTO b_evolve(key,value,updated_at) VALUES('posts.scanned',1,1),('skills.seen',1,1);
+      INSERT INTO b_posts(post_id,status,skills,scanned_at) VALUES('plugin-eng','ok','[]',1)`);
     const calls = [];
     const noSkills = await executeDiscussion(db, {
       action: 'reply', project_id: 'p', seq: 1, seat_id: 'reader',
@@ -338,7 +343,7 @@ test('reply 能力端口：hasSkills 缺失/false 按未就绪拒绝；缺或抛
     // 能力对象缺 invokeSubagent：返回可读失败而不是抛，任务回滚到 open 且不留 delegated 痕迹。
     const missing = await executeDiscussion(db, {
       action: 'reply', project_id: 'p', seq: 1, seat_id: 'reader',
-    }, { hasSkills: () => true }, ROOT);
+    }, { ...envWith(undefined), invokeSubagent: undefined }, ROOT);
     assert.equal(missing.ok, false);
     assert.match(missing.reason, /宿主适配器未提供 invokeSubagent/);
     assert.equal(missing.state, 'open');
@@ -351,7 +356,7 @@ test('reply 能力端口：hasSkills 缺失/false 按未就绪拒绝；缺或抛
     const throwing = await executeDiscussion(db, {
       action: 'reply', project_id: 'p', seq: 1, seat_id: 'reader',
     }, {
-      hasSkills: () => true,
+      ...envWith(undefined),
       invokeSubagent() { throw new Error('端口同步爆炸'); },
     }, ROOT);
     assert.equal(throwing.ok, false);

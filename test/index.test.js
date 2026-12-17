@@ -123,6 +123,18 @@ function assertLosslessJson(value, path = '$') {
   assert.deepEqual(JSON.parse(JSON.stringify(value)), value, `${path} JSON 往返后发生值丢失或篡改`);
 }
 
+/** 通过真实注册的渲染器读取结果：必须是 content 块数组，text 块的文本可还原为同一业务值。 */
+function readRendered(def, args, value) {
+  const blocks = def.output.render(args, value);
+  assert.ok(Array.isArray(blocks), `${def.name} 的 render 必须返回 content 数组`);
+  assert.equal(blocks.length, 1, `${def.name} 的 render 应产出单个 text 块`);
+  assert.equal(blocks[0]?.type, 'text', `${def.name} 的 content 块类型必须是 text`);
+  assert.equal(typeof blocks[0].text, 'string', `${def.name} 的 text 块必须有 string text`);
+  const parsed = JSON.parse(blocks[0].text);
+  assert.deepEqual(parsed, value, `${def.name} 的渲染文本往返后必须等于 execute 结果`);
+  return parsed;
+}
+
 test('apply 注册 15 个原语，且都带 output {schema, render}', () => {
   const h = boot();
   assert.equal(h.tools.size, 15, '工具面含 discussion/document/promote/report/skill_mine/work_plan');
@@ -130,6 +142,9 @@ test('apply 注册 15 个原语，且都带 output {schema, render}', () => {
     assert.equal(typeof def.output.render, 'function', `${n} 缺 render`);
     assert.ok(def.output.schema, `${n} 缺 schema`);
     assert.ok(def.parameters, `${n} 缺 parameters`);
+    // 不止测"render 是函数"：逐个真调用 render，核对宿主 content 数组契约与 JSON 无损往返。
+    const sample = { ok: true, action: n, probe: '文本块与 JSON 往返', nested: { list: [1, '二', null, false] } };
+    readRendered(def, {}, sample);
   }
   assert.deepEqual([...h.tools.keys()].sort(), [
     'artifact', 'correct', 'delegate', 'discussion', 'document', 'forget', 'intent', 'org',
@@ -137,10 +152,46 @@ test('apply 注册 15 个原语，且都带 output {schema, render}', () => {
   ]);
 });
 
+test('【生产入口】intent 九个需 id 的操作缺 id 时错误回执无损、可渲染，原理由与权限不变', async () => {
+  const h = boot();
+  const intent = h.tools.get('intent');
+  const child = { agent: { session: { id: 'session-fixture-child', header: { origin: 'subagent' } } } };
+  for (const action of ['delegate', 'submit', 'reopen', 'block', 'unblock', 'team_link', 'team_links', 'show', 'close']) {
+    const r = await intent.execute({ action }, ROOT_LEAD);
+    assert.equal(r.ok, false, action);
+    assert.equal(r.action, action);
+    assert.match(r.reason, /id/i, `${action} 原有 id 错误提示应保留`);
+    assert.equal(Object.hasOwn(r, 'id'), false, `${action} 缺 id 时回执不得带 id: undefined`);
+    readRendered(intent, { action }, r);
+  }
+
+  // 提供过的 id 一律保留（包括空串/空白），不新增校验、不改原有理由。
+  for (const id of ['i_missing_fixture', '', '  ']) {
+    const r = await intent.execute({ action: 'show', id }, ROOT_LEAD);
+    assert.equal(r.ok, false);
+    assert.equal(Object.hasOwn(r, 'id'), true, '提供过的 id 必须保留');
+    assert.equal(r.id, id);
+    assert.match(r.reason, id.trim() ? /无此任务/ : /需要 id/);
+    readRendered(intent, { action: 'show', id }, r);
+  }
+
+  // 子代理被拒的 team_link：缺 id 不写 undefined；提供过的 id 保留；权限理由不变。
+  const denied = await intent.execute({ action: 'team_link' }, child);
+  assert.equal(denied.ok, false);
+  assert.equal(Object.hasOwn(denied, 'id'), false);
+  assert.match(denied.reason, /只允许.*根会话|只允许.*Lead/);
+  readRendered(intent, { action: 'team_link' }, denied);
+  const deniedWithId = await intent.execute({ action: 'team_link', id: 'i_team_fixture' }, child);
+  assert.equal(deniedWithId.ok, false);
+  assert.equal(deniedWithId.id, 'i_team_fixture');
+  assert.match(deniedWithId.reason, /只允许.*根会话|只允许.*Lead/);
+  readRendered(intent, { action: 'team_link', id: 'i_team_fixture' }, deniedWithId);
+});
+
 test('导出 name / inject 供宿主识别', () => {
   assert.equal(name, 'dsh-mind');
   // `webServer` 必进 inject：看板路由要经过它，未 inject 的服务 ctx.get() 拿不到，
-  // 而且不报错——看板会静默地"没挂上"（2026-12-01 真机 404 就是这么来的）。
+  // 而且不报错——看板路由未注册，访问时才会返回 404。
   assert.deepEqual(inject, ['tools', 'webServer']);
   // `skills` 仍**不许**进 inject：没装 dsh-skill 的 profile 会整个插件不加载
   assert.ok(!inject.includes('skills'), 'skills 必须软取，不许硬依赖');
@@ -169,10 +220,13 @@ test('生产入口：apply 同步执行看板注册，并把 disposer 交给 eff
   assert.deepEqual(disposed.sort(), ['/mind-board/action', '/mind-board/snapshot'], '两条路由各自的 disposer 都已交给 effect 并在卸载时调用');
 });
 
-test('生产入口：discussion 工具与 mind-discussion 命令共用操作，且不新增无鉴权写路由', async () => {
+test('生产入口：discussion 工具与 mind-discussion 命令共用操作，且不新增无鉴权写路由', async t => {
   const commands = [];
   const routes = [];
-  const h = boot({ services: {
+  const postsDir = mkPostsDir([{ id: 'plugin-eng' }]);
+  t.after(() => rmSync(postsDir, { recursive: true, force: true }));
+  const h = boot({ postsDir, services: {
+    skills: { get: async () => undefined },
     commands: { register(def) { commands.push(def); return () => {}; } },
     webServer: { register(route) { routes.push(route); return () => {}; } },
   } });
@@ -381,7 +435,7 @@ test('生产入口：有 skills 服务时，apply 把五张自产技能登记进
     assert.equal(typeof d.content, 'string');
     assert.ok(d.content.length > 100, `${d.name} 正文太短，等于没写`);
     // ⚠ **`source` 必填**，而且这条只有加载期才炸——列表期不校验，所以少了它
-    //   表现是"目录里有、点开报 source must be a string"。2026-11-30 真机撞过一次。
+    //   表现是"目录里有、点开报 source must be a string"。
     assert.equal(typeof d.source, 'string', `${d.name} 缺 source（宿主加载时会抛 source must be a string）`);
     assert.ok(d.source.length > 0, `${d.name} 的 source 是空串`);
   }
@@ -1679,7 +1733,8 @@ test('生产入口：P3 写矩阵拒绝子代理与缺会话，根 Lead 可 open
 
 test('生产入口：P3 show/team_links/list 共用 Lead、责任席位与项目 owner 读域', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'mind-p3-read-'));
-  const h = boot({ db: join(dir, 'idx.db'), postsDir: join(dir, 'no-posts') });
+  writeFileSync(join(dir, 'plugin-eng.md'), cardText({ id: 'plugin-eng' }));
+  const h = boot({ db: join(dir, 'idx.db'), postsDir: dir, services: { skills: { get: async () => undefined } } });
   const org = h.tools.get('org');
   const intent = h.tools.get('intent');
   const asRoot = { agent: { session: { id: 'session-p3-read-root', header: {} } } };
@@ -1811,9 +1866,8 @@ test('生产入口：P3 show/team_links/list 共用 Lead、责任席位与项目
  */
 // ── recall 的默认视角：不传 projects 时按本会话（席位 + 所在项目）补 ──
 //
-// 真机事故（2026-11-30）：同一个查询「记忆」，不带 projects 得 0 条、带 ["repos"] 得 3 条。
-// 原因是缺省 `projects: []` ⇒ 可见集只剩 org + seat:lead，而真库 64/70 条不在这两个集合里。
-// 最糟的是它**不报错**：目录层写着「记忆存量（全部 scope）…」，模型一搜却是空。
+// 忽略席位绑定、把缺省 projects 当成空数组，会导致目录层有项目记忆而查询结果为空。
+// 同一查询分别验证自动补全、显式覆盖和未绑定会话的可见范围。
 
 test('【生产入口】recall 不传 projects：已绑席位的会话自动补上席位与所属项目', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'mind-view-'));
@@ -1853,8 +1907,7 @@ test('【生产入口】recall 不传 projects：已绑席位的会话自动补�
 
 // ── 钉住（pinned）：从"列上有、入口没有"到"真的钉得住" ──
 //
-// 之前真库 pinned 恒为 0：`b_items.pinned` 有列、`headlines` 有渲染分支，
-// 但 `remember` 收不到这个参数，INSERT 里也写死 0 ⇒ 标题层「你钉住的」永远不出现。
+// 只有 `b_items.pinned` 列和 `headlines` 渲染分支还不够，`remember` 也必须接收并写入该参数。
 //
 // ⚠ 标题层走的是 `headlines(db, …)`（装配期同步函数），这里用 `h.dbFile` 另开一条只读连接
 //    去调它：不去改 `boot()` 的形状，也不假装那条路径是工具入口。
@@ -2619,8 +2672,10 @@ test('生产入口：新增或修改岗位卡经 org reindex 后无需重启即�
   }
 });
 
-test('生产入口：Project、控制面阻塞与一对多 Team 引用走通工具层', async () => {
-  const h = boot({ db: ':memory:', postsDir: join(tmpdir(), 'mind-project-no-posts') });
+test('生产入口：Project、控制面阻塞与一对多 Team 引用走通工具层', async t => {
+  const postsDir = mkPostsDir([{ id: 'plugin-eng' }]);
+  t.after(() => rmSync(postsDir, { recursive: true, force: true }));
+  const h = boot({ db: ':memory:', postsDir, services: { skills: { get: async () => undefined } } });
   const org = h.tools.get('org');
   const intent = h.tools.get('intent');
   const asRoot = { agent: { session: { id: 'session-project-lead', header: {} } } };
@@ -2681,7 +2736,8 @@ test('生产入口：Project、控制面阻塞与一对多 Team 引用走通工�
 test('生产入口：owner 审成员提交，Lead 审 owner 综合交卷并分别留审计', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'mind-owner-review-'));
   const dbFile = join(dir, 'idx.db');
-  const h = boot({ db: dbFile, postsDir: join(dir, 'no-posts') });
+  writeFileSync(join(dir, 'plugin-eng.md'), cardText({ id: 'plugin-eng' }));
+  const h = boot({ db: dbFile, postsDir: dir, services: { skills: { get: async () => undefined } } });
   const org = h.tools.get('org');
   const intent = h.tools.get('intent');
   const asRoot = { agent: { session: { id: 'session-review-lead', header: {} } } };
@@ -3314,7 +3370,7 @@ test('生产入口：根 Lead 可用 org post_create 按模板创建成员卡并
 test('生产入口：org project_bootstrap 一步创建岗位卡+负责人席位并开立项目；只允许根 Lead；可幂等重入', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'mind-bootstrap-'));
   const postsDir = join(dir, 'posts');
-  const h = boot({ db: join(dir, 'idx.db'), postsDir });
+  const h = boot({ db: join(dir, 'idx.db'), postsDir, services: { skills: { get: async () => undefined } } });
   t.after(() => { try { rmSync(dir, { recursive: true, force: true }); } catch { /* 句柄清理 */ } });
   await settle();
   const org = h.tools.get('org');

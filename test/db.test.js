@@ -57,7 +57,7 @@ test('v24 分词：中文段内 bigram，拉丁词/标识符整词，标点与�
 
 test('查询清洗：URL、Windows/POSIX 路径与围栏代码不进入词面查询；英文问话词剔除', () => {
   assert.equal(stripQueryPayload('https://github.com/MoyerZhang-Claude/link-downloader 值得使用吗').trim(), '值得使用吗');
-  assert.equal(stripQueryPayload('D:\\DSH插件开发\\dsh-mind\\src\\db.js 里 schema 版本的问题').trim(), '里 schema 版本的问题');
+  assert.equal(stripQueryPayload('D:\\示例工作区\\demo-app\\src\\db.js 里 schema 版本的问题').trim(), '里 schema 版本的问题');
   assert.ok(!stripQueryPayload('看下 /home/user/project/main.py 的报错').includes('project'));
   assert.equal(stripQueryPayload('```js\nconst x = 1;\n```\n这是什么').trim(), '这是什么');
   assert.deepEqual(selectQueryTerms('https://github.com/MoyerZhang-Claude/link-downloader 值得使用吗'), ['"值得"', '"得使"', '"使用"']);

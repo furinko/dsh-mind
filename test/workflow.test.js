@@ -1080,7 +1080,7 @@ test('promote：active 必填 projectId/reason；promoted 后 close 直接 done 
   looseCheck(closed);
 });
 
-test('workflowTool：仅根 Lead 可用；output.render 产出宿主内容块；snake/camel 入参都接受', async (t) => {
+test('workflowTool：仅根 Lead 可用；output.render 产出宿主 content 数组（文本为合法 JSON）；snake/camel 入参都接受', async (t) => {
   const db = memoryDb(t);
   const tool = workflowTool(db);
   assert.equal(tool.name, 'work_plan');

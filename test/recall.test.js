@@ -95,8 +95,8 @@ test('按 query 检索（中文 bigram 生效）', () => {
   db.close();
 });
 
-test('生产入口：带标点尾巴的真实查询不许让 recall 抛 FTS 语法错（P10 基线实测崩溃）', () => {
-  // 「现在应该做什么~」是 P10 从真实会话挖到的原话：selectQueryTerms 清洗后只剩 [做*, ~*]，
+test('生产入口：带尾部标点的查询不应让 recall 抛 FTS 语法错', () => {
+  // 若保留单字符标点，selectQueryTerms 清洗首个用例后会生成 [做*, ~*]，
   // ~* 不是合法 MATCH 片段 → byQuery 直接抛错（recall 这一路没有 catch 兜底）。
   // 函数级测试测不到这条——必须从 recall() 进。撤销 db.js queryTerms 的单字过滤必红。
   const db = fresh();
@@ -341,12 +341,10 @@ test('长查询末尾的意图词能进入真实召回路径', () => {
   db.close();
 });
 
-// ── 岗位级经验（`post:`）在项目视图里数得到、召回得到 ──
+// ── 岗位级经验（`post:`）投影到所属项目的计数，不扩大召回范围 ──
 //
-// 起因（2026-11-30 真库实测）：64 条里 27 条是 `post:plugin-eng`，而 `viewerScopes` 只给
-// 「org + 本项目 + 本席位 + 所属岗位」。栖息在某个项目、没绑席位的会话，**一条岗位级记忆都看不见**。
-// 修法是把 post 条目按 `owner` 额外投影进它所属项目（`vocabScopes`），**不动可见性规则**：
-// 「我的记忆分布」是经 viewer 过滤的视图，它必须数得到这些条目，否则会告诉模型"你没有这类记忆"。
+// `viewerScopes` 不因项目归属而授予岗位权限。`vocabScopes` 单独按 `owner` 补充项目计数，
+// 让项目视图能统计归属于本项目的岗位经验。
 
 test('岗位级经验按 owner 投影进所属项目：分布数得到它（可见性规则本身不改）', () => {
   const db = fresh();
@@ -357,9 +355,7 @@ test('岗位级经验按 owner 投影进所属项目：分布数得到它（可�
     kind: 'lesson', scope: 'post:plugin-eng', owner: 'project:repos', title: '部署前先跑回滚脚本',
   }).id;
 
-  // ⚠ **召回这条路径没有变**：按 `viewerScopes` 过滤，没绑席位的会话取不到 `post:` 条目
-  //   （那条规则是"项目内不串味"的地基，本次不动）。变的是**计数视图**——它是经 viewer
-  //   过滤的"我的记忆分布"，漏掉这 27 条就等于告诉模型"你没有这类记忆"。
+  // 该 viewer 未绑定席位且未开启组织级视角，查询仍按 `viewerScopes` 过滤岗位条目。
   const viaQuery = recall(db, { query: '部署', viewer }).items.map((x) => x.id);
   assert.ok(!viaQuery.includes(orgOwned), '没绑定席位的会话仍看不到岗位级条目（可见性规则未改）');
 
@@ -391,4 +387,223 @@ test('投影是单向的：项目内条目不会混进岗位计数', () => {
   const row = db.prepare("SELECT COUNT(*) AS n FROM b_vocab WHERE scope_kind = 'post'").get();
   assert.equal(Number(row.n), 0, 'project → post 方向不许投影（会把项目内的事泄露给岗位）');
   db.close();
+});
+
+// ── R1：精确标题不能被「只命中一个词的成熟条目」挤出；成熟度只在匹配相近时起作用 ──
+
+/** 同一项目内：一条观察级普通事实（标题精确/近似），一条只命中部分查询词的结论级经验。 */
+function seedMaturePartial(db, matureTitle, { facts = [] } = {}) {
+  const e1 = add(db, { scope: 'project:repos', title: '证据甲：流程复盘', outcome: 'success' }).id;
+  const e2 = add(db, { scope: 'project:repos', title: '证据乙：现场记录', outcome: 'success' }).id;
+  const mature = add(db, {
+    kind: 'lesson',
+    scope: 'project:repos',
+    title: matureTitle,
+    derivedFrom: [{ id: e1, polarity: 'supports' }, { id: e2, polarity: 'supports' }],
+  }).id;
+  const factIds = facts.map((title) => add(db, { scope: 'project:repos', title }).id);
+  return { mature, factIds };
+}
+
+test('R1：带 kinds 时，活跃且可见的精确标题不被只命中一词的结论级挤走（limit=1）', () => {
+  const db = fresh();
+  try {
+    const query = '发布窗口回滚检查';
+    const exact = add(db, { scope: 'project:repos', title: query }).id;
+    const { mature } = seedMaturePartial(db, '回滚演练记录');
+
+    const before = recall(db, { query, viewer: VIEWER });
+    assert.equal(before.items[0].id, exact, '前提：没有 kinds 时原词面序里精确标题在前');
+    assert.equal(before.items.find((x) => x.id === exact).stage, 'observed');
+    assert.equal(before.items.find((x) => x.id === mature).stage, 'concluded',
+      '前提：成熟条目确实是结论级，且只命中“回滚”一个词');
+
+    const one = recall(db, { query, viewer: VIEWER, kinds: kindsTable(), limit: 1 });
+    assert.equal(one.items.length, 1);
+    assert.equal(one.items[0].id, exact,
+      `limit=1 时不能只剩只命中一个词的成熟条目，实际 ${one.items[0].title}`);
+
+    const all = recall(db, { query, viewer: VIEWER, kinds: kindsTable(), limit: 8 });
+    assert.deepEqual(all.items.map((x) => x.id), [exact, mature],
+      '精确标题先于只命中一个词的结论级；两者都仍在结果里');
+  } finally { db.close(); }
+});
+
+test('R1：非精确条目不额外重排，仍沿用原有成熟度权重序', () => {
+  const db = fresh();
+  try {
+    const query = '发布窗口回滚';
+    const ordinary = add(db, { scope: 'project:repos', title: '发布窗口回滚检查' }).id;
+    const { mature } = seedMaturePartial(db, '发布窗口注意事项');
+    assert.notEqual(ordinary, mature);
+
+    const r = recall(db, { query, viewer: VIEWER, kinds: kindsTable(), limit: 2 });
+    assert.deepEqual(r.items.map((x) => x.id), [mature, ordinary],
+      '没有精确标题时，成熟度权重序保持不变；精确保护不扩散成非精确项的重排');
+  } finally { db.close(); }
+});
+
+test('R1：非精确且匹配程度相同时，成熟度仍决定顺序', () => {
+  const db = fresh();
+  try {
+    const query = '发布窗口回滚';
+    const ordinary = add(db, { scope: 'project:repos', title: '发布窗口回滚检查' }).id;
+    const { mature } = seedMaturePartial(db, '发布窗口回滚演练记录');
+    assert.notEqual(ordinary, mature);
+
+    const r = recall(db, { query, viewer: VIEWER, kinds: kindsTable(), limit: 2 });
+    assert.deepEqual(r.items.map((x) => x.id), [mature, ordinary],
+      '同为非精确命中时，结论级仍应排前');
+    assert.equal(r.items[0].stage, 'concluded');
+    assert.equal(r.items[1].stage, 'observed');
+  } finally { db.close(); }
+});
+
+test('R1 负例：active 但 outcome=corrected 的精确标题不被提升到结论级之前', () => {
+  const db = fresh();
+  try {
+    const query = '发布窗口回滚检查';
+    const corrected = add(db, {
+      scope: 'project:repos', title: query, outcome: 'corrected',
+    }).id;
+    const { mature } = seedMaturePartial(db, '回滚演练记录');
+
+    const one = recall(db, { query, viewer: VIEWER, kinds: kindsTable(), limit: 1 });
+    assert.deepEqual(one.items.map((x) => x.id), [mature],
+      '已被纠正的条目不能靠精确标题抢到首位');
+    const all = recall(db, { query, viewer: VIEWER, kinds: kindsTable(), limit: 8 });
+    const order = all.items.map((x) => x.id);
+    assert.ok(!order.includes(corrected) || order.indexOf(corrected) > order.indexOf(mature),
+      `corrected 若仍被返回，也只能排在有效结论之后，实际 ${order.join(',')}`);
+  } finally { db.close(); }
+});
+
+test('R1 负例：被取代/退役的精确标题不因排序修复重新进入召回', () => {
+  for (const state of ['superseded', 'retired']) {
+    const db = fresh();
+    try {
+      const query = '发布窗口回滚检查';
+      const gone = add(db, { scope: 'project:repos', title: query }).id;
+      const { mature } = seedMaturePartial(db, '回滚演练记录');
+      assert.equal(setState(db, gone, state).ok, true);
+
+      const r = recall(db, { query, viewer: VIEWER, kinds: kindsTable(), limit: 8 });
+      assert.deepEqual(r.items.map((x) => x.id), [mature],
+        `${state} 的精确标题不得被召回或被精确优先逻辑带回来`);
+    } finally { db.close(); }
+  }
+});
+
+test('R1 负例：其他项目的精确标题不因精确优先而扩大范围', () => {
+  const db = fresh();
+  try {
+    const query = '发布窗口回滚检查';
+    const viewer = { member: 'solo', projects: ['repos'] };
+    const other = add(db, { scope: 'project:other', title: query }).id;
+    const { mature } = seedMaturePartial(db, '回滚演练记录');
+
+    const r = recall(db, { query, viewer, kinds: kindsTable(), limit: 8 });
+    assert.deepEqual(r.items.map((x) => x.id), [mature],
+      '范围外的精确标题不能被带进当前 viewer 的结果');
+    assert.ok(!r.items.some((x) => x.id === other));
+  } finally { db.close(); }
+});
+
+// ── R2：limit 契约（有效正整数，默认 8，上限 32）与统一截断 ──
+
+function seedMany(db, n) {
+  const ids = [];
+  for (let i = 0; i < n; i++) {
+    const r = add(db, {
+      scope: 'project:repos', title: `归档记录第${i}号`, skipDedup: true,
+    });
+    assert.equal(r.ok, true, r.reason);
+    ids.push(r.id);
+  }
+  assert.equal(new Set(ids).size, n);
+  return ids;
+}
+
+test('R2：limit 只接受有效正整数；非法值回到默认 8，上限 32', () => {
+  const db = fresh();
+  try {
+    const ids = seedMany(db, 40);
+    const all32 = recall(db, { query: '归档记录', viewer: VIEWER, kinds: kindsTable(), limit: 32 });
+    assert.equal(all32.items.length, 32, '前提：命中超过 32 条，limit=32 截到 32');
+    assert.ok(all32.items.every((x) => ids.includes(x.id)));
+
+    for (const bad of [-1, -12, 0, 1.5, 2.9, NaN, Infinity, -Infinity, '3', null, {}, []]) {
+      const r = recall(db, { query: '归档记录', viewer: VIEWER, kinds: kindsTable(), limit: bad });
+      assert.equal(r.items.length, 8,
+        `limit=${String(bad)} 不是有效正整数，应回到默认 8，实际 ${r.items.length}`);
+    }
+    assert.equal(recall(db, { query: '归档记录', viewer: VIEWER, kinds: kindsTable(), limit: 3 }).items.length, 3);
+    assert.equal(recall(db, { query: '归档记录', viewer: VIEWER, kinds: kindsTable(), limit: 100 }).items.length, 32,
+      '超过上限仍截到 32');
+  } finally { db.close(); }
+});
+
+test('R2：不重排（无 kinds 或 kinds 整批非法）时也统一截断，非法 limit 同样兜底', () => {
+  const db = fresh();
+  try {
+    seedMany(db, 12);
+    const baseline = recall(db, { query: '归档记录', viewer: VIEWER, limit: 32 });
+    assert.equal(baseline.items.length, 12, '前提：12 条全部命中');
+    const baseIds = baseline.items.map((x) => x.id);
+
+    const dflt = recall(db, { query: '归档记录', viewer: VIEWER });
+    assert.equal(dflt.items.length, 8, '没给 kinds 也必须按默认 limit=8 截断');
+    assert.deepEqual(dflt.items.map((x) => x.id), baseIds.slice(0, 8), '不重排：只截断原序前 8 条');
+
+    for (const bad of [-1, 0, 1.5, NaN, Infinity]) {
+      const r = recall(db, { query: '归档记录', viewer: VIEWER, limit: bad });
+      assert.equal(r.items.length, 8, `无 kinds、limit=${String(bad)} 应回退默认 8`);
+      assert.deepEqual(r.items.map((x) => x.id), baseIds.slice(0, 8), '非法 limit 不得改变原序');
+    }
+
+    const badKinds = [{ kind: 'fact', stage: 'observed', weight: 'x' }];
+    const invalid = recall(db, { query: '归档记录', viewer: VIEWER, kinds: badKinds, limit: 5 });
+    assert.equal(invalid.items.length, 5, 'kinds 非法→不重排，但仍按 limit 截断');
+    assert.deepEqual(invalid.items.map((x) => x.id), baseIds.slice(0, 5));
+    assert.equal(recall(db, { query: '归档记录', viewer: VIEWER, kinds: badKinds, limit: -1 }).items.length, 8);
+
+  } finally { db.close(); }
+});
+
+test('R2：按 ids 显式读取未传 limit 时取全；截断不把真实 id 误报 missing，denied 仍单列', () => {
+  const db = fresh();
+  try {
+    const baseIds = seedMany(db, 12);
+    const plain = recall(db, { ids: baseIds });
+    assert.equal(plain.items.length, 12, '原「无 kinds 按 ids 取全」约定不得倒退为默认 8');
+    assert.deepEqual(plain.items.map((x) => x.id).sort(), [...baseIds].sort());
+
+    const rankedById = recall(db, { ids: baseIds, kinds: kindsTable() });
+    assert.equal(rankedById.items.length, 12, '带 kinds 的显式 ids 读取未传 limit 也不应默默缩到 8');
+    assert.deepEqual(rankedById.items.map((x) => x.id).sort(), [...baseIds].sort());
+
+    const missingId = 'i_not_exists_for_metadata';
+    const limited = recall(db, { ids: [...baseIds, missingId], kinds: kindsTable(), limit: 5 });
+    assert.equal(limited.items.length, 5, '显式 limit 仍限制返回条数');
+    assert.deepEqual(limited.missing, [missingId], '被 limit 截掉的 7 个真实 id 不是 missing');
+    assert.equal(limited.denied, undefined);
+
+    const limitedPlain = recall(db, { ids: [...baseIds, missingId], limit: 5 });
+    assert.equal(limitedPlain.items.length, 5);
+    assert.deepEqual(limitedPlain.missing, [missingId]);
+
+    const other = add(db, { scope: 'project:other', title: '范围外条目', skipDedup: true }).id;
+    const viewer = { member: 'solo', projects: ['repos'] };
+    const mixed = recall(db, {
+      ids: [...baseIds, missingId, other],
+      viewer,
+      enforceScope: true,
+      kinds: kindsTable(),
+      limit: 5,
+    });
+    assert.equal(mixed.items.length, 5);
+    assert.deepEqual(mixed.denied, [other], '越权 id 仍单独报 denied');
+    assert.deepEqual(mixed.missing, [missingId],
+      'missing 只看截断前真实存在且可见的候选：截断的可见 id 与 denied 都不混入');
+  } finally { db.close(); }
 });

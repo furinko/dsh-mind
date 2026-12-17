@@ -2,7 +2,7 @@
 
 Updated: 2026-12-08
 
-> P9b（多 Peer，2026-12-08，t-13）追加在文末「多 Peer 只读回复」一节；本文前面的“本切片只提供三件事”“不实现多 Peer”等描述是 **P9 当时**的范围，现状以文末一节为准。
+> P9b（多 Peer，2026-12-08）追加在文末「多 Peer 只读回复」一节；本文前面的“本切片只提供三件事”“不实现多 Peer”等描述是 **P9 当时**的范围，现状以文末一节为准。
 
 ## 范围
 
@@ -73,17 +73,17 @@ guard 放行 `read / read_image / glob / grep`、必要的 `org bind/list`、`in
 - 在线一致性备份：已完成；快照路径属本机运维记录，不写入仓库。
 - 备份时源库为 v14；源库与备份均 `integrity_check=ok`；`b_items` 及既有权威表逐项相等；`b_project_discussion` 在旧库中明确为“不适用（缺表）”，不是伪报 0 行。
 - `scripts/preflight-migrate.mjs` 只打开系统临时目录中的副本，v14 → v15 为 `pass` / exit 0；记忆 id、多重集 hash 与 vocab 均一致，源库未改。
-- desktop profile 的 `node_modules/dsh-mind` 已核实为 Junction，指向本仓库克隆目录（路径不入库）。
+- 重载前已核对 desktop profile 的插件加载位置与待验代码一致。
 - 2026-12-07 的 `include:dsh-mind` 禁用与启用均返回 `application=applied`、`warnings=[]`；没有重启整机。上述加载证据只对应当时的 v15；最终 v16 的备份/中态漂移与真实加载见下一节，不混为同一时点。
 - 重载后读取现有 Web GUI 同一地址的 `/mind-board/snapshot`，HTTP 200，`schemaVersion=15`，既有任务/席位/项目仍可见。
-- 根 Lead 随后通过真实 `discussion post` 在 `repos` 写入 `seq=1`，正文含唯一标记 `P9-LIVE-d2160978-001`；以同一 `client_id=p9-live-d2160978-001` 重发返回 `created=false` 且仍为 `seq=1`。art-p1 另用 `node:sqlite` **readOnly** 打开真库，实读 `user_version=15`、`repos` 仅 1 行，kind=discussion，dedup_key=`["client","p9-live-d2160978-001"]`；只读查询 exit 0，没有调用 `openIndex()`。这是真实工具发送与持久化证据，仍不是 GUI 点击证据。
+- 通过 `discussion post` 发送讨论，以相同 `client_id` 重发，返回 `created=false` 和原序号。另用 `node:sqlite` 只读核对 `kind=discussion` 与幂等键，确认未重复写入；查询 exit 0，没有调用 `openIndex()`。这验证了工具发送与持久化，不代表 GUI 点击已验证。
 
 ### 最终真实验收（2026-12-08，由 Lead/用户执行）
 
-- Lead 对最终代码提交 `0c7878f` 独立复跑 **439/439**、`SMOKE OK`。禁用→启用 `include:dsh-mind` 均 `application=applied`；`http://127.0.0.1:6028/mind-board/snapshot` 随后出现 `discussionSeq / discussionActivityAt`，证明最终 Host 而不是旧中态已加载。
-- **真实工具回复**：repos discussion `seq=1`（P9-LIVE-d2160978-001）→ t10 `dispatch seq=2` → `receipt seq=3`。回复确认看到唯一标记且未修改文件；重复 reply 返回 `existing=true / dispatched=false`，`after=3` 无新增；重载后原消息仍在。t10 已由 Lead close done。
-- **真实 GUI 回复**：用户在现有 6028 页面发送 `P9-GUI-001` → `discussion seq=4`；点击指定 art-p1 后形成 t11 `dispatch seq=5` → `receipt seq=6`，正文逐字为“已看到 P9-GUI-001”，`submitAuth=session`；刷新后原讨论与回复持久化，t11 已由 Lead close done。
-- art-p1 通过生产 `intent show` 读回 t10/t11 的结果、attempt=1 与 done 验收；再用 `node:sqlite` **readOnly** 独立读取真库，确认 `user_version=16`、repos 的讨论序号连续且每个意图只有一对 dispatch/receipt，receipt 原始 body 均为 NULL（正文继续由 attempts 投影）；八张权威表逐项一致。
+- Lead 对最终代码提交 `0c7878f` 独立复跑 **439/439**、`SMOKE OK`。禁用→启用 `include:dsh-mind` 均 `application=applied`；`/mind-board/snapshot` 随后出现 `discussionSeq / discussionActivityAt`，证明最终 Host 而不是旧中态已加载。
+- **真实工具回复**：讨论经 `discussion → dispatch → receipt` 完成只读回复，未修改文件；重复 reply 返回 `existing=true / dispatched=false`，以最后序号读取增量无新增；重载后原消息仍在。
+- **真实 GUI 回复**：发送讨论并点击指定席位后，时间线显示派发与回执，`submitAuth=session`；刷新后原讨论与回复仍在。
+- 通过生产 `intent show` 读回交卷结果、尝试记录与 `done` 状态。另用 `node:sqlite` 只读核对 v16：项目内序号连续，每次尝试只有一对 dispatch/receipt，receipt 原始 `body` 为 NULL（正文由 attempts 投影）；八张权威表逐项一致。
 - 2026-12-08 的在线备份已完成，备份时八表逐项一致（具体快照文件名不入库）。由于当时真库已被某个中态迁到 v16，副本预检按设计返回 exit 2（当前版本不重复迁移），**这不是 v15→v16 的 pass 证据**；最终 Host 的加载证据来自上述 applied 与新增字段实读。
 
 ## 尚未验证与后续阶段
@@ -92,7 +92,7 @@ guard 放行 `read / read_image / glob / grep`、必要的 `org bind/list`、`in
 - 非 ready、跨项目、未绑定、越权提交其他 intent、guard 安装失败与返工增量已有自动反例/生产入口用例；真实子代理与 GUI 的两次成功链路也已留证。
 - 本切片仍不实现订阅、私窗转发、随机出场或完整多人群聊平台。后续若需要更丰富能力，应先有新真实需求，不把当前验收结果冒充平台级覆盖。
 
-## 多 Peer 只读回复（P9b，2026-12-08，t-13）
+## 多 Peer 只读回复（P9b，2026-12-08）
 
 ### 能力
 
@@ -116,7 +116,7 @@ guard 放行 `read / read_image / glob / grep`、必要的 `org bind/list`、`in
 | 每席位独立 dispatch | `dispatchReplyToSeat()` → `appendDiscussionInTx()` | `submitIntent` 的 `projectDiscussionReceipt()`、时间线 GUI | 同上：断言 3 条 dispatch / 3 个不同 intent |
 | 同 seq+同席位幂等 | 既有最新 dispatch 查询 | 重放调用方 | 同上与 `坏席位整批拒发…` 用例 |
 
-### 已执行验证（2026-12-08，art-p1）
+### 已执行验证（2026-12-08）
 
 - 先红：实现前新增 3 条回归全部失败（`reply 需要 seat_id`），0/3。
 - 后绿：`node --test test/discussion-multi-peer.test.js` → 3/3。
@@ -124,7 +124,7 @@ guard 放行 `read / read_image / glob / grep`、必要的 `org bind/list`、`in
 - `node scripts/smoke.mjs` → `SMOKE OK`。
 - `node scripts/verify-profile-install.mjs --selftest` → `SELFTEST OK（13 个正反例）`。
 - `node --check src/index.js`、`node --check src/discussions.js`、`git diff --check` → exit 0。
-- 执行环境 Node **v24.22.3**（本机 `node` 不在 PATH，用绝对路径）。
+- 执行环境 Node **v24.22.3**。
 
 ### 未覆盖边界（不冒充完整多人群聊）
 
@@ -134,7 +134,7 @@ guard 放行 `read / read_image / glob / grep`、必要的 `org bind/list`、`in
 - 没有并发保护意义上的调度器：多席位是**顺序**派发（逐席位 await），派发耗时随席位数线性增长；真实多席位下的超时/重试行为未知。
 - 没有“取消整批”能力：某个席位失败后，已派出的席位任务照旧，需要逐个人工处理。
 
-## GUI 多选席位（P9c，2026-12-08，t-14）
+## GUI 多选席位（P9c，2026-12-08）
 
 > 上面 P9b 一节里“**GUI 没有多选**”那条描述已被本节取代；其余 P9b 结论不变。
 
@@ -160,7 +160,7 @@ guard 放行 `read / read_image / glob / grep`、必要的 `org bind/list`、`in
 | `discussion.dispatchedMulti` / `discussion.partialFailure` 文案 | `requestReply` 消费 `replyMany` 的 `results` | 状态行 / 告警行 | `全成功时状态行…`、`部分失败在 UI 点名…` |
 | 换代替换时释放 `inFlight.current` | `load` effect 的 cleanup | 下一次 `load()` 的单在途闸门 | `在飞时换代…inFlight 必须被释放` |
 
-### 已执行验证（2026-12-08，art-p1）
+### 已执行验证（2026-12-08）
 
 - 先红：实现前 `node --test test/discussion-multi-select-ui.test.js` → **0/5**（席位选择仍是单个 `<select>`，找不到 checkbox）。
 - 后绿：实现后 `node --test test/discussion-multi-select-ui.test.js` → **6/6**。
@@ -172,7 +172,7 @@ guard 放行 `read / read_image / glob / grep`、必要的 `org bind/list`、`in
   - effect cleanup 只 `generation++` 不置空 `inFlight.current` → 换代那条红。
 - 全量：`node --test "test/*.test.js"` → **448 pass / 0 fail**（442 基线 + 6 新增）。
 - `node scripts/smoke.mjs` → `SMOKE OK`。
-- 执行环境 Node **v26.13.1**（本机 `node` 不在 PATH，使用其绝对路径启动）。DOM 用 `linkedom 0.18.15`（devDependencies）。
+- 执行环境 Node **v26.13.1**。DOM 用 `linkedom 0.18.15`（devDependencies）。
 
 ### 未覆盖边界
 

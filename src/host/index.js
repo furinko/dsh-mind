@@ -11,7 +11,7 @@
  * 保持 P2a 语义；事件、命令、路由、身份等仍由组合根或既有模块处理，后续批次再迁入。
  */
 
-import { invokeSubagent as delegateSubagent } from './delegate.js';
+import { invokeSubagent as delegateSubagent, subagentContextProblem } from './delegate.js';
 
 const NO_SKILLS_SERVICE = '宿主无 skills 服务';
 const NO_SYSTEM_PROMPT_SERVICE = '宿主无 systemPrompt 服务';
@@ -199,4 +199,9 @@ export function createHostAdapter(ctx) {
 
     log,
   };
+}
+
+/** 组合根注入的只读预检；不缓存工具服务，不提前派发。 */
+export function checkSubagentContext(env, exec) {
+  return subagentContextProblem(env.get?.('tools'), exec);
 }

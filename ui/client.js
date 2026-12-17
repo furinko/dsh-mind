@@ -59,6 +59,14 @@ window.__ModuleLoader__.load({
         'discussion.replying': '正在请求只读回复…', 'discussion.loading': '读取讨论…',
         'discussion.noSession': '先打开一个根会话，再读取或发送讨论。',
         'discussion.noProject': '没有可显示的 Project。', 'discussion.noSeat': '本项目没有 ready 席位',
+        'discussion.snapshot': '席位状态取自最近一次核验，实际派单时按所在会话复查。',
+        'discussion.ownerAbsent': '负责人 {owner} 在本项目无活跃席位。请先用 org open 恢复席位。',
+        'discussion.ownerPending': '负责人 {owner} 的技能待复验{detail}。',
+        'discussion.ownerUnverified': '负责人 {owner} 尚未校验{detail}。',
+        'discussion.ownerBlocked': '负责人 {owner} 不可用{detail}。请检查岗位卡或技能调用权限。',
+        'discussion.recheck': '暂停派单。请在对应根会话执行 org reindex，再点看板顶部「刷新」。',
+        'discussion.reopenFailed': '未能重开 {id}：{reason}',
+        'discussion.reopenNoRoot': '请打开对应的在线根会话，执行 org reindex，再点看板顶部「刷新」后重试。',
         'discussion.discussion': '讨论', 'discussion.dispatch': '派发', 'discussion.receipt': '回复',
         'discussion.refresh': '刷新并对账', 'discussion.entries': '条', 'discussion.readOnly': '项目已关闭；时间线只读。',
         'discussion.sent': '讨论已发送。', 'discussion.dispatched': '已派发；活动变化会自动对账，也可手动刷新。',
@@ -73,6 +81,14 @@ window.__ModuleLoader__.load({
         'discussion.replying': 'Requesting a read-only reply…', 'discussion.loading': 'Loading discussions…',
         'discussion.noSession': 'Open a root session before reading or posting.',
         'discussion.noProject': 'No Project to display.', 'discussion.noSeat': 'No ready seat in this project',
+        'discussion.snapshot': 'Seat status reflects the last check. Dispatch verifies it again in the current session.',
+        'discussion.ownerAbsent': 'Owner {owner} has no active seat in this project. Restore the seat with org open first.',
+        'discussion.ownerPending': 'Skills for owner {owner} need rechecking{detail}.',
+        'discussion.ownerUnverified': 'Owner {owner} has not been verified{detail}.',
+        'discussion.ownerBlocked': 'Owner {owner} is unavailable{detail}. Check the post or skill permissions.',
+        'discussion.recheck': 'Dispatch paused. Run org reindex in the corresponding root session, then click Refresh at the top of the board.',
+        'discussion.reopenFailed': 'Could not reopen {id}: {reason}',
+        'discussion.reopenNoRoot': 'Open the corresponding live root session, run org reindex, then click Refresh at the top of the board and retry.',
         'discussion.discussion': 'Discussion', 'discussion.dispatch': 'Dispatch', 'discussion.receipt': 'Reply',
         'discussion.refresh': 'Refresh and reconcile', 'discussion.entries': 'entries',
         'discussion.readOnly': 'This project is closed; its timeline is read-only.',
@@ -407,7 +423,18 @@ window.__ModuleLoader__.load({
       })));
     }
 
-    function NowTab({ data, sessionId, runBoardAction, onRefresh, action }) {
+    function ownerNotice(data, project, t) {
+      if (project?.state !== 'active' || project.ownerReady !== false) return '';
+      const owner = project.owner ?? '—';
+      const seat = data.people?.seats?.find(s => s.project === project.projectId && s.seatId === owner);
+      const key = !seat ? 'ownerAbsent' : seat.state === 'blocked' ? 'ownerBlocked'
+        : seat.state === 'pending' ? 'ownerPending' : 'ownerUnverified';
+      const names = seat?.skills?.filter(s => s.resolved === (seat.state === 'blocked' ? false : null)).map(s => s.name);
+      const detail = seat?.reasons?.join(' · ') || names?.join(', ');
+      return `${t(`discussion.${key}`, { owner, detail: detail ? ` (${detail})` : '' })} ${t('discussion.recheck')}`;
+    }
+
+    function NowTab({ data, sessionId, runBoardAction, onRefresh, action, t: translate }) {
       const { busy, error, notice, rejecting, rejectNote, setBusy, setError, setNotice, setRejecting, setRejectNote } = action;
       const now = data && data.now;
       if (!now) return h(Empty, { icon: 'alert' }, '没有读到任务与席位数据');
@@ -419,13 +446,16 @@ window.__ModuleLoader__.load({
       const seats = now.seats || [];
 
       async function act(taskId, input, okMessage) {
+        const fail = reason => setError(input.action === 'reopen'
+          ? { taskId, message: translate('discussion.reopenFailed', { id: taskId, reason }) }
+          : { message: reason });
+        setNotice(null);
         if (!sessionId || typeof runBoardAction !== 'function') {
-          setError('当前没有可执行 Host 命令的根会话，操作未发送');
+          fail(input.action === 'reopen' ? translate('discussion.reopenNoRoot') : '当前没有可执行 Host 命令的根会话，操作未发送');
           return;
         }
         setBusy(`${input.action}:${taskId}`);
         setError(null);
-        setNotice(null);
         let result;
         try {
           result = await runBoardAction(sessionId, input);
@@ -434,7 +464,7 @@ window.__ModuleLoader__.load({
         }
         setBusy(null);
         if (!result?.ok) {
-          setError(result?.reason ?? '操作失败');
+          fail(result?.reason ?? '操作失败');
           return;
         }
         setNotice(typeof okMessage === 'function' ? okMessage(result) : okMessage);
@@ -444,7 +474,7 @@ window.__ModuleLoader__.load({
       }
 
       return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 16 } },
-        error ? h(Banner, { tone: 'danger', role: 'alert' }, error) : null,
+        error && !error.taskId ? h(Banner, { tone: 'danger', role: 'alert' }, error.message) : null,
         notice ? h(Banner, { tone: 'success', role: 'status' }, notice) : null,
 
         h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(152px, 1fr))', gap: 10 } },
@@ -537,7 +567,8 @@ window.__ModuleLoader__.load({
               h('span', { style: { fontFamily: T.mono, fontSize: 11, color: T.text3 } }, t.id),
               h('span', { style: { fontSize: 13, fontWeight: 600, color: T.text } }, t.title),
               t.seat ? h(Badge, { tone: 'neutral' }, t.seat) : null),
-            t.lastNote ? h('div', { style: { fontSize: 11.5, color: T.text2, lineHeight: 1.55 } }, `打回理由：${t.lastNote}`) : null),
+            t.lastNote ? h('div', { style: { fontSize: 11.5, color: T.text2, lineHeight: 1.55 } }, `打回理由：${t.lastNote}`) : null,
+            error?.taskId === t.id ? h(Banner, { tone: 'danger', role: 'alert', style: { overflowWrap: 'anywhere' } }, error.message) : null),
           h(Button, {
             variant: 'secondary', size: 'sm', icon: 'undo', 'data-mind-action': 'reopen', 'data-intent-id': t.id,
             disabled: Boolean(busy), onClick: () => act(t.id, { action: 'reopen', id: t.id }, () => `已重开 ${t.id}，可重新派活`),
@@ -578,7 +609,9 @@ window.__ModuleLoader__.load({
             h('div', { style: { fontSize: 12.5, color: T.text2, lineHeight: 1.6, overflowWrap: 'anywhere' } }, p.goal),
             p.nextAction ? h('div', { style: { fontSize: 12, color: T.text, lineHeight: 1.55, background: T.layer2, borderRadius: T.radiusSm, padding: '6px 9px' } }, `下一步：${p.nextAction}`) : null,
             h('div', { style: { display: 'flex', gap: 12, flexWrap: 'wrap', fontSize: 11.5, color: T.text3 } },
-              h('span', null, `负责人 ${p.owner ?? '—'}`),
+              p.state === 'active' && p.ownerReady === false
+                ? h('span', { style: { color: T.warn, overflowWrap: 'anywhere' } }, ownerNotice(data, p, translate))
+                : h('span', null, `负责人 ${p.owner ?? '—'}`),
               h('span', null, `未结 ${p.openTasks ?? 0} 条`)))))),
 
         h(Panel, { title: '席位', icon: 'people', subtitle: seats.length > 0 ? `${seats.length} 个活跃席位` : '本机没有活跃席位' },
@@ -705,7 +738,7 @@ window.__ModuleLoader__.load({
       }
       const seatCard = (s) => {
         const skills = Array.isArray(s.skills) ? s.skills : [];
-        const meta = `${s.post} · ${s.state} · ${bindingLabel(s)}${skills.length ? ` · ${skills.map((k) => `${k.name}${k.resolved ? '' : '(缺)'}`).join(' ')}` : ''}`;
+        const meta = `${s.post} · ${s.state} · ${bindingLabel(s)}${skills.length ? ` · ${skills.map(k => k.name).join(' ')}` : ''}`;
         return h(Card, {
           key: `${s.project}/${s.seatId}`, 'data-mind-seat': `${s.project}/${s.seatId}`,
           style: { display: 'flex', alignItems: 'flex-start', gap: 10, padding: '10px 12px' },
@@ -720,7 +753,8 @@ window.__ModuleLoader__.load({
             h(Badge, { tone: bindingTone(s), dot: true }, bindingLabel(s))),
           h('div', { style: { fontSize: 11.5, color: T.text2, lineHeight: 1.55 } }, meta),
           skills.length > 0 ? h('div', { style: { display: 'flex', gap: 5, flexWrap: 'wrap' } },
-            skills.map((k) => h(Badge, { key: k.name, tone: k.resolved ? 'success' : 'danger' }, `${k.name}${k.resolved ? '' : ' 缺失'}`))) : null,
+            skills.map((k) => h(Badge, { key: k.name, tone: k.resolved == null ? 'warn' : k.resolved ? 'success' : 'danger' },
+              `${k.name}${k.resolved == null ? ' 待复验' : k.resolved ? '' : ' 缺失或不可调用'}`))) : null,
           Array.isArray(s.reasons) && s.reasons.length > 0
             ? h('div', { style: { fontSize: 11.5, color: T.text3, lineHeight: 1.55 } }, s.reasons.join('；'))
             : null));
@@ -775,7 +809,7 @@ window.__ModuleLoader__.load({
       return String(text).replace(/\{(\w+)\}/g, (all, name) => (name in params ? String(params[name]) : all));
     }
 
-    function DiscussionTab({ data, sessionId, runDiscussion, t }) {
+    function DiscussionTab({ data, sessionId, runDiscussion, t, refreshId }) {
       const projects = data?.now?.projects ?? [];
       const seats = data?.now?.seats ?? [];
       const [projectId, setProjectId] = React.useState(projects[0]?.projectId ?? '');
@@ -791,7 +825,7 @@ window.__ModuleLoader__.load({
       const [clientId, setClientId] = React.useState(newClientId);
       const [busy, setBusy] = React.useState(null);
       const [loading, setLoading] = React.useState(false);
-      const [error, setError] = React.useState(null);
+      const [failure, setError] = React.useState(null);
       const [notice, setNotice] = React.useState(null);
       const after = React.useRef(0);
       const generation = React.useRef(0);
@@ -816,7 +850,16 @@ window.__ModuleLoader__.load({
       React.useEffect(() => {
         if (!projects.some((p) => p.projectId === projectId)) setProjectId(projects[0]?.projectId ?? '');
       }, [projects, projectId]);
-      const readySeats = seats.filter((s) => s.project === projectId && s.state === 'ready');
+      const ownerWarning = ownerNotice(data, selectedProject, t);
+      // 只作废之前的派单拒绝；不能重建 load、释放在途闸门或抹掉读取/发言错误。
+      const canReply = canWrite && !ownerWarning;
+      const replyGeneration = React.useRef(0);
+      const error = failure?.reply != null ? (canReply ? failure.reply : null) : failure;
+      React.useEffect(() => {
+        if (!canReply) replyGeneration.current++;
+        setError(previous => previous?.reply != null ? null : previous);
+      }, [canReply, refreshId]);
+      const readySeats = selectedProject?.state !== 'active' || ownerWarning ? [] : seats.filter((s) => s.project === projectId && s.state === 'ready');
       const readyIds = readySeats.map((s) => s.seatId);
       // 只保留仍在本项目 ready 列表里的选中项（席位变得不 ready 时不假装还选中）。
       const selectedSeatIds = seatIds.filter((id) => readyIds.includes(id));
@@ -929,6 +972,10 @@ window.__ModuleLoader__.load({
         const targets = selectedSeatIds;
         if (targets.length === 0 || busy || !canWrite) return;
         const context = { projectId, sessionId };
+        const ticket = replyGeneration.current;
+        const fail = message => {
+          if (ticket === replyGeneration.current) setError({ reply: message });
+        };
         setBusy(`reply:${seq}`); setError(null); setNotice(null);
         let result;
         try {
@@ -949,13 +996,13 @@ window.__ModuleLoader__.load({
         if (results) {
           for (const row of results) { if (row?.ok && row.dispatchSeq) accept({ ...row, kind: 'dispatch', seq: row.dispatchSeq, projectId }); }
           if (failed.length > 0) {
-            setError(t('discussion.partialFailure', {
+            fail(t('discussion.partialFailure', {
               failed: failed.map((row) => `${row.seatId}（${row.reason ?? '未知原因'}）`).join('、'),
             }));
             return;
           }
         } else if (!result?.ok) {
-          setError(result?.reason ?? '派发失败');
+          fail(result?.reason ?? '派发失败');
           return;
         }
         if (existing.length === results.length) {
@@ -989,7 +1036,7 @@ window.__ModuleLoader__.load({
               disabled: loading || !projectId || !sessionId || Boolean(busy),
             }, loading ? t('discussion.loading') : t('discussion.refresh'))),
         },
-        h('div', {
+        selectedProject?.state === 'active' ? h('div', {
           style: {
             display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center', padding: '8px 10px', borderRadius: T.radiusSm,
             background: T.layer2, border: `1px solid ${T.border}`,
@@ -1001,7 +1048,8 @@ window.__ModuleLoader__.load({
         },
         h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: 5, color: T.text3 } },
           h(Icon, { name: 'people', size: 13 }), t('discussion.readySeat')),
-        readySeats.length === 0 ? h('span', { style: { color: T.text3 } }, t('discussion.noSeat')) : readySeats.map((s) => {
+        readySeats.length === 0 ? h('span', { style: { color: ownerWarning ? T.warn : T.text3, overflowWrap: 'anywhere' } },
+          ownerWarning || t('discussion.noSeat')) : readySeats.map((s) => {
           const checked = selectedSeatIds.includes(s.seatId);
           return h('label', {
             key: s.seatId, 'data-mind-discussion-seat-label': true,
@@ -1019,7 +1067,7 @@ window.__ModuleLoader__.load({
               : [...current, s.seatId])),
             style: { margin: 0, accentColor: T.brand },
           }), s.seatId);
-        }))),
+        }))) : null,
 
         !sessionId ? h('p', { role: 'note', style: { margin: 0, fontSize: 12, color: T.text3 } }, t('discussion.noSession')) : null,
         selectedProject && selectedProject.state !== 'active' ? h('p', { role: 'note', style: { margin: 0, fontSize: 12, color: T.warn } }, t('discussion.readOnly')) : null,
@@ -1530,6 +1578,7 @@ window.__ModuleLoader__.load({
     function BoardView(props) {
       const [state, setState] = React.useState({ status: 'idle', data: null, error: null });
       const [loading, setLoading] = React.useState(false);
+      const [refreshId, setRefreshId] = React.useState(0);
       const [tab, setTab] = React.useState('now');
       const [query, setQuery] = React.useState('');
       const [busy, setBusy] = React.useState(null);
@@ -1552,7 +1601,7 @@ window.__ModuleLoader__.load({
       const alive = React.useRef(true);
       const inflight = React.useRef(null);
 
-      const load = React.useCallback(async () => {
+      const load = React.useCallback(async (manual = false) => {
         if (inflight.current) inflight.current.abort();
         const ctl = new AbortController();
         inflight.current = ctl;
@@ -1560,6 +1609,11 @@ window.__ModuleLoader__.load({
         try {
           const r = await readSnapshot(query || undefined, ctl.signal);
           if (!alive.current || ctl.signal.aborted) return;
+          // 两次快照间可能已拒绝又恢复。仅顶部主动刷新成功时换代，不让定时轮询冲掉反馈。
+          if (r.ok && manual) {
+            setRefreshId(id => id + 1);
+            setActionError(previous => previous?.taskId ? null : previous);
+          }
           setState(r.ok
             ? { status: 'ready', data: r.value, error: null }
             : { status: 'error', data: null, error: r.error });
@@ -1624,9 +1678,10 @@ window.__ModuleLoader__.load({
             h('div', { style: { minWidth: 0 } },
               h('h1', { style: { margin: 0, fontSize: 18, lineHeight: '24px', fontWeight: 650, letterSpacing: 0.2, color: T.text } }, '心智看板'),
               h('div', { style: { fontSize: 11.5, color: T.text3, marginTop: 2 } },
-                data ? `schema v${data.schemaVersion} · 更新于 ${ago(data.at)}` : '还没有读到数据'))),
+                data ? `schema v${data.schemaVersion} · 更新于 ${ago(data.at)}` : '还没有读到数据',
+                data && ['now', 'discussion', 'people'].includes(tab) ? ` · ${translate('discussion.snapshot')}` : null))),
           h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, flex: '0 0 auto' } },
-            h(Button, { variant: 'secondary', size: 'sm', icon: 'refresh', onClick: load, disabled: loading }, loading ? '刷新中…' : '刷新'),
+            h(Button, { variant: 'secondary', size: 'sm', icon: 'refresh', onClick: () => load(true), disabled: loading }, loading ? '刷新中…' : '刷新'),
             close ? h(Button, { variant: 'ghost', size: 'sm', onClick: close }, '回到对话') : null)),
 
         h('nav', {
@@ -1662,14 +1717,14 @@ window.__ModuleLoader__.load({
         h('div', { style: { maxWidth: 1120, width: '100%', margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 14 } },
           !data && state.status !== 'error' ? empty('打开后正在读取本机 mind-data…') : null,
           data ? (tab === 'now' ? h(NowTab, {
-            data, sessionId, runBoardAction: props.runBoardAction, onRefresh: load,
+            data, sessionId, runBoardAction: props.runBoardAction, onRefresh: load, t: translate,
             action: {
               busy, error: actionError, notice, rejecting, rejectNote,
               setBusy, setError: setActionError, setNotice, setRejecting, setRejectNote,
             },
           })
             : tab === 'discussion' ? h(DiscussionTab, {
-              data, sessionId, runDiscussion: props.runDiscussion, t: translate,
+              data, sessionId, runDiscussion: props.runDiscussion, t: translate, refreshId,
             })
               : tab === 'memory' ? h(MemoryTab, {
                 data, query, onSearch: setQuery,
@@ -1733,7 +1788,8 @@ window.__ModuleLoader__.load({
             const res = await fetch(BOARD_ACTION_PATH, {
               method: 'POST',
               headers: { 'content-type': 'application/json', accept: 'application/json' },
-              body: JSON.stringify(input ?? {}),
+              body: JSON.stringify(input?.action === 'reopen' || /^(post|seat)_skill_/.test(input?.action)
+                ? { ...input, skillSessionId: sessionId } : input ?? {}),
             });
             let data = null;
             try { data = await res.json(); } catch { data = null; }

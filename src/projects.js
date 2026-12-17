@@ -18,6 +18,7 @@
  *
  * @module mind/projects
  */
+import { seatProblem } from './org.js';
 
 /** 项目状态。done/cancelled 可由 Lead 带理由重开，历史通过事件表保留。 */
 export const PROJECT_STATES = ['active', 'done', 'cancelled'];
@@ -60,6 +61,8 @@ export function openProject(db, input = {}) {
     );
   }
 
+  const problem = seatProblem(db, projectId, ownerSeatId, input.readiness, '负责人席位');
+  if (problem) throw new Error(problem);
   const existing = db.prepare('SELECT goal, owner_seat_id, state FROM b_projects WHERE project_id = ?').get(projectId);
   if (existing) {
     // 幂等只对"完全同义"成立。**state 不参与比较**：一个已 done 的项目重开同一条定义，
@@ -84,6 +87,7 @@ export function openProject(db, input = {}) {
       INSERT INTO b_projects(project_id, goal, owner_seat_id, state, created_at, closed_at)
       VALUES(?, ?, ?, 'active', ?, NULL)
     `).run(projectId, goal, ownerSeatId, now);
+    db.prepare('DELETE FROM b_evolve WHERE key = ?').run(`project.preparing:${projectId}`);
     appendEvent(db, {
       projectId, action: 'opened', verdict: null, note: null,
       actorSessionId: input.actor_session_id ?? null, now,
@@ -414,7 +418,7 @@ export function reopenProject(db, input = {}) {
     throw new Error(`项目 ${projectId} 的重开必须给 reason——重开一个已结案的项目，是唯一必须交代理由的转换`);
   }
 
-  const row = db.prepare('SELECT state FROM b_projects WHERE project_id = ?').get(projectId);
+  const row = db.prepare('SELECT state, owner_seat_id FROM b_projects WHERE project_id = ?').get(projectId);
   if (!row) throw new Error(`项目 ${projectId} 不存在`);
   if (row.state === 'active') {
     throw new Error(`项目 ${projectId} 本来就是 active，不需要重开`);
@@ -422,6 +426,9 @@ export function reopenProject(db, input = {}) {
   if (!CLOSE_VERDICTS.includes(row.state)) {
     throw new Error(`项目 ${projectId} 的状态是 ${row.state}，不是可重开的终态`);
   }
+
+  const problem = seatProblem(db, projectId, row.owner_seat_id, input.readiness, '负责人席位');
+  if (problem) throw new Error(problem);
 
   const actor = input.actor_session_id == null ? null : String(input.actor_session_id);
 

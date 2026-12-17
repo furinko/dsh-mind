@@ -1,6 +1,6 @@
 # 派活形状 · 实现者照此写
 
-> **设计稿，不是实现契约**。以真机事实为准（第七节是实测，`t-2` 已跑完一次完整闭环）。
+> **设计稿，不是实现契约**。以真机事实为准（第七节记录派活闭环的实测结果）。
 >
 > **P1b 现行口径（2026-12-02）**：可执行真源是 `src/db.js`（2026-12-14 合并后 schema v23；讨论时间线仍是 v15/v16 那两级，未改动）与 `src/intents.js`。状态为 open/delegated/submitted/rejected/done/cancelled；attempts 保存每轮交卷、验收与验收主体，rejected 可 reopen，cancelled 与拒收分离。项目 owner 可审本项目成员提交但不能自审；owner 综合交卷只能由 Lead 最终验收。Lead 是组织级单一身份，根会话是其工作窗口。Team 只存一对多身份引用。`abandoned` 只存在于迁移前的历史数据（v10→v11 已按"交没交过卷"拆成 rejected / cancelled），不是新出口。
 ## 一、状态机 6 态
@@ -40,7 +40,7 @@ CREATE TABLE b_intents (
 | **席位** | 当前会话已绑定本任务的活跃责任席位 | 子代理先以任务 `id + token` 调 `org bind`，写入 `b_seats.session_id` | 未绑定/绑错 → 不命中 |
 | **备** | 注入文本带一次性 `submit_token`，submit 必须带且匹配 | 仅当拿不到 `callerSessionId` 或它不等于 `child_session_id` | 缺/不匹配 → 拒，理由点名 |
 
-⚠ **主路在生产上通常不可用**：宿主 `subagent` 工具**不回传会话 id**（实测 `t-2`），`child_session_id` 恒为 NULL ⇒ 比对永不成立。**`submit_auth` 全是 `token` 不等于主路实现有问题**，不要据此删掉主路。
+⚠ **主路在生产上通常不可用**：宿主 `subagent` 工具**不回传会话 id** 时，`child_session_id` 为 NULL ⇒ 比对不成立。**`submit_auth` 全是 `token` 不等于主路实现有问题**，不要据此删掉主路。
 ⚠ **不许写 `ctx.session` / `ctx.sessionId` / `ctx.agent`**：真机上抛 `cannot get property … without inject`。会话身份只有一个来源：`args2.agent.session.id`。
 `submit_token` **不是密码学安全**——只防"另一个会话顺手替别人交卷"，不防恶意。P0 前它曾是唯一实际生效的授权；现在也是子代理首次绑定的凭据与兼容备路，不再是唯一路径。
 **token 的寿命 = 状态**：`submit 接受 token ⟺ state === 'delegated' AND token 匹配`。离开 `delegated` 即自动失效，**不要加"放弃时置 NULL"**——状态已表达这件事，再用一个 NULL 说一遍就是第二处写入点。
@@ -78,7 +78,7 @@ CREATE TABLE b_intents (
 1. `import('@deepseek-ai/dsh-llm')` → **证伪**：`Cannot find package`。模块面拿不到，helper 要自己造或从服务面取。（该动态 import 只存在于原 host-probe 诊断，已随 2026-12-16 P0 整体删除；此条为当时实测结论。）
 2. 工具侧会话 id → **成立**：`args2.agent.session.id`；其它路径一律抛 `without inject`。
 3. 事件流经 hook → 成立（收到 `permission/preset`）；子代理事件是否也流经已实测为**是**。
-4. **宿主 `subagent` 工具不回传会话 id** → 成立（`t-2`：`child_session_id=null`、`submit_auth='token'`，闭环仍跑通）。
+4. **宿主 `subagent` 工具不回传会话 id** → 成立（`child_session_id=null` 时，通过 `submit_auth='token'` 仍可完成交卷）。
 ## 八、我最可能错在哪
 
 1. **把"全是 token"读成"主路坏了"**：它更可能是"宿主不给素材"。删主路前先看 `child_session_id` 是否全为 NULL——全 NULL 就是环境事实，不是实现问题。

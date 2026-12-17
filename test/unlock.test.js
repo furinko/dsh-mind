@@ -1,12 +1,12 @@
 /**
  * openIndex 迁移中止时必须放掉连接（Windows 文件锁回归）。
  *
- * 现场：`migrateFrom8` 拒绝改动非空 `b_intents` 而抛错时，`openIndex` 以前把连接一路带着往上抛。
+ * `migrateFrom8` 拒绝改动非空 `b_intents` 时，`openIndex` 必须先关闭连接再传播异常。
  * Windows 上这个句柄锁着 idx.db —— 调用方（测试 / 恢复脚本）拿到的是**删不掉、也重开不了**的库。
- * 副作用是测试收尾 `rmSync` 抛 EPERM，把真正的断言失败盖掉，并在 %TEMP% 漏目录（实测漏过 4766 个）。
+ * 否则测试收尾时 `rmSync` 可能抛出 EPERM，掩盖断言失败并遗留临时目录。
  *
  * 判据放在**独立子进程**里：句柄存活性与进程生命周期绑定。子进程把结论写进 verdict.txt，
- * 不靠 stdout/stderr 管道（本机受限环境下子进程管道会 EPERM，与结论无关）。
+ * 不靠 stdout/stderr 管道（受限环境下子进程管道也可能触发 EPERM，与结论无关）。
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';

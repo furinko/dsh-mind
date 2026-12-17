@@ -167,7 +167,7 @@ test('开过席位之后再出现野席位：只有野的那个被记', () => {
 
 test('seat: 的 scope_id 带项目前缀时也要能对上 —— 拿整串比会把真席位报成无主', () => {
   const db = openIndex(':memory:');
-  // 真库里就是这样：b_seats.seat_id = 'art-p1'，而记忆的 scope_id = 'repos/art-p1'
+  // b_seats.seat_id 存短编号，记忆的 scope_id 带项目前缀。
   openSeat(db, { seat_id: 'art-p1', post_id: 'plugin-eng', project_id: 'repos' });
   const mk = (title, scope) => write(db, {
     kind: 'fact', title, scope, sourceType: 'verified', evidence: '核对过',
@@ -180,7 +180,7 @@ test('seat: 的 scope_id 带项目前缀时也要能对上 —— 拿整串比�
 
   // 写路径：带前缀的真席位不许被当成无主
   assert.deepEqual(orphans(db).map((x) => x.id), ['repos/ghost'],
-    '真席位 repos/art-p1 被判成无主了 —— 这是 2026-12-01 看板里报出来的那个假警报');
+    '带项目前缀的已开席位不应被误报为无主');
 
   // 重算路径：同一答案
   rebuildOrphans(db);

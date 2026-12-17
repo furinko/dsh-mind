@@ -187,8 +187,9 @@ export function memoryHealth(db, { now = Date.now(), zeroHitDays = 30 } = {}) {
         invalid.add(row.id);
         continue;
       }
-      // 与 memory.js edgeKey 同口径：id + polarity 才是边身份；重复提交不增加有效边数。
-      const edgeKey = JSON.stringify([row.id, targetId, edge.polarity]);
+      // 与 maturity 计票同口径：同一来源对同一目标只算一条有效边，
+      // 历史同向重复或方向冲突都不能把一份证据算成多票。
+      const edgeKey = JSON.stringify([row.id, targetId]);
       if (!validEdgeKeys.has(edgeKey)) {
         validEdgeKeys.add(edgeKey);
         validEdges += 1;

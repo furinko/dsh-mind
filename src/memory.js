@@ -320,6 +320,8 @@ function mergeDuplicate(db, old, input, now) {
   const supports = stableUnion(oldSupports, input.supports ?? []);
   const derivedFrom = stableUnion(oldEdges, input.derivedFrom ?? [], edgeKey);
   const steps = stableUnion(oldSteps, input.steps ?? []);
+  const edgeConflict = conflictingDirection(derivedFrom);
+  if (edgeConflict) return conflict(`derivedFrom（${edgeConflict}）`);
   const pinned = input.pinned === true ? 1 : old.pinned;
 
   db.prepare(`
@@ -387,11 +389,8 @@ function jaccard(a, b) {
 /**
  * 坐标系的 **scope 投影**（纯函数，`b_vocab` 与 `b_orphan_scope` 共用）。
  *
- * 为什么一条 `post:`（岗位级）条目要**同时**记进 `project:<该项目>`：`viewerScopes` 只给
- * 「org + 本项目 + 本席位 + 所属岗位」。栖息在某个项目里的会话**通常没绑席位**，
- * 于是它看不见任何 `post:` 条目——而「成员的经验积累」恰恰是岗位级的。
- * 现场实测（2026-11-30 真库）：27 条岗位级记忆在只有项目作用域的视图里**一条都数不到**，
- * 目录层显示"记忆存量"却把最大的一块漏掉。
+ * `post:`（岗位级）条目标明所属项目时，额外投影进 `project:<该项目>`。
+ * 这样只按项目统计时也能计入该项目的岗位经验，不必扩大正文的可见范围。
  *
  * 反过来**不**把 `project:` 记进 `post:`：项目内的事不该泄露到别的项目。
  *
@@ -491,6 +490,20 @@ function validateDerivedFrom(list) {
       return `polarity 不在枚举内: ${e.polarity}`;
     }
   }
+  return conflictingDirection(list);
+}
+
+/** 同一来源不允许同时声明两个不同的显式方向；返回原因或 null。 */
+function conflictingDirection(list) {
+  const directions = new Map();
+  for (const e of list) {
+    if (!e || typeof e === 'string' || e.polarity === undefined) continue;
+    const seen = directions.get(e.id);
+    if (seen !== undefined && seen !== e.polarity) {
+      return `对同一来源 ${e.id} 声明了矛盾方向: ${seen} / ${e.polarity}`;
+    }
+    directions.set(e.id, e.polarity);
+  }
   return null;
 }
 
@@ -503,13 +516,20 @@ function validateDerivedFrom(list) {
  * @returns {{ok:boolean, id?:string, superseded?:string, reason?:string}}
  */
 export function supersede(db, oldId, patch) {
-  const old = db.prepare('SELECT * FROM b_items WHERE id = ?').get(oldId);
-  if (!old) return { ok: false, reason: 'not_found' };
-
-  db.exec('BEGIN');
+  // 读旧条、查后继、判冲突、写新条必须在同一 IMMEDIATE 事务内，
+  // 否则两个连接会同时看到 active 并各自分叉出一条活跃后继。
+  db.exec('BEGIN IMMEDIATE');
   try {
-    const res = write(db, {
+    const old = db.prepare('SELECT * FROM b_items WHERE id = ?').get(oldId);
+    if (!old) {
+      db.exec('ROLLBACK');
+      return { ok: false, reason: 'not_found' };
+    }
+
+    const input = {
       ...patch,
+      // 更正继承用户明确指定的置顶；普通写入仍不继承旧值。
+      pinned: patch.pinned === undefined ? old.pinned === 1 : patch.pinned,
       // 取代必须生成新 id；否则同标题更正可能 merged 回旧行，再把唯一一行标成 superseded。
       skipDedup: true,
       scope: patch.scope ?? scopeKey(old.scope_kind, old.scope_id),
@@ -519,7 +539,37 @@ export function supersede(db, oldId, patch) {
       supports: patch.supports ?? JSON.parse(old.supports ?? '[]'),
       // 证据边只表达证据；调用方显式给的 derivedFrom 保留，旧条关系改存 b_edges。
       derivedFrom: patch.derivedFrom ?? [],
-    });
+    };
+    const bad = validate(input);
+    if (bad) {
+      db.exec('ROLLBACK');
+      return { ok: false, action: 'rejected', reason: bad };
+    }
+
+    if (old.state === 'superseded') {
+      const successor = db.prepare(`
+        SELECT i.* FROM b_edges e JOIN b_items i ON i.id = e.to_id
+        WHERE e.from_id = ? AND e.kind = 'supersedes' AND i.state = 'active'
+        ORDER BY i.created_at DESC, i.id DESC LIMIT 1
+      `).get(oldId);
+      db.exec('ROLLBACK');
+      if (successor && sameCorrection(successor, input)) {
+        return { ok: true, id: successor.id, superseded: oldId, action: 'exists' };
+      }
+      return {
+        ok: false, action: 'conflict', id: oldId,
+        reason: `条目 ${oldId} 已被更正；相同更正重试可幂等返回，不同内容属于竞争更正，未修改既有条目`,
+      };
+    }
+    if (old.state !== 'active' && old.state !== 'disputed') {
+      db.exec('ROLLBACK');
+      return {
+        ok: false, action: 'conflict', id: oldId,
+        reason: `条目 ${oldId} 当前状态为 ${old.state}，不能更正（已退役条目拒绝复活）`,
+      };
+    }
+
+    const res = write(db, input);
     if (!res.ok) {
       db.exec('ROLLBACK');
       return res;
@@ -536,6 +586,31 @@ export function supersede(db, oldId, patch) {
     try { db.exec('ROLLBACK'); } catch { /* 保留原始异常 */ }
     throw e;
   }
+}
+
+/** 同一旧条被更正后，比对重试入参与既有活跃后继最终会落成的字段。 */
+function sameCorrection(row, input) {
+  const title = input.title.trim();
+  const scope = parseScope(input.scope);
+  return row.kind === input.kind
+    && row.title === title
+    && row.body === (input.body ?? title)
+    && row.source_type === input.sourceType
+    && row.evidence === input.evidence
+    && row.source_ref === (input.sourceRef ?? null)
+    && row.if_wrong === input.ifWrong
+    && row.outcome === (input.outcome ?? null)
+    && row.precondition === (input.precondition ?? null)
+    && row.exception === (input.exception ?? null)
+    && row.tool_version === (input.toolVersion ?? null)
+    && row.tool_verify_at === (input.toolVerifyAt ?? null)
+    && row.scope_kind === scope.kind
+    && row.scope_id === scope.id
+    && row.owner === input.owner
+    && row.pinned === (input.pinned === true ? 1 : 0)
+    && row.supports === JSON.stringify(input.supports)
+    && row.derived_from === JSON.stringify(input.derivedFrom)
+    && row.steps === JSON.stringify(input.steps ?? []);
 }
 
 

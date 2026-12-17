@@ -1,0 +1,10 @@
+{
+  "userVersion": 8,
+  "source": "synthetic.db",
+  "tables": ["b_evolve", "b_items", "b_orphan_scope", "b_posts", "b_vocab", "b_watermark"],
+  "counts": { "b_evolve": 2, "b_items": 2, "b_orphan_scope": 0, "b_posts": 0, "b_vocab": 2, "b_watermark": 1 },
+  "items": 2,
+  "itemsHashCols": ["id", "title", "state", "scopeKind", "scopeId", "updatedAt"],
+  "itemsHash": "c4eacdd6770c27cc8c00212ec200f44728dd7836c8ca5f0085f595a5f8f79a9b",
+  "vocab": { "org|type|fact": 1, "project:shapes|type|fact": 1 }
+}

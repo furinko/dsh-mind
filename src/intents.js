@@ -19,8 +19,9 @@
  * @module mind/intents
  */
 import { randomBytes } from 'node:crypto';
-import { loadPostBody, loadPostSkills } from './posts.js';
-import { seatStatus } from './org.js';
+import { loadPostBody } from './posts.js';
+import { projectProblem, seatProblem, seatStatus } from './org.js';
+import { effectiveSeatSkills } from './skill-mounts.js';
 import { projectDiscussionReceipt } from './discussion-store.js';
 
 /**
@@ -113,6 +114,8 @@ export function openIntent(db, input = {}) {
     if (project.state !== 'active') {
       throw new Error(`项目 ${projectId} 当前状态是 ${project.state}，只有 active 项目能挂新任务`);
     }
+    const problem = projectProblem(db, projectId, input.readiness);
+    if (problem) throw new Error(problem);
   }
   const now = input.now ?? Date.now();
   const id = nextIntentId(db);
@@ -566,13 +569,14 @@ export function rollbackDelegatedIntent(db, input = {}) {
  * | 失败 | state | 清理 |
  * |---|---|---|
  * | 缺 `delegate` 端口（写库前拒绝） | 保持 `open` | 无（尚未写库） |
- * | 派发抛错 / 回执形状不可靠或 `isError !== false` | 回 `open` + `last_error` | 痕迹清空（`child_session_id`、`submit_token` 归 NULL） |
+ * | 无调用环境 / 抛错且无已提交成功回执 / 回执不可靠 | 保持或回 `open` | 已预占则清空 `child_session_id`、`submit_token` 并记录原因 |
  * | 派发成功但宿主未回传会话 id | **停在 `delegated`** + `last_error` | 无（已派发，只是不知道它是谁） |
  * | 子代理跑失败 / 不回 | **停在 `delegated`** | 无（我们知道派出去了，只是不知结果） |
  *
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {{id?:string, seatId?:string, callerSession?:string|null, callerIsLead?:boolean,
- *   hasSkills?:boolean, now?:number, makeToken?:()=>string,
+ *   hasSkills?:boolean, readiness?:object, now?:number, makeToken?:()=>string,
+ *   checkDispatch?:()=>string|null,
  *   delegate?:(payload:{description:string,prompt:string})=>Promise<{ok:boolean,value?:any,error?:string}>,
  *   log?:(m:string)=>void}} [input]
  * @returns {Promise<{ok:boolean, id:string, state?:string, woken?:boolean, child?:string|null,
@@ -610,12 +614,16 @@ export async function delegateIntent(db, input = {}) {
   // 未显式挂项目的任务采用责任席位项目；已有项目归属时绝不随改派漂移。
   const projectId = task.project_id ?? seat.project_id ?? null;
 
-  // 席位状态必须作用于真实动作：确定的 blocked 才拦；pending/unverified 是校验能力或时效问题，不误伤派活。
-  const readiness = seatStatus(db, { hasSkills: input.hasSkills }).find((s) => s.seatId === seatId);
-  if (readiness?.state === 'blocked') {
+  // 在预占与官方 subagent 调用之前检查；未指定项目也必须检查继承的项目。
+  const ownerProblem = projectProblem(db, projectId, input.readiness);
+  if (ownerProblem) return { ok: false, id: key, state: 'open', woken: false, reason: ownerProblem };
+  const readiness = seatStatus(db, input.readiness ?? { hasSkills: input.hasSkills }).find(s => s.seatId === seatId);
+  // 无正式项目、也没有任何技能声明的独立 M1 任务沿用旧行为。正式项目和技能声明都不能用未知顶替。
+  const formal = db.prepare('SELECT 1 FROM b_projects WHERE project_id = ?').get(projectId);
+  if (readiness?.state === 'blocked' || readiness?.state === 'pending' || (input.readiness && (formal || readiness?.checks.length) && !readiness?.ready)) {
     return {
       ok: false, id: key, state: 'open', woken: false,
-      reason: `席位 ${seatId} 不可用：${readiness.reasons.join('；') || '未通过装配校验'}`,
+      reason: seatProblem(db, projectId, seatId, input.readiness) ?? `席位 ${seatId} 不可用，请执行 org reindex 后重试`,
     };
   }
 
@@ -632,18 +640,23 @@ export async function delegateIntent(db, input = {}) {
   if (typeof input.delegate !== 'function') {
     return { ok: false, id: key, state: 'open', woken: false, reason: '宿主未提供 tools.execute（无法走官方 subagent 工具）' };
   }
+  const problem = input.checkDispatch?.();
+  if (problem) return { ok: false, id: key, state: 'open', woken: false, reason: problem };
 
   // 4 生成交卷备路凭据（主路仍是 `callerSessionId === child_session_id`）。
   //   **会话 id 不再由我们生成**——那是宿主的账，自己造一个只会再造一次 `_no-cwd`。
   const token = (input.makeToken ?? newSubmitToken)();
 
   // 5 **先写库再派发**：派发成功而库没写，子代理交卷时会找不到任务。
-  db.prepare(`
+  const claim = db.prepare(`
     UPDATE b_intents SET state = 'delegated', seat_id = ?, project_id = ?, child_session_id = NULL,
       submit_token = ?, submit_auth = NULL, last_error = NULL, delegated_at = ?, last_activity_at = ?,
       blocked_reason = NULL, blocked_at = NULL
     WHERE id = ? AND state = 'open'
   `).run(seatId, projectId, token, now, now, key);
+  if (!claim.changes) {
+    return { ok: false, id: key, woken: false, reason: `任务 ${key} 已不在 open 状态，未重复派发` };
+  }
 
   /**
    * 失败收口：回 `open` + `last_error`。这一跳**没有真派出去**，所以把痕迹清掉
@@ -662,7 +675,7 @@ export async function delegateIntent(db, input = {}) {
   // 6 派发：**只给 description + prompt**。`cwd` 由宿主工具自己填，我们给了反而是第二次猜。
   // 岗位卡的身份部分：只读库（扫描时已投影），**这里不做文件 IO**
   const card = seat.post_id ? loadPostBody(db, seat.post_id) : null;
-  const cardSkills = seat.post_id ? loadPostSkills(db, seat.post_id) : null;
+  const cardSkills = effectiveSeatSkills(db, seatId).effective;
   const isProjectOwner = projectId
     ? Boolean(db.prepare(
       'SELECT 1 AS ok FROM b_projects WHERE project_id = ? AND owner_seat_id = ?',
@@ -848,7 +861,7 @@ export function closeIntent(db, input = {}) {
 export function reopenIntent(db, input = {}) {
   const key = String(input.id ?? '').trim();
   if (!key) throw new Error('intent reopen 需要 id');
-  const row = db.prepare('SELECT state FROM b_intents WHERE id = ?').get(key);
+  const row = db.prepare('SELECT state, project_id FROM b_intents WHERE id = ?').get(key);
   if (!row) return { ok: false, id: key, reason: `无此任务：${key}` };
   if (input.callerIsLead !== true) {
     return { ok: false, id: key, state: row.state, reason: `授权失败：任务 ${key} 只能由 Lead 重开` };
@@ -856,6 +869,8 @@ export function reopenIntent(db, input = {}) {
   if (row.state !== 'rejected') {
     return { ok: false, id: key, state: row.state, reason: `任务 ${key} 当前状态是 ${row.state}，只有 rejected 能重开` };
   }
+  const problem = projectProblem(db, row.project_id, input.readiness);
+  if (problem) return { ok: false, id: key, state: row.state, reason: problem };
   const now = input.now ?? Date.now();
   const r = db.prepare(`
     UPDATE b_intents SET state = 'open', closed_at = NULL, blocked_reason = NULL, blocked_at = NULL,

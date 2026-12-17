@@ -1,9 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { apply } from '../src/index.js';
+import { formatPostCard } from '../src/posts.js';
 
 function boot() {
   const tools = new Map();
@@ -13,6 +14,7 @@ function boot() {
   const ctx = {
     get(name) {
       if (name === 'systemPrompt') return { section(def) { sections.push(def); return () => {}; } };
+      if (name === 'skills') return { get: async () => undefined };
       return undefined;
     },
     tools: { register(def) { tools.set(def.name, def); return () => tools.delete(def.name); } },
@@ -28,7 +30,8 @@ test('生产入口：项目交接由结构化状态进入目录与 continue，�
   const dir = mkdtempSync(join(tmpdir(), 'mind-handoff-integration-'));
   const previous = { db: process.env.MIND_INDEX_DB, posts: process.env.MIND_POSTS_DIR };
   process.env.MIND_INDEX_DB = join(dir, 'mind.db');
-  process.env.MIND_POSTS_DIR = join(dir, 'no-posts');
+  process.env.MIND_POSTS_DIR = dir;
+  writeFileSync(join(dir, 'plugin-eng.md'), formatPostCard({ id: 'plugin-eng', name: '负责人', identity: '负责交接', rules: ['写清交接'] }));
   const h = boot();
   const rootArgs = { agent: { session: { id: 'root', header: { cwd: 'C:/work/repos' } } } };
   const childArgs = { agent: { session: { id: 'child', header: { cwd: 'C:/work/repos', origin: 'subagent' } } } };

@@ -23,8 +23,9 @@ import {
 import { runMaintain, summarize } from './maintain.js';
 import { headlines, renderHeadlines } from './headlines.js';
 import { replaySession } from './replay.js';
-import { sessionBlock, markAllSkillRefsStale, refreshSkillRefs, noteSkillsSeen,
-  openSeat, archiveSeat, bindSeat, unbindSeat, clearSeatBinding, setSkillRefs, seatStatus } from './org.js';
+import { sessionBlock, skillEpoch, markAllSkillRefsStale, noteSkillsSeen, liveReadiness, prepareProject, ownerReady,
+  openSeat, archiveSeat, bindSeat, unbindSeat, clearSeatBinding, seatStatus } from './org.js';
+import { boardSkillView, catalogSkillResults, forgetSkillScope, requiresSkillScope, skillView } from './skill-view.js';
 import { openIntent, submitIntent, closeIntent, reopenIntent, setIntentBlocked,
   getIntent, listIntents, delegateIntent, authorizeIntentRead, rollbackDelegatedIntent, INTENT_STATES } from './intents.js';
 import { openProject, listProjects, closeProject, reopenProject, listProjectEvents, recordHandoff } from './projects.js';
@@ -44,7 +45,7 @@ import { continuationContext } from './continuation.js';
 import { callerIsRoot, callerSessionId } from './caller.js';
 import { executeDiscussion } from './discussions.js';
 import { toolOutput as out } from './host/tool-contract.js';
-import { createHostAdapter } from './host/index.js';
+import { checkSubagentContext, createHostAdapter } from './host/index.js';
 import {
   discussionIntentFromMessage, discussionIntentFromPendingInbox, discussionReadOnlyGuard,
 } from './discussion-readonly.js';
@@ -134,11 +135,8 @@ const EXTRACT_HINT = [
   '填不出 ifWrong 就别记。过程性细节、你的猜测、没有验证过的，都不记。',
   '',
   // ── 沉淀：从"两条观察"到"一条结论" ──
-  // 为什么这一节必须存在：成熟度是**算**出来的，输入是证据边；而在加这一节之前，
-  // 真库 71 条里 `derived_from` 是 **0 条** —— 也就是说三档成熟度从来没有真正升过级，
-  // 「结论级会排在单次观察前面」这条排序规则只被测试证明过，没被真实数据证明过。
-  // 2026-11-30 手动造了一条（两条 supports 边 → 立刻升到「结论级」并排到第一），
-  // 证明机制是好的，缺的只是"模型不知道什么时候该这么写"。
+  // 成熟度由证据边计算。只写平行观察、不用 `derivedFrom` 关联证据，
+  // 条目就无法升为结论，因此这里要明确何时建边。
   '## 什么时候把观察升级成结论',
   '单独一条观察只能是「单次观察」。当你手里**已有两条各自验证过、且指向同一判断**的观察时，',
   '不要再写第三条平行观察——用 `derivedFrom` 把它们收成一条结论（`kind` 用 lesson / method）：',
@@ -177,9 +175,8 @@ const EXTRACT_HINT = [
  *
  * 为什么必须常驻在这里，而不是只写在按需加载的 `mind-workflow` 技能里：
  * 这条判断发生在任何技能被加载、任何工具被调用之前。放进技能会形成自举缺口——
- * 模型要先想到去读它，才会知道该先判活；2026-12-16 实测：一次「要不要继续推进」
- * 被直接答成自己读码、复跑全套验证并给施工清单，流程一步没进。所以入口纪律
- * 住这里（根会话每轮必见，子代理不注入），路由表 / 岗位模板等细则留在技能里按需查。
+ * 模型要先想到去读它，才会知道该先判断请求类型，容易把咨询误当成执行授权。
+ * 所以根会话每轮都能看到入口规则（子代理不注入），路由表、岗位模板等细则按需查。
  */
 const WORKFLOW_HINT = [
   '## 接到需求先过 Lead 路由闸',
@@ -198,10 +195,8 @@ const WORKFLOW_HINT = [
 /**
  * 本会话的**默认视角**——「我现在在哪个项目、戴的是哪个席位」。
  *
- * 为什么需要它：`recall` 的 `projects` 一旦缺省成 `[]`，可见集就只剩 `org` + `seat:lead`；
- * 而真库里 64/70 条不在这个集合里（`project:*` 28 + `post:*` 33 + `seat:<项目>/<席位>` 3）。
- * 结果是最糟的一种：**目录层顶部写着「记忆存量（全部 scope）…」，模型一搜却是空，且不报错。**
- * 2026-11-30 真机实测：同一个查询「记忆」，不带 projects 得 0 条，带 `["repos"]` 得 3 条。
+ * 为什么需要它：若把缺省的 `projects` 直接当作 `[]`，忽略会话绑定，
+ * 目录层虽然能列出项目记忆，`recall` 却可能查不到，也不会报错。
  *
  * 取值顺序（**会话 id 只认宿主**，不从 args 读）：
  * 1. `member`：本会话在 `b_seats` 里绑定的活跃席位（没有就 `lead`）
@@ -750,7 +745,7 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '', env = {
           'project_close', 'project_reopen', 'project_events', 'project_handoff'],
           },
           seat_id: { type: 'string' },
-        owner_seat_id: { type: 'string', description: 'project_open / project_bootstrap 用：同项目 active 负责人席位' },
+        owner_seat_id: { type: 'string', description: 'project_open / project_bootstrap 用：同项目 active 且岗位和有效技能现场核验就绪的负责人席位' },
           goal: { type: 'string', description: 'project_open 用：项目要达成的结果' },
           verdict: { type: 'string', enum: ['done', 'cancelled'], description: 'project_close 用' },
           note: { type: 'string', description: 'project_close 用：可选关闭说明，写入项目历史' },
@@ -807,7 +802,7 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '', env = {
           try {
             const r = await createPostCard(db, {
               post_id: a.post_id, name: a.name, identity: a.identity, rules: a.rules, skills: a.skills,
-            }, { skills: env.get?.('skills') });
+            }, { skills: skillView(env, args2) });
             return { action: 'post_create', ...r };
           } catch (e) {
             return { ok: false, action: 'post_create', post_id: a.post_id ?? null, reason: e?.message ?? String(e) };
@@ -821,15 +816,19 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '', env = {
             if (!pid || !seatId || !goal) {
               return { ok: false, action: 'project_bootstrap', reason: 'project_bootstrap 需要 project_id、owner_seat_id 与 goal' };
             }
-            let existingSeat = null;
-            try { existingSeat = db.prepare('SELECT seat_id, post_id, project_id, state FROM b_seats WHERE seat_id = ?').get(seatId); } catch { /* 老库 */ }
-            if (existingSeat && existingSeat.project_id !== pid && existingSeat.state === 'active') {
+            const existingProject = db.prepare('SELECT goal, owner_seat_id FROM b_projects WHERE project_id = ?').get(pid);
+            if (existingProject && (existingProject.goal !== goal || existingProject.owner_seat_id !== seatId)) {
+              throw new Error(`项目 ${pid} 已存在且目标或负责人不同，不能通过 bootstrap 覆盖`);
+            }
+            const existingSeat = db.prepare('SELECT post_id, project_id, state FROM b_seats WHERE seat_id = ?').get(seatId);
+            if (existingSeat && existingSeat.state !== 'active') throw new Error(`负责人席位 ${seatId} 已归档；请先用 org open 恢复席位`);
+            if (existingSeat && existingSeat.project_id !== pid) {
               return { ok: false, action: 'project_bootstrap', project_id: pid, reason: `负责人席位 ${seatId} 已属于项目 ${existingSeat.project_id}，拒绝挪项目` };
             }
-            if (existingSeat && existingSeat.state === 'active' && a.post_id && String(a.post_id).trim() && String(a.post_id).trim() !== existingSeat.post_id) {
+            if (existingSeat && a.post_id && String(a.post_id).trim() && String(a.post_id).trim() !== existingSeat.post_id) {
               return { ok: false, action: 'project_bootstrap', project_id: pid, reason: `负责人席位 ${seatId} 已存在但岗位是 ${existingSeat.post_id}，与传入 post_id=${a.post_id} 不一致` };
             }
-            let postId = String(a.post_id ?? existingSeat?.post_id ?? '').trim();
+            const postId = String(a.post_id ?? existingSeat?.post_id ?? '').trim();
             let postCreated = false;
             if (!existingSeat) {
               if (!postId) return { ok: false, action: 'project_bootstrap', project_id: pid, reason: '负责人席位不存在时需要 post_id（可同时提供 name/identity/rules 新建岗位卡）' };
@@ -841,20 +840,19 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '', env = {
                 }
                 const made = await createPostCard(db, {
                   post_id: postId, name: a.name, identity: a.identity, rules: a.rules, skills: a.skills,
-                }, { skills: env.get?.('skills') });
+                }, { skills: skillView(env, args2) });
                 if (!made.ok) return { action: 'project_bootstrap', ...made };
                 postCreated = true;
               }
-              if (existingSeat && existingSeat.state === 'active' && postId && existingSeat.post_id !== postId) {
-                return { ok: false, action: 'project_bootstrap', project_id: pid, reason: `负责人席位 ${seatId} 已存在但岗位是 ${existingSeat.post_id}，与传入 post_id=${postId} 不一致` };
-              }
             }
             try {
-              openSeat(db, { seat_id: seatId, post_id: postId, project_id: pid, roles: a.roles ?? [] });
+              if (!existingSeat) openSeat(db, { seat_id: seatId, post_id: postId, project_id: pid, roles: a.roles ?? [] });
             } catch (e) {
               return { ok: false, action: 'project_bootstrap', project_id: pid, reason: `开负责人席位失败：${e?.message ?? e}` };
             }
-            const project = openProject(db, { project_id: pid, goal, owner_seat_id: seatId, actor_session_id: callerSessionId(args2) });
+            prepareProject(db, pid, seatId);
+            const project = openProject(db, { project_id: pid, goal, owner_seat_id: seatId,
+              readiness: await liveReadiness(db, env, args2, { seatIds: [seatId] }), actor_session_id: callerSessionId(args2) });
             return {
               ok: true, action: 'project_bootstrap', project_id: pid,
               postCreated, post_id: postId,
@@ -930,7 +928,7 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '', env = {
             return { ok: false, action: 'reindex', reason: '岗位卡重索引只允许同一 Lead 的根会话窗口' };
           }
           try {
-            const r = await indexPosts(db, { skills: env.get?.('skills') });
+            const r = await indexPosts(db, { skills: skillView(env, args2) });
             // indexPosts.ok 是数字计数，展开必须先于 ok:true，否则会把成功状态覆盖成数字。
             return { ...r, ok: true, action: 'reindex' };
           } catch (e) {
@@ -961,7 +959,10 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '', env = {
           }
         }
         if (a.action === 'project_list') {
-          return { ok: true, action: a.action, projects: listProjects(db, { state: a.state }) };
+          const projects = listProjects(db, { state: a.state });
+          const view = await liveReadiness(db, env, args2, { seatIds: projects.map(p => p.owner) });
+          const seats = seatStatus(db, view);
+          return { ok: true, action: a.action, projects: projects.map(p => ({ ...p, ownerReady: ownerReady(p, seats) })) };
         }
         if (['project_open', 'project_close', 'project_reopen'].includes(a.action)) {
           if (!callerIsRoot(args2)) {
@@ -969,10 +970,12 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '', env = {
           }
           try {
             if (a.action === 'project_open') {
+              if (a.project_id && a.owner_seat_id && a.goal?.trim()) prepareProject(db, a.project_id.trim(), a.owner_seat_id.trim());
               return {
                 ok: true, action: a.action,
                 ...openProject(db, {
                   project_id: a.project_id, goal: a.goal, owner_seat_id: a.owner_seat_id,
+                  readiness: await liveReadiness(db, env, args2, { seatIds: [a.owner_seat_id] }),
                   actor_session_id: callerSessionId(args2),
                 }),
               };
@@ -982,6 +985,7 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '', env = {
                 ok: true, action: a.action,
                 ...reopenProject(db, {
                   project_id: a.project_id, reason: a.reason,
+                  readiness: await liveReadiness(db, env, args2, { projectId: a.project_id }),
                   actor_session_id: callerSessionId(args2),
                 }),
               };
@@ -1000,12 +1004,11 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '', env = {
         if (a.action === 'open') {
           try {
             openSeat(db, { seat_id: a.seat_id, post_id: a.post_id, project_id: a.project_id, roles: a.roles ?? [] });
+            if (env.get?.('skills')?.snapshot) await liveReadiness(db, env, args2, { seatIds: [a.seat_id] });
           } catch (e) {
             return { ok: false, action: 'open', reason: e.message };   // 缺参 = 响亮，不建半条
           }
-          // **不在这里写技能引用**：新席位的引用表先留空，seatStatus 会按
-          // 「卡声明了 N 条 > 引用 0 行」判成「待复验」；真正的解析在扫描 / skills/change 后由
-          // indexPosts → setSkillRefs 写入（技能引用只有那一处写入实现）。
+          // 开席位是准备动作，允许待修复；立项和派单另做现场核验。
           return { ok: true, action: 'open', seat_id: a.seat_id };
         }
         if (a.action === 'archive') {
@@ -1019,10 +1022,12 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '', env = {
           }
         }
         if (a.action === 'list') {
+          const view = env.get?.('skills') && requiresSkillScope(env, args2) ? await liveReadiness(db, env, args2) : null;
           return {
             ok: true, action: 'list',
             seats: seatStatus(db, {
               hasSkills: host.hasSkills(),
+              ...view,
               isSessionLive: (id) => host.isSessionLive(id),
             }),
           };
@@ -1088,12 +1093,15 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '', env = {
       async execute(args = {}, args2) {
         const a = args ?? {};
         const caller = { callerIsLead: callerIsRoot(args2), callerSessionId: callerSessionId(args2) };
+        // intent 错误回执：缺失的 id（undefined）不写入，避免宿主 render 前拒绝非 lossless JSON；提供过的 id 原样保留。
+        const errorReceipt = (action, id, reason) => ({ ok: false, action, ...(id === undefined ? {} : { id }), reason });
         if (a.action === 'open') {
           try {
             return {
               action: 'open',
               ...openIntent(db, {
                 title: a.title, criteria: a.criteria, projectId: a.project_id, ...caller,
+                readiness: a.project_id && caller.callerIsLead ? await liveReadiness(db, env, args2, { projectId: a.project_id }) : undefined,
               }),
             };
           } catch (e) {
@@ -1110,19 +1118,22 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '', env = {
                 // 父会话与根 Lead 身份只从第二参读：args 里传的不采信
                 callerSession: caller.callerSessionId,
                 callerIsLead: caller.callerIsLead,
+                readiness: caller.callerIsLead ? await liveReadiness(db, env, args2, { intentId: a.id, seatIds: [a.seat_id] }) : undefined,
                 // 技能服务可能晚于插件加载，派活这一刻现场探测；blocked 判定不使用启动时旧快照。
                 hasSkills: host.hasSkills(),
                 // **走官方 `subagent` 工具**（经宿主适配器收口到 src/host/delegate.js）；不再自己 `agents.create`。
                 // 发送形状、callId/agent/signal 由宿主适配函数负责；这里只注入业务端口。
+                checkDispatch: () => env.checkDispatch(args2),
                 delegate: (payload) => host.invokeSubagent(payload, {
                   agent: args2?.agent,
                   signal: args2?.signal,
+                  toolStep: args2?.toolStep,
                 }),
                 log: (m) => env.log?.(m),
               }),
             };
           } catch (e) {
-            return { ok: false, action: 'delegate', id: a.id, reason: e.message };
+            return errorReceipt('delegate', a.id, e.message);
           }
         }
         if (a.action === 'submit') {
@@ -1136,17 +1147,18 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '', env = {
               }),
             };
           } catch (e) {
-            return { ok: false, action: 'submit', id: a.id, reason: e.message };
+            return errorReceipt('submit', a.id, e.message);
           }
         }
         if (a.action === 'reopen') {
           try {
             return {
               ok: true, action: 'reopen',
-              ...reopenIntent(db, { id: a.id, callerIsLead: caller.callerIsLead }),
+              ...reopenIntent(db, { id: a.id, callerIsLead: caller.callerIsLead,
+                readiness: caller.callerIsLead ? await liveReadiness(db, env, args2, { intentId: a.id }) : undefined }),
             };
           } catch (e) {
-            return { ok: false, action: 'reopen', id: a.id, reason: e.message };
+            return errorReceipt('reopen', a.id, e.message);
           }
         }
         if (a.action === 'block' || a.action === 'unblock') {
@@ -1159,7 +1171,7 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '', env = {
               }),
             };
           } catch (e) {
-            return { ok: false, action: a.action, id: a.id, reason: e.message };
+            return errorReceipt(a.action, a.id, e.message);
           }
         }
         if (a.action === 'team_links') {
@@ -1168,12 +1180,12 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '', env = {
             if (!access.ok) return { action: a.action, ...access };
             return { ok: true, action: a.action, id: a.id, links: listIntentTeamLinks(db, a.id) };
           } catch (e) {
-            return { ok: false, action: a.action, id: a.id, reason: e.message };
+            return errorReceipt(a.action, a.id, e.message);
           }
         }
         if (a.action === 'team_link') {
           if (!callerIsRoot(args2)) {
-            return { ok: false, action: a.action, id: a.id, reason: 'Team 引用关联只允许当前根会话 Lead' };
+            return errorReceipt(a.action, a.id, 'Team 引用关联只允许当前根会话 Lead');
           }
           try {
             return {
@@ -1183,14 +1195,14 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '', env = {
               }),
             };
           } catch (e) {
-            return { ok: false, action: a.action, id: a.id, reason: e.message };
+            return errorReceipt(a.action, a.id, e.message);
           }
         }
         if (a.action === 'show') {
           try {
             return { action: 'show', ...getIntent(db, a.id, caller) };
           } catch (e) {
-            return { ok: false, action: 'show', id: a.id, reason: e.message };
+            return errorReceipt('show', a.id, e.message);
           }
         }
         if (a.action === 'close') {
@@ -1203,7 +1215,7 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '', env = {
               }),
             };
           } catch (e) {
-            return { ok: false, action: 'close', id: a.id, reason: e.message };
+            return errorReceipt('close', a.id, e.message);
           }
         }
         if (a.action === 'list') {
@@ -1334,6 +1346,7 @@ export function apply(ctx) {
     embed: embeddingScheduler,
     // 讨论等业务只拿能力端口，不直接接触宿主服务（函数闭包不依赖 this，可解构调用）。
     hasSkills: host.hasSkills,
+    checkDispatch: (exec) => checkSubagentContext(env, exec),
     invokeSubagent: host.invokeSubagent,
   };
   host.registerTools([
@@ -1372,7 +1385,7 @@ export function apply(ctx) {
       name: 'mind-board',
       description: '心智看板写操作（JSON：close / reopen；验收通过、打回、重开任务）',
       input: { hint: '{"action":"close","id":"t-…","verdict":"done","note":""}' },
-      async handler({ agent, rawInput }) {
+      async handler({ agent, rawInput, signal }) {
         let input;
         try {
           input = JSON.parse(String(rawInput ?? '').trim());
@@ -1382,7 +1395,7 @@ export function apply(ctx) {
             text: JSON.stringify({ ok: false, action: null, reason: `mind-board 需要 JSON：${error?.message ?? error}` }),
           };
         }
-        const result = await executeBoardAction(db, input, { agent }, env);
+        const result = await executeBoardAction(db, input, { agent, signal }, env);
         return { kind: result.ok ? 'success' : 'error', text: JSON.stringify(result) };
       },
     }), 'mind-board-command');
@@ -1396,8 +1409,7 @@ export function apply(ctx) {
    */
   const refreshPosts = async () => {
     try {
-      const skills = typeof ctx.get === 'function' ? ctx.get('skills') : undefined;
-      const r = await indexPosts(db, { skills });
+      const r = await indexPosts(db, { skills: skillView(env) });
       log.info(
         `[mind] 岗位卡 ${r.total} 张（ok ${r.ok} / invalid ${r.invalid}）· 席位 ${r.seats}`
         + ` · 技能 resolved ${r.resolved} / unresolved ${r.unresolved}`
@@ -1433,7 +1445,11 @@ export function apply(ctx) {
   // **不碰 `/api`**——那条通道被 `dsh-api-*` 官方插件占着，一个通道只容一个拦截器。
   // 失败不许让插件不加载：看板是补充，记忆才是主功能。
   try {
-    const r = registerBoardRoute(ctx, db, { isSessionLive: (id) => host.isSessionLive(id) });
+    const r = registerBoardRoute(ctx, db, {
+      isSessionLive: (id) => host.isSessionLive(id),
+      // 会话只用来选技能视图，绝不替换 webServer 认证出的操作者。
+      skillViewFor: id => boardSkillView(env, id),
+    });
     if (r.registered) log.info(`[mind] 看板路由 ${BOARD_PATH}`);
     else if (r.reason) log.warn(`[mind] 看板未启用：${r.reason}`);
   } catch (e) {
@@ -1478,6 +1494,7 @@ export function apply(ctx) {
           const projectHint = projectOfCwd(header?.cwd);
           const base = sessionBlock(db, {
             hasSkills: live, sessionId, isRoot, projectHint,
+            results: requiresSkillScope(env, context) ? catalogSkillResults(env, context, skillEpoch(db)) : undefined,
             isSessionLive: (id) => host.isSessionLive(id),
           });
           // 标题层：只在这一轮有用户原话时给，且收窄到「当前项目 + org」。
@@ -1494,8 +1511,7 @@ export function apply(ctx) {
 
     // 第二个段：**何时该写记忆**。与目录层并列但生命周期不同——
     // 目录层是每轮算出来的数据，这是固定指令；所以它是静态常量、不读库、不做 IO。
-    // 实测教训：真任务跑了 20 分 37 秒、调的全是文件工具，`remember` 一次没调——
-    // **工具在，但没有任何一句话告诉它"该记"**。这一段的职责就是那一句。
+    // 注册 `remember` 只说明工具可用，这一段明确何时应当调用。
     {
       name: 'mind:extract',
       order: 60,                            // 排在目录层之后：先看有什么，再决定记什么
@@ -1578,6 +1594,8 @@ export function apply(ctx) {
   // 归档席位和任务保持原样；无法取到会话 id 时不清，避免误伤别人的绑定。
   ctx.on('agent/disposed', (payload) => {
     try {
+      forgetSkillScope(env, payload?.agent);
+      skillEpoch(db).delete(payload?.agent?.session);
       const id = payload?.agent?.session?.id ?? payload?.agent?.id ?? null;
       const dispose = readOnlyGuards.get(id);
       if (dispose) { readOnlyGuards.delete(id); dispose(); }
@@ -1595,6 +1613,9 @@ export function apply(ctx) {
 
   // 订阅会话事件流，增量折叠进索引。只认 mind/* 类型。
   ctx.on('session/event', (session, event) => {
+    if (event?.type === 'workspace-root/change' || (event?.type === 'user/message' && event.data?.source?.kind === 'skill-catalog')) {
+      skillEpoch(db).delete(session);
+    }
     // 文档候选：只做轻量计数，**不生成、不写库**（写库只在 turn/end 且命中阈值时一次）。
     // 整段裹 try：候选只是提醒，任何异常都不许影响会话主路径。
     try {
@@ -1644,12 +1665,7 @@ export function apply(ctx) {
       log.warn(`[mind] 技能失效标记失败：${e?.message ?? e}`);
     }
     try {
-      reparseSkills(ctx, db, log);     // 内部有 try/catch；这里是防同步抛
-    } catch (e) {
-      log.warn(`[mind] 技能复验启动失败：${e?.message ?? e}`);
-    }
-    try {
-      void refreshPosts();             // 技能变了，卡里的引用要重新解析
+      void refreshPosts();             // 只发起一次重扫，避免无 scope 的复验覆盖当前结论
     } catch (e) {
       log.warn(`[mind] 岗位卡重扫启动失败：${e?.message ?? e}`);
     }
@@ -1759,27 +1775,6 @@ function writeBatch(db, items, rejectMemory) {
       else summary.added++;
   }
   return { results, summary };
-}
-
-/**
- * 后台重解析技能引用。**装配期绝不调用**——装配是同步、零 await 的硬约束。
- * 没有技能服务时什么都不假装：引用保持「待复验」，目录层继续显示「?」。
- * @param {any} ctx
- * @param {import('node:sqlite').DatabaseSync} db
- * @param {{info:(msg:string)=>void, warn:(msg:string)=>void}} log
- */
-async function reparseSkills(ctx, db, log) {
-  try {
-    const skills = typeof ctx.get === 'function' ? ctx.get('skills') : undefined;
-    const r = await refreshSkillRefs(db, skills);
-    if (r.refreshed) {
-      log.info(
-        `[mind] 技能复验 ${r.refreshed} 条 · resolved ${r.resolved} · unresolved ${r.unresolved}`,
-      );
-    }
-  } catch (e) {
-    log.warn(`[mind] 技能复验失败：${e?.message ?? e}`);
-  }
 }
 
 export { headlines, renderHeadlines };

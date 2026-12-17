@@ -16,3 +16,7 @@ Thumbs.db
 !.recovery/README.md
 ops/*
 !ops/README.md
+
+# 历史采集原件只留本地；公开测试使用合成夹具。
+/test/fixtures/baseline-v8-legacy.json
+/test/fixtures/baseline-v8-repo.json

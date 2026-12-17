@@ -1,0 +1,566 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, dirname } from 'node:path';
+import { createRequire } from 'node:module';
+import { DatabaseSync } from 'node:sqlite';
+import { apply } from '../src/index.js';
+import { seatStatus, markAllSkillRefsStale } from '../src/org.js';
+
+const project = { project_id: 'fixture', owner_seat_id: 'owner', goal: '隔离验证' };
+const bootstrap = { ...project, action: 'project_bootstrap', post_id: 'planner', name: '负责人',
+  identity: '负责计划。', rules: ['给出依据。'], skills: ['dsh-doc'] };
+const summary = (name, source = 'bundled') => ({ name, provider: source, source, description: name,
+  invocation: { modelInvocable: true, userInvocable: false } });
+
+function host(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'mind-readiness-'));
+  const prev = { ...process.env };
+  Object.assign(process.env, { DSH_HOME: dir, MIND_INDEX_DB: join(dir, 'index.db'),
+    MIND_POSTS_DIR: join(dir, 'posts'), MIND_EMBED_MODEL: '', MIND_EMBED_ENDPOINT: '' });
+  const agent = { id: 'root', session: { id: 'root', header: { cwd: 'old' } } };
+  const definition = { name: 'skill', host: 'independent' };
+  const exec = { agent, signal: new AbortController().signal, toolStep: { declares: t => t === definition } };
+  const calls = [], events = {}, tools = {}, routes = {}, commands = {}, disposers = [];
+  const sections = {};
+  const state = { complete: true, items: [summary('dsh-doc'), summary('runtime-one', 'runtime'),
+    summary('local-one', 'user-dsh')], loads: [], snapshots: [] };
+  agent.session.surface = { nodes: [0] };
+  const entries = state.items.map(({name, description}) => ({name, description}));
+  agent.session.eventAt = () => ({ type: 'user/message', data: { source: { kind: 'skill-catalog', form: 'catalog', entries } } });
+  const skills = {
+    async snapshot(view) {
+      state.snapshots.push(view);
+      return { complete: state.complete, skills: view?.scope === agent ? state.items : [] };
+    },
+    async get(name, view) {
+      state.loads.push([name, view]);
+      const item = state.items.find(x => x.name === name);
+      if (view?.scope !== agent || !item) return undefined;
+      return { ...item, content: 'fixture' };
+    },
+  };
+  const services = {
+    skills,
+    agents: { get: id => id === agent.session.id ? agent : undefined },
+    systemPrompt: { section(section) { sections[section.name] = section.text; } },
+    workingDirectory: { host: () => undefined, ensure: async () => dir, get: () => dir },
+    tools: { setRoot() {}, get: () => definition, checkGuards() {}, async execute(batch) {
+      calls.push(batch);
+      return { results: [{ callId: batch.calls[0].id, result: { isError: false, value: { kind: 'activation', name: 'child' } } }] };
+    } },
+    webServer: { register(route) { routes[route.path] = route.handler; } },
+    commands: { register(command) { commands[command.name] = command.handler; } },
+  };
+  apply({ get: n => services[n], tools: { register(tool) { tools[tool.name] = tool; } },
+    on(n, handler) { events[n] = handler; }, effect(fn) { disposers.push(fn()); } });
+  const db = new DatabaseSync(process.env.MIND_INDEX_DB);
+  t.after(() => {
+    db.close();
+    for (const dispose of disposers.reverse()) dispose?.();
+    for (const key of Object.keys(process.env)) if (!(key in prev)) delete process.env[key];
+    Object.assign(process.env, prev);
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const org = (input, ctx = exec) => tools.org.execute(input, ctx);
+  const intent = (input, ctx = exec) => tools.intent.execute(input, ctx);
+  const discussion = input => tools.discussion.execute({ project_id: 'fixture', ...input }, exec);
+  const command = async (input, name = 'mind-board') => JSON.parse((await commands[name]({ ...exec, rawInput: JSON.stringify(input) })).text);
+  const action = async (input, skillSessionId = 'root') => {
+    let value;
+    await routes['/mind-board/action']({ method: 'POST', async *[Symbol.asyncIterator]() {
+      yield JSON.stringify({ ...input, skillSessionId });
+    } }, { writeHead(code) { assert.equal(code, 200); }, end(body) { value = JSON.parse(body); } },
+    { principal: { kind: 'owner' } });
+    return value;
+  };
+  const scan = () => org({ action: 'reindex' });
+  const owner = async (ctx = exec) => (await org({ action: 'list' }, ctx)).seats.find(s => s.seatId === 'owner');
+  const board = async () => {
+    let value;
+    await routes['/mind-board/snapshot']({ method: 'GET' }, { writeHead() {}, end(body) { value = JSON.parse(body); } });
+    assert.ok(value.people, value.error);
+    return value;
+  };
+  const catalog = (ctx = exec) => sections['mind:catalog'](ctx);
+  return { db, dir, services, skills, state, calls, org, owner, exec, intent, discussion, command, action, scan, board, events, catalog };
+}
+
+test('重扫：当前 agent 的预设、运行时、本机技能同一视图；无作用域 get 必定查不到', async t => {
+  const x = host(t);
+  await x.org({ ...bootstrap, skills: x.state.items.map(i => i.name) });
+  const result = await x.scan();
+  assert.equal(result.resolved, 3);
+  assert.equal(result.unresolved, 0);
+  assert.equal((await x.owner()).state, 'ready');
+  assert.ok(x.state.snapshots.length && x.state.loads.length >= 3);
+  for (const view of [...x.state.snapshots, ...x.state.loads.map(row => row[1])]) {
+    assert.equal(view.scope, x.exec.agent);
+    assert.equal(view.cwd, x.dir);
+    assert.equal(view.signal, x.exec.signal);
+  }
+  const other = { ...x.exec, agent: { session: { id: 'other', header: {} } } };
+  assert.equal((await x.owner(other)).state, 'blocked', '不能借用别的预设的全局 ready 行');
+  assert.equal((await x.owner()).ready, true);
+});
+
+test('目录层按当前 Agent 取证：A/B 交替、未核验、子会话、失效及销毁都不借用共享结论', async t => {
+  const x = host(t);
+  assert.ok((await x.org(bootstrap)).ok);
+  const other = (id, header = {}) => ({ ...x.exec, agent: { id, session: { ...x.exec.agent.session, id, header } } });
+  const b = other('other'), child = other('child', { origin: 'subagent' });
+  assert.equal((await x.owner(b)).state, 'blocked');
+  assert.match(x.catalog(), /fixture\/owner\s+✅ 就绪/);
+  assert.match(x.catalog(b), /缺少技能 `dsh-doc`/);
+  assert.equal((await x.owner()).state, 'ready');
+  assert.match(x.catalog(b), /缺少技能 `dsh-doc`/);
+  assert.match(x.catalog(child), /技能待复验/);
+  assert.match(x.catalog({}), /技能待复验/);
+  assert.equal((await x.owner(null)).state, 'pending', '无调用上下文不借上次根视图');
+  assert.equal((await x.board()).now.projects[0].ownerReady, true);
+  x.services.skills = { get: x.skills.get };
+  assert.match(x.catalog(), /技能待复验/, '现代宿主丢失 snapshot，不退回旧版持久化视图');
+  assert.equal((await x.owner(child)).state, 'pending');
+  x.services.skills = x.skills;
+  assert.match(x.catalog(other('root')), /技能待复验/, '重建 Agent，即使同名也不能沿用旧证据');
+  assert.equal((await x.owner(child)).state, 'blocked');
+  assert.match(x.catalog(child), /缺少技能 `dsh-doc`/);
+  assert.equal((await x.board()).now.projects[0].ownerReady, true, '子会话不写共享投影');
+  x.events['skills/change']();
+  for (const scope of [x.exec, b, child]) assert.match(x.catalog(scope), /技能待复验/);
+  await new Promise(resolve => setImmediate(resolve));
+  for (const scope of [b, child]) assert.match(x.catalog(scope), /技能待复验/);
+  await x.scan();
+  assert.match(x.catalog(), /✅ 就绪/);
+  x.services.workingDirectory.get = () => 'different';
+  assert.match(x.catalog(), /技能待复验/);
+  x.services.workingDirectory.get = () => x.dir;
+  await x.owner();
+  x.events['session/event'](x.exec.agent.session, { type: 'user/message', data: { source: { kind: 'skill-catalog', form: 'catalog', entries: [] } } });
+  assert.match(x.catalog(), /技能待复验/);
+  await x.owner();
+  x.events['agent/disposed']({ agent: x.exec.agent });
+  assert.match(x.catalog(), /技能待复验/);
+});
+
+test('模型调用 guard：只检查当前技能，拒绝不读正文不派发，未知待复验，解除后原单重试', async t => {
+  const x = host(t);
+  assert.ok((await x.org(bootstrap)).ok);
+  await x.org({ ...bootstrap, action: 'post_create', post_id: 'worker', name: '成员', skills: ['runtime-one'] });
+  await x.org({ action: 'open', seat_id: 'peer', post_id: 'worker', project_id: 'fixture' });
+  const task = await x.intent({ action: 'open', title: '重试', criteria: '有依据', project_id: 'fixture' });
+  const dispatch = { action: 'delegate', seat_id: 'peer', id: task.id };
+  const probes = [];
+  x.services.tools.checkGuards = call => {
+    probes.push(call);
+    if (call.arguments.name === 'dsh-doc') return { reason: 'private fixture' };
+  };
+  x.state.loads.length = 0;
+  const seats = (await x.org({ action: 'list' })).seats;
+  assert.deepEqual(seats.map(s => s.state), ['blocked', 'ready']);
+  assert.deepEqual(x.state.loads.map(([name]) => name), ['runtime-one']);
+  assert.deepEqual(new Set(probes.map(p => p.arguments.name)), new Set(['dsh-doc', 'runtime-one']));
+  assert.ok(probes.every(p => Object.keys(p.arguments).length === 1));
+  for (const call of probes) {
+    assert.equal(call.name, 'skill');
+    assert.equal(call.definition, x.services.tools.get('skill', x.exec.agent));
+    assert.equal(call.agent, x.exec.agent);
+    assert.equal(call.toolStep, x.exec.toolStep);
+    assert.equal(call.signal, x.exec.signal);
+    assert.ok(Object.isFrozen(call.arguments));
+  }
+  const refusal = await x.intent(dispatch);
+  assert.equal(refusal.ok, false);
+  assert.match(refusal.reason, /负责人.*dsh-doc.*reindex/);
+  assert.doesNotMatch(JSON.stringify([seats, refusal, x.catalog(), await x.board()]), /private fixture/);
+  assert.equal(x.calls.length, 0);
+  for (const guard of [undefined, () => { throw Error('private fixture'); }, () => ({})]) {
+    x.services.tools.checkGuards = guard;
+    assert.equal((await x.owner()).state, 'pending');
+    assert.equal((await x.intent(dispatch)).ok, false);
+    assert.equal(x.calls.length, 0);
+  }
+  x.services.tools.checkGuards = () => undefined;
+  assert.equal((await x.owner({ ...x.exec, toolStep: {} })).state, 'pending', '不能确认步骤声明时不放行');
+  x.services.skills = { ...x.skills, async get(name, view) {
+    const def = await x.skills.get(name, view);
+    if (name === 'dsh-doc') x.services.tools.checkGuards = call => call.arguments.name === 'dsh-doc' ? { reason: 'private fixture' } : undefined;
+    return def;
+  } };
+  assert.equal((await x.intent(dispatch)).ok, false, '在加载期间被禁止也不得派发');
+  assert.equal(x.calls.length, 0);
+  x.services.skills = x.skills;
+  x.services.tools.checkGuards = () => undefined;
+  assert.equal((await x.intent(dispatch)).ok, true);
+  assert.equal(x.calls.length, 1);
+});
+
+test('完整发现的真缺失、不可调用、未知与失效截然不同；看板不把未知画成缺失', async t => {
+  const x = host(t);
+  await x.org(bootstrap);
+  for (const mode of ['missing', 'disabled', 'definition-disabled', 'withdrawn', 'incomplete', 'throws', 'no-service', 'ready']) {
+    x.state.items = mode === 'missing' ? [] : [summary('dsh-doc')];
+    x.state.complete = mode !== 'incomplete';
+    if (mode === 'disabled') x.state.items[0].invocation.modelInvocable = false;
+    x.services.skills = mode === 'no-service' ? undefined : { ...x.skills, async get(name, view) {
+      if (mode === 'throws') throw new Error('provider down');
+      if (mode === 'withdrawn') return undefined;
+      if (mode === 'definition-disabled') return { ...summary(name), invocation: { modelInvocable: false } };
+      return x.skills.get(name, view);
+    } };
+    const expected = ['incomplete', 'throws'].includes(mode) ? 'pending' : mode === 'no-service' ? 'unverified'
+      : mode === 'ready' ? 'ready' : 'blocked';
+    await x.scan();
+    assert.equal((await x.owner()).state, expected, mode);
+    const seat = (await x.board()).people.seats[0];
+    assert.equal(seat.state, expected, mode);
+    assert.equal(seat.skills[0].resolved, expected === 'blocked' ? false : expected === 'ready' ? true : null, mode);
+  }
+  markAllSkillRefsStale(x.db);
+  assert.equal((await x.board()).people.seats[0].skills[0].resolved, null);
+  x.db.prepare("UPDATE b_skill_refs SET name='other', checked_at=1, resolved=1").run();
+  assert.equal(seatStatus(x.db)[0].state, 'pending', '同数量不同名字不能顶替');
+});
+
+test('执行主机目录、资源约束、工具可见性与取消不能回退到本机', async t => {
+  const x = host(t);
+  await x.org(bootstrap);
+  x.services.workingDirectory = { host: () => ({ id: 'remote', cwd: '/repo' }), ensure() { throw Error('unexpected local'); } };
+  x.services.toolExecHosts = { allowHostSwitch: false };
+  x.state.items[0].resourceBase = { kind: 'directory', path: '/local' };
+  await x.scan();
+  assert.equal((await x.owner()).state, 'blocked');
+  x.state.items[0].resourceBase.host = 'remote';
+  await x.scan();
+  assert.equal((await x.owner()).ready, true);
+  const view = x.state.loads.at(-1)[1];
+  assert.deepEqual([view.host, view.cwd], ['remote', '/repo']);
+  x.services.tools.get = () => undefined;
+  assert.equal((await x.owner()).ready, false);
+  x.services.tools.get = () => ({});
+  assert.equal((await x.owner({ ...x.exec, toolStep: { declares: () => false } })).state, 'blocked');
+  x.services.workingDirectory.host = () => { throw Error('unavailable'); };
+  assert.equal((await x.owner()).state, 'pending');
+  assert.equal((await x.org(bootstrap, { ...x.exec, signal: AbortSignal.abort() })).ok, false);
+});
+
+test('bootstrap/open/reopen 失败没有项目事件；可补齐后原参重试，不丢席位绑定', async t => {
+  const x = host(t);
+  x.state.items = [];
+  const made = await x.org(bootstrap);
+  assert.equal(made.ok, false);
+  assert.match(made.reason, /负责人.*dsh-doc.*reindex/);
+  assert.equal(x.db.prepare('SELECT COUNT(*) n FROM b_projects').get().n, 0);
+  assert.equal(x.db.prepare('SELECT COUNT(*) n FROM b_project_events').get().n, 0);
+  assert.equal((await x.org({ action: 'project_open', ...project })).ok, false);
+  await x.org({ ...bootstrap, action: 'post_create', post_id: 'worker', name: '成员', skills: [] });
+  await x.org({ action: 'open', seat_id: 'peer', post_id: 'worker', project_id: project.project_id });
+  const task = await x.intent({ action: 'open', title: '尝试绕过准备阶段', criteria: '不得派出' });
+  const dispatch = { action: 'delegate', id: task.id, seat_id: 'peer' };
+  assert.match((await x.intent(dispatch)).reason, /负责人.*立项校验/);
+  assert.equal(x.calls.length, 0);
+  x.db.prepare("UPDATE b_seats SET session_id='bound', bound_at=5 WHERE seat_id='owner'").run();
+  x.state.items = [summary('dsh-doc')];
+  x.state.complete = false;
+  assert.equal((await x.org(bootstrap)).ok, false);
+  x.state.complete = true;
+  assert.equal((await x.org(bootstrap)).ok, true);
+  assert.equal((await x.org(bootstrap)).project.created, false);
+  assert.equal((await x.org({ ...bootstrap, owner_seat_id: 'imposter' })).ok, false);
+  assert.equal(x.db.prepare("SELECT 1 FROM b_seats WHERE seat_id='imposter'").get(), undefined);
+  assert.equal((await x.org({ action: 'open', seat_id: 'owner', project_id: 'fixture', post_id: 'worker' })).ok, false);
+  assert.equal((await x.intent({ action: 'close', id: task.id, verdict: 'cancelled' })).ok, true);
+  assert.equal(x.db.prepare("SELECT session_id FROM b_seats WHERE seat_id='owner'").get().session_id, 'bound');
+  assert.equal((await x.org({ action: 'project_close', project_id: 'fixture', verdict: 'done' })).ok, true);
+  const reopen = { action: 'project_reopen', project_id: 'fixture', reason: '再次验证' };
+  x.state.items = [];
+  assert.equal((await x.org(reopen)).ok, false);
+  assert.equal(x.db.prepare('SELECT state FROM b_projects').get().state, 'done');
+  x.state.items = [summary('dsh-doc')];
+  assert.equal((await x.org(reopen)).ok, true);
+  assert.deepEqual(x.db.prepare('SELECT action FROM b_project_events ORDER BY id').all().map(x => x.action), ['opened', 'closed', 'reopened']);
+});
+
+test('已开项目：Owner 现场失效，其他 ready 席位不得代派；诊断、交卷、重试仍可走', async t => {
+  const x = host(t);
+  assert.equal((await x.org(bootstrap)).ok, true);
+  await x.org({ ...bootstrap, action: 'post_create', post_id: 'worker', name: '成员', skills: [] });
+  await x.org({ action: 'open', seat_id: 'dev', post_id: 'worker', project_id: 'fixture' });
+  const open = { action: 'open', title: '任务', criteria: '有依据', project_id: 'fixture' };
+  const explicit = await x.intent(open);
+  const inherited = await x.intent({ ...open, project_id: undefined });
+  const running = await x.intent(open);
+  const dispatch = id => x.intent({ action: 'delegate', id, seat_id: 'dev' });
+  assert.equal((await dispatch(running.id)).ok, true);
+  const row = id => x.db.prepare('SELECT * FROM b_intents WHERE id=?').get(id);
+  x.state.items = [];
+  const message = await x.discussion({ action: 'post', body: '故障记录' });
+  assert.ok(message.ok);
+  assert.ok((await x.discussion({ action: 'list' })).ok);
+  assert.equal((await x.intent(open)).ok, false);
+  for (const id of [explicit.id, inherited.id]) {
+    const r = await dispatch(id);
+    assert.equal(r.ok, false);
+    assert.match(r.reason, /负责人.*dsh-doc.*reindex/);
+    assert.deepEqual([row(id).state, row(id).submit_token, row(id).seat_id], ['open', null, null]);
+  }
+  for (const target of [{ seat_id: 'dev' }, { seat_ids: ['dev'] }]) {
+    const reply = { action: 'reply', seq: message.entry.seq, ...target };
+    assert.equal((await x.discussion(reply)).ok, false);
+    assert.match((await x.command({ ...reply, project_id: 'fixture' }, 'mind-discussion')).reason, /负责人.*reindex/);
+  }
+  assert.equal(x.calls.length, 1);
+  assert.equal(x.db.prepare('SELECT COUNT(*) n FROM b_intents').get().n, 3);
+  assert.equal((await x.board()).now.projects[0].ownerReady, false);
+  assert.equal((await x.org({ action: 'project_list' })).projects[0].ownerReady, false);
+  const child = { agent: { session: { id: 'child', header: { origin: 'subagent' } } } };
+  assert.ok((await x.org({ action: 'bind', id: running.id, token: row(running.id).submit_token, seat_id: 'dev' }, child)).ok);
+  assert.ok((await x.intent({ action: 'submit', id: running.id, result: '故障原因已说明' }, child)).ok);
+  assert.ok((await x.intent({ action: 'close', id: running.id, verdict: 'rejected', note: '补充' })).ok);
+  x.state.snapshots.length = 0;
+  assert.equal((await x.command({ action: 'reopen', id: running.id })).ok, false);
+  assert.equal(x.state.snapshots.at(-1)?.signal, x.exec.signal, '看板命令复验必须透传取消信号');
+  assert.equal((await x.action({ action: 'reopen', id: running.id })).ok, false);
+  assert.equal((await x.intent({ action: 'reopen', id: running.id })).ok, false);
+  x.state.items = [summary('dsh-doc')];
+  const noRoot = await x.action({ action: 'reopen', id: running.id, agent: x.exec.agent }, 'unknown');
+  assert.equal(noRoot.ok, false);
+  assert.match(noRoot.reason, /负责人.*在线根会话.*org reindex/);
+  assert.doesNotMatch(noRoot.reason, /宿主无 skills 服务/);
+  assert.equal(row(running.id).state, 'rejected');
+  x.services.skills = undefined;
+  assert.match((await x.action({ action: 'reopen', id: running.id })).reason, /宿主无 skills 服务/);
+  x.services.skills = x.skills;
+  assert.equal((await x.action({ action: 'reopen', id: running.id })).ok, true);
+  assert.equal((await x.org({ action: 'project_list' })).projects[0].ownerReady, true);
+  assert.equal((await dispatch(explicit.id)).ok, true);
+  assert.equal((await dispatch(inherited.id)).ok, true);
+  assert.equal(x.calls.length, 3);
+});
+
+test('组合根：派单与讨论透传本轮步骤，命令不伪造步骤；无 signal 不预占', async t => {
+  const x = host(t);
+  assert.ok((await x.org(bootstrap)).ok);
+  const { id } = await x.intent({ action: 'open', title: '派发', criteria: '一次', project_id: 'fixture' });
+  const dispatch = { action: 'delegate', id, seat_id: 'owner' };
+  const denied = await x.intent(dispatch, { ...x.exec, signal: undefined });
+  assert.equal(denied.ok, false);
+  assert.match(denied.reason, /AbortSignal/);
+  const row = x.db.prepare('SELECT state, seat_id, submit_token, last_error FROM b_intents WHERE id=?').get(id);
+  assert.deepEqual([row.state, row.seat_id, row.submit_token, row.last_error], ['open', null, null, null]);
+  assert.equal(x.calls.length, 0);
+  assert.ok((await x.intent(dispatch)).ok);
+  for (const command of [false, true]) {
+    const { entry } = await x.discussion({ action: 'post', body: '请回复' });
+    const reply = { action: 'reply', project_id: 'fixture', seq: entry.seq, seat_id: 'owner' };
+    const result = command ? await x.command(reply, 'mind-discussion') : await x.discussion(reply);
+    assert.equal(result.ok, true, result.reason);
+  }
+  assert.equal(x.calls.length, 3);
+  for (const [i, batch] of x.calls.entries()) {
+    assert.equal(batch.toolStep, i < 2 ? x.exec.toolStep : undefined);
+    assert.equal(batch.agent, x.exec.agent);
+    assert.equal(batch.signal, x.exec.signal);
+    assert.equal(batch.calls[0].type, 'tool-call');
+  }
+});
+
+test('讨论单席及多席：目标待复验必须点名席位、技能与补救，拒绝时不建单', async t => {
+  const x = host(t);
+  assert.ok((await x.org(bootstrap)).ok);
+  await x.org({ ...bootstrap, action: 'post_create', post_id: 'worker', name: '成员', skills: ['runtime-one'] });
+  await x.org({ action: 'open', seat_id: 'peer', post_id: 'worker', project_id: 'fixture' });
+  x.services.skills = { ...x.skills, get(name, view) {
+    if (name === 'runtime-one') throw Error('unavailable');
+    return x.skills.get(name, view);
+  } };
+  const { entry } = await x.discussion({ action: 'post', body: '检查' });
+  for (const target of [{ seat_id: 'peer' }, { seat_ids: ['owner', 'peer'] }]) {
+    const reply = { action: 'reply', seq: entry.seq, ...target };
+    for (const result of [await x.discussion(reply), await x.command({ ...reply, project_id: 'fixture' }, 'mind-discussion')]) {
+      assert.equal(result.ok, false);
+      assert.match(result.reason, /席位 peer.*待复验.*runtime-one.*根会话.*org reindex/);
+    }
+  }
+  assert.equal(x.calls.length, 0);
+  assert.equal(x.db.prepare('SELECT COUNT(*) n FROM b_intents').get().n, 0);
+});
+
+test('看板岗位与席位技能变更沿用当前作用域，派单首信只提示有效技能', async t => {
+  const x = host(t);
+  await x.org(bootstrap);
+  assert.ok((await x.action({ action: 'post_skill_mount', post_id: 'planner', name: 'local-one' })).ok);
+  assert.equal((await x.board()).people.seats[0].state, 'ready');
+  assert.ok((await x.command({ action: 'seat_skill_unmount', seat_id: 'owner', name: 'local-one' })).ok);
+  assert.ok((await x.action({ action: 'seat_skill_mount', seat_id: 'owner', name: 'runtime-one' })).ok);
+  assert.equal((await x.board()).people.seats[0].state, 'ready');
+  const task = await x.intent({ action: 'open', title: '计划', criteria: '依据', project_id: 'fixture' });
+  assert.ok((await x.intent({ action: 'delegate', id: task.id, seat_id: 'owner' })).ok);
+  const { prompt } = JSON.parse(x.calls[0].calls[0].arguments);
+  assert.match(prompt, /dsh-doc.*runtime-one/);
+  assert.doesNotMatch(prompt, /local-one/);
+});
+
+test('负责人归档或服务缺席皆不可借旧 ready，显式恢复席位后才能继续', async t => {
+  const x = host(t);
+  assert.ok((await x.org(bootstrap)).ok);
+  const open = { action: 'open', project_id: 'fixture', title: '复工', criteria: '有证据' };
+  x.services.skills = undefined;
+  assert.match((await x.intent(open)).reason, /负责人.*技能未校验/);
+  x.services.skills = x.skills;
+  assert.ok((await x.org({ action: 'archive', seat_id: 'owner' })).ok);
+  assert.match((await x.org(bootstrap)).reason, /归档/);
+  assert.equal((await x.intent(open)).ok, false);
+  assert.equal((await x.board()).now.projects[0].ownerReady, false);
+  assert.ok((await x.org({ action: 'open', project_id: 'fixture', seat_id: 'owner', post_id: 'planner' })).ok);
+  assert.equal((await x.intent(open)).ok, true);
+});
+
+test('skills/change：撤回时在途旧扫描失效；恢复后后台用最近根作用域复验', async t => {
+  const x = host(t);
+  assert.ok((await x.org(bootstrap)).ok);
+  const hold = Promise.withResolvers(), started = Promise.withResolvers();
+  x.services.skills = { ...x.skills, async get() { started.resolve(); return hold.promise; } };
+  const old = x.org({ ...project, action: 'project_open' });
+  await started.promise;
+  x.services.skills = x.skills;
+  x.state.items = [];
+  x.events['skills/change']();
+  assert.equal((await x.board()).people.seats[0].skills[0].resolved, null);
+  await new Promise(resolve => setImmediate(resolve));
+  hold.resolve(summary('dsh-doc'));
+  assert.equal((await old).ok, false);
+  assert.equal((await x.board()).people.seats[0].state, 'blocked');
+  x.state.items = [summary('dsh-doc')];
+  x.events['skills/change']();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal((await x.board()).people.seats[0].state, 'ready');
+  x.events['agent/disposed']({ agent: x.exec.agent });
+  x.events['skills/change']();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal((await x.board()).people.seats[0].state, 'pending');
+});
+
+test('当前会话发布的可见目录只能收窄调用范围，不能代替现场发现', async t => {
+  const x = host(t);
+  const session = x.exec.agent.session;
+  session.surface = { nodes: [0, 1] };
+  const entries = [{ name: 'dsh-doc', description: 'fixture' }];
+  session.eventAt = seq => ({ type: 'user/message', data: { source: {
+    kind: 'skill-catalog', form: 'catalog', entries: seq ? [] : entries,
+  } } });
+  assert.equal((await x.org(bootstrap)).ok, false);
+  session.surface.nodes = [0];
+  assert.equal((await x.org(bootstrap)).ok, true);
+  session.surface.nodes = [];
+  assert.equal((await x.owner()).state, 'pending');
+  assert.equal((await x.org(bootstrap)).ok, false);
+  session.surface.nodes = [0];
+  x.state.items = [];
+  assert.equal((await x.org(bootstrap)).ok, false);
+});
+
+// Desktop 下用安装包的真实 SkillRegistry、预设层和只读文件提供者，不搜索本机用户技能目录。
+if (process.versions.electron && process.env.DSH_INSTALL_DIR) {
+  test('离线 SDK：全局 get 查不到预设技能；真实作用域发现、同名优先级与撤回', async t => {
+    const require = createRequire(import.meta.url);
+    const resolve = name => require.resolve(`@deepseek-ai/${name}`, { paths: [process.env.DSH_INSTALL_DIR] });
+    const { Context } = require(resolve('cordis'));
+    const { createScope, bindScopeParent } = require(resolve('dsh-scope'));
+    const { SkillRegistry } = require(resolve('dsh-skill'));
+    const { FileSystemSkillProvider } = require(resolve('dsh-skill-filesystem'));
+    const { ToolsService, defineTool } = require(resolve('dsh-tools'));
+    const { NativeToolRegistry, ToolStep } = require(resolve('dsh-tools/pipeline'));
+    const { apply: installSkillTool } = require(resolve('dsh-tool-skill'));
+    const ctx = new Context();
+    const skills = new SkillRegistry(ctx);
+    const x = host(t);
+    ctx.provide('systemPrompt');
+    ctx.set('systemPrompt', { tools() {} });
+    ctx.provide('workingDirectory');
+    ctx.set('workingDirectory', x.services.workingDirectory);
+    const tools = new ToolsService(ctx);
+    tools.setRoot(new NativeToolRegistry());
+    let wakes = 0;
+    tools.register(defineTool({
+      name: 'subagent', description: 'offline fixture',
+      parameters: { description: { type: 'string', required: true }, prompt: { type: 'string', required: true } },
+      output: { schema: { type: 'object', additionalProperties: false, properties: {
+        kind: { type: 'string', required: true }, name: { type: 'string', required: true },
+      } }, render: () => [{ type: 'text', text: 'fixture' }] },
+      async execute() { wakes++; return { kind: 'activation', name: 'child' }; },
+    }));
+    installSkillTool(ctx);
+    x.services.tools = ctx.get('tools');
+    x.exec.toolStep = ToolStep.capture(x.services.tools, x.exec.agent);
+    const preset = {};
+    const scoped = createScope(ctx, preset);
+    bindScopeParent(x.exec.agent, preset);
+    t.after(() => scoped.dispose());
+    const bundledSkillDir = join(dirname(resolve('dsh-agent-preset/package.json')), 'skills');
+    scoped.ctx.get('skills').registerProvider(control => new FileSystemSkillProvider(scoped.ctx, control,
+      { includeDefaultRoots: false, watch: false, bundledSkillDir }));
+    const custom = join(x.dir, 'custom');
+    mkdirSync(custom);
+    writeFileSync(join(custom, 'local-one.md'), '---\nname: local-one\ndescription: local fixture\n---\nlocal fixture');
+    skills.registerProvider(control => new FileSystemSkillProvider(ctx, control,
+      { includeDefaultRoots: false, watch: false, customSkillDirs: [custom] }));
+    skills.register({ ...summary('runtime-one', 'runtime'), content: 'runtime fixture' });
+    const options = { scope: x.exec.agent, cwd: x.dir };
+    assert.equal(await skills.get('dsh-doc'), undefined);
+    assert.equal((await skills.get('dsh-doc', options)).source, 'bundled');
+    const loaded = await x.services.tools.execute({ ...x.exec,
+      calls: [{ type: 'tool-call', id: 'load', name: 'skill', arguments: JSON.stringify({ name: 'dsh-doc' }) }] });
+    assert.equal(loaded.results[0].result.value?.name, 'dsh-doc', loaded.results[0].result.error?.message);
+    x.services.skills = skills;
+    assert.equal((await x.org({ ...bootstrap, skills: ['dsh-doc', 'runtime-one', 'local-one'] })).ok, true);
+    assert.equal((await x.scan()).resolved, 3);
+    const other = { ...x.exec, agent: { id: 'other', session: { ...x.exec.agent.session, id: 'other' } } };
+    other.toolStep = ToolStep.capture(x.services.tools, other.agent);
+    assert.equal((await x.owner(other)).state, 'blocked');
+    assert.match(x.catalog(), /✅ 就绪/);
+    assert.equal((await x.owner()).ready, true);
+    assert.match(x.catalog(other), /缺少技能 `dsh-doc`/);
+    const child = { ...x.exec, agent: { id: 'child', session: { ...x.exec.agent.session, id: 'child', header: { origin: 'subagent' } } } };
+    bindScopeParent(child.agent, preset);
+    child.toolStep = ToolStep.capture(x.services.tools, child.agent);
+    assert.equal((await x.owner(child)).ready, true);
+    await x.org({ ...bootstrap, action: 'post_create', post_id: 'worker', name: '成员', skills: ['runtime-one'] });
+    await x.org({ action: 'open', seat_id: 'peer', post_id: 'worker', project_id: 'fixture' });
+    const task = await x.intent({ action: 'open', title: '策略', criteria: '观察调用', project_id: 'fixture' });
+    const dispatch = { action: 'delegate', seat_id: 'peer', id: task.id };
+    const deny = call => call.name === 'skill' && call.arguments.name === 'dsh-doc' ? 'private fixture' : undefined;
+    const remove = tools.guard(deny);
+    const blocked = await x.services.tools.execute({ ...x.exec,
+      calls: [{ type: 'tool-call', id: 'negative', name: 'skill', arguments: JSON.stringify({ name: 'dsh-doc' }) }] });
+    assert.equal(blocked.results[0].result.isError, true);
+    assert.doesNotMatch(x.catalog(), /fixture\/owner\s+✅ 就绪/);
+    for (const scope of [x.exec, child]) assert.equal((await x.owner(scope)).state, 'blocked');
+    assert.match((await x.intent(dispatch)).reason, /负责人.*dsh-doc/);
+    assert.equal(wakes, 0);
+    remove();
+    const unguardPreset = scoped.ctx.get('tools').guard(deny);
+    for (const scope of [x.exec, child]) assert.equal((await x.owner(scope)).state, 'blocked');
+    unguardPreset();
+    const local = createScope(ctx, child.agent);
+    const lift = local.ctx.get('tools').guard(deny);
+    assert.equal((await x.owner(child)).state, 'blocked');
+    assert.equal((await x.owner()).ready, true);
+    assert.match(x.catalog(child), /dsh-doc/);
+    lift();
+    assert.equal((await x.owner(child)).ready, true);
+    await local.dispose();
+    assert.equal((await x.intent(dispatch)).ok, true);
+    assert.equal(wakes, 1);
+    // 更近层同名不可调用时不能偷偷退回有效的下层定义。
+    const near = createScope(ctx, x.exec.agent);
+    near.ctx.get('skills').register({ ...summary('dsh-doc', 'runtime'), content: 'fixture',
+      invocation: { modelInvocable: false, userInvocable: true } });
+    assert.equal((await x.owner()).state, 'blocked');
+    await near.dispose();
+    assert.equal((await x.owner()).state, 'ready');
+    await scoped.dispose();
+    assert.equal((await x.owner()).state, 'blocked');
+  });
+}

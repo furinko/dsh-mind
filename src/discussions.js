@@ -3,7 +3,7 @@
  * 不在 UI、HTTP 路由或工具里各写一份 SQL/权限判断。
  */
 import { callerIsRoot, callerSessionId } from './caller.js';
-import { seatStatus } from './org.js';
+import { liveReadiness, projectProblem, seatProblem } from './org.js';
 import { openIntent, delegateIntent } from './intents.js';
 import {
   appendDiscussionInTx, listDiscussionEntries, readDiscussionEntry, withDiscussionTx,
@@ -83,6 +83,13 @@ async function reply(db, input, env, args2) {
   if (!source || source.kind !== 'discussion') {
     return failure('reply', projectId, `项目 ${projectId} 没有讨论消息 seq=${anchor}；只能回复 discussion，不能回复 dispatch/receipt`);
   }
+  const hasSkills = typeof env?.hasSkills === 'function' && env.hasSkills();
+  const readiness = hasSkills ? await liveReadiness(db, env, args2, {
+    projectId, seatIds: Array.isArray(input.seat_ids) ? input.seat_ids : [input.seat_id],
+  }) : { hasSkills: false };
+  const problem = projectProblem(db, projectId, readiness);
+  if (problem) return failure('reply', projectId, hasSkills ? problem : `席位不是 ready：${problem}`);
+  env = { ...env, readiness };
   if (input.seat_ids !== undefined) {
     return replyMany(db, input, env, args2, { projectId, anchor, source, sessionId: auth.sessionId });
   }
@@ -101,13 +108,7 @@ function seatRejection(db, projectId, seatId, env) {
   if (seat.project_id !== projectId) {
     return `席位 ${seatId} 属于 ${seat.project_id}，不能回复项目 ${projectId}`;
   }
-  const skillsAvailable = typeof env?.hasSkills === 'function' ? env.hasSkills() : false;
-  const readiness = seatStatus(db, { hasSkills: skillsAvailable })
-    .find((item) => item.seatId === seatId);
-  if (!readiness?.ready) {
-    return `席位 ${seatId} 不是 ready（当前 ${readiness?.state ?? '未知'}）：${readiness?.reasons?.join('；') || readiness?.unverifiedReason || '未通过就绪校验'}`;
-  }
-  return null;
+  return seatProblem(db, projectId, seatId, env.readiness);
 }
 
 /**
@@ -138,21 +139,26 @@ async function replyMany(db, input, env, args2, base) {
       projectId: base.projectId, anchor: base.anchor, seatId, source: base.source,
       input, env, args2, sessionId: base.sessionId,
     });
-    results.push({
-      seatId, ok: one.ok === true, reason: one.ok === true ? undefined : one.reason,
+    const row = {
+      seatId, ok: one.ok === true,
       intentId: one.intentId ?? null, dispatchSeq: one.entry?.seq ?? null,
       attempt: one.entry?.attempt ?? null, existing: one.existing === true,
       dispatched: one.dispatched === true, state: one.state ?? null,
-    });
+    };
+    // reason 只在失败行出现；成功行不写 undefined（宿主在 render 前拒绝非 lossless JSON）。
+    if (!row.ok) row.reason = String(one.reason ?? '席位派发失败（宿主未给出原因）');
+    results.push(row);
   }
   const failed = results.filter((row) => !row.ok);
-  return {
+  const summary = {
     ok: failed.length === 0, action: 'reply', projectId: base.projectId, multi: true,
     seatIds, results, created: results.filter((row) => row.ok && !row.existing).length,
-    reason: failed.length === 0
-      ? undefined
-      : `${failed.length}/${results.length} 个席位派发失败：${failed.map((row) => `${row.seatId} ${row.reason}`).join('；')}`,
   };
+  // 全成功同样省略 reason；部分失败时汇总保留每个失败席位的原因详情。
+  if (failed.length > 0) {
+    summary.reason = `${failed.length}/${results.length} 个席位派发失败：${failed.map((row) => `${row.seatId} ${row.reason}`).join('；')}`;
+  }
+  return summary;
 }
 
 /** 单席位派发的唯一实现；单席位 reply 与多席位 reply 都调用它。 */
@@ -196,6 +202,7 @@ async function dispatchReplyToSeat(db, { projectId, anchor, seatId, source, inpu
         ].join('\n'),
         projectId,
         callerIsLead: true,
+        readiness: env.readiness,
         callerSessionId: sessionId,
         now: input.now,
       });
@@ -231,7 +238,8 @@ async function dispatchReplyToSeat(db, { projectId, anchor, seatId, source, inpu
     seatId,
     callerSession: sessionId,
     callerIsLead: true,
-    hasSkills: typeof env?.hasSkills === 'function' ? env.hasSkills() : false,
+    readiness: env.readiness,
+    checkDispatch: () => env.checkDispatch?.(args2),
     delegate: (payload) => {
       if (typeof env?.invokeSubagent !== 'function') {
         return Promise.resolve({ ok: false, error: '宿主适配器未提供 invokeSubagent' });
@@ -240,6 +248,7 @@ async function dispatchReplyToSeat(db, { projectId, anchor, seatId, source, inpu
         return Promise.resolve(env.invokeSubagent(payload, {
           agent: args2?.agent,
           signal: args2?.signal,
+          toolStep: args2?.toolStep,
         }));
       } catch (error) {
         return Promise.resolve({

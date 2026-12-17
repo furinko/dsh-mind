@@ -360,6 +360,9 @@ test('可达性：六个 code 每一个都能被真实输入造出来（集合�
   db.prepare("UPDATE b_skill_refs SET checked_at = 0 WHERE seat_id = 's-pending'").run();
   openSeat(db, { seat_id: 's-skill', post_id: 'post-ok', project_id: 'p' });
   setSkillRefs(db, 's-skill', [{ name: 'gone', resolved: 0 }]);
+  // 引用表是投影，必须同步准备真实声明；不能把附加的陈旧行当作有效挂载。
+  db.exec(`INSERT INTO b_seat_skill_overrides(seat_id,name,mounted,updated_at) VALUES
+    ('s-ready','draw',1,1), ('s-pending','draw',1,1), ('s-skill','gone',1,1)`);
   openSeat(db, { seat_id: 's-post', post_id: 'post-ghost', project_id: 'p' });
   openSeat(db, { seat_id: 's-bad', post_id: 'post-bad', project_id: 'p' });
 
@@ -515,13 +518,15 @@ test('四态重叠时的优先级：岗位缺失 > 无 skills 服务 > 缺技能
     '岗位不存在与 skills 服务无关，必须先判——否则确定缺陷会被"— 不知道"吞掉');
   assert.match(s1.reasons.join(), /岗位 `post-ghost` 不存在/);
 
-  // 有 skills 服务：resolved=0 且 checked_at=0 同时命中 ⚠️ 与 ?
+  // 有 skills 服务：一条已确认缺失、另一条待复验，同时命中 ⚠️ 与 ?
   noteSkillsSeen(db);
   openSeat(db, { seat_id: 'b', post_id: 'post-b', project_id: 'gameX' });
-  setSkillRefs(db, 'b', [{ name: 'gone', resolved: 0 }]);
-  db.prepare("UPDATE b_skill_refs SET checked_at = 0 WHERE seat_id = 'b'").run();
+  setSkillRefs(db, 'b', [{ name: 'gone', resolved: 0 }, { name: 'stale', resolved: 0 }]);
+  db.prepare("UPDATE b_skill_refs SET checked_at = 0 WHERE seat_id = 'b' AND name = 'stale'").run();
   const s2 = pick(seatStatus(db, { knownPosts: new Set(['post-ghost', 'post-b']) }), 'b');
   assert.equal(s2.state, 'blocked', '⚠️ 压过 ?：知道坏了强于不知道新旧');
+  assert.equal(s2.pending, 1);
+  assert.doesNotMatch(s2.reasons.join(), /stale/, '过期的负结论不继续冒充缺失');
 
   // 只有"曾校验通过且已失效"才是 ?
   openSeat(db, { seat_id: 'c', post_id: 'post-c', project_id: 'gameX' });
@@ -733,8 +738,7 @@ test('扫描状态不可信时不发 orphan 告警：truncate 之后 / dir_missi
     assert.equal(db.prepare('SELECT COUNT(*) AS n FROM b_items').get().n, 1, 'b_items 仍有那条 lesson');
     assert.ok(!sessionBlock(db).includes('## 待处理'),
       'truncate 清掉了扫描标记 → b_posts 不可信 → 不许报 orphan');
-    // **光栅栏不算**：目录层与体检不再展示，但写侧还在往 b_orphan_scope 记账的话，
-    // 下一个读到这张内部接口的人 / 报表会把"3 条挂在 art-p1"当真（真库就是这么攒出 3 条的）。
+    // 仅在目录层和体检里隐藏告警还不够：写侧也不能把不可信的计数写到 b_orphan_scope。
     assert.deepEqual(orphans(db), [], '扫描标记不在 → 内部接口也不许编出无主岗位');
     const h = memoryHealth(db);
     assert.equal(h.summary.orphans, 0, '体检同样不许把不可信投影算成异常');
@@ -792,8 +796,7 @@ test('## 待处理：无主岗位那一行写明补的是**岗位卡**，不是�
   const empty = mkdtempSync(join(tmpdir(), 'mind-empty-card-'));
   try {
     await indexPosts(db, { dir: empty, skills: { get: async () => undefined } });
-    // 真库现场：art-p1 是 b_seats 里的**席位**，b_posts 里没有这张卡。
-    // 只报 id 会被照着去建/改座席位，建了照样不消警。
+    // 岗位和席位可共用同一编号，告警必须点明缺的是岗位卡。
     write(db, {
       kind: 'lesson', title: '挂在 art-p1 岗位上的经验', sourceType: 'verified',
       evidence: '核对过', supports: [], ifWrong: '行为会不同', scope: 'post:art-p1',
@@ -806,7 +809,7 @@ test('## 待处理：无主岗位那一行写明补的是**岗位卡**，不是�
   }
 });
 
-test('无主岗位只数 live：取代掉的历史行不许让序号停在旧值（真库 art-p1 就是这么卡住的）', async () => {
+test('无主岗位只数 live：活动条目全部改挂后，已被取代的历史行不再触发告警', async () => {
   const db = fresh();
   const empty = mkdtempSync(join(tmpdir(), 'mind-empty-live-'));
   try {

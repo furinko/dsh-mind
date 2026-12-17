@@ -13,15 +13,15 @@ import { DDL_DISCUSSION, DDL_DISCUSSION_V15 } from './discussion-store.js';
 /**
  * 当前 schema 版本。**合并后重排过梯子**：
  *
- * - 15 / 16 是 Project 讨论时间线（本地线，真库已迁到这里）
+ * - 15 / 16 是 Project 讨论时间线
  * - 17 语义通道两列、18 交接契约列（远端线，原为 15 / 16）
  * - 19–23 文档层 / 档案候选 / 不适用的负信号 / 访问台账 / 技能草稿（远端线，原为 17–21）
  * - 24 检索分词修订：中文 bigram、拉丁词/标识符整词；重算 search_text 并重建 FTS
  * - 25 文档旧版本、席位级技能覆盖
  * - 26 Work Plan 路由账本：计划 / 切片 / 路由事件（Lead 工作路由与动态升级）
  *
- * 为什么远端那几级整体后移两级：真库已经是 16 且带讨论表、没有 embedding 列；
- * 若把 embedding 留在 15，16 的库会认为"已迁完"而永远拿不到这两列。
+ * 讨论时间线的 v16 库可能已有讨论表却没有 embedding 列。
+ * 若把 embedding 迁移留在 v15，这类库会跳过它，缺失两列。
  */
 export const SCHEMA_VERSION = 27;
 
@@ -1190,9 +1190,8 @@ function migrateFrom7(db) {
  * 为什么 `b_intents` 不许 ALTER 加列：旧 4 列里的 `goal` / `goal_ref` 与新设计稿的
  * `title` / `result` 是同一件事的两套名字。留着就是"两套编码并存"——这一轮在拆的就是它。
  *
- * 为什么非空要**中止**：DROP 掉别人的任务是不可逆的数据丢失，而这一级迁移发生在
- * 任何时候打开库的时候（包括用户毫不知情的重启）。实测 v8 库该表 0 行，所以拦下的
- * 情况一定意味着"有人已经在用了"，那时该由人来决定怎么搬，不该由迁移悄悄决定。
+ * 为什么非空要**中止**：打开数据库就可能触发迁移，包括重启时。
+ * DROP 非空表会丢失任务，必须先由人工确认如何迁移已有记录。
  *
  * @param {DatabaseSync} db
  */
@@ -1215,8 +1214,7 @@ function migrateFrom8(db) {
  *
  * 为什么**这次是 ALTER 而不是重建**：v9 那一级之所以 DROP + CREATE，是因为旧表里
  * `goal` / `goal_ref` 与新设计稿的 `title` / `result` 是同一件事的两套名字。这次只是**加一列**，
- * 没有改名、没有语义重编码——重建会把真库里正在用的任务（`t-1` / `t-2`）整张抹掉，
- * 而"加一列"根本不需要付这个代价。
+ * 没有改名、没有语义重编码，用 ALTER 即可保留已有任务。
  *
  * 默认 `'[]'`：**空数组 = 没登记过产物，不等于"这个任务没有产物"**。
  * 两者在 UI 上不能写成同一句话（同 `unknown` 与 `na` 的区别）。
@@ -1642,12 +1640,8 @@ function migrateFrom15(db) {
 }
 
 /**
- * `seat:` 作用域里的 `scope_id` 是**带项目前缀**的席位编号（`repos/art-p1`），
- * 而 `b_seats.seat_id` 是不带项目前缀的单字段（`art-p1`）。两者比对必须先把前缀剥掉，
- * 否则一条真席位上的记忆会被判成"挂在未开的席位上"。
- *
- * 这条错误犯过两次：写这段时注释里已经写了"不能拿整串比"，SQL 里还是拿整串比了
- * （2026-12-01 看板里 4 条真记忆被报成无主）。
+ * `seat:` 的 `scope_id` 可带项目前缀（`<项目>/<席位>`），而 `b_seats.seat_id` 通常只存席位编号。
+ * 写入与重算都要先剥掉前缀再比对，否则会把已开席位上的记忆误报为无主。
  *
  * @param {string} scopeId
  * @returns {string} 去掉首个 `/` 之前的部分（没有 `/` 就原样返回）
@@ -1695,8 +1689,7 @@ export function postsUsable(db) {
  * 那时把每条岗位级经验都判成无主，正是注释警告过的假警报。判据与写路径共用 `postsUsable`。
  *
  * ⚠ **只数 live（active/disputed）的条目**：取代后留在同一 scope 的历史行（superseded/retired）
- * 不需要有人去补岗位卡——它们的后人已经在别处了。把死行也算进去，序号「N 条」会永远停在旧值，
- * 真库现场就是清完之后 orphan 表仍显示「3 条挂在 art-p1」。
+ * 不需要再补岗位卡。把历史行也算进去，即使所有活动条目都已改挂，告警也不会消失。
  * 计数口径与 `catalog()` 的 live 一致：写进库但不可检索的条目，才值得报警。
  * @param {DatabaseSync} db
  */
@@ -1728,7 +1721,7 @@ export function rebuildOrphans(db) {
   const ins = db.prepare('INSERT INTO b_orphan_scope(scope_kind, scope_id, n, first_seen) VALUES(?,?,?,?)');
   let seatChanges = 0;
   for (const r of seatRows) {
-    // **剥前缀再比**：`repos/art-p1` 要拿 `art-p1` 去对 `b_seats.seat_id`
+    // 用短编号与 `b_seats.seat_id` 比对，与增量写入一致。
     if (seatIds.has(seatIdOf(r.scope_id))) continue;
     ins.run('seat', r.scope_id, Number(r.n), Number(r.first));
     seatChanges += 1;
@@ -1757,7 +1750,7 @@ export function bumpOrphanIfUnknown(db, scope, now) {
   if (scope.kind === 'seat') {
     // 席位表还空 ⇒ 还没开过席位，判不出对错，不记（与 rebuildOrphans 同口径）
     if (Number(db.prepare('SELECT COUNT(*) AS n FROM b_seats').get().n) === 0) return;
-    // **剥前缀再比**：`scope.id` 是 `repos/art-p1`，`b_seats.seat_id` 是 `art-p1`
+    // 用短编号与 `b_seats.seat_id` 比对，与重算一致。
     if (!db.prepare('SELECT 1 AS x FROM b_seats WHERE seat_id = ?').get(seatIdOf(scope.id))) rec();
   }
 }
@@ -1950,9 +1943,9 @@ export function viewerScopes(db, viewer) {
   const member = viewer?.member;
   if (member) {
     // b_seats 保存短 seat_id；记忆的规范 seat scope 是 <project>/<seat>。
-    // 规范形式与旧短形式都进入可见集：前者是当前真库编码，后者保证旧条目仍可召回。
+    // 规范形式与旧短形式都进入可见集，保证旧条目仍可召回。
     const rawSeatId = seatIdOf(member);
-    // 先认精确的存量 seat_id，再试短形式：旧测试/事件里存在过全编码席位，真库则以短 id 为主。
+    // 先按传入的 seat_id 精确查找，再尝试短形式，兼容旧事件中的全编码席位。
     const findSeat = db.prepare(
       "SELECT seat_id, post_id, project_id FROM b_seats WHERE seat_id = ? AND state = 'active'",
     );
@@ -1975,11 +1968,8 @@ export function viewerScopes(db, viewer) {
       ORDER BY id
     `).all();
     for (const row of posts) if (row.id) add('post', String(row.id));
-    // **席位也要展开**：Lead 是组织级身份，`recall.js` 的 ids 闸门注释就写着
-    // 「Lead 是组织级身份，包含其他席位的私有条目」。但这里以前只展开了 project/post
-    // ——`seat:repos/art-p1` 不在可见集，于是席位私有经验对 Lead **按 query 也按 ids 都取不回**
-    // （真库实测：7 条 live 席位经验在 28 个 golden 用例里命中 0 次）。规范形式与旧短形式都收，
-    // 理由与 member 分支同一套编码。
+    // **席位也要展开**：Lead 是组织级身份。只展开 project/post 会让席位私有经验
+    // 在 query 和 ids 两条路径都不可见。与 member 分支一样，兼容规范形式和旧短形式。
     const seats = db.prepare(`
       SELECT seat_id, project_id FROM b_seats WHERE state = 'active'
       UNION SELECT scope_id AS seat_id, '' AS project_id FROM b_items WHERE scope_kind = 'seat'
