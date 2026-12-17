@@ -1,25 +1,32 @@
 /**
- * P2a/P2b1 宿主适配器核心回归：
- * A. createHostAdapter 的 8 个公开成员（registerTools/registerPromptSections/registerSkills/hasSkills/
- *    invokeSubagent/isSessionLive/listAgents/log）逐项独立单测：顺序与计数、缺失/抛错降级、单卡失败不中断、
- *    现场软取不缓存、日志安全、batch 派活透传与归一化、会话活性/Agent 列表探测。
+ * P2a/P2b1/P2b2a 宿主适配器核心回归：
+ * A. createHostAdapter 的 10 个公开成员（registerTools/registerPromptSections/registerSkills/
+ *    registerCommands/effect/hasSkills/invokeSubagent/isSessionLive/listAgents/log）逐项独立单测：
+ *    顺序与计数、缺失/抛错降级、单卡/单条命令失败不中断、现场软取不缓存、日志安全、
+ *    batch 派活透传与归一化、会话活性/Agent 列表探测、Host 命令生命周期归属、effect 委托/拒绝。
  * B. 组合根静态不变式：index.js / skills.js / discussions.js 不再直接持有已收口的宿主调用点。
- * C. 隔离装配：缺 systemPrompt、ctx.get 抛错时插件仍能启动并留下日志。
+ * C. 隔离装配：可选服务降级、缺 effect 拒绝启动、卸载时的命令与在途回填清理。
  *
  * 全部使用内存对象或临时目录；不触碰真实数据根、真库与真实插件加载。
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { setImmediate } from 'node:timers/promises';
+import { openIndex } from '../src/db.js';
+import { configureEmbedder, getEmbedder, resetEmbedRuntime } from '../src/embed.js';
+import { write } from '../src/memory.js';
 import { createHostAdapter } from '../src/host/index.js';
 import { SKILLS, SKILL_SOURCE } from '../src/skills.js';
 import { apply } from '../src/index.js';
 
 const NO_SKILLS = '宿主无 skills 服务';
 const NO_PROMPT = '宿主无 systemPrompt 服务';
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const NO_COMMANDS = '宿主无 commands 服务';
+const NO_EFFECT = '宿主无 effect 生命周期';
 
 test('host-p2 registerTools：按顺序逐个调用 ctx.tools.register，返回 {registered,names}；空数组不调用', () => {
   const calls = [];
@@ -586,6 +593,311 @@ test('host-p2 listAgents：缺服务/非函数/list 抛错返回 []；正常原�
   assert.ok(gets.every((name) => name === 'agents'), '每次调用现场软取 agents');
 });
 
+test('host-p2 registerCommands：有 commands 时按顺序经 ctx.effect 注册两条，原样传 definition 并保留 label/this', () => {
+  const registered = [];
+  const effectCalls = [];
+  const gets = [];
+  const disposers = new Map();
+  const registry = {
+    register(def) {
+      const active = effectCalls[effectCalls.length - 1];
+      registered.push({ self: this, def, activeLabel: active?.label ?? null });
+      const dispose = () => { disposers.delete(def.name); };
+      disposers.set(def.name, dispose);
+      return dispose;
+    },
+  };
+  const services = { commands: registry };
+  const ctx = {
+    get(name) { gets.push(name); return services[name]; },
+    effect(fn, label) {
+      const record = { self: this, fn, label, result: undefined };
+      effectCalls.push(record);
+      record.result = fn();
+      return { effectToken: label };
+    },
+  };
+  const host = createHostAdapter(ctx);
+  const discussion = {
+    name: 'mind-discussion',
+    description: 'Project 讨论区操作（JSON：list / post / reply）',
+    input: { hint: '{"action":"list"}' },
+    handler() {},
+  };
+  const board = {
+    name: 'mind-board',
+    description: '心智看板写操作（JSON：close / reopen）',
+    input: { hint: '{"action":"close"}' },
+    handler() {},
+  };
+
+  assert.deepEqual(host.registerCommands([
+    { label: 'mind-discussion-command', definition: discussion },
+    { label: 'mind-board-command', definition: board },
+  ]), { registered: 2 });
+  assert.deepEqual(gets, ['commands'], '每次调用现场软取一次 commands');
+  assert.deepEqual(registered.map((call) => call.def), [discussion, board], 'definition 原样透传且顺序保持');
+  assert.ok(registered.every((call) => call.self === registry), '保留 commands registry 作为 register 的 this');
+  assert.deepEqual(effectCalls.map((call) => call.label), [
+    'mind-discussion-command', 'mind-board-command',
+  ], '每条命令各走一次 ctx.effect 并保留 label');
+  assert.ok(effectCalls.every((call) => call.self === ctx), '保留 ctx 作为 effect 的 this');
+  assert.deepEqual(registered.map((call) => call.activeLabel), [
+    'mind-discussion-command', 'mind-board-command',
+  ], 'registry.register 必须发生在对应 ctx.effect 内');
+  assert.ok(effectCalls.every((call) => typeof call.fn === 'function'));
+  assert.equal(effectCalls[0].result, disposers.get('mind-discussion'), 'registry 的 disposer 原样交给 ctx.effect');
+  assert.equal(effectCalls[1].result, disposers.get('mind-board'));
+
+  // 空列表不触碰任何服务注册/effect，也不报失败。
+  effectCalls.length = 0;
+  registered.length = 0;
+  assert.deepEqual(host.registerCommands([]), { registered: 0 });
+  assert.equal(effectCalls.length, 0);
+  assert.equal(registered.length, 0);
+});
+
+test('host-p2 registerCommands：服务晚到/替换/消失即时生效（不缓存），新服务接管 this', () => {
+  const services = {};
+  const gets = [];
+  const effectLabels = [];
+  const firstCalls = [];
+  const secondCalls = [];
+  const host = createHostAdapter({
+    get(name) { gets.push(name); return services[name]; },
+    effect(fn, label) { effectLabels.push(label); return fn(); },
+  });
+  const entries = [
+    { label: 'mind-discussion-command', definition: { name: 'mind-discussion' } },
+    { label: 'mind-board-command', definition: { name: 'mind-board' } },
+  ];
+
+  assert.deepEqual(host.registerCommands(entries), { registered: 0, reason: NO_COMMANDS });
+  assert.equal(effectLabels.length, 0, '无服务时不调用 ctx.effect');
+  const first = {
+    register(def) { firstCalls.push({ self: this, def }); return () => {}; },
+  };
+  services.commands = first;
+  assert.deepEqual(host.registerCommands(entries), { registered: 2 });
+  assert.deepEqual(firstCalls.map((call) => call.def.name), ['mind-discussion', 'mind-board']);
+  assert.ok(firstCalls.every((call) => call.self === first));
+  const second = {
+    register(def) { secondCalls.push({ self: this, def }); return () => {}; },
+  };
+  services.commands = second;
+  assert.deepEqual(host.registerCommands([entries[0]]), { registered: 1 });
+  assert.equal(firstCalls.length, 2, '被替换的旧 commands 服务不再被调用');
+  assert.equal(secondCalls.length, 1, '替换后的新服务立即生效');
+  assert.equal(secondCalls[0].self, second);
+  assert.equal(secondCalls[0].def, entries[0].definition);
+  delete services.commands;
+  assert.deepEqual(host.registerCommands(entries), { registered: 0, reason: NO_COMMANDS }, '服务消失立即降级');
+  assert.deepEqual(gets, ['commands', 'commands', 'commands', 'commands']);
+  assert.deepEqual(effectLabels, [
+    'mind-discussion-command', 'mind-board-command', 'mind-discussion-command',
+  ]);
+});
+
+test('host-p2 registerCommands：无服务/无 register/非函数/ctx.get 抛错均不抛，返回 registered:0 + reason', () => {
+  const entries = [{ label: 'mind-discussion-command', definition: { name: 'mind-discussion' } }];
+  const brokenCtxs = [
+    undefined,
+    null,
+    {},
+    { get: () => undefined },
+    { get: () => null },
+    { get: () => ({}) },
+    { get: () => ({ register: null }) },
+    { get: () => ({ register: 'not-a-function' }) },
+    { get() { throw new Error('cannot get property "commands" without inject'); } },
+  ];
+  for (const ctx of brokenCtxs) {
+    const host = createHostAdapter(ctx);
+    let result;
+    assert.doesNotThrow(() => { result = host.registerCommands(entries); });
+    assert.deepEqual(result, { registered: 0, reason: NO_COMMANDS });
+  }
+});
+
+test('host-p2 registerCommands：单条注册抛错只 warn 并继续，失败不计成功；logger 抛错不中断', () => {
+  const attempted = [];
+  const succeeded = [];
+  const logs = [];
+  const registry = {
+    register(def) {
+      attempted.push(def.name);
+      if (def.name === 'bad') throw new Error('bad command body');
+      if (def.name === 'bad2') throw 'string failure';
+      succeeded.push(def.name);
+      return () => {};
+    },
+  };
+  const host = createHostAdapter({
+    get: () => registry,
+    effect(fn, label) { assert.ok(label); return fn(); },
+    logger: {
+      info(msg) { logs.push({ level: 'info', msg }); },
+      warn(msg) { logs.push({ level: 'warn', msg }); },
+    },
+  });
+  const entries = [
+    { label: 'cmd-ok1', definition: { name: 'ok1' } },
+    { label: 'cmd-bad', definition: { name: 'bad' } },
+    { label: 'cmd-ok2', definition: { name: 'ok2' } },
+  ];
+
+  assert.deepEqual(host.registerCommands(entries), { registered: 2, failed: ['cmd-bad'] });
+  assert.deepEqual(attempted, ['ok1', 'bad', 'ok2'], '单条抛错后必须继续后续命令');
+  assert.deepEqual(succeeded, ['ok1', 'ok2'], '失败命令不得计入成功');
+  assert.deepEqual(logs, [{ level: 'warn', msg: '[mind] 命令注册失败 cmd-bad：bad command body' }]);
+
+  // 全部失败时 registered 必须是 0，failed 保留所有 label 与顺序。
+  logs.length = 0;
+  assert.deepEqual(host.registerCommands([
+    { label: 'cmd-bad', definition: { name: 'bad' } },
+    { label: 'cmd-bad2', definition: { name: 'bad2' } },
+  ]), { registered: 0, failed: ['cmd-bad', 'cmd-bad2'] });
+  assert.deepEqual(logs.map((entry) => entry.msg), [
+    '[mind] 命令注册失败 cmd-bad：bad command body',
+    '[mind] 命令注册失败 cmd-bad2：string failure',
+  ]);
+
+  // warn 自己抛错也不能中断后续命令或把失败报成成功。
+  const loggerThrows = createHostAdapter({
+    get: () => ({
+      register(def) {
+        if (def.name === 'bad') throw new Error('boom');
+        return () => {};
+      },
+    }),
+    effect(fn) { return fn(); },
+    logger: { warn() { throw new Error('logger down'); } },
+  });
+  assert.deepEqual(loggerThrows.registerCommands([
+    { label: 'cmd-bad', definition: { name: 'bad' } },
+    { label: 'cmd-ok', definition: { name: 'ok' } },
+  ]), { registered: 1, failed: ['cmd-bad'] });
+});
+
+test('host-p2 registerCommands：缺 ctx.effect 不无主注册并逐条记 failed；ctx.effect 自身抛错只失败该条', () => {
+  const direct = [];
+  const logs = [];
+  const hostNoEffect = createHostAdapter({
+    get: () => ({ register(def) { direct.push(def.name); return () => {}; } }),
+    logger: { warn(msg) { logs.push(msg); } },
+  });
+  const entries = [
+    { label: 'mind-discussion-command', definition: { name: 'mind-discussion' } },
+    { label: 'mind-board-command', definition: { name: 'mind-board' } },
+  ];
+  assert.deepEqual(hostNoEffect.registerCommands(entries), {
+    registered: 0,
+    failed: ['mind-discussion-command', 'mind-board-command'],
+  });
+  assert.deepEqual(direct, [], '缺生命周期时不得直接调用 registry.register 留下无主命令');
+  assert.deepEqual(logs, [
+    `[mind] 命令注册失败 mind-discussion-command：${NO_EFFECT}`,
+    `[mind] 命令注册失败 mind-board-command：${NO_EFFECT}`,
+  ]);
+  assert.deepEqual(hostNoEffect.registerCommands([]), { registered: 0 }, '空列表缺 effect 不算失败');
+
+  // ctx.effect 在调用 fn 之前抛错：该条失败且不触碰 registry.register，后续条继续。
+  const attempted = [];
+  const logs2 = [];
+  const hostEffectThrows = createHostAdapter({
+    get: () => ({ register(def) { attempted.push(def.name); return () => {}; } }),
+    effect(fn, label) {
+      if (label === 'cmd-a') throw new Error('effect install down');
+      return fn();
+    },
+    logger: { warn(msg) { logs2.push(msg); } },
+  });
+  assert.deepEqual(hostEffectThrows.registerCommands([
+    { label: 'cmd-a', definition: { name: 'a' } },
+    { label: 'cmd-b', definition: { name: 'b' } },
+  ]), { registered: 1, failed: ['cmd-a'] });
+  assert.deepEqual(attempted, ['b']);
+  assert.deepEqual(logs2, ['[mind] 命令注册失败 cmd-a：effect install down']);
+
+  // 缺 label 时失败名回退 definition.name。
+  const fallbackLogs = [];
+  const hostFallbackLabel = createHostAdapter({
+    get: () => ({ register() { throw new Error('nope'); } }),
+    effect(fn) { return fn(); },
+    logger: { warn(msg) { fallbackLogs.push(msg); } },
+  });
+  assert.deepEqual(hostFallbackLabel.registerCommands([
+    { definition: { name: 'name-only-command' } },
+  ]), { registered: 0, failed: ['name-only-command'] });
+  assert.deepEqual(fallbackLogs, ['[mind] 命令注册失败 name-only-command：nope']);
+});
+
+test('host-p2 effect：有 ctx.effect 时原样委托 fn/label/返回值/this，不吞 fn/effect/cleanup 异常', () => {
+  const calls = [];
+  const token = { token: true };
+  const ctx = {
+    effect(fn, label) {
+      calls.push({ self: this, fn, label, argc: arguments.length });
+      return token;
+    },
+  };
+  const host = createHostAdapter(ctx);
+  let called = 0;
+  const fn = () => { called += 1; return () => { called += 10; }; };
+  assert.equal(host.effect(fn, 'stop-resource'), token, '原样返回 ctx.effect 的返回值');
+  assert.equal(called, 0, '有 ctx.effect 时 host.effect 不自行执行 fn');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].self, ctx, '调用 ctx.effect 时必须保留 ctx 作为 this');
+  assert.equal(calls[0].fn, fn);
+  assert.equal(calls[0].label, 'stop-resource');
+  assert.equal(calls[0].argc, 2);
+  assert.equal(host.effect(fn), token);
+  assert.equal(calls[1].label, undefined);
+  assert.equal(calls[1].argc, 2, '无 label 时仍原样委托 ctx.effect(fn, undefined)');
+  assert.equal(calls[1].fn, fn);
+  assert.equal(called, 0);
+
+  const logs = [];
+  const propagating = createHostAdapter({
+    effect(innerFn) { return innerFn(); },
+    logger: { warn(msg) { logs.push(msg); } },
+  });
+  const fnError = new Error('fn exploded');
+  assert.throws(
+    () => propagating.effect(() => { throw fnError; }, 'boom'),
+    (error) => error === fnError,
+    '有 ctx.effect 时 fn 抛错必须原样外传，不吞成 undefined',
+  );
+  assert.deepEqual(logs, [], '正常委托路径不额外记 warn');
+  const cleanupError = new Error('cleanup exploded');
+  let dispose;
+  assert.doesNotThrow(() => {
+    dispose = propagating.effect(() => () => { throw cleanupError; }, 'cleanup');
+  });
+  assert.equal(typeof dispose, 'function', 'ctx.effect 的返回值原样返回（此处是 disposer）');
+  assert.throws(
+    () => dispose(),
+    (error) => error === cleanupError,
+    'disposer 清理异常在 owner 调用时原样外传，host.effect 不拦截',
+  );
+  const effectError = new Error('effect exploded');
+  const effectThrows = createHostAdapter({ effect() { throw effectError; } });
+  assert.throws(
+    () => effectThrows.effect(() => () => {}, 'boom'),
+    (error) => error === effectError,
+    'ctx.effect 自身抛错同样原样外传',
+  );
+});
+
+test('host-p2 effect：缺生命周期仍能构造适配器，但 effect 必须拒绝且不执行工厂', () => {
+  for (const ctx of [undefined, null, {}, { effect: null }, { effect: 'not-a-function' }]) {
+    const host = createHostAdapter(ctx);
+    let ran = 0;
+    assert.throws(() => host.effect(() => { ran++; return () => {}; }, 'resource'), /effect/);
+    assert.equal(ran, 0, '不创建无人接管的资源');
+  }
+});
+
 test('host-p2 log：缺 logger 不抛；有 logger 原样转发并保留 this；logger 抛错被吞且不影响后续', () => {
   for (const ctx of [{}, { logger: null }, { logger: {} }, { logger: { info: null, warn: undefined } }]) {
     const host = createHostAdapter(ctx);
@@ -626,7 +938,7 @@ test('host-p2 log：缺 logger 不抛；有 logger 原样转发并保留 this；
   assert.doesNotThrow(() => guarded.log.warn('z'));
 });
 
-test('host-p2 createHostAdapter：只暴露最小能力对象，不泄漏 raw ctx / get', () => {
+test('host-p2 createHostAdapter：只暴露 10 个最小能力成员，不泄漏 raw ctx / get', () => {
   const ctx = {
     get() { return undefined; },
     logger: { info() {}, warn() {} },
@@ -634,9 +946,10 @@ test('host-p2 createHostAdapter：只暴露最小能力对象，不泄漏 raw ct
   };
   const host = createHostAdapter(ctx);
   assert.deepEqual(Object.keys(host).sort(), [
-    'hasSkills', 'invokeSubagent', 'isSessionLive', 'listAgents', 'log',
-    'registerPromptSections', 'registerSkills', 'registerTools',
+    'effect', 'hasSkills', 'invokeSubagent', 'isSessionLive', 'listAgents', 'log',
+    'registerCommands', 'registerPromptSections', 'registerSkills', 'registerTools',
   ]);
+  assert.equal(Object.keys(host).length, 10);
   assert.deepEqual(Object.keys(host.log).sort(), ['info', 'warn']);
   assert.equal(host.ctx, undefined);
   assert.equal(host.get, undefined);
@@ -647,9 +960,12 @@ test('host-p2 createHostAdapter：只暴露最小能力对象，不泄漏 raw ct
   assert.notEqual(host.log, ctx.logger);
 });
 
-test('host-p2 静态不变式：注册、日志与宿主能力调用点已从 index.js / skills.js / discussions.js 收口', () => {
+test('host-p2 静态不变式：注册、日志、命令与清理调用点已从 index.js / skills.js / discussions.js 收口', () => {
   const indexSource = readFileSync(new URL('../src/index.js', import.meta.url), 'utf8');
-  for (const token of ['ctx.tools.register(', 'ctx.logger', 'systemPrompt.section', 'registerMindSkills']) {
+  for (const token of [
+    'ctx.tools.register(', 'ctx.logger', 'systemPrompt.section', 'registerMindSkills',
+    "env.get('commands')", "env.get?.('commands')", 'commandRegistry',
+  ]) {
     assert.equal(indexSource.includes(token), false, `src/index.js 仍含：${token}`);
   }
   for (const token of [
@@ -676,9 +992,17 @@ test('host-p2 静态不变式：注册、日志与宿主能力调用点已从 in
   assert.equal((indexSource.match(/host\.invokeSubagent\b/g) ?? []).length, 2);
   assert.equal((indexSource.match(/host\.isSessionLive\(/g) ?? []).length, 3);
   assert.equal((indexSource.match(/host\.listAgents\(/g) ?? []).length, 1);
+  assert.equal((indexSource.match(/host\.registerCommands\(/g) ?? []).length, 1);
   assert.match(indexSource, /hasSkills: host\.hasSkills,/);
   assert.match(indexSource, /invokeSubagent: host\.invokeSubagent,/);
   assert.equal((indexSource.match(/ctx\.inject\(/g) ?? []).length, 1, 'agents 注入订阅结构保持不动');
+  assert.equal((indexSource.match(/ctx\.effect\(/g) ?? []).length, 1, 'ctx.effect( 只剩讨论只读 guard 安装一处');
+  assert.equal((indexSource.match(/agent\.ctx\.effect\?\.\(/g) ?? []).length, 1, 'Agent 侧只读 guard 接线保持不动');
+  assert.ok(indexSource.includes("agent.ctx.effect?.(() => release, 'mind-discussion-readonly');"));
+  assert.ok(indexSource.includes("ctx.effect(() => release, 'mind-discussion-readonly');"));
+  assert.equal((indexSource.match(/env\.get\?\.\('skills'\)/g) ?? []).length, 2, '开席与列表软取技能服务；岗位创建和重扫经会话技能视图');
+  assert.ok(indexSource.indexOf("name: 'mind-discussion'") < indexSource.indexOf("name: 'mind-board'"),
+    '两条命令定义顺序保持 mind-discussion 在前、mind-board 在后');
 
   const discussionsSource = readFileSync(new URL('../src/discussions.js', import.meta.url), 'utf8');
   for (const token of ['env.get', 'host/delegate.js', 'invokeSubagent }']) {
@@ -692,11 +1016,13 @@ test('host-p2 静态不变式：注册、日志与宿主能力调用点已从 in
 });
 
 /** 隔离假宿主：捕获日志、工具、section、effect；可配置缺 systemPrompt / get 全抛。 */
-function createHost({ withSystemPrompt = true, getThrows = false, agents, inject } = {}) {
+function createHost({ withSystemPrompt = true, getThrows = false, agents, inject, extraServices } = {}) {
   const tools = new Map();
   const sections = [];
   const logs = [];
+  const warnings = [];
   const effects = [];
+  const effectCalls = [];
   const services = {};
   if (withSystemPrompt) {
     services.systemPrompt = {
@@ -707,6 +1033,7 @@ function createHost({ withSystemPrompt = true, getThrows = false, agents, inject
     };
   }
   if (agents !== undefined) services.agents = agents;
+  if (extraServices) Object.assign(services, extraServices);
   const ctx = {
     get(name) {
       if (getThrows) throw new Error(`cannot get property "${name}" without inject`);
@@ -723,14 +1050,15 @@ function createHost({ withSystemPrompt = true, getThrows = false, agents, inject
     inject(names, cb) {
       if (typeof inject === 'function') inject(names, cb);
     },
-    effect(fn) {
+    effect(fn, label) {
       const dispose = fn();
+      effectCalls.push({ label, dispose });
       if (typeof dispose === 'function') effects.push(dispose);
       return fn;
     },
-    logger: { info: (msg) => logs.push(msg), warn: (msg) => logs.push(msg) },
+    logger: { info: (msg) => logs.push(msg), warn: (msg) => warnings.push(msg) },
   };
-  return { ctx, tools, sections, logs, effects, services };
+  return { ctx, tools, sections, logs, warnings, effects, effectCalls, services };
 }
 
 const ENV_KEYS = [
@@ -738,8 +1066,8 @@ const ENV_KEYS = [
   'MIND_EMBED_ENDPOINT', 'MIND_EMBED_MODEL', 'MIND_EMBED_KEY',
 ];
 
-/** 临时库/岗位卡/DSH_HOME + 清空 embed 环境变量后启动 apply；cleanup 关库、还原 env、删临时目录。 */
-function isolatedBoot(hostOpts = {}) {
+/** 隔离环境先交给测试准备；只运行真实 apply 登记的清理器，不预设其个数或位置。 */
+function isolatedHost(t, hostOpts = {}) {
   const root = mkdtempSync(join(tmpdir(), 'mind-host-p2-'));
   const dbDir = join(root, 'db');
   const postsDir = join(root, 'posts');
@@ -755,53 +1083,175 @@ function isolatedBoot(hostOpts = {}) {
   process.env.DSH_HOME = dshHome;
 
   const host = createHost(hostOpts);
-  let applied = false;
-  const cleanup = () => {
+  const previous = getEmbedder();
+  const unload = () => Promise.all(host.effects.splice(0).map(async (dispose) => dispose()));
+  t.after(async () => {
     try {
-      if (applied) {
-        for (const dispose of [...host.effects].reverse()) {
-          try { dispose(); } catch { /* 收尾逐项释放，不让一个失败挡住其他释放 */ }
-        }
-      }
+      if (host.effects.length) await unload();
     } finally {
+      configureEmbedder(previous);
+      resetEmbedRuntime();
       for (const [key, value] of saved) {
         if (value === undefined) delete process.env[key];
         else process.env[key] = value;
       }
       rmSync(root, { recursive: true, force: true });
     }
-  };
-  try {
-    apply(host.ctx);
-    applied = true;
-  } catch (error) {
-    cleanup();
-    throw error;
-  }
-  return { host, cleanup };
+  });
+  return { ...host, unload };
 }
 
-test('host-p2 组合根：缺 systemPrompt 且 ctx.get 全部抛错时仍能启动，15 工具与日志照常', async () => {
-  const b = isolatedBoot({ withSystemPrompt: false, getThrows: true });
-  try {
-    await sleep(40);
-    assert.equal(b.host.tools.size, 15, '缺可选服务不该影响 15 个工具注册');
-    assert.equal(b.host.sections.length, 0, '缺 systemPrompt 时静默跳过三段注册');
-    assert.ok(b.host.logs.some((msg) => msg.includes('[mind] 索引库')), '启动应留下索引库日志');
-    assert.ok(b.host.logs.some((msg) => msg.includes('自产技能未注册：宿主无 skills 服务')),
-      'ctx.get 抛错按无 skills 服务降级，并如实说明');
-    assert.equal(b.host.logs.some((msg) => msg.includes('自产技能 5 张')), false);
-    assert.ok(b.host.logs.some((msg) => msg.includes('[mind] ready')), '装配应走完并留下 ready 日志');
-  } finally {
-    await sleep(30);
-    b.cleanup();
-  }
+test('host-p2 组合根：缺 ctx.effect 时在开库和注册工具前直接报错', (t) => {
+  const host = isolatedHost(t);
+  delete host.ctx.effect;
+  // 负控：旧版若已开库，在第一条 SQL 截断，由 openIndex 的异常路径回收连接。
+  const exec = t.mock.method(DatabaseSync.prototype, 'exec', () => { throw new Error('unexpected SQL'); });
+  assert.throws(() => apply(host.ctx), /effect/);
+  assert.equal(exec.mock.callCount(), 0);
+  assert.equal(existsSync(process.env.MIND_INDEX_DB), false);
+  assert.equal(host.tools.size, 0);
 });
 
-test('host-p2 组合根：agents 注入回调经 host.listAgents 恢复扫描；list 抛错按 [] 降级不炸回调', async () => {
+test('host-p2 组合根：工具注册失败原样抛错，立即关库，宿主卸载不重复关库', async (t) => {
+  const host = isolatedHost(t);
+  process.env.MIND_INDEX_DB = ':memory:';
+  const close = t.mock.method(DatabaseSync.prototype, 'close');
+  const failure = new Error('tools register down');
+  host.ctx.tools.register = () => { throw failure; };
+  assert.throws(() => apply(host.ctx), (error) => error === failure);
+  assert.equal(close.mock.callCount(), 1, '装配失败不能等宿主卸载才关库');
+  assert.equal(close.mock.calls[0].this.isOpen, false);
+  await host.unload();
+  assert.equal(close.mock.callCount(), 1);
+});
+
+test('host-p2 组合根：缺 systemPrompt 且 ctx.get 全部抛错时仍能启动，缺 commands 仅记 info', (t) => {
+  const host = isolatedHost(t, { withSystemPrompt: false, getThrows: true });
+  apply(host.ctx);
+  assert.equal(host.tools.size, 15);
+  assert.equal(host.sections.length, 0);
+  assert.ok(host.logs.some((msg) => msg.includes('[mind] 索引库')));
+  assert.ok(host.logs.some((msg) => msg.includes('自产技能未注册：宿主无 skills 服务')));
+  assert.equal(host.logs.some((msg) => msg.includes('自产技能 5 张')), false);
+  assert.ok(host.logs.includes('[mind] 讨论命令未注册：宿主无 commands 服务；agent discussion 工具仍可用'));
+  assert.equal(host.warnings.some((msg) => msg.includes(NO_COMMANDS)), false);
+  assert.equal(host.effectCalls.some(({ label }) => label === 'mind-discussion-command'
+    || label === 'mind-board-command'), false, '无 commands 服务时不走命令 effect');
+  assert.ok(host.logs.some((msg) => msg.includes('[mind] ready')));
+});
+
+test('host-p2 组合根：未启用 embed 时同步关库，两条命令按原 label 注册并各释放一次', async (t) => {
+  const close = t.mock.method(DatabaseSync.prototype, 'close');
+  const registered = [];
+  const released = [];
+  const host = isolatedHost(t, {
+    extraServices: { commands: {
+      register({ name }) { registered.push(name); return () => released.push(name); },
+    } },
+  });
+  apply(host.ctx);
+  await setImmediate();
+  assert.deepEqual(registered, ['mind-discussion', 'mind-board']);
+  const labels = host.effectCalls.map((call) => call.label);
+  assert.ok(labels.includes('mind-discussion-command'));
+  assert.ok(labels.includes('mind-board-command'));
+  assert.equal([...host.logs, ...host.warnings].some((msg) => /讨论命令未注册|命令注册失败/.test(msg)), false);
+  assert.deepEqual(released, []);
+  assert.equal(close.mock.callCount(), 0);
+  const done = host.unload();
+  assert.equal(close.mock.callCount(), 1, '未配置 embed 必须同步关库');
+  await done;
+  assert.equal(close.mock.callCount(), 1);
+  assert.equal(close.mock.calls[0].this.isOpen, false);
+  assert.deepEqual(released.sort(), registered.sort());
+});
+
+for (const failures of [['mind-discussion'], ['mind-discussion', 'mind-board']]) {
+  test(`host-p2 组合根：${failures.length} 条命令注册失败逐条 warn，不误报缺 commands`, (t) => {
+    const attempted = [];
+    const host = isolatedHost(t, { extraServices: { commands: {
+      register({ name }) {
+        attempted.push(name);
+        if (failures.includes(name)) throw new Error('register down');
+        return () => {};
+      },
+    } } });
+    apply(host.ctx);
+    assert.deepEqual(attempted, ['mind-discussion', 'mind-board']);
+    assert.deepEqual(host.warnings.filter((msg) => msg.includes('命令注册失败')),
+      failures.map((name) => `[mind] 命令注册失败 ${name}-command：register down`));
+    assert.equal([...host.logs, ...host.warnings].some((msg) => msg.includes(NO_COMMANDS)), false);
+    assert.ok(host.logs.some((msg) => msg.includes('[mind] ready')));
+  });
+}
+
+test('host-p2 组合根：卸载先停定时器，等在途回填或取消，不启动下一批、不碰已关库', async (t) => {
+  const released = [];
+  const host = isolatedHost(t, { extraServices: { commands: {
+    register({ name }) { return () => released.push(name); },
+  } } });
+  const seed = openIndex(process.env.MIND_INDEX_DB);
+  try {
+    for (let i = 0; i < 33; i++) {
+      assert.equal(write(seed, { kind: 'fact', sourceType: 'verified', scope: 'project:fixture',
+        title: `启动回填条目 ${i}`, evidence: '隔离夹具', ifWrong: '回填数量不匹配', supports: [] }).action, 'added');
+    }
+  } finally { seed.close(); }
+
+  const gate = Promise.withResolvers();
+  const fetch = t.mock.method(globalThis, 'fetch', async (_, { body }) => {
+    await gate.promise;
+    return { ok: true, json: async () => ({ data: JSON.parse(body).input.map(() => ({ embedding: [1, 0] })) }) };
+  });
+  process.env.MIND_EMBED_ENDPOINT = 'https://fixture.invalid/v1';
+  process.env.MIND_EMBED_MODEL = 'fixture';
+  const timer = t.mock.method(globalThis, 'setInterval', (tick) => ({ tick }));
+  const cleared = t.mock.method(globalThis, 'clearInterval', () => {});
+  const close = t.mock.method(DatabaseSync.prototype, 'close');
+  const afterClose = [];
+  for (const method of ['prepare', 'exec']) {
+    const original = DatabaseSync.prototype[method];
+    t.mock.method(DatabaseSync.prototype, method, function (...args) {
+      if (!this.isOpen) afterClose.push(method);
+      return original.apply(this, args);
+    });
+  }
+  let done;
+  let settled = false;
+  try {
+    apply(host.ctx);
+    await setImmediate(); // 空岗位目录的启动扫描与首批回填均已进入各自的异步断点。
+    assert.ok(host.logs.some((msg) => msg.startsWith('[mind] 岗位卡 ')));
+    assert.equal(fetch.mock.callCount(), 1);
+    const { body, signal } = fetch.mock.calls[0].arguments[1];
+    assert.equal(JSON.parse(body).input.length, 32, '至少还有一批未发出');
+    assert.equal(timer.mock.callCount(), 1);
+    const handle = timer.mock.calls[0].result;
+    handle.tick(); // 另排一次周期回填，也不得在卸载后发请求。
+    assert.equal(close.mock.callCount(), 0);
+    done = host.unload().then(() => { settled = true; });
+    assert.deepEqual(cleared.mock.calls.map((c) => c.arguments[0]), [handle]);
+    await setImmediate();
+    if (!signal.aborted) {
+      assert.equal(close.mock.callCount(), 0, '请求尚未返回，不得提前关库');
+      assert.equal(settled, false, '宿主要能等待资源清理完成');
+    }
+  } finally {
+    gate.resolve();
+    await done;
+    await setImmediate();
+  }
+  assert.deepEqual(afterClose, []);
+  assert.equal(fetch.mock.callCount(), 1, '关停后不再发起后续批次或排队的回填');
+  assert.equal(close.mock.callCount(), 1);
+  assert.equal(close.mock.calls[0].this.isOpen, false);
+  assert.deepEqual(released.sort(), ['mind-board', 'mind-discussion']);
+});
+
+test('host-p2 组合根：agents 注入回调经 host.listAgents 恢复扫描；list 抛错按 [] 降级不炸回调', (t) => {
   let injectedNames = null;
   let callbackRan = false;
-  const b = isolatedBoot({
+  const host = isolatedHost(t, {
     withSystemPrompt: false,
     agents: { list() { throw new Error('agents list down'); } },
     inject(names, cb) {
@@ -810,13 +1260,8 @@ test('host-p2 组合根：agents 注入回调经 host.listAgents 恢复扫描；
       callbackRan = true;
     },
   });
-  try {
-    await sleep(40);
-    assert.deepEqual(injectedNames, ['agents']);
-    assert.equal(callbackRan, true, '注入回调必须执行完（list 抛错已被适配器归一为 []）');
-    assert.ok(b.host.logs.some((msg) => msg.includes('[mind] ready')));
-  } finally {
-    await sleep(30);
-    b.cleanup();
-  }
+  apply(host.ctx);
+  assert.deepEqual(injectedNames, ['agents']);
+  assert.equal(callbackRan, true, '注入回调必须执行完（list 抛错已被适配器归一为 []）');
+  assert.ok(host.logs.some((msg) => msg.includes('[mind] ready')));
 });

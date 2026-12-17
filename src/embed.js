@@ -147,10 +147,10 @@ export function getEmbedder() { return current; }
  *
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {object} embedder
- * @param {{limit?:number, batch?:number}} [opts]
+ * @param {{limit?:number, batch?:number, signal?:AbortSignal}} [opts] 卸载时只完成在途批次。
  * @returns {Promise<{embedded:number, failed:number, remaining:number}>}
  */
-export async function embedMissing(db, embedder, { limit = 500, batch = 32 } = {}) {
+export async function embedMissing(db, embedder, { limit = 500, batch = 32, signal } = {}) {
   const rows = db.prepare(`
     SELECT id, title, body FROM b_items
     WHERE embedding IS NULL OR embed_model IS NULL OR embed_model <> ?
@@ -159,6 +159,7 @@ export async function embedMissing(db, embedder, { limit = 500, batch = 32 } = {
 
   let embedded = 0, failed = 0, skipped = 0;
   for (let i = 0; i < rows.length; i += batch) {
+    if (signal?.aborted) break;
     const slice = rows.slice(i, i + batch);
     try {
       const vecs = await embedder.embed(slice.map((r) => `${r.title}\n${r.body ?? ''}`));
@@ -190,14 +191,16 @@ export async function embedMissing(db, embedder, { limit = 500, batch = 32 } = {
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {object|null} embedder
  * @param {string[]} ids
+ * @param {{signal?:AbortSignal}} [opts] 卸载时只完成在途批次。
  * @returns {Promise<{embedded:number, failed:number, skipped:number}>}
  */
-export async function embedItems(db, embedder, ids = []) {
+export async function embedItems(db, embedder, ids = [], { signal } = {}) {
   const wanted = [...new Set((Array.isArray(ids) ? ids : []).filter((id) => typeof id === 'string' && id))];
   if (!embedder || wanted.length === 0) return { embedded: 0, failed: 0, skipped: 0 };
   let embedded = 0, failed = 0, skipped = 0;
   const BATCH = 32;
   for (let i = 0; i < wanted.length; i += BATCH) {
+    if (signal?.aborted) break;
     const sliceIds = wanted.slice(i, i + BATCH);
     const rows = db.prepare(`
       SELECT id, title, body FROM b_items
@@ -255,6 +258,7 @@ export function embeddingStatus(db, embedder = current) {
  * 增量补向量调度器（每个插件实例一个）：
  * - schedule(ids)：remember/correct/promote 成功后立刻排队补；同一 id 合并，串行调用 provider。
  * - start()：周期回填，重试失败/遗漏的条目；定时器 unref，不阻止进程退出。
+ * - stop() 只暂停周期回填；shutdown() 永久停止入队，等当前批次写回后才可关库。
  * - 失败只记日志与运行时状态，绝不影响写入或召回主路径。
  *
  * @param {import('node:sqlite').DatabaseSync} db
@@ -263,6 +267,8 @@ export function embeddingStatus(db, embedder = current) {
  */
 export function createEmbeddingScheduler(db, embedder, { logger = null, retryMs = 5 * 60 * 1000 } = {}) {
   const pending = new Set();
+  const lifetime = new AbortController();
+  const { signal } = lifetime;
   let chain = Promise.resolve();
   let timer = null;
   const warn = (message) => {
@@ -275,6 +281,7 @@ export function createEmbeddingScheduler(db, embedder, { logger = null, retryMs 
   }
   function enqueue(label, task) {
     const run = chain.then(async () => {
+      if (signal.aborted) return null; // 已排队但尚未开始的任务留给下次启动回填。
       try {
         const result = await task();
         warnFailed(label, result);
@@ -289,22 +296,23 @@ export function createEmbeddingScheduler(db, embedder, { logger = null, retryMs 
     return run;
   }
   function backfill() {
+    if (signal.aborted) return Promise.resolve(null);
     if (!embedder) return Promise.resolve({ embedded: 0, failed: 0, remaining: 0 });
-    return enqueue('回填', () => embedMissing(db, embedder, { limit: 500 }));
+    return enqueue('回填', () => embedMissing(db, embedder, { limit: 500, signal }));
   }
   function schedule(ids = []) {
-    if (!embedder) return Promise.resolve(null);
+    if (!embedder || signal.aborted) return Promise.resolve(null);
     const before = pending.size;
     for (const id of ids) if (typeof id === 'string' && id) pending.add(id);
     if (pending.size === before) return chain;
     return enqueue('补算', async () => {
       const batch = [...pending];
       pending.clear();
-      return embedItems(db, embedder, batch);
+      return embedItems(db, embedder, batch, { signal });
     });
   }
   function start() {
-    if (!embedder || timer) return;
+    if (!embedder || timer || signal.aborted) return;
     timer = setInterval(() => { void backfill(); }, retryMs);
     timer.unref?.();
   }
@@ -319,5 +327,11 @@ export function createEmbeddingScheduler(db, embedder, { logger = null, retryMs 
       await tail;
     } while (tail !== chain || pending.size > 0);
   }
-  return { schedule, backfill, start, stop, drain };
+  function shutdown() {
+    lifetime.abort();
+    stop();
+    pending.clear(); // 已取消的补算不会再取走 pending；不能让 drain 空转。
+    return drain();
+  }
+  return { schedule, backfill, start, stop, drain, shutdown };
 }

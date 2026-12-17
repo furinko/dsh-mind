@@ -7,14 +7,17 @@
  * - 服务缺失或软取抛错时返回明确的失败/降级结果，不假装注册成功；
  * - 日志失败不影响插件行为。
  *
- * P2b1 追加三个能力方法（invokeSubagent / isSessionLive / listAgents），其余公开成员
- * 保持 P2a 语义；事件、命令、路由、身份等仍由组合根或既有模块处理，后续批次再迁入。
+ * P2b1 追加三个能力方法（invokeSubagent / isSessionLive / listAgents）；P2b2a 追加
+ * registerCommands / effect，把 Host 命令注册与生命周期清理也收回适配层。事件、路由、
+ * 身份、guards、skills 服务传递等仍由组合根或既有模块处理，后续批次再迁入。
  */
 
 import { invokeSubagent as delegateSubagent, subagentContextProblem } from './delegate.js';
 
 const NO_SKILLS_SERVICE = '宿主无 skills 服务';
 const NO_SYSTEM_PROMPT_SERVICE = '宿主无 systemPrompt 服务';
+const NO_COMMANDS_SERVICE = '宿主无 commands 服务';
+const NO_EFFECT_LIFECYCLE = '宿主无 effect 生命周期';
 const DEFAULT_SKILL_SOURCE = 'runtime';
 
 /**
@@ -23,6 +26,8 @@ const DEFAULT_SKILL_SOURCE = 'runtime';
  *   registerTools: (tools: any[]) => {registered:number, names:string[]},
  *   registerPromptSections: (sections: any[]) => {registered:number, reason?:string},
  *   registerSkills: (skillsDefs: Record<string, any>, source?: string) => {registered:number, reason?:string},
+ *   registerCommands: (commands: {label:string, definition:any}[]) => {registered:number, failed?:string[], reason?:string},
+ *   effect: (fn: () => any, label?: string) => any,
  *   hasSkills: () => boolean,
  *   invokeSubagent: (payload: any, options?: any) => Promise<{ok:boolean, value?:any, error?:string}>,
  *   isSessionLive: (sessionId: string) => boolean|undefined,
@@ -51,6 +56,16 @@ export function createHostAdapter(ctx) {
   const log = {
     info: (msg) => writeLog('info', msg),
     warn: (msg) => writeLog('warn', msg),
+  };
+
+  /** 异常文案归一化：getter/toString 再抛也不让日志或失败记录变成异常。 */
+  const errorDetail = (error) => {
+    try {
+      const raw = error?.message ?? error;
+      return typeof raw === 'string' ? raw : String(raw);
+    } catch {
+      return '未知错误';
+    }
   };
 
   /** 派活异常归一化文案：即使异常对象的 message/toString 再抛，也不把失败变成 reject。 */
@@ -136,6 +151,55 @@ export function createHostAdapter(ctx) {
         }
       }
       return { registered };
+    },
+
+    /**
+     * 逐个把 Host 命令登记到 `commands` 服务：每次现场软取、不缓存；
+     * 入参每个元素是 `{ label, definition }` —— `definition` 原样交给 `registry.register(def)`，
+     * `label` 既作 `ctx.effect` 的生命周期标签（如 `mind-discussion-command`），也作失败日志里的
+     * `<name>`（缺省回退 `definition.name`）。
+     *
+     * 每条命令都经 `ctx.effect(() => registry.register(definition), label)` 归属 Cordis 生命周期；
+     * `ctx.effect` 缺失时不无主注册，逐条 warn 并计入 `failed`。单条同步失败（含 `registry.register`
+     * 或 `ctx.effect` 自身同步抛错）只 warn 并继续后续条目，失败不计入 `registered`。
+     * 正常路径不接管 `ctx.effect` 之后 disposer 的异常；卸载时由 Cordis 调用的清理错误不被这里吞掉。
+     * 无 commands 服务或 `register` 不可调用时返回 `{ registered: 0, reason: '宿主无 commands 服务' }`。
+     * @param {{label:string, definition:any}[]} commands
+     * @returns {{registered:number, failed?:string[], reason?:string}}
+     */
+    registerCommands(commands) {
+      const registry = softGet('commands');
+      if (typeof registry?.register !== 'function') {
+        return { registered: 0, reason: NO_COMMANDS_SERVICE };
+      }
+      let registered = 0;
+      const failed = [];
+      for (const entry of commands ?? []) {
+        const definition = entry?.definition;
+        const label = entry?.label ?? definition?.name ?? '(未命名命令)';
+        try {
+          if (typeof ctx?.effect !== 'function') throw new Error(NO_EFFECT_LIFECYCLE);
+          ctx.effect(() => registry.register(definition), label);
+          registered += 1;
+        } catch (e) {
+          failed.push(label);
+          log.warn(`[mind] 命令注册失败 ${label}：${errorDetail(e)}`);
+        }
+      }
+      return failed.length > 0 ? { registered, failed } : { registered };
+    },
+
+    /**
+     * 把一段资源清理归属到 Cordis 生命周期：有 `ctx.effect` 时原样委托
+     * `ctx.effect(fn, label)`（保留 fn、label、返回值与 ctx 作为 this，不拦截 fn 或 cleanup 的异常）。
+     * 缺生命周期时在执行工厂前报错，不能创建无人负责清理的资源。
+     * @param {() => any} fn
+     * @param {string} [label]
+     * @returns {any}
+     */
+    effect(fn, label) {
+      if (typeof ctx?.effect !== 'function') throw new Error(NO_EFFECT_LIFECYCLE);
+      return ctx.effect(fn, label);
     },
 
     /**

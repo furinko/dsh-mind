@@ -1277,6 +1277,25 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '', env = {
 export function apply(ctx) {
   const host = createHostAdapter(ctx);
   const { log } = host;
+  let db;
+  let embeddingScheduler = null;
+  let active = false;
+  let closing;
+
+  // 必须先绑定生命周期再创建资源。停表、等待在途批次和关库不能依赖多个 effect 的卸载顺序。
+  function dispose() {
+    if (!active) return closing;
+    active = false;
+    if (!embeddingScheduler) return db?.close();
+    closing = embeddingScheduler.shutdown().finally(() => db.close());
+    return closing;
+  }
+  host.effect(() => {
+    active = true;
+    return dispose;
+  }, 'mind-resources');
+  if (!active) throw new Error('[mind] 宿主 effect 未绑定资源生命周期');
+
   // 索引库打不开就**报错**，不降级。
   //
   // 之前这里退到内存库（`db = openIndex(':memory:')`），结果是：
@@ -1285,7 +1304,6 @@ export function apply(ctx) {
   //
   // 口径与组织模块一致：**引用不存在 → 报错，不降级**。
   const indexPath = dbPath(ctx);
-  let db;
   try {
     mkdirSync(dirname(indexPath), { recursive: true });
     db = openIndex(indexPath);
@@ -1298,8 +1316,7 @@ export function apply(ctx) {
   // ── 语义通道：可选。没配 provider 就整段空转，召回退回词面（见 src/embed.js）──
   // 端点/模型由环境变量给；**不写死任何第三方服务地址**，也不在这里做网络探测：
   // 探测失败会让装配路径有超时，而装配失败比"没有语义通道"严重得多。
-  let embeddingScheduler = null;
-  {
+  try {
     const embedder = createEmbedder({
       endpoint: process.env.MIND_EMBED_ENDPOINT,
       model: process.env.MIND_EMBED_MODEL,
@@ -1318,8 +1335,17 @@ export function apply(ctx) {
     } else {
       log.info('[mind] 语义通道未配置（MIND_EMBED_ENDPOINT/MODEL 为空），召回走词面');
     }
+    registerMind(ctx, host, db, indexPath, embeddingScheduler);
+  } catch (error) {
+    // 装配同步失败也走同一条清理路径；宿主随后再卸载不会重复关库。
+    const warn = (e) => log.warn(`[mind] 装配回滚失败：${e?.message ?? e}`);
+    try { dispose()?.catch(warn); } catch (e) { warn(e); }
+    throw error;
   }
+}
 
+function registerMind(ctx, host, db, indexPath, embeddingScheduler) {
+  const { log } = host;
   // ── 巩固体检：装配时跑一次，**只报告不改库**（见 src/maintain.js）──
   // 真正的周期执行在 `scripts/maintain.mjs`（挂系统计划任务）；这里只是让"有没有积压"
   // 在每次启动时可见——否则一个只在脚本里存在的机制，等于没有调用点。
@@ -1361,45 +1387,52 @@ export function apply(ctx) {
 
   // UI 写操作走宿主认证 commands Remote，与 agent discussion 工具共用 executeDiscussion。
   // 不在现有无鉴权 /mind-board/snapshot 旁再开任何 POST 路由。
-  const commandRegistry = env.get('commands');
-  if (typeof commandRegistry?.register === 'function') {
-    ctx.effect(() => commandRegistry.register({
-      name: 'mind-discussion',
-      description: 'Project 讨论区操作（JSON：list / post / reply）',
-      input: { hint: '{"action":"list","project_id":"…","after":0}' },
-      async handler({ agent, rawInput, signal }) {
-        let input;
-        try {
-          input = JSON.parse(String(rawInput ?? '').trim());
-        } catch (error) {
-          return {
-            kind: 'error',
-            text: JSON.stringify({ ok: false, action: null, projectId: null, reason: `mind-discussion 需要 JSON：${error?.message ?? error}` }),
-          };
-        }
-        const result = await executeDiscussion(db, input, env, { agent, signal });
-        return { kind: result.ok ? 'success' : 'error', text: JSON.stringify(result) };
+  const commandRegistration = host.registerCommands([
+    {
+      label: 'mind-discussion-command',
+      definition: {
+        name: 'mind-discussion',
+        description: 'Project 讨论区操作（JSON：list / post / reply）',
+        input: { hint: '{"action":"list","project_id":"…","after":0}' },
+        async handler({ agent, rawInput, signal }) {
+          let input;
+          try {
+            input = JSON.parse(String(rawInput ?? '').trim());
+          } catch (error) {
+            return {
+              kind: 'error',
+              text: JSON.stringify({ ok: false, action: null, projectId: null, reason: `mind-discussion 需要 JSON：${error?.message ?? error}` }),
+            };
+          }
+          const result = await executeDiscussion(db, input, env, { agent, signal });
+          return { kind: result.ok ? 'success' : 'error', text: JSON.stringify(result) };
+        },
       },
-    }), 'mind-discussion-command');
-    ctx.effect(() => commandRegistry.register({
-      name: 'mind-board',
-      description: '心智看板写操作（JSON：close / reopen；验收通过、打回、重开任务）',
-      input: { hint: '{"action":"close","id":"t-…","verdict":"done","note":""}' },
-      async handler({ agent, rawInput, signal }) {
-        let input;
-        try {
-          input = JSON.parse(String(rawInput ?? '').trim());
-        } catch (error) {
-          return {
-            kind: 'error',
-            text: JSON.stringify({ ok: false, action: null, reason: `mind-board 需要 JSON：${error?.message ?? error}` }),
-          };
-        }
-        const result = await executeBoardAction(db, input, { agent, signal }, env);
-        return { kind: result.ok ? 'success' : 'error', text: JSON.stringify(result) };
+    },
+    {
+      label: 'mind-board-command',
+      definition: {
+        name: 'mind-board',
+        description: '心智看板写操作（JSON：close / reopen；验收通过、打回、重开任务）',
+        input: { hint: '{"action":"close","id":"t-…","verdict":"done","note":""}' },
+        async handler({ agent, rawInput, signal }) {
+          let input;
+          try {
+            input = JSON.parse(String(rawInput ?? '').trim());
+          } catch (error) {
+            return {
+              kind: 'error',
+              text: JSON.stringify({ ok: false, action: null, reason: `mind-board 需要 JSON：${error?.message ?? error}` }),
+            };
+          }
+          const result = await executeBoardAction(db, input, { agent, signal }, env);
+          return { kind: result.ok ? 'success' : 'error', text: JSON.stringify(result) };
+        },
       },
-    }), 'mind-board-command');
-  } else {
+    },
+  ]);
+  // 宿主无 commands 服务时保留原提示；单条失败已由 host.registerCommands 逐条 warn 并计入 failed。
+  if (commandRegistration.registered === 0 && commandRegistration.reason) {
     log.info('[mind] 讨论命令未注册：宿主无 commands 服务；agent discussion 工具仍可用');
   }
 
@@ -1670,10 +1703,6 @@ export function apply(ctx) {
       log.warn(`[mind] 岗位卡重扫启动失败：${e?.message ?? e}`);
     }
   });
-
-  // effect 接收「返回 disposer 的工厂」。写成 `() => db.close()` 会在装配时就关库。
-  if (embeddingScheduler) ctx.effect(() => () => embeddingScheduler.stop());
-  ctx.effect(() => () => db.close());
 
   log.info(`[mind] ready · ${JSON.stringify(stats(db))}`);
 }
