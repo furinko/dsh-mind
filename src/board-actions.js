@@ -7,14 +7,14 @@
  * @module mind/board-actions
  */
 import { closeIntent, reopenIntent } from './intents.js';
-import { callerIsRoot, callerSessionId } from './caller.js';
+import { callerIsRoot, callerSessionId } from './host/caller.js';
 import { writeDoc, updateDoc, getDoc, searchDocs, listDocs, listDocRevisions, getDocRevision, restoreDocRevision, deleteDoc } from './docs.js';
 import { saveSkillDraft, getSkillDraft, deleteSkillDraft, exportDraft, listDrafts, importSkillFile } from './skill-mine.js';
 import { setCandidateStatus, prepareCandidate } from './doc-candidates.js';
 import { updatePostSkills } from './posts.js';
 import { setSeatSkillMounted } from './skill-mounts.js';
 import { liveReadiness, recomputeSeatSkillRefs } from './org.js';
-import { skillView } from './skill-view.js';
+import { skillView } from './host/skill-view.js';
 
 function rootDocViewer(db) {
   // 根 Lead 可以看到所有文档：把文档里出现过的 project scope 也并入 viewer，

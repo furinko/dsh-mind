@@ -1010,7 +1010,10 @@ test('host-p2 静态不变式：注册、日志、命令与清理调用点已从
   assert.equal((indexSource.match(/host\.agentEffect\(/g) ?? []).length, 1);
   assert.equal((indexSource.match(/host\.pendingInboxMessages\(/g) ?? []).length, 1);
   assert.equal((indexSource.match(/host\.withdrawInboxMessage\(/g) ?? []).length, 1);
-  assert.equal((indexSource.match(/env\.get\?\.\('skills'\)/g) ?? []).length, 2, '开席与列表软取技能服务；岗位创建和重扫经会话技能视图');
+  // P4：开席的 snapshot 能力探测移入 src/host/skill-view.js hasSkillSnapshot(env)，组合根直接
+  // env.get?.('skills') 从 2 处收紧为 1 处（仅列表分支）；仍固定精确计数，新增直取/改回 raw ctx.get 都会变红。
+  assert.equal((indexSource.match(/env\.get\?\.\('skills'\)/g) ?? []).length, 1, '仅列表分支保留直接软取；开席经 hasSkillSnapshot(env)，岗位创建和重扫经会话技能视图');
+  assert.equal((indexSource.match(/hasSkillSnapshot\(env\)/g) ?? []).length, 1, '开席 snapshot 探测必须经 host helper');
   assert.ok(indexSource.indexOf("name: 'mind-discussion'") < indexSource.indexOf("name: 'mind-board'"),
     '两条命令定义顺序保持 mind-discussion 在前、mind-board 在后');
 

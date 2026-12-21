@@ -11,7 +11,7 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
@@ -24,6 +24,7 @@ import { openIndex } from '../src/db.js';
 import { formatPostCard } from '../src/posts.js';
 import { configureEmbedder, getEmbedder, resetEmbedRuntime } from '../src/embed.js';
 import { createTempDir } from './helpers/temp-dir.js';
+import { stripComments, jsFiles } from './helpers/source-scan.js';
 
 // ════════════════════════════════════════════════════════════════════
 // A. 适配器新增能力单测
@@ -532,97 +533,6 @@ test('host-p3 withdrawInboxMessage：remove 保留 this，假值/缺失兜底 cl
 
 const SRC = fileURLToPath(new URL('../src/', import.meta.url));
 const readSrc = (relative) => readFileSync(join(SRC, relative), 'utf8');
-/**
- * 去掉块注释与行注释后再查代码（注释里提到宿主术语不算访问）。
- * 用小型状态机跳过字符串/模板/正则字面量，避免把 `mind/*` 这类行注释或字面量里的 `/*` 当成块注释起点。
- */
-const stripComments = (source) => {
-  let out = '';
-  let i = 0;
-  let last = '';
-  let word = '';
-  const regexKeywords = new Set([
-    'return', 'typeof', 'case', 'in', 'of', 'delete', 'void', 'throw', 'new', 'yield', 'await', 'else', 'do',
-  ]);
-  const canStartRegex = () => last === '' || '([{=,:;!&|?+-*%^~<>'.includes(last) || regexKeywords.has(word);
-  while (i < source.length) {
-    const ch = source[i];
-    const next = source[i + 1];
-    if (ch === '/' && next === '/') {
-      i += 2;
-      while (i < source.length && source[i] !== '\n') i += 1;
-      continue;
-    }
-    if (ch === '/' && next === '*') {
-      i += 2;
-      while (i < source.length && !(source[i] === '*' && source[i + 1] === '/')) {
-        if (source[i] === '\n') out += '\n';
-        i += 1;
-      }
-      i += 2;
-      out += ' ';
-      continue;
-    }
-    if (ch === "'" || ch === '"' || ch === '`') {
-      const quote = ch;
-      out += ch;
-      i += 1;
-      while (i < source.length) {
-        const c = source[i];
-        out += c;
-        if (c === '\\') {
-          i += 1;
-          if (i < source.length) { out += source[i]; i += 1; }
-          continue;
-        }
-        i += 1;
-        if (c === quote) break;
-      }
-      last = quote;
-      word = '';
-      continue;
-    }
-    if (ch === '/' && canStartRegex()) {
-      out += ch;
-      i += 1;
-      let inClass = false;
-      while (i < source.length) {
-        const c = source[i];
-        out += c;
-        i += 1;
-        if (c === '\\') {
-          if (i < source.length) { out += source[i]; i += 1; }
-          continue;
-        }
-        if (c === '[') inClass = true;
-        else if (c === ']') inClass = false;
-        else if (c === '/' && !inClass) break;
-      }
-      while (i < source.length && /[a-z]/i.test(source[i])) { out += source[i]; i += 1; }
-      last = '/';
-      word = '';
-      continue;
-    }
-    out += ch;
-    if (!/\s/.test(ch)) {
-      last = ch;
-      if (/[A-Za-z0-9_$]/.test(ch)) word += ch;
-      else word = '';
-    }
-    i += 1;
-  }
-  return out;
-};
-
-function jsFiles(dir) {
-  const out = [];
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    const path = join(dir, entry.name);
-    if (entry.isDirectory()) out.push(...jsFiles(path));
-    else if (entry.name.endsWith('.js')) out.push(path);
-  }
-  return out;
-}
 
 test('host-p3 静态不变式：raw ctx/agent.ctx/inbox 访问只在 src/host/**；index.js 只剩 apply 接线与 inject 声明', () => {
   const indexSource = readSrc('index.js');
@@ -643,7 +553,10 @@ test('host-p3 静态不变式：raw ctx/agent.ctx/inbox 访问只在 src/host/**
   assert.equal((indexCode.match(/host\.inject\(/g) ?? []).length, 1, 'agents 注入走 host.inject');
   assert.equal((indexCode.match(/host\.installAgentGuard\(/g) ?? []).length, 1);
   assert.equal((indexCode.match(/host\.agentEffect\(/g) ?? []).length, 1);
-  assert.equal((indexCode.match(/env\.get\?\.\('skills'\)/g) ?? []).length, 2, '业务层只消费 env.get 端口，行为不变');
+  // P4：开席的 snapshot 探测移入 src/host/skill-view.js hasSkillSnapshot(env)，index 直接软取 skills
+  // 由 2 处收紧为 1 处（列表分支）；env.get 仍是唯一软取端口，helper 调用计数固定。
+  assert.equal((indexCode.match(/env\.get\?\.\('skills'\)/g) ?? []).length, 1, '业务层仅列表分支仍直接消费 env.get 端口；开席探测经 host helper');
+  assert.equal((indexCode.match(/hasSkillSnapshot\(env\)/g) ?? []).length, 1, '开席 snapshot 探测只经 hasSkillSnapshot(env)');
 
   const boardSource = readSrc('board.js');
   const boardCode = stripComments(boardSource);

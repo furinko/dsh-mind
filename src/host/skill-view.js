@@ -73,6 +73,14 @@ export function catalogSkillResults(env, context, epoch) {
   return recheckPolicy(env, context, proof);
 }
 
+/**
+ * 宿主 skills 服务是否提供 snapshot 能力（只做能力探测，不读取技能）。
+ * 与原 `env.get?.('skills')?.snapshot` 的取值/真值语义一致，读取异常照常外传。
+ */
+export function hasSkillSnapshot(env) {
+  return Boolean(env.get?.('skills')?.snapshot);
+}
+
 // 仅兼容脱离当前 SDK 的 get-only 宿主。现代服务降级不表示应看共享索引。
 export function requiresSkillScope(env, exec) {
   return Boolean(env.get?.('skills')?.snapshot || env.get?.('workingDirectory') || env.get?.('tools')?.setRoot
@@ -143,6 +151,15 @@ export function skillView(env, exec) {
       return recheckPolicy(env, exec ?? { agent }, proof);
     },
   };
+}
+
+/**
+ * 技能源入参是否具备 get 或 resolve 能力。
+ * 与原 `!skills || (!skills.get && !skills.resolve)` 的判定互补：按属性真值判断，
+ * 不把非函数真值误降级（后续 resolveSkills 仍会按实际可调用性处理）。
+ */
+export function hasSkillResolver(skills) {
+  return Boolean(skills && (skills.get || skills.resolve));
 }
 
 // 同一批只发现一次、每个名字只加载一次；Map 缺键表示未知。现代服务没有 agent 时不能查全局冒充当前预设。

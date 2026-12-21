@@ -25,7 +25,7 @@ import { headlines, renderHeadlines } from './headlines.js';
 import { replaySession } from './replay.js';
 import { sessionBlock, skillEpoch, markAllSkillRefsStale, noteSkillsSeen, liveReadiness, prepareProject, ownerReady,
   openSeat, archiveSeat, bindSeat, unbindSeat, clearSeatBinding, seatStatus } from './org.js';
-import { boardSkillView, catalogSkillResults, forgetSkillScope, requiresSkillScope, skillView } from './skill-view.js';
+import { boardSkillView, catalogSkillResults, forgetSkillScope, hasSkillSnapshot, requiresSkillScope, skillView } from './host/skill-view.js';
 import { openIntent, submitIntent, closeIntent, reopenIntent, setIntentBlocked,
   getIntent, listIntents, delegateIntent, authorizeIntentRead, rollbackDelegatedIntent, INTENT_STATES } from './intents.js';
 import { openProject, listProjects, closeProject, reopenProject, listProjectEvents, recordHandoff } from './projects.js';
@@ -42,7 +42,7 @@ import { linkIntentTeam, listIntentTeamLinks } from './team-links.js';
 import { indexPosts, createPostCard } from './posts.js';
 import { memoryHealth } from './health.js';
 import { continuationContext } from './continuation.js';
-import { callerIsRoot, callerSessionId } from './caller.js';
+import { callerCwd, callerIsRoot, callerSessionId } from './host/caller.js';
 import { executeDiscussion } from './discussions.js';
 import { toolOutput as out } from './host/tool-contract.js';
 import { checkSubagentContext, createHostAdapter } from './host/index.js';
@@ -234,7 +234,7 @@ function viewerOf(db, args2, args = {}) {
     return { error: '普通子代理不能通过 member 换成其他身份；只能使用当前绑定席位' };
   }
   const member = isRoot ? (args.member ?? seatMember ?? 'lead') : (seatMember ?? 'lead');
-  const cwdProject = projectOfCwd(args2?.agent?.session?.header?.cwd);
+  const cwdProject = projectOfCwd(callerCwd(args2));
   const allowedProjects = new Set([seatProject, cwdProject].filter(Boolean));
   let projects = [];
   if (Array.isArray(args.projects)) {
@@ -1003,7 +1003,7 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '', env = {
         if (a.action === 'open') {
           try {
             openSeat(db, { seat_id: a.seat_id, post_id: a.post_id, project_id: a.project_id, roles: a.roles ?? [] });
-            if (env.get?.('skills')?.snapshot) await liveReadiness(db, env, args2, { seatIds: [a.seat_id] });
+            if (hasSkillSnapshot(env)) await liveReadiness(db, env, args2, { seatIds: [a.seat_id] });
           } catch (e) {
             return { ok: false, action: 'open', reason: e.message };   // 缺参 = 响亮，不建半条
           }

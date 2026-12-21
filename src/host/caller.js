@@ -19,3 +19,12 @@ export function callerIsRoot(args2) {
     return false;
   }
 }
+
+/**
+ * 调用方会话 header 里的工作目录（原样返回，缺失为 undefined）。
+ * 与原先业务层的 `args2?.agent?.session?.header?.cwd` 表达式等价：不额外吞读取异常，
+ * 返回值的类型/空值判断仍由调用方负责。 @param {any} args2
+ */
+export function callerCwd(args2) {
+  return args2?.agent?.session?.header?.cwd;
+}

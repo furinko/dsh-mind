@@ -13,7 +13,7 @@
  * @module mind/workflow
  */
 import { randomBytes } from 'node:crypto';
-import { callerIsRoot, callerSessionId } from './caller.js';
+import { callerIsRoot, callerSessionId } from './host/caller.js';
 import { toolOutput } from './host/tool-contract.js';
 
 /** 工具 action 全集（顺序即 schema enum）。 */

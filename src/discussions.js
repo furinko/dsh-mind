@@ -2,7 +2,7 @@
  * Project 讨论的共享操作实现。agent 工具与 Host 用户命令都调用 executeDiscussion，
  * 不在 UI、HTTP 路由或工具里各写一份 SQL/权限判断。
  */
-import { callerIsRoot, callerSessionId } from './caller.js';
+import { callerIsRoot, callerSessionId } from './host/caller.js';
 import { liveReadiness, projectProblem, seatProblem } from './org.js';
 import { openIntent, delegateIntent } from './intents.js';
 import {

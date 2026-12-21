@@ -14,8 +14,8 @@
 import { catalog, orphans, postsUsable, scopeKey, viewerScopes } from './db.js';
 import { duplicateMemoryGroups } from './health.js';
 import { applySeatSkillOverrides, effectiveSeatSkills, getSeatSkillOverrides } from './skill-mounts.js';
-import { resolveSkills, skillView } from './skill-view.js';
-import { callerIsRoot } from './caller.js';
+import { hasSkillResolver, resolveSkills, skillView } from './host/skill-view.js';
+import { callerIsRoot } from './host/caller.js';
 /** 席位状态枚举。 */
 export const SEAT_STATES = ['active', 'archived'];
 
@@ -372,7 +372,7 @@ export function markAllSkillRefsStale(db) {
 export async function refreshSkillRefs(db, skills, now = Date.now()) {
   const rows = db.prepare('SELECT seat_id, name FROM b_skill_refs WHERE checked_at = 0').all();
   if (rows.length === 0) return { refreshed: 0, resolved: 0, unresolved: 0 };
-  if (!skills || (!skills.get && !skills.resolve)) {
+  if (!hasSkillResolver(skills)) {
     return { refreshed: 0, resolved: 0, unresolved: rows.length };
   }
 
