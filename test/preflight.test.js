@@ -1,12 +1,27 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, utimesSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, readdirSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { openIndex, SCHEMA_VERSION } from '../src/db.js';
-import { preflight, sig, verifyMigration } from '../scripts/preflight-migrate.mjs';
+import { preflight, sig, stageCopy, verifyMigration } from '../scripts/preflight-migrate.mjs';
 import { snapDb } from '../scripts/verify-shared.mjs';
 import { createTempDir, withTempRoot } from './helpers/temp-dir.js';
+
+const REPO_DIR = fileURLToPath(new URL('..', import.meta.url));
+const CLI = join(REPO_DIR, 'scripts', 'preflight-migrate.mjs');
+const preflightDirs = (dir) => readdirSync(dir).filter((name) => name.startsWith('mind-preflight-'));
+
+/** 子进程 CLI 继承当前 withTempRoot 设置的 TEMP/TMP/TMPDIR，产物只会落在托管的隔离根里。 */
+function runCli(sourceDir, extraArgs = []) {
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT;
+  return spawnSync(process.execPath, [...extraArgs, CLI, sourceDir], {
+    cwd: REPO_DIR, encoding: 'utf8', env, timeout: 60000,
+  });
+}
 
 // v3 库的形态：b_items 已是两列 scope，b_vocab 还是单列 scope（v7 才拆），b_evolve 记扫描状态
 const V3_DDL = `
@@ -212,4 +227,127 @@ test('#1 校准：源库打不开 → 「源库不可读」，既不崩，也不
   mkdirSync(join(dir, 'mind-index.db'));                      // 同名目录：存在但不是库
   const r = preflightIsolated({ sourceDir: dir });
   assert.equal(r.status, 'unreadable');
+});
+
+test('stageCopy：复制中途失败（第二件是目录）先删除已建副本再抛原始错误，不留 mind-preflight-*', () => {
+  withTempRoot('mind-pf-stagefail-', (root) => {
+    const src = join(root, 'src');
+    mkdirSync(src, { recursive: true });
+    makeV3(src);
+    mkdirSync(join(src, 'mind-index.db-wal'));                // 主库可复制；-wal 同名条目是目录，复制中途失败
+    let caught;
+    try { stageCopy(src); } catch (error) { caught = error; }
+    assert.ok(caught, 'stageCopy 必须抛出复制失败');
+    assert.match(String(caught.code ?? ''), /^(EISDIR|EPERM|EACCES)$/, `应保留原始错误码，实际 ${caught.code}`);
+    assert.match(caught.message, /mind-index\.db-wal/, '原始错误信息必须指向失败的复制条目');
+    assert.deepEqual(preflightDirs(root), [], '中途失败不得残留已建的 mind-preflight-* 副本');
+    assert.equal(existsSync(join(src, 'mind-index.db')), true, '源库文件保持不动');
+    assert.equal(existsSync(join(src, 'mind-index.db-wal')), true, '源目录条目保持不动');
+  });
+});
+
+test('preflight() 成功接口不变：仍返回 staged.destDir 由调用方清理（库函数不擅自删副本）', () => {
+  withTempRoot('mind-pf-libstage-', (root) => {
+    const src = join(root, 'src');
+    mkdirSync(src, { recursive: true });
+    makeV3(src);
+    const r = preflight({ sourceDir: src });
+    assert.equal(r.status, 'checked');
+    assert.equal(r.result.state, 'pass');
+    assert.match(r.staged.destDir, /mind-preflight-/);
+    assert.equal(r.staged.dbPath, join(r.staged.destDir, 'mind-index.db'));
+    assert.equal(existsSync(r.staged.destDir), true, '库函数返回时副本仍存在，清理责任在调用方');
+    assert.equal(r.staged.destDir.startsWith(root), true, '副本位于调用方托管的临时根内');
+  });
+});
+
+test('preflight CLI：通过路径退出 0、输出报告并自清副本，源库未被改动', () => {
+  withTempRoot('mind-pf-cli-ok-', (root) => {
+    const src = join(root, 'src');
+    mkdirSync(src, { recursive: true });
+    const file = makeV3(src);
+    const before = sig(file);
+    const run = runCli(src);
+    assert.equal(run.error, undefined, `CLI 子进程启动失败：${run.error?.message ?? ''}`);
+    assert.equal(run.status, 0, `通过路径应退出 0：${run.stderr}`);
+    assert.match(run.stdout, /✔ 通过：迁移可以安全发生/);
+    const reported = run.stdout.match(/副本（实际打开的就是它）：(.+)/);
+    assert.ok(reported, 'stdout 应报告实际打开的副本路径');
+    const destDir = reported[1].trim();
+    assert.equal(destDir.startsWith(root), true, `副本应建在隔离临时根内：${destDir}`);
+    assert.equal(existsSync(destDir), false, 'CLI 退出后副本目录必须已删除');
+    assert.deepEqual(preflightDirs(root), [], '成功路径不得残留 mind-preflight-*');
+    assert.equal(sig(file), before, '源库语义量必须与跑前一致');
+    assert.equal(snapOf(file).version, 3, '源库仍是 v3——CLI 只迁副本');
+  });
+});
+
+test('preflight CLI：错误路径 refused / unreadable / migration-error 保留原退出码与诊断，并清掉已建副本', () => {
+  const cases = [
+    {
+      label: 'refused', exit: 2, stderr: /无法判定：前提不成立/,
+      setup(src) {
+        mkdirSync(src, { recursive: true });
+        const file = join(src, 'mind-index.db');
+        openIndex(file).close();                              // 源库已是当前版本：拒绝出报告
+        return file;
+      },
+      check(file) { assert.equal(snapOf(file).version, SCHEMA_VERSION, '源库仍是当前版本'); },
+    },
+    {
+      label: 'unreadable', exit: 4, stderr: /源库不可读（WAL \/ -shm 被占用）/,
+      setup(src) {
+        mkdirSync(src, { recursive: true });
+        const file = join(src, 'mind-index.db');
+        writeFileSync(file, 'not a sqlite database', 'utf8');
+        return file;
+      },
+      check(file) { assert.equal(readFileSync(file, 'utf8'), 'not a sqlite database', '源文件不得被删改'); },
+    },
+    {
+      label: 'migration-error', exit: 1, stderr: /不符：迁移在副本上抛错/,
+      setup(src) {
+        mkdirSync(src, { recursive: true });
+        const file = makeV3(src);
+        const db = new DatabaseSync(file);                    // v3 源库带非空 b_intents：迁移梯子在副本上中止
+        db.exec("CREATE TABLE b_intents(goal TEXT); INSERT INTO b_intents VALUES('block-drop');");
+        db.close();
+        return file;
+      },
+      check(file) { assert.equal(snapOf(file).version, 3, '源库仍是 v3，迁移只在副本上失败'); },
+    },
+  ];
+  for (const entry of cases) {
+    withTempRoot(`mind-pf-cli-${entry.label}-`, (root) => {
+      const src = join(root, 'src');
+      const file = entry.setup(src);
+      const run = runCli(src);
+      assert.equal(run.error, undefined, `${entry.label}：CLI 子进程启动失败：${run.error?.message ?? ''}`);
+      assert.equal(run.status, entry.exit, `${entry.label}：必须保留原始退出码 ${entry.exit}：${run.stderr}`);
+      assert.match(run.stderr, entry.stderr, `${entry.label}：诊断输出必须保留`);
+      const reported = run.stdout.match(/副本（实际打开的就是它）：(.+)/);
+      assert.ok(reported, `${entry.label}：已创建副本的路径应出现在输出里`);
+      const destDir = reported[1].trim();
+      assert.equal(destDir.startsWith(root), true, `${entry.label}：副本应落在隔离临时根内`);
+      assert.equal(existsSync(destDir), false, `${entry.label}：退出后副本目录必须已删除`);
+      assert.deepEqual(preflightDirs(root), [], `${entry.label}：不得残留 mind-preflight-*`);
+      entry.check(file);
+    });
+  }
+});
+
+test('preflight CLI：输出阶段意外抛错仍清掉副本并保留原始异常', () => {
+  withTempRoot('mind-pf-cli-crash-', (root) => {
+    const src = join(root, 'src');
+    mkdirSync(src, { recursive: true });
+    const file = makeV3(src);
+    const preload = join(root, 'crash-on-log.mjs');
+    writeFileSync(preload, "console.log = () => { throw new Error('INJECTED_CLI_LOG_FAILURE'); };\n", 'utf8');
+    const run = runCli(src, ['--import', pathToFileURL(preload).href]);
+    assert.equal(run.error, undefined, `CLI 子进程启动失败：${run.error?.message ?? ''}`);
+    assert.notEqual(run.status, 0, '意外抛错必须非零退出');
+    assert.match(run.stderr, /INJECTED_CLI_LOG_FAILURE/, '原始异常信息必须保留');
+    assert.deepEqual(preflightDirs(root), [], '意外抛错路径同样不得残留 mind-preflight-*');
+    assert.equal(snapOf(file).version, 3, '源库未被改动');
+  });
 });

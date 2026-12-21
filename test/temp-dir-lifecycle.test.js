@@ -332,6 +332,171 @@ test('静态扫描器自证：成员链/重赋值/可选链/下标/call/apply/bi
   }
 });
 
+test('静态扫描器自证：参数/catch/for-of 解构别名、逻辑赋值与成员别名、for await 后正则边界都检出', () => {
+  const samples = [
+    ["function run({ mkdtempSync: mk }) { return mk('x'); }", 1, '函数参数解构'],
+    ["const run = ({ mkdtempSync: mk }) => mk('x');", 1, '箭头函数参数解构'],
+    ["const run = async ({ x: { mkdtemp: mk } } = {}) => { await mk('x'); };", 1, 'async 箭头嵌套解构 + 默认值'],
+    ["const o = { run({ mkdtempSync: mk }) { return mk('x'); } };", 1, '对象方法参数解构'],
+    ["class C { async *run({ mkdtemp: mk = noop }) { await mk('x'); } }", 1, '类生成器方法参数解构'],
+    ["try { run(); } catch ({ mkdtempSync: mk }) { mk('x'); }", 1, 'catch 参数解构'],
+    ["try {} catch ({ promises: { mkdtemp: mk } }) { await mk('x'); }", 1, 'catch 嵌套解构'],
+    ["for (const { mkdtempSync: mk } of [fs]) mk('x');", 1, 'for-of 对象解构'],
+    ["async function f() { for await (const { mkdtemp: mk } of sources) await mk('x'); }", 1, 'for-await-of 对象解构'],
+    ["for (const [mk] of [[fs.mkdtempSync]]) mk('x');", 1, 'for-of 数组解构'],
+    ["let mk; mk ??= fs.mkdtempSync; mk('x');", 1, '??= 声明后赋值'],
+    ["let mk; mk ||= fs.promises.mkdtemp; await mk('x');", 1, '||= 成员别名赋值'],
+    ["let mk; mk &&= fs.mkdtempSync.bind(fs); mk('x');", 1, '&&= bind 结果赋值'],
+    ["const holder = {}; holder.mk ??= fs.mkdtempSync; holder.mk('x');", 1, '成员属性 ??= 别名'],
+    ["const holder = {}; holder.mk ||= fs.mkdtempSync; (0, holder.mk)('x');", 1, '成员属性 ||= + 序列调用'],
+    ["async function f() { for await (const x of xs) /['`]/.test(x); }\nfs.mkdtempSync('x');", 1, 'for await 后正则不失同步'],
+    ["const safe = ({ mkdtempSync: mk, note }) => note;\nsafe({ mkdtempSync: 1, note: 'x' });", 0, '参数解构但未实际调用敏感函数'],
+    ["let count = 0; count ??= 1; count ||= 2; count &&= 3;", 0, '普通逻辑赋值不是别名'],
+  ];
+  for (const [source, expected, label] of samples) {
+    const findings = scanSourceForTempDirCalls(source, 'sample.js');
+    assert.equal(findings.length, expected, `${label}：期望 ${expected} 处，实际 ${JSON.stringify(findings)}`);
+  }
+});
+
+test('静态扫描器自证：方法定义不作为调用，无关对象同名方法不误报；fs 命名空间的既有形态仍检出', () => {
+  const samples = [
+    ["const fake = { mkdtempSync() { return 'x'; }, mkdtemp() { return 'y'; } };", 0, '简写方法定义'],
+    ["const fake = { async mkdtempSync() { return 'x'; }, *mkdtemp() { return 'y'; }, async *run() {} };", 0, 'async/生成器方法定义'],
+    ["const fake = { get mkdtempSync() { return () => 'x'; }, set mkdtemp(v) {} };", 0, 'get/set 访问器定义'],
+    ["class Fake { async mkdtempSync() { return 'x'; } static *mkdtemp() { return 'y'; } get mkdtemp2() { return 1; } }", 0, '类方法定义'],
+    ["const tool = { mkdtempSync(x) { return x; }, mkdtemp(x) { return x; } }; tool.mkdtempSync('x'); tool.mkdtemp('y');", 0, '无关对象同名方法调用'],
+    ["const other = { mkdtempSync() {} };\nother.mkdtempSync('x');\nother.mkdtemp('y');", 0, '无关对象成员调用'],
+    ["const other = { mkdtempSync() {} };\nconst odd = other;\nodd.mkdtempSync('x');", 0, '无关对象别名链调用'],
+    ["const obj = { mkdtempSync: () => 'x', mkdtemp: () => 'y' };\nobj.mkdtempSync();\nobj.mkdtemp();", 0, '对象属性箭头函数调用'],
+    ["import fs from 'node:fs';\nfs.mkdtempSync('x');", 1, '保持：import fs 默认导入成员调用'],
+    ["import fs from 'node:fs';\nconst f = fs;\nf.mkdtempSync('x');", 1, '保持：const f = fs 别名成员调用'],
+    ["import fs from 'node:fs';\nfs?.mkdtempSync?.();", 1, '保持：可选链成员调用'],
+    ["import fs from 'node:fs';\nfs['mkdtempSync']('x');", 1, '保持：字符串下标成员调用'],
+    ["import fs from 'node:fs';\nfs.mkdtempSync.call(fs, 'x');", 1, '保持：.call 成员调用'],
+    ["import { promises as fsp } from 'node:fs';\nfsp.mkdtemp('x');", 1, '保持：promises 重命名导入'],
+  ];
+  for (const [source, expected, label] of samples) {
+    const findings = scanSourceForTempDirCalls(source, 'sample.js');
+    assert.equal(findings.length, expected, `${label}：期望 ${expected} 处，实际 ${JSON.stringify(findings)}`);
+  }
+});
+
+test('静态扫描器自证：具名 default 导入（含字符串键）绑定 fs 命名空间，别名/成员链/下标/解构都检出，无关模块不误报', () => {
+  const samples = [
+    ["import { default as f2 } from 'node:fs';\nf2.mkdtempSync('x');", 1, '具名 default 导入 fs'],
+    ["import { default as f2 } from 'node:fs/promises';\nawait f2.mkdtemp('x');", 1, '具名 default 导入 fs/promises'],
+    ["import { 'default' as f2 } from 'node:fs';\nf2.mkdtempSync('x');", 1, '单引号字符串键 default'],
+    ["import { \"default\" as f2 } from 'node:fs/promises';\nawait f2.mkdtemp('x');", 1, '双引号字符串键 default'],
+    ["import { default as f2 } from 'node:fs';\nconst f = f2;\nf.mkdtempSync('x');", 1, 'default 别名再赋给 const'],
+    ["import { default as f2 } from 'node:fs';\nf2.promises.mkdtemp('x');", 1, 'default 别名上的 promises 成员'],
+    ["import { default as f2 } from 'node:fs';\nf2['mkdtempSync']('x');", 1, 'default 别名的字符串下标调用'],
+    ["import { default as f2 } from 'node:fs';\nf2?.promises?.['mkdtemp']?.('x');", 1, 'default 别名可选链 + 下标'],
+    ["import { default as f2 } from 'node:fs';\nconst { promises: { mkdtemp: mk } } = f2;\nawait mk('x');", 1, 'default 别名解构'],
+    ["import { default as path } from 'node:path';\npath.mkdtempSync('x');", 0, '无关模块具名 default 不误报'],
+    ["import { promises as p } from 'node:path';\np.mkdtempSync('x');", 0, '无关模块 promises 不误报'],
+    ["import { default as f2 } from 'node:fs';\nconst other = { mkdtempSync() {} };\nother.mkdtempSync('x');", 0, 'fs default 在侧也不误报无关对象同名方法'],
+    ["import { default as f2 } from 'node:fs';\nconst fake = { promises: { mkdtemp: () => 'x' } };\nawait fake.promises.mkdtemp('x');", 0, 'fs default 在侧也不误报无关对象 promises 成员'],
+  ];
+  for (const [source, expected, label] of samples) {
+    const findings = scanSourceForTempDirCalls(source, 'sample.js');
+    assert.equal(findings.length, expected, `${label}：期望 ${expected} 处，实际 ${JSON.stringify(findings)}`);
+  }
+});
+
+test('静态扫描器自证：动态 import .then 回调形参与无插值模板模块路径都检出，插值/无关 then/无关模块不误报', () => {
+  const samples = [
+    ["import('node:fs').then(f2 => f2.mkdtempSync('x'));", 1, '.then 简单箭头形参'],
+    ["import('node:fs/promises').then(async f2 => { await f2.mkdtemp('x'); });", 1, '.then async 简单箭头形参'],
+    ["import('node:fs').then((f2) => f2.mkdtempSync('x'));", 1, '.then 括号包裹形参'],
+    ["import('node:fs').then(async (f2) => { f2.mkdtempSync('x'); });", 1, '.then async 括号包裹形参'],
+    ["import('node:fs').then(function (f2) { f2.mkdtempSync('x'); });", 1, '.then 函数回调形参'],
+    ["(await import('node:fs')).then(f2 => f2.mkdtempSync('x'));", 1, '括号包裹的 await import().then'],
+    ["import('node:fs').then(({ mkdtempSync: mk }) => mk('x'));", 1, '.then 回调解构形参'],
+    ["import('node:fs').then(({ promises: { mkdtemp: mk } }) => mk('x'));", 1, '.then 回调嵌套解构形参'],
+    ["const f2 = require(`node:fs`);\nf2.mkdtempSync('x');", 1, 'require 无插值模板路径'],
+    ["const f2 = await import(`node:fs`);\nf2.mkdtempSync('x');", 1, 'await import 无插值模板路径'],
+    ["const f2 = require(`node:fs/promises`);\nawait f2.mkdtemp('x');", 1, 'require fs/promises 无插值模板路径'],
+    ["const f2 = await import(`node:fs`);\nf2.promises.mkdtemp('x');", 1, '模板动态 import 的 promises 成员'],
+    ["const f2 = require(`fs`);\nf2.mkdtempSync('x');", 1, 'require 模板路径不带 node: 前缀'],
+    ["import('node:path').then(p => p.mkdtempSync('x'));", 0, '无关模块 .then 不误报'],
+    ["other.then(f2 => f2.mkdtempSync('x'));", 0, '无关对象 .then 不误报'],
+    ["const f2 = require(`node:path`);\nf2.mkdtempSync('x');", 0, 'require 无关模块模板路径不误报'],
+    ["const f2 = await import(`node:os`);\nf2.mkdtempSync('x');", 0, 'import 无关模块模板路径不误报'],
+    ["const f2 = require(`node:${x}`);\nf2.mkdtempSync('x');", 0, '带插值模板路径不解析为静态模块名'],
+    ["const s = `mkdtempSync('x')`;", 0, '无插值模板文本不算调用'],
+    ["const s = `v=${fs.mkdtempSync('x')}`;", 1, '模板插值内的真实调用仍检出'],
+  ];
+  for (const [source, expected, label] of samples) {
+    const findings = scanSourceForTempDirCalls(source, 'sample.js');
+    assert.equal(findings.length, expected, `${label}：期望 ${expected} 处，实际 ${JSON.stringify(findings)}`);
+  }
+});
+
+test('静态扫描器自证：方法定义过滤不吞 ASI 裸调用，私有/对象/类方法定义不误报，控制块后正则不失同步', () => {
+  const samples = [
+    ["prepare();\nmkdtempSync('x')\n{ const y = 1; }", 1, '分号后的 ASI 裸调用 + 块'],
+    ["function f() {}\nmkdtempSync('x')\n{ const y = 1; }", 1, '函数声明 } 后的 ASI 裸调用 + 块'],
+    ["{ mkdtempSync('x')\n{ const y = 1; } }", 1, '块内 { 后的 ASI 裸调用 + 块'],
+    ["function f() {\n  mkdtempSync('x')\n  { const y = 1; }\n}", 1, '函数体内 ASI 裸调用 + 块'],
+    ["const o = { run() {} };\nmkdtempSync('x')\n{ const y = 1; }", 1, '对象方法定义 } 后的 ASI 裸调用 + 块'],
+    ["const o = { run() { mkdtempSync('x')\n{ const y = 1; } } };", 1, '对象方法体内 ASI 裸调用 + 块'],
+    ["if (cond) {}\nmkdtempSync('x')\n{ const y = 1; }", 1, 'if 块 } 后的 ASI 裸调用 + 块'],
+    ["mkdtemp('x')\n{ const y = 1; }", 1, '顶层 mkdtemp ASI 裸调用 + 块'],
+    ["const o = { mkdtempSync() {} };", 0, '对象简写方法定义'],
+    ["const o = { async mkdtempSync() {} };", 0, '对象 async 方法定义'],
+    ["const o = { get mkdtempSync() {} };", 0, '对象 get 访问器定义'],
+    ["const o = { *mkdtemp() {} };", 0, '对象生成器方法定义'],
+    ["const o = { a: 1, async *mkdtemp() {} };", 0, '逗号后的对象 async 生成器方法定义'],
+    ["class C { mkdtempSync() {} }", 0, '类方法定义'],
+    ["class C { x = 1; mkdtempSync() {} }", 0, '类字段分号后的方法定义'],
+    ["class C { m() {} mkdtempSync() {} }", 0, '前一个方法 } 后的类方法定义'],
+    ["class C { static async *mkdtemp() {} }", 0, '类 static async 生成器方法定义'],
+    ["class C { #mkdtempSync() {} }", 0, '类私有方法定义'],
+    ["class C { #mkdtempSync() { return 1; } run() { this.#mkdtempSync(); } }", 0, '类私有方法定义与私有成员调用'],
+    ["function mkdtempSync() {}", 0, 'function 声明'],
+    ["function *mkdtemp() {}", 0, 'function 生成器声明'],
+    ["async function mkdtempSync() {}", 0, 'async function 声明'],
+    ["const o = () => ({ mkdtempSync() {} });", 0, '箭头返回对象字面量的方法定义'],
+    ["if (cond) {} /['`]/.test(x);\nfs.mkdtempSync('x');", 1, 'if 控制块 } 后正则不失同步'],
+    ["for await (const x of xs) {} /['`]/.test(x);\nfs.mkdtempSync('x');", 1, 'for await 控制块 } 后正则不失同步'],
+    ["if (cond) {} else {} /['`]/.test(x);\nfs.mkdtempSync('x');", 1, 'if/else 控制块 } 后正则不失同步'],
+    ["if (cond) { const o = {}; } /['`]/.test(x);\nfs.mkdtempSync('x');", 1, 'if 块内嵌套对象字面量后正则不失同步'],
+    ["if (cond) {} /mkdtempSync('x')/.test(s);", 0, 'if 块后正则字面量里的文本不算调用'],
+    ["for await (const x of xs) {} /mkdtempSync('x')/.test(s);", 0, 'for await 块后正则字面量里的文本不算调用'],
+  ];
+  for (const [source, expected, label] of samples) {
+    const findings = scanSourceForTempDirCalls(source, 'sample.js');
+    assert.equal(findings.length, expected, `${label}：期望 ${expected} 处，实际 ${JSON.stringify(findings)}`);
+  }
+});
+
+test('静态扫描器自证：已闭合 class 声明不污染后续函数体/if 块/裸块/对象方法体的方法定义上下文', () => {
+  const samples = [
+    ["class C {}\nfunction f() {\n  mkdtempSync('x')\n  { const y = 1; }\n}", 1, '已闭合 class 后的函数体内 ASI 裸调用'],
+    ["class C {}\nif (cond) {\n  mkdtempSync('x')\n  { const y = 1; }\n}", 1, '已闭合 class 后的 if 块内 ASI 裸调用'],
+    ["class C {}\n{ mkdtempSync('x')\n  { const y = 1; } }", 1, '已闭合 class 后的裸块内 ASI 裸调用'],
+    ["class C {}\nfunction f(){ const { mkdtempSync: mk } = fs; mk('x')\n  { const y = 1; } }", 1, '已闭合 class 后的函数体内解构别名 ASI 调用'],
+    ["export class C {}\nfunction f(){ mkdtempSync('x')\n  { const y = 1; } }", 1, 'export class 后的函数体内 ASI 裸调用'],
+    ["class C { m() {} }\nfunction f() {\n  mkdtempSync('x')\n  { const y = 1; }\n}", 1, '带方法 class 闭合后的函数体内 ASI 裸调用'],
+    ["class C {}\nconst f = () => {\n  mkdtempSync('x')\n  { const y = 1; }\n};", 1, '已闭合 class 后的箭头函数块内 ASI 裸调用'],
+    ["class C {}\nfunction f() {\n  class D {}\n  mkdtempSync('x')\n  { const y = 1; }\n}", 1, '函数体内嵌套 class 闭合后的 ASI 裸调用'],
+    ["class C {}\nconst o = {\n  run() {\n    mkdtempSync('x')\n    { const y = 1; }\n  }\n};", 1, '已闭合 class 后的对象方法体内 ASI 裸调用'],
+    ["class C { static { mkdtempSync('x')\n{ const y = 1; } } }", 1, 'class 静态块内 ASI 裸调用'],
+    ["class C {}\nconst o = { mkdtempSync() {}, async mkdtemp() {}, get mkdtemp2() {}, *run() {} };", 0, '已闭合 class 后的对象方法/访问器/生成器定义不误报'],
+    ["class C {}\nclass D { #mkdtempSync() {} }\nclass E { mkdtempSync() {} }", 0, '已闭合 class 后的后续 class 私有/普通方法定义不误报'],
+    ["class C {}\nconst o = () => ({ mkdtempSync() {} });", 0, '已闭合 class 后的箭头返回对象字面量方法定义不误报'],
+    ["class C {}\nclass D extends mixin({ a: 1 }) { mkdtempSync() {} }", 0, 'extends 实参含对象字面量的 class 方法定义不误报'],
+    ["class C {}\nfunction f() { const o = { mkdtempSync() {} }; return o; }", 0, '已闭合 class 后的函数体内对象方法定义不误报'],
+    ["const o = { class: { mkdtempSync() {} } };", 0, '名为 class 的对象属性下对象方法定义不误报'],
+    ["const o = { class() {} };", 0, '名为 class 的对象方法定义不误报'],
+  ];
+  for (const [source, expected, label] of samples) {
+    const findings = scanSourceForTempDirCalls(source, 'sample.js');
+    assert.equal(findings.length, expected, `${label}：期望 ${expected} 处，实际 ${JSON.stringify(findings)}`);
+  }
+});
+
 test('静态扫描器自证：多行源码违规定位按源码字符偏移计算（name/line/column/index）', () => {
   const cases = [
     {

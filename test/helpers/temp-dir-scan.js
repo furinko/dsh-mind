@@ -4,11 +4,24 @@
  * 目标：test/*.test.js 不得直接调用 mkdtempSync/mkdtemp —— 包括直接调用、成员调用
  * （fs.mkdtempSync）、可选链（fs?.mkdtempSync?.()）、下标成员（fs['mkdtempSync']()）、
  * .call/.apply/.bind、import/require/动态 import 的重命名与解构、多层成员
- * （fs.promises.mkdtemp）以及声明/重赋值/解构赋值形成的别名链。注释、字符串、模板文本、
- * 正则字面量不算调用。
+ * （fs.promises.mkdtemp）、具名 default 导入（import { default as f2 }）、无插值模板
+ * 模块路径（require(`node:fs`) / import(`node:fs`)）、`import('node:fs').then(f2 => ...)`
+ * 回调形参，以及声明/重赋值/解构赋值形成的别名链；另覆盖函数/箭头/方法/
+ * catch 参数解构、for-of / for-await-of 解构、逻辑赋值（??= ||= &&=）与成员别名路径、
+ * 控制块/`for await (...)` 后的正则同步。成员调用只在接收者是 fs 命名空间（含别名、
+ * fs.promises、require/动态 import 结果）或已登记的成员别名时才计入，避免把无关对象的
+ * 同名方法误报；async/get/生成器/简写/类方法/私有方法/function 等定义位置不作为调用，
+ * 调用后紧跟块语句的 ASI 形态仍按调用扫描。
+ * 注释、字符串、模板文本、正则字面量不算调用。
  *
- * 这是词法级启发式而非完整 AST：不解析控制流作用域、动态属性名（const p = 'mkdtempSync'）、
- * 跨函数返回/对象包装或运行时字符串拼接；这些是已知边界。
+ * 这是词法级启发式而非完整 AST（未覆盖边界）：
+ * - 不解析作用域/shadowing：别名按全文件合并（同名变量在别的函数里也会被当成别名）；
+ *   `fs` 作为已知命名空间名预置，局部变量遮蔽 fs/mkdtempSync/mkdtemp 仍按 fs 处理；
+ * - 不解析动态属性名（const p = 'mkdtempSync'）、跨函数返回/对象包装/回调参数、
+ *   `obj['mk'] = fs.mkdtempSync` 这类下标成员赋值、非字面量数组的 for-of 位置对应；
+ * - 解构键名 mkdtempSync、mkdtemp 在任意来源上都按敏感处理（参数解构无来源可查，保持保守）；
+ *   promises、default 只用于传播 fs 命名空间；
+ * - 类/对象体与块语句只做词法级上下文粗分（class 体、对象字面量、普通块），不解析完整语法。
  */
 import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
@@ -50,9 +63,12 @@ export function maskNonCode(source, { keepStrings = false } = {}) {
   let i = 0;
   let mode = 'code';
   let prev = '';
+  let prev2 = '';
   let regexAfterControlParen = false;
   const templateBraces = [];
   const parenStack = [];
+  const braceStack = [];
+  const setPrev = (value) => { prev2 = prev; prev = value; };
 
   while (i < n) {
     const ch = chars[i];
@@ -66,7 +82,7 @@ export function maskNonCode(source, { keepStrings = false } = {}) {
         blank(i, i + 1);
         i += 1;
         mode = 'code';
-        prev = 'template';
+        setPrev('template');
         continue;
       }
       if (ch === '$' && chars[i + 1] === '{') {
@@ -74,7 +90,7 @@ export function maskNonCode(source, { keepStrings = false } = {}) {
         i += 2;
         mode = 'code';
         templateBraces.push(0);
-        prev = '{';
+        setPrev('{');
         regexAfterControlParen = false;
         parenStack.push(false);
         continue;
@@ -118,10 +134,10 @@ export function maskNonCode(source, { keepStrings = false } = {}) {
         }
         while (i < n && /[A-Za-z]/.test(chars[i])) i += 1;       // flags
         blank(start, i);
-        prev = 'regex';
+        setPrev('regex');
         continue;
       }
-      prev = '/';
+      setPrev('/');
       i += 1;
       continue;
     }
@@ -135,15 +151,33 @@ export function maskNonCode(source, { keepStrings = false } = {}) {
       }
       i = Math.min(n, i + 1);
       if (!keepStrings) blank(start, i);
-      prev = 'string';
+      setPrev('string');
       regexAfterControlParen = false;
       continue;
     }
     if (ch === '`') {
+      // keepStrings 时保留无插值模板字面量，供 tokenizer 解析为字符串 token（模块路径等）。
+      const start = i;
+      let j = i + 1;
+      let closed = false;
+      let hasInterpolation = false;
+      while (j < n) {
+        const c = chars[j];
+        if (c === '\\') { j += 2; continue; }
+        if (c === '$' && chars[j + 1] === '{') { hasInterpolation = true; break; }
+        if (c === '`') { j += 1; closed = true; break; }
+        j += 1;
+      }
+      if (keepStrings && closed && !hasInterpolation) {
+        i = j;
+        setPrev('string');
+        regexAfterControlParen = false;
+        continue;
+      }
       blank(i, i + 1);
       i += 1;
       mode = 'template';
-      prev = '';
+      setPrev('');
       regexAfterControlParen = false;
       continue;
     }
@@ -151,7 +185,7 @@ export function maskNonCode(source, { keepStrings = false } = {}) {
       const start = i;
       i += 1;
       while (i < n && isIdPart(chars[i])) i += 1;
-      prev = chars.slice(start, i).join('');
+      setPrev(chars.slice(start, i).join(''));
       regexAfterControlParen = false;
       continue;
     }
@@ -159,13 +193,15 @@ export function maskNonCode(source, { keepStrings = false } = {}) {
       const start = i;
       i += 1;
       while (i < n && /[A-Za-z0-9_.]/.test(chars[i])) i += 1;
-      prev = 'number';
+      setPrev('number');
       regexAfterControlParen = false;
       continue;
     }
     if (ch === '{') {
       if (templateBraces.length) templateBraces[templateBraces.length - 1] += 1;
-      prev = '{';
+      braceStack.push(regexAfterControlParen
+        || prev === 'else' || prev === 'try' || prev === 'finally' || prev === 'do' || prev === 'catch');
+      setPrev('{');
       regexAfterControlParen = false;
       i += 1;
       continue;
@@ -178,32 +214,36 @@ export function maskNonCode(source, { keepStrings = false } = {}) {
           blank(i, i + 1);
           i += 1;
           mode = 'template';
-          prev = '';
+          setPrev('');
           regexAfterControlParen = false;
           continue;
         }
         templateBraces[templateBraces.length - 1] -= 1;
       }
-      prev = '}';
-      regexAfterControlParen = false;
+      const closedControlBlock = braceStack.length ? braceStack.pop() === true : false;
+      setPrev('}');
+      // `if (cond) {} /re/`、`for await (...) {} /re/`：控制块闭合后 `/` 开始正则而非除法。
+      regexAfterControlParen = closedControlBlock;
       i += 1;
       continue;
     }
     if (ch === '(') {
-      parenStack.push(CONTROL_PAREN_KEYWORDS.has(prev));
-      prev = '(';
+      // `for await (...)` 的括号也是控制头：`)` 后的 `/` 是正则字面量而不是除号。
+      const control = CONTROL_PAREN_KEYWORDS.has(prev) || (prev === 'await' && prev2 === 'for');
+      parenStack.push(control);
+      setPrev('(');
       regexAfterControlParen = false;
       i += 1;
       continue;
     }
     if (ch === ')') {
       regexAfterControlParen = parenStack.length ? parenStack.pop() === true : false;
-      prev = ')';
+      setPrev(')');
       i += 1;
       continue;
     }
     if (!/\s/.test(ch)) {
-      prev = ch;
+      setPrev(ch);
       regexAfterControlParen = false;
     }
     i += 1;
@@ -262,6 +302,13 @@ function tokenize(src) {
   while (i < n) {
     const ch = src[i];
     if (/\s/.test(ch)) { i += 1; continue; }
+    if (ch === '#' && isIdStart(src[i + 1] ?? '')) {
+      const start = i;
+      i += 2;
+      while (i < n && isIdPart(src[i])) i += 1;
+      tokens.push({ type: 'id', value: src.slice(start, i), start, end: i });
+      continue;
+    }
     if (isIdStart(ch)) {
       const start = i;
       i += 1;
@@ -276,7 +323,7 @@ function tokenize(src) {
       tokens.push({ type: 'number', value: src.slice(start, i), start, end: i });
       continue;
     }
-    if (ch === '\'' || ch === '"') {
+    if (ch === '\'' || ch === '"' || ch === '`') {
       const parsed = readString(src, i);
       tokens.push({ type: 'string', value: parsed.value, start: i, end: parsed.end });
       i = parsed.end;
@@ -391,30 +438,116 @@ function methodCallBefore(tokens, calleeEnd) {
   return null;
 }
 
-function memberBaseBeforeBracket(tokens, openIndex) {
-  let base = tokens[openIndex - 1];
-  if (base && base.value === '?.') base = tokens[openIndex - 2];
-  return base;
+/**
+ * 从表达式末尾回拆点号/可选链成员链：`a.b?.c` → { baseEnd: a, props: [b, c] }。
+ * 基座可以是任意表达式（id、`)`、`]` 等），属性链本身必须都是 id，供命名空间判断逐级回溯。
+ */
+function memberChain(tokens, end) {
+  if (end < 0 || end >= tokens.length || tokens[end].type !== 'id') return null;
+  const props = [];
+  let cur = end;
+  while (true) {
+    const tok = tokens[cur];
+    const dot = tokens[cur - 1];
+    if (!dot || (dot.value !== '.' && dot.value !== '?.')) {
+      return tok && tok.type === 'id' ? { baseEnd: cur, props } : null;
+    }
+    const base = tokens[cur - 2];
+    if (!base) return null;
+    props.unshift({ name: tok.value, start: tok.start, end: cur });
+    if (base.type !== 'id') return { baseEnd: cur - 2, props };
+    cur -= 2;
+  }
+}
+
+function canonicalMemberPath(tokens, chain) {
+  const base = tokens[chain.baseEnd];
+  if (!base || base.type !== 'id') return null;
+  return [base.value, ...chain.props.map((p) => p.name)].join('.');
+}
+
+function fsModuleCall(tokens, open) {
+  const first = tokens[open + 1];
+  return Boolean(first && first.type === 'string' && FS_MODULES.has(normalizeSpecifier(first.value)));
+}
+
+/**
+ * 这段表达式是否求值为 fs / fs/promises 命名空间（或 fs.promises、动态 import 的 default）：
+ * 已知命名空间别名、`const f = fs` 链、`require('fs')`、`await import('node:fs')`、`fs.promises` 等。
+ * 只有命名空间上的同名成员才按 fs 的 mkdtemp* 处理，避免把无关对象的同名方法误报成裸调用。
+ */
+function namespaceEnd(tokens, end, state, depth = 0) {
+  if (depth > 24 || end < 0 || end >= tokens.length) return false;
+  const t = tokens[end];
+  if (t.type === 'id') {
+    const chain = memberChain(tokens, end);
+    if (!chain) return false;
+    const path = canonicalMemberPath(tokens, chain);
+    if (path && state.namespaces.has(path)) return true;
+    if (chain.props.length === 0) return false;
+    const last = chain.props[chain.props.length - 1];
+    if (last.name === 'promises' || last.name === 'default') {
+      const receiverEnd = chain.props.length === 1 ? chain.baseEnd : chain.props[chain.props.length - 2].end;
+      return namespaceEnd(tokens, receiverEnd, state, depth + 1);
+    }
+    return false;
+  }
+  if (isP(t, ']')) {
+    const br = bracketPropertyAt(tokens, end);
+    if (br && typeof br.value === 'string' && (br.value === 'promises' || br.value === 'default')) {
+      let r = br.open - 1;
+      if (tokens[r]?.value === '?.') r -= 1;
+      return namespaceEnd(tokens, r, state, depth + 1);
+    }
+    return false;
+  }
+  if (isP(t, ')')) {
+    const open = findMatchingOpen(tokens, end);
+    if (open < 0) return false;
+    const calleeEnd = calleeEndBeforeParen(tokens, open);
+    const callee = tokens[calleeEnd];
+    if (callee && callee.type === 'id' && (callee.value === 'import' || callee.value === 'require')) {
+      const before = tokens[calleeEnd - 1];
+      if (!(before && (before.value === '.' || before.value === '?.')) && fsModuleCall(tokens, open)) return true;
+    }
+    if (calleeEnd >= 0 && isCallCalleeToken(callee)) return false;   // 别的函数调用的实参表，不是分组括号
+    if (end - 1 >= open + 1) return namespaceEnd(tokens, end - 1, state, depth + 1);
+    return false;
+  }
+  return false;
 }
 
 /**
  * 从表达式末尾（token 下标）往回判断这段表达式是否指向 mkdtemp/mkdtempSync 函数本身。
  * 只识别函数值：直接调用/apply 的结果是路径字符串，不算；.bind(...) 的返回值仍是函数。
+ * 裸名/别名直接命中；成员只有「fs 命名空间（含别名）上的 mkdtemp*」或「已登记的成员别名路径」才命中。
  */
-function sensitiveRef(tokens, end, aliases, depth = 0) {
+function sensitiveRef(tokens, end, state, depth = 0) {
   if (depth > 24 || end < 0 || end >= tokens.length) return null;
   const t = tokens[end];
   if (t.type === 'id') {
-    // index 必须是源码字符偏移（tokenize 的 start 与 maskNonCode 保长后的原文对齐），供 addFinding 算行列。
-    if (RAW_SET.has(t.value) || aliases.has(t.value)) return { index: t.start, name: t.value };
+    const chain = memberChain(tokens, end);
+    if (!chain) return null;
+    if (chain.props.length === 0) {
+      // index 必须是源码字符偏移（tokenize 的 start 与 maskNonCode 保长后的原文对齐），供 addFinding 算行列。
+      if (RAW_SET.has(t.value) || state.aliases.has(t.value)) return { index: t.start, name: t.value };
+      return null;
+    }
+    const prop = chain.props[chain.props.length - 1];
+    const receiverEnd = chain.props.length === 1 ? chain.baseEnd : chain.props[chain.props.length - 2].end;
+    if (RAW_SET.has(prop.name) && namespaceEnd(tokens, receiverEnd, state, depth + 1)) {
+      return { index: prop.start, name: prop.name };
+    }
+    const path = canonicalMemberPath(tokens, chain);
+    if (path && state.members.has(path)) return { index: prop.start, name: prop.name };
     return null;
   }
   if (isP(t, ']')) {
     const br = bracketPropertyAt(tokens, end);
     if (br && typeof br.value === 'string' && RAW_SET.has(br.value)) {
-      if (isMemberBaseToken(memberBaseBeforeBracket(tokens, br.open))) {
-        return { index: tokens[br.valueIndex].start, name: br.value };
-      }
+      let r = br.open - 1;
+      if (tokens[r]?.value === '?.') r -= 1;
+      if (namespaceEnd(tokens, r, state, depth + 1)) return { index: tokens[br.valueIndex].start, name: br.value };
     }
     return null;
   }
@@ -424,13 +557,13 @@ function sensitiveRef(tokens, end, aliases, depth = 0) {
     const calleeEnd = calleeEndBeforeParen(tokens, open);
     const meth = methodCallBefore(tokens, calleeEnd);
     if (meth) {
-      if (meth.name === 'bind') return sensitiveRef(tokens, meth.receiverEnd, aliases, depth + 1);
+      if (meth.name === 'bind') return sensitiveRef(tokens, meth.receiverEnd, state, depth + 1);
       return null;
     }
     const before = tokens[calleeEnd];
     if (before && before.type === 'id' && before.value === 'function') return null;
     if (calleeEnd >= 0 && isCallCalleeToken(before)) return null;
-    if (end - 1 >= open + 1) return sensitiveRef(tokens, end - 1, aliases, depth + 1);
+    if (end - 1 >= open + 1) return sensitiveRef(tokens, end - 1, state, depth + 1);
     return null;
   }
   return null;
@@ -494,9 +627,13 @@ function extractKey(tokens, start, end) {
   return null;
 }
 
-function parseObjectPattern(tokens, open, close, aliases, outerSensitive) {
+function parseObjectPattern(tokens, open, close, state, { sensitive: outerSensitive = false, namespace = false } = {}) {
   for (const [s, e] of splitTopLevel(tokens, open + 1, close - 1, ',')) {
-    if (s > e || isP(tokens[s], '...')) continue;
+    if (s > e) continue;
+    if (isP(tokens[s], '...')) {
+      if (namespace) parseBindingRange(tokens, s + 1, e, state, { namespace: true });
+      continue;
+    }
     const colon = findTopLevelPunct(tokens, s, e, ':');
     let keyName;
     let targetS;
@@ -512,32 +649,39 @@ function parseObjectPattern(tokens, open, close, aliases, outerSensitive) {
       targetE = eq === -1 ? e : eq - 1;
     }
     if (targetS > targetE) continue;
-    const sensitive = outerSensitive || (typeof keyName === 'string' && RAW_SET.has(keyName));
-    parseBindingRange(tokens, targetS, targetE, aliases, sensitive);
+    const keySensitive = typeof keyName === 'string' && RAW_SET.has(keyName);
+    const keyNamespace = namespace && (keyName === 'promises' || keyName === 'default');
+    parseBindingRange(tokens, targetS, targetE, state, {
+      sensitive: outerSensitive || keySensitive,
+      namespace: !keySensitive && keyNamespace,
+    });
   }
 }
 
-function parseBindingRange(tokens, start, end, aliases, sensitive) {
+function parseBindingRange(tokens, start, end, state, { sensitive = false, namespace = false } = {}) {
   if (start > end) return;
   const t = tokens[start];
   if (isP(t, '...')) {
-    parseBindingRange(tokens, start + 1, end, aliases, sensitive);
+    parseBindingRange(tokens, start + 1, end, state, { sensitive, namespace });
     return;
   }
   if (isP(t, '{')) {
     const close = findMatchingClose(tokens, start);
-    if (close >= 0) parseObjectPattern(tokens, start, Math.min(close, end), aliases, sensitive);
+    if (close >= 0) parseObjectPattern(tokens, start, Math.min(close, end), state, { sensitive, namespace });
     return;
   }
   if (isP(t, '[')) {
     const close = findMatchingClose(tokens, start);
     if (close < 0) return;
     for (const [s, e] of splitTopLevel(tokens, start + 1, Math.min(close, end) - 1, ',')) {
-      parseBindingRange(tokens, s, e, aliases, sensitive);
+      parseBindingRange(tokens, s, e, state, { sensitive, namespace });
     }
     return;
   }
-  if (t.type === 'id' && sensitive) aliases.add(t.value);
+  if (t.type === 'id') {
+    if (sensitive) state.aliases.add(t.value);
+    else if (namespace) state.namespaces.add(t.value);
+  }
 }
 
 const CONTINUATION_PUNCT = new Set([
@@ -594,64 +738,409 @@ function findExpressionEnd(tokens, start, source) {
   return end;
 }
 
-function collectImportAliases(tokens, aliases) {
+const ASSIGN_OPS = new Set(['=', '??=', '||=', '&&=']);
+const CONTROL_HEAD_KEYWORDS = new Set(['if', 'while', 'for', 'switch', 'catch', 'with', 'function']);
+const DECL_KEYWORDS = new Set(['const', 'let', 'var']);
+
+function collectImportAliases(tokens, state) {
   for (let i = 0; i < tokens.length; i++) {
     const t = tokens[i];
     if (t.type !== 'id' || t.value !== 'import') continue;
-    if (isP(tokens[i + 1], '(') || isP(tokens[i + 1], '.')) continue;
-    let brace = -1;
+    const next = tokens[i + 1];
+    if (!next || isP(next, '(') || isP(next, '.') || next.type === 'string') continue;   // 动态 import / import.meta / 副作用导入
+    let braceOpen = -1;
+    let braceClose = -1;
     let fromSpec = null;
+    const head = [];
     for (let j = i + 1; j < tokens.length; j++) {
       const u = tokens[j];
       if (isP(u, ';')) break;
-      if (isP(u, '{')) {
-        brace = j;
-        const close = findMatchingClose(tokens, j);
-        if (close < 0) break;
-        j = close;
-        continue;
-      }
       if (u.type === 'id' && u.value === 'from' && tokens[j + 1]?.type === 'string') {
         fromSpec = tokens[j + 1].value;
         break;
       }
+      if (isP(u, '{')) {
+        const close = findMatchingClose(tokens, j);
+        if (close < 0) break;
+        braceOpen = j;
+        braceClose = close;
+        j = close;
+        continue;
+      }
+      if (u.type === 'id' || isP(u, '*')) head.push(u);
       if (u.type === 'id' && (u.value === 'import' || u.value === 'export')) break;
     }
-    if (brace < 0 || typeof fromSpec !== 'string' || !FS_MODULES.has(normalizeSpecifier(fromSpec))) continue;
-    const close = findMatchingClose(tokens, brace);
-    if (close < 0) continue;
-    for (const [s, e] of splitTopLevel(tokens, brace + 1, close - 1, ',')) {
+    if (typeof fromSpec !== 'string' || !FS_MODULES.has(normalizeSpecifier(fromSpec))) continue;
+    const spec = normalizeSpecifier(fromSpec);
+    // 默认导入与 `* as ns` 都绑定 fs 命名空间；`import { promises as p }` 绑定 fs.promises 命名空间。
+    for (let k = 0; k + 2 < head.length; k++) {
+      if (head[k].value === '*' && head[k + 1].value === 'as') state.namespaces.add(head[k + 2].value);
+    }
+    if (head.length && head[0].value !== '*' && head[0].value !== 'as') state.namespaces.add(head[0].value);
+    if (braceOpen < 0) continue;
+    for (const [s, e] of splitTopLevel(tokens, braceOpen + 1, braceClose - 1, ',')) {
       if (s > e) continue;
       const imported = tokens[s];
       if (imported.type !== 'id' && imported.type !== 'string') continue;
-      if (!RAW_SET.has(imported.value)) continue;
       let local = imported.value;
       if (s + 2 <= e && tokens[s + 1].type === 'id' && tokens[s + 1].value === 'as'
         && tokens[s + 2].type === 'id') local = tokens[s + 2].value;
-      aliases.add(local);
+      if (RAW_SET.has(imported.value)) state.aliases.add(local);
+      else if (imported.value === 'default' || (spec === 'fs' && imported.value === 'promises')) {
+        state.namespaces.add(local);
+      }
     }
   }
 }
 
-function collectAssignmentAliases(tokens, aliases, source) {
+function parseParamList(tokens, open, close, state) {
+  for (const [s, e] of splitTopLevel(tokens, open + 1, close - 1, ',')) {
+    if (s > e) continue;
+    const eq = findTopLevelPunct(tokens, s, e, '=');
+    const bend = eq === -1 ? e : eq - 1;                      // 默认值是表达式，不是绑定模式
+    if (bend < s) continue;
+    const first = tokens[s];
+    if (first.type === 'id' && s === bend) continue;           // 普通形参名不等于敏感函数别名
+    if (isP(first, '{') || isP(first, '[') || isP(first, '...')) parseBindingRange(tokens, s, bend, state, {});
+  }
+}
+
+/** 把 `.then(...)` 回调的第一个形参绑定为 fs 命名空间（简单标识符或解构）。 */
+function bindNamespaceParam(tokens, start, end, state) {
+  if (start > end) return;
+  const eq = findTopLevelPunct(tokens, start, end, '=');
+  const bend = eq === -1 ? end : eq - 1;
+  if (bend < start) return;
+  parseBindingRange(tokens, start, bend, state, { namespace: true });
+}
+
+/**
+ * `import('node:fs').then(f2 => ...)`、`.then(async (f2) => ...)`、`.then(function (f2) {})`：
+ * 仅当 `.then` 接收者是 fs 模块/命名空间表达式时，把回调首参登记为命名空间。
+ */
+function collectThenAliases(tokens, state) {
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (t.type !== 'id' || t.value !== 'then') continue;
+    const dot = tokens[i - 1];
+    if (!dot || (dot.value !== '.' && dot.value !== '?.')) continue;
+    if (!isP(tokens[i + 1], '(')) continue;
+    const receiverEnd = i - 2;
+    if (receiverEnd < 0 || !namespaceEnd(tokens, receiverEnd, state)) continue;
+    const open = i + 1;
+    const close = findMatchingClose(tokens, open);
+    if (close < 0) continue;
+    const comma = findTopLevelPunct(tokens, open + 1, close - 1, ',');
+    const argEnd = comma === -1 ? close - 1 : comma - 1;
+    if (argEnd < open + 1) continue;
+    let s = open + 1;
+    if (tokens[s].type === 'id' && tokens[s].value === 'async'
+      && s + 1 <= argEnd && !isP(tokens[s + 1], '=>')) s += 1;
+    if (s > argEnd) continue;
+    if (tokens[s].type === 'id' && isP(tokens[s + 1], '=>')) {
+      state.namespaces.add(tokens[s].value);
+      continue;
+    }
+    if (tokens[s].type === 'id' && tokens[s].value === 'function') {
+      let j = s + 1;
+      if (isP(tokens[j], '*')) j += 1;
+      if (tokens[j]?.type === 'id') j += 1;
+      if (!isP(tokens[j], '(')) continue;
+      const pclose = findMatchingClose(tokens, j);
+      if (pclose <= j) continue;
+      const [first] = splitTopLevel(tokens, j + 1, pclose - 1, ',');
+      if (first && first[0] <= first[1]) bindNamespaceParam(tokens, first[0], first[1], state);
+      continue;
+    }
+    if (isP(tokens[s], '(')) {
+      const pclose = findMatchingClose(tokens, s);
+      if (pclose > s && isP(tokens[pclose + 1], '=>')) {
+        const [first] = splitTopLevel(tokens, s + 1, pclose - 1, ',');
+        if (first && first[0] <= first[1]) bindNamespaceParam(tokens, first[0], first[1], state);
+      }
+    }
+  }
+}
+
+function aliasFromValue(tokens, valS, valE, state) {
+  if (valS > valE) return { sensitive: false, namespace: false };
+  const sensitive = Boolean(sensitiveRef(tokens, valE, state));
+  return { sensitive, namespace: !sensitive && namespaceEnd(tokens, valE, state) };
+}
+
+/** 按位置把值映射到数组/对象解构模式；只在右侧是字面量数组（或可判断的表达式）时逐位对应。 */
+function bindPositional(tokens, patS, patE, valS, valE, state) {
+  if (patS > patE || isP(tokens[patS], '...')) return;
+  if (isP(tokens[patS], '[') && valS <= valE && isP(tokens[valS], '[')) {
+    const pClose = findMatchingClose(tokens, patS);
+    const vClose = findMatchingClose(tokens, valS);
+    if (pClose >= 0 && vClose === valE) {
+      const patElems = splitTopLevel(tokens, patS + 1, pClose - 1, ',');
+      const valElems = splitTopLevel(tokens, valS + 1, valE - 1, ',');
+      for (let k = 0; k < patElems.length; k++) {
+        const [ps, pe] = patElems[k];
+        if (ps > pe) continue;
+        const v = valElems[k];
+        if (v) bindPositional(tokens, ps, pe, v[0], v[1], state);
+      }
+      return;
+    }
+  }
+  const { sensitive, namespace } = aliasFromValue(tokens, valS, valE, state);
+  parseBindingRange(tokens, patS, patE, state, { sensitive, namespace });
+}
+
+/** for-of / for-await-of 头部解构：`for (const { mkdtempSync: mk } of [fs])`、`for (const [mk] of [[fs.mkdtempSync]])`。 */
+function collectForOfAliases(tokens, forIndex, state) {
+  let open = forIndex + 1;
+  if (tokens[open]?.type === 'id' && tokens[open].value === 'await') open += 1;
+  if (!isP(tokens[open], '(')) return;
+  const close = findMatchingClose(tokens, open);
+  if (close < 0) return;
+  let ofIndex = -1;
+  let depthParen = 0, depthBracket = 0, depthBrace = 0;
+  for (let i = open + 1; i < close; i++) {
+    const t = tokens[i];
+    if (t.type === 'punct') {
+      if (t.value === '(') depthParen += 1;
+      else if (t.value === ')') depthParen -= 1;
+      else if (t.value === '[') depthBracket += 1;
+      else if (t.value === ']') depthBracket -= 1;
+      else if (t.value === '{') depthBrace += 1;
+      else if (t.value === '}') depthBrace -= 1;
+    } else if (t.type === 'id' && t.value === 'of' && depthParen === 0 && depthBracket === 0 && depthBrace === 0) {
+      ofIndex = i;
+      break;
+    }
+  }
+  if (ofIndex < 0) return;                                     // 经典 for(;;) 或 for-in，没有 of
+  let lhsS = open + 1;
+  if (tokens[lhsS]?.type === 'id' && DECL_KEYWORDS.has(tokens[lhsS].value)) lhsS += 1;
+  const lhsE = ofIndex - 1;
+  if (lhsS > lhsE) return;
+  const rhsS = ofIndex + 1;
+  const rhsE = close - 1;
+  let rhsElems = null;
+  if (rhsS <= rhsE && isP(tokens[rhsS], '[') && findMatchingClose(tokens, rhsS) === rhsE) {
+    rhsElems = splitTopLevel(tokens, rhsS + 1, rhsE - 1, ',');
+  }
+  const first = tokens[lhsS];
+  if (first.type === 'id' && lhsS === lhsE) {
+    if (rhsElems?.some(([vs, ve]) => vs <= ve && sensitiveRef(tokens, ve, state))) state.aliases.add(first.value);
+    else if (rhsElems?.some(([vs, ve]) => vs <= ve && namespaceEnd(tokens, ve, state))) state.namespaces.add(first.value);
+    return;
+  }
+  if (isP(first, '{')) {
+    const ns = Boolean(rhsElems?.some(([vs, ve]) => vs <= ve && namespaceEnd(tokens, ve, state)));
+    parseBindingRange(tokens, lhsS, lhsE, state, { namespace: ns });
+    return;
+  }
+  if (isP(first, '[') && rhsElems) {
+    for (const [vs, ve] of rhsElems) {
+      if (vs <= ve) bindPositional(tokens, lhsS, lhsE, vs, ve, state);
+    }
+  }
+}
+
+const OBJECT_OPEN_PUNCT = new Set([
+  '=', '(', '[', ',', ':', '?', '...', '+', '-', '*', '/', '%', '**',
+  '==', '===', '!=', '!==', '<', '>', '<=', '>=', '&&', '||', '??',
+  '&', '|', '^', '<<', '>>', '>>>', '!', '~', '+=', '-=', '*=', '/=', '%=', '**=',
+  '<<=', '>>=', '>>>=', '&=', '|=', '^=', '&&=', '||=', '??=',
+]);
+const OBJECT_OPEN_KEYWORDS = new Set([
+  'return', 'yield', 'await', 'throw', 'case', 'delete', 'void', 'typeof',
+  'in', 'of', 'instanceof', 'default',
+]);
+
+const braceContextCache = new WeakMap();
+
+/**
+ * 正向一次扫描建立花括号上下文表（openIndex -> 'class' | 'object' | 'block'）。
+ * class 体只在当前 `class` 关键字对应的花括号处标记；闭合后状态即消失，
+ * 不会像反向扫描那样越过已结束的 class 声明污染后续函数体/if 块/裸块。
+ */
+function braceContexts(tokens) {
+  const cached = braceContextCache.get(tokens);
+  if (cached) return cached;
+  const contexts = new Map();
+  const stack = [];
+  const pendingClasses = [];
+  let paren = 0;
+  let bracket = 0;
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (t.type === 'punct') {
+      const v = t.value;
+      if (v === '(') { paren += 1; continue; }
+      if (v === ')') { if (paren > 0) paren -= 1; continue; }
+      if (v === '[') { bracket += 1; continue; }
+      if (v === ']') { if (bracket > 0) bracket -= 1; continue; }
+      if (v === '{') {
+        let context = null;
+        while (pendingClasses.length) {
+          const p = pendingClasses[pendingClasses.length - 1];
+          if (p.paren === paren && p.bracket === bracket && p.braceDepth === stack.length) {
+            context = 'class';
+            pendingClasses.pop();
+            break;
+          }
+          if (p.braceDepth > stack.length || p.paren > paren || p.bracket > bracket) {
+            pendingClasses.pop();
+            continue;
+          }
+          break;
+        }
+        if (!context) {
+          const prev = tokens[i - 1];
+          if (!prev) context = 'block';
+          else if (prev.type === 'id' && prev.value === 'static') context = 'block';
+          else if (prev.type === 'punct') context = OBJECT_OPEN_PUNCT.has(prev.value) ? 'object' : 'block';
+          else if (prev.type === 'id' && OBJECT_OPEN_KEYWORDS.has(prev.value)) context = 'object';
+          else context = 'block';
+        }
+        contexts.set(i, context);
+        stack.push(context);
+        continue;
+      }
+      if (v === '}') {
+        stack.pop();
+        continue;
+      }
+      continue;
+    }
+    if (t.type === 'id' && t.value === 'class') {
+      const prev = tokens[i - 1];
+      if (prev && (prev.value === '.' || prev.value === '?.')) continue;
+      const next = tokens[i + 1];
+      if (!next) continue;
+      if (next.type === 'punct' && next.value !== '{') continue;   // `class:` / `class()` 等属性名不是 class 声明
+      if (next.type !== 'id' && next.type !== 'punct') continue;
+      pendingClasses.push({ braceDepth: stack.length, paren, bracket });
+    }
+  }
+  braceContextCache.set(tokens, contexts);
+  return contexts;
+}
+
+function braceContextAt(tokens, openIndex) {
+  return braceContexts(tokens).get(openIndex) ?? 'block';
+}
+
+function findEnclosingBrace(tokens, index) {
+  let depth = 0;
+  for (let i = index - 1; i >= 0; i--) {
+    const t = tokens[i];
+    if (isP(t, '}')) depth += 1;
+    else if (isP(t, '{')) {
+      if (depth === 0) return i;
+      depth -= 1;
+    }
+  }
+  return -1;
+}
+
+/**
+ * 判断 `name(...) {` 是否是函数/方法定义而非「调用 + 后续块语句」。
+ * function 声明/表达式总是定义；对象/类方法要求位于对象字面量或类体，且方法名前是合法分隔符。
+ */
+function isMethodDefinitionAt(tokens, nameIndex, closeIndex) {
+  const after = tokens[closeIndex + 1];
+  if (!isP(after, '{')) return false;
+  let j = nameIndex - 1;
+  while (j >= 0) {
+    const tok = tokens[j];
+    if (isP(tok, '*')) { j -= 1; continue; }
+    if (tok.type === 'id' && tok.value === 'function') return true;
+    if (tok.type === 'id' && (tok.value === 'async' || tok.value === 'static'
+      || tok.value === 'get' || tok.value === 'set')) {
+      j -= 1;
+      continue;
+    }
+    break;
+  }
+  const boundary = tokens[j];
+  if (!boundary) return false;
+  const enclosing = findEnclosingBrace(tokens, nameIndex);
+  if (enclosing < 0) return false;
+  const context = braceContextAt(tokens, enclosing);
+  if (context === 'class') return boundary.value === '{' || boundary.value === ';' || boundary.value === '}';
+  if (context === 'object') return boundary.value === '{' || boundary.value === ',';
+  return false;
+}
+
+/** 函数声明/表达式、箭头函数、对象与类方法、catch 参数的解构别名。 */
+function collectParamAliases(tokens, state) {
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (t.type !== 'id') continue;
+    if (t.value === 'function') {
+      const before = tokens[i - 1];
+      if (before && (before.value === '.' || before.value === '?.')) continue;
+      let j = i + 1;
+      if (isP(tokens[j], '*')) j += 1;
+      if (tokens[j]?.type === 'id') j += 1;
+      if (isP(tokens[j], '(')) {
+        const close = findMatchingClose(tokens, j);
+        if (close > j) parseParamList(tokens, j, close, state);
+      }
+    } else if (t.value === 'catch') {
+      if (isP(tokens[i + 1], '(')) {
+        const close = findMatchingClose(tokens, i + 1);
+        if (close > i + 1) parseParamList(tokens, i + 1, close, state);
+      }
+    } else if (t.value === 'for') {
+      const before = tokens[i - 1];
+      if (!(before && (before.value === '.' || before.value === '?.'))) collectForOfAliases(tokens, i, state);
+    }
+  }
+  for (let p = 0; p < tokens.length; p++) {
+    if (!isP(tokens[p], '(')) continue;
+    const close = findMatchingClose(tokens, p);
+    if (close < 0) continue;
+    const after = tokens[close + 1];
+    if (isP(after, '=>')) { parseParamList(tokens, p, close, state); continue; }
+    if (!isP(after, '{')) continue;
+    const name = tokens[p - 1];
+    if (!name || name.type !== 'id' || CONTROL_HEAD_KEYWORDS.has(name.value)) continue;
+    if (!isMethodDefinitionAt(tokens, p - 1, close)) continue;    // 调用实参不是绑定模式，仅有方法定义上下文才解析
+    parseParamList(tokens, p, close, state);
+  }
+}
+
+function collectAssignmentAliases(tokens, state, source) {
   for (let eq = 0; eq < tokens.length; eq++) {
-    if (!isP(tokens[eq], '=')) continue;
+    const op = tokens[eq];
+    if (op.type !== 'punct' || !ASSIGN_OPS.has(op.value)) continue;   // = 与 ??= / ||= / &&= 都按保守别名处理
     const lhsEnd = eq - 1;
     if (lhsEnd < 0) continue;
     const rhsStart = eq + 1;
     const rhsEnd = findExpressionEnd(tokens, rhsStart, source);
     const lhsTok = tokens[lhsEnd];
+    const hasRhs = rhsEnd >= rhsStart;
 
     if (lhsTok.type === 'id') {
-      const before = tokens[lhsEnd - 1];
-      if (before && (before.value === '.' || before.value === '?.')) continue;
-      if (rhsEnd >= rhsStart && sensitiveRef(tokens, rhsEnd, aliases)) aliases.add(lhsTok.value);
+      const chain = memberChain(tokens, lhsEnd);
+      if (!chain) continue;
+      const valueSensitive = hasRhs && Boolean(sensitiveRef(tokens, rhsEnd, state));
+      const valueNamespace = hasRhs && !valueSensitive && namespaceEnd(tokens, rhsEnd, state);
+      if (chain.props.length === 0) {
+        if (valueSensitive) state.aliases.add(lhsTok.value);
+        else if (valueNamespace) state.namespaces.add(lhsTok.value);
+      } else {
+        const path = canonicalMemberPath(tokens, chain);
+        if (!path) continue;
+        if (valueSensitive) state.members.add(path);
+        else if (valueNamespace) state.namespaces.add(path);
+      }
       continue;
     }
 
     if (isP(lhsTok, '}')) {
       const open = findMatchingOpen(tokens, lhsEnd);
-      if (open >= 0) parseObjectPattern(tokens, open, lhsEnd, aliases, false);
+      if (open < 0) continue;
+      const fromNamespace = hasRhs && namespaceEnd(tokens, rhsEnd, state);
+      parseObjectPattern(tokens, open, lhsEnd, state, { namespace: fromNamespace });
       continue;
     }
 
@@ -661,34 +1150,23 @@ function collectAssignmentAliases(tokens, aliases, source) {
       const beforeOpen = tokens[open - 1];
       if (beforeOpen && (beforeOpen.value === '.' || beforeOpen.value === '?.')) continue;
       if (isMemberBaseToken(beforeOpen)) continue;
-      const patElems = splitTopLevel(tokens, open + 1, lhsEnd - 1, ',');
-      let valElems = null;
-      if (rhsEnd >= rhsStart && isP(tokens[rhsStart], '[')
-        && findMatchingClose(tokens, rhsStart) === rhsEnd) {
-        valElems = splitTopLevel(tokens, rhsStart + 1, rhsEnd - 1, ',');
-      }
-      for (let k = 0; k < patElems.length; k++) {
-        const [ps, pe] = patElems[k];
-        if (ps > pe || isP(tokens[ps], '...')) continue;
-        let sensitive = false;
-        if (valElems && valElems[k] && valElems[k][0] <= valElems[k][1]) {
-          sensitive = Boolean(sensitiveRef(tokens, valElems[k][1], aliases));
-        }
-        parseBindingRange(tokens, ps, pe, aliases, sensitive);
-      }
+      bindPositional(tokens, open, lhsEnd, rhsStart, rhsEnd, state);
     }
   }
 }
 
 function collectAliases(tokens, source) {
-  const aliases = new Set();
+  const state = { aliases: new Set(), namespaces: new Set(['fs']), members: new Set() };
+  const size = () => state.aliases.size + state.namespaces.size + state.members.size;
   for (let round = 0; round < 64; round++) {
-    const before = aliases.size;
-    collectImportAliases(tokens, aliases);
-    collectAssignmentAliases(tokens, aliases, source);
-    if (aliases.size === before) break;
+    const before = size();
+    collectImportAliases(tokens, state);
+    collectThenAliases(tokens, state);
+    collectParamAliases(tokens, state);
+    collectAssignmentAliases(tokens, state, source);
+    if (size() === before) break;
   }
-  return aliases;
+  return state;
 }
 
 /**
@@ -699,7 +1177,7 @@ function collectAliases(tokens, source) {
 export function scanSourceForTempDirCalls(source, filename = '<source>') {
   const codeWithStrings = maskNonCode(source, { keepStrings: true });
   const tokens = tokenize(codeWithStrings);
-  const aliases = collectAliases(tokens, codeWithStrings);
+  const state = collectAliases(tokens, codeWithStrings);
   const found = new Map();
   const addFinding = (index, name) => {
     if (index < 0 || found.has(index)) return;
@@ -717,7 +1195,7 @@ export function scanSourceForTempDirCalls(source, filename = '<source>') {
     const meth = methodCallBefore(tokens, e);
     if (meth) {
       if (meth.name === 'call' || meth.name === 'apply') {
-        const receiver = sensitiveRef(tokens, meth.receiverEnd, aliases);
+        const receiver = sensitiveRef(tokens, meth.receiverEnd, state);
         if (receiver) { addFinding(receiver.index, receiver.name); continue; }
         // Reflect.apply(fs.mkdtempSync, fs, ['x'])：第一个实参是目标函数
         if (tokens[meth.receiverEnd]?.type === 'id' && tokens[meth.receiverEnd].value === 'Reflect') {
@@ -727,7 +1205,7 @@ export function scanSourceForTempDirCalls(source, filename = '<source>') {
             const firstComma = findTopLevelPunct(tokens, p + 1, argEnd, ',');
             const firstEnd = firstComma === -1 ? argEnd : firstComma - 1;
             if (firstEnd >= p + 1) {
-              const target = sensitiveRef(tokens, firstEnd, aliases);
+              const target = sensitiveRef(tokens, firstEnd, state);
               if (target) addFinding(target.index, target.name);
             }
           }
@@ -736,14 +1214,11 @@ export function scanSourceForTempDirCalls(source, filename = '<source>') {
       continue;
     }
     const tok = tokens[e];
-    if (tok.type === 'id') {
-      const prev = tokens[e - 1];
-      if (prev && (prev.value === 'function' || (prev.value === '*' && tokens[e - 2]?.value === 'function'))) continue;
-      const close = findMatchingClose(tokens, p);
-      const after = close >= 0 ? tokens[close + 1] : null;
-      if ((isP(prev, '{') || isP(prev, ',')) && isP(after, '{')) continue;  // 方法定义不是调用
-    }
-    const ref = sensitiveRef(tokens, e, aliases);
+    const close = findMatchingClose(tokens, p);
+    // 方法/函数定义（async/get/生成器/简写方法/类方法/function 声明）不是调用；
+    // 调用后紧跟块语句的 ASI 形态（`;`、`}`、`{` 后）必须继续按调用扫描。
+    if (tok.type === 'id' && close >= 0 && isMethodDefinitionAt(tokens, e, close)) continue;
+    const ref = sensitiveRef(tokens, e, state);
     if (ref) addFinding(ref.index, ref.name);
   }
   return [...found.values()].sort((a, b) => a.index - b.index);
