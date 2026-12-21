@@ -1,9 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { apply } from '../src/index.js';
+import { createTempDir } from './helpers/temp-dir.js';
 
 function boot(liveSessions) {
   const tools = new Map();
@@ -25,7 +24,7 @@ function boot(liveSessions) {
 }
 
 function setup(t) {
-  const postsDir = mkdtempSync(join(tmpdir(), 'mind-seat-integration-'));
+  const postsDir = createTempDir('mind-seat-integration-');
   const before = { db: process.env.MIND_INDEX_DB, posts: process.env.MIND_POSTS_DIR };
   process.env.MIND_INDEX_DB = ':memory:';
   process.env.MIND_POSTS_DIR = postsDir;
@@ -38,7 +37,6 @@ function setup(t) {
     }
     if (before.db === undefined) delete process.env.MIND_INDEX_DB; else process.env.MIND_INDEX_DB = before.db;
     if (before.posts === undefined) delete process.env.MIND_POSTS_DIR; else process.env.MIND_POSTS_DIR = before.posts;
-    rmSync(postsDir, { recursive: true, force: true });
   });
   return { h, live, rootArgs };
 }

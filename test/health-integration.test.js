@@ -1,11 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, statSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { statSync } from 'node:fs';
 import { join } from 'node:path';
 import { apply } from '../src/index.js';
 import { openIndex } from '../src/db.js';
 import { write } from '../src/memory.js';
+import { createTempDir } from './helpers/temp-dir.js';
 
 function boot(file) {
   const tools = new Map();
@@ -29,7 +29,7 @@ function boot(file) {
 }
 
 test('生产入口：status、目录待办和看板共享重复记忆体检，且不写库', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'mind-health-integration-'));
+  const dir = createTempDir('mind-health-integration-');
   const file = join(dir, 'mind.db');
   const beforeEnv = { db: process.env.MIND_INDEX_DB, posts: process.env.MIND_POSTS_DIR };
   process.env.MIND_INDEX_DB = file;
@@ -72,6 +72,5 @@ test('生产入口：status、目录待办和看板共享重复记忆体检，�
     }
     if (beforeEnv.db === undefined) delete process.env.MIND_INDEX_DB; else process.env.MIND_INDEX_DB = beforeEnv.db;
     if (beforeEnv.posts === undefined) delete process.env.MIND_POSTS_DIR; else process.env.MIND_POSTS_DIR = beforeEnv.posts;
-    rmSync(dir, { recursive: true, force: true });
   }
 });

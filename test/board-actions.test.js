@@ -1,11 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openIndex } from '../src/db.js';
 import { openIntent } from '../src/intents.js';
 import { executeBoardAction } from '../src/board-actions.js';
+import { createTempDir } from './helpers/temp-dir.js';
 
 const ROOT = { agent: { session: { id: 's-root', header: {} } } };
 const CHILD = { agent: { session: { id: 's-child', header: { origin: 'subagent' } } } };
@@ -85,7 +84,7 @@ test('看板动作：坏输入与非白名单 verdict 返回可读拒绝，不�
 });
 
 test('看板管理动作：子代理一律拒绝；根 Lead 可保存文档、技能草稿与装载/卸载岗位席位技能', async () => {
-  const home = mkdtempSync(join(tmpdir(), 'mind-board-manage-'));
+  const home = createTempDir('mind-board-manage-');
   const postsDir = join(home, 'posts');
   const prevHome = process.env.DSH_HOME;
   const prevPosts = process.env.MIND_POSTS_DIR;
@@ -141,6 +140,5 @@ test('看板管理动作：子代理一律拒绝；根 Lead 可保存文档、�
     db.close();
     if (prevHome === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = prevHome;
     if (prevPosts === undefined) delete process.env.MIND_POSTS_DIR; else process.env.MIND_POSTS_DIR = prevPosts;
-    rmSync(home, { recursive: true, force: true });
   }
 });

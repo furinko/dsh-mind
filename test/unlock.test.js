@@ -11,20 +11,19 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, existsSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { readFileSync, existsSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { createTempDir } from './helpers/temp-dir.js';
 
 const DB_URL = pathToFileURL(fileURLToPath(new URL('../src/db.js', import.meta.url))).href;
 
 test('迁移中止后 idx.db 必须已解锁：openIndex 抛错路径自己关连接', () => {
-  const root = mkdtempSync(join(tmpdir(), 'mind-unlock-'));
+  const root = createTempDir('mind-unlock-');
   const work = join(root, 'work');          // 子进程只在这里造库，verdict 写在 root
   const script = join(root, 'probe.mjs');
   const verdict = join(root, 'verdict.txt');
-  try {
-    writeFileSync(script, `
+  writeFileSync(script, `
 import { mkdirSync, rmSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -39,22 +38,22 @@ mkdirSync(work, { recursive: true });
 const file = join(work, 'idx.db');
 const v2 = new DatabaseSync(file);
 v2.exec(\`
-  CREATE TABLE b_items (
-    id TEXT PRIMARY KEY, kind TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL,
-    search_text TEXT NOT NULL, owner TEXT NOT NULL, scope TEXT NOT NULL,
-    source_type TEXT NOT NULL, trust TEXT NOT NULL, evidence TEXT NOT NULL, source_ref TEXT,
-    state TEXT NOT NULL, pinned INTEGER NOT NULL DEFAULT 0,
-    supports TEXT NOT NULL DEFAULT '[]', derived_from TEXT NOT NULL DEFAULT '[]', outcome TEXT,
-    precondition TEXT, exception TEXT, steps TEXT, tool_version TEXT, tool_verify_at INTEGER,
-    hit_count INTEGER NOT NULL DEFAULT 0, last_hit_at INTEGER,
-    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
-  );
-  INSERT INTO b_items(id, kind, title, body, search_text, owner, scope, source_type, trust,
-    evidence, state, created_at, updated_at)
-  VALUES ('i1','fact','条目','x','x','lead','org','observed','B','e','active',1,1);
-  CREATE TABLE b_intents (id TEXT PRIMARY KEY, goal TEXT, project TEXT, state TEXT, created_at INTEGER);
-  INSERT INTO b_intents(id, goal, project, state, created_at) VALUES ('t-1','旧目标','gameX','open',1);
-  PRAGMA user_version = 2;
+CREATE TABLE b_items (
+  id TEXT PRIMARY KEY, kind TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL,
+  search_text TEXT NOT NULL, owner TEXT NOT NULL, scope TEXT NOT NULL,
+  source_type TEXT NOT NULL, trust TEXT NOT NULL, evidence TEXT NOT NULL, source_ref TEXT,
+  state TEXT NOT NULL, pinned INTEGER NOT NULL DEFAULT 0,
+  supports TEXT NOT NULL DEFAULT '[]', derived_from TEXT NOT NULL DEFAULT '[]', outcome TEXT,
+  precondition TEXT, exception TEXT, steps TEXT, tool_version TEXT, tool_verify_at INTEGER,
+  hit_count INTEGER NOT NULL DEFAULT 0, last_hit_at INTEGER,
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+);
+INSERT INTO b_items(id, kind, title, body, search_text, owner, scope, source_type, trust,
+  evidence, state, created_at, updated_at)
+VALUES ('i1','fact','条目','x','x','lead','org','observed','B','e','active',1,1);
+CREATE TABLE b_intents (id TEXT PRIMARY KEY, goal TEXT, project TEXT, state TEXT, created_at INTEGER);
+INSERT INTO b_intents(id, goal, project, state, created_at) VALUES ('t-1','旧目标','gameX','open',1);
+PRAGMA user_version = 2;
 \`);
 v2.close();
 
@@ -68,16 +67,13 @@ say('UNLOCKED');
 process.exit(0);
 `, 'utf8');
 
-    let code = 0;
-    try {
-      execFileSync(process.execPath, [script], { stdio: 'ignore' });
-    } catch (e) {
-      code = e.status ?? 1;
-    }
-    const out = existsSync(verdict) ? readFileSync(verdict, 'utf8') : '(无判定文件)';
-    assert.equal(code, 0, `子进程退出码 ${code}：${out}`);
-    assert.equal(out, 'UNLOCKED', '迁移中止后目录必须可删（连接已关）');
-  } finally {
-    try { rmSync(root, { recursive: true, force: true }); } catch { /* 兜底 */ }
+  let code = 0;
+  try {
+    execFileSync(process.execPath, [script], { stdio: 'ignore' });
+  } catch (e) {
+    code = e.status ?? 1;
   }
+  const out = existsSync(verdict) ? readFileSync(verdict, 'utf8') : '(无判定文件)';
+  assert.equal(code, 0, `子进程退出码 ${code}：${out}`);
+  assert.equal(out, 'UNLOCKED', '迁移中止后目录必须可删（连接已关）');
 });

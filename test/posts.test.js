@@ -1,10 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseCard, scanPostsDir, indexPosts, postsDir, createPostCard, formatPostCard } from '../src/posts.js';
 import { openIndex, reset, truncate } from '../src/db.js';
+import { createTempDir } from './helpers/temp-dir.js';
 
 const card = ({ id = 'art-lead', skills = ['art-pipeline'] } = {}) => [
   '---', `id: ${id}`, 'name: 美术负责人', 'version: 1', '---', '',
@@ -14,7 +14,7 @@ const card = ({ id = 'art-lead', skills = ['art-pipeline'] } = {}) => [
   '## 技能', '', '```yaml', 'skills:',  ...skills.map((s) => `  - ${s}`), '```', '',
 ].join('\n');
 
-const tmp = () => mkdtempSync(join(tmpdir(), 'mind-posts-'));
+const tmp = () => createTempDir('mind-posts-');
 
 test('parseCard：模板格式能解析出 id 与 skills', () => {
   const r = parseCard(card());
@@ -53,20 +53,16 @@ test('scanPostsDir：目录不存在是合法状态，不抛', () => {
 
 test('scanPostsDir：跳过 _template.md，坏卡留 invalid + 理由（不当成没这个岗位）', () => {
   const dir = tmp();
-  try {
-    writeFileSync(join(dir, '_template.md'), card({ id: 'x' }), 'utf8');
-    writeFileSync(join(dir, 'good.md'), card({ id: 'art-lead' }), 'utf8');
-    writeFileSync(join(dir, 'broken.md'), '这不是一张卡\n', 'utf8');
+  writeFileSync(join(dir, '_template.md'), card({ id: 'x' }), 'utf8');
+  writeFileSync(join(dir, 'good.md'), card({ id: 'art-lead' }), 'utf8');
+  writeFileSync(join(dir, 'broken.md'), '这不是一张卡\n', 'utf8');
 
-    const { dirMissing, cards } = scanPostsDir(dir);
-    assert.equal(dirMissing, false);
-    assert.deepEqual(cards.map((c) => c.post_id).sort(), ['art-lead', 'broken'], '_template 被跳过');
-    const broken = cards.find((c) => c.post_id === 'broken');
-    assert.equal(broken.ok, false);
-    assert.match(broken.reason, /front matter/);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+  const { dirMissing, cards } = scanPostsDir(dir);
+  assert.equal(dirMissing, false);
+  assert.deepEqual(cards.map((c) => c.post_id).sort(), ['art-lead', 'broken'], '_template 被跳过');
+  const broken = cards.find((c) => c.post_id === 'broken');
+  assert.equal(broken.ok, false);
+  assert.match(broken.reason, /front matter/);
 });
 
 test('indexPosts：落 b_posts + 标记扫描状态 + 按席位写技能引用', async () => {
@@ -91,7 +87,6 @@ test('indexPosts：落 b_posts + 标记扫描状态 + 按席位写技能引用',
     assert.ok(db.prepare("SELECT 1 AS x FROM b_evolve WHERE key='posts.scanned'").get(), '要留扫描标记');
   } finally {
     db.close();
-    rmSync(dir, { recursive: true, force: true });
   }
 });
 
@@ -139,7 +134,6 @@ test('indexPosts：坏卡不给它写技能引用（引用只来自解析成功�
     assert.equal(db.prepare('SELECT COUNT(*) AS n FROM b_skill_refs').get().n, 0, '坏卡不该产生引用');
   } finally {
     db.close();
-    rmSync(dir, { recursive: true, force: true });
   }
 });
 
@@ -186,7 +180,6 @@ test('createPostCard：按模板写卡、立即重扫落库并写技能引用；
     assert.equal(readFileSync(created.file, 'utf8'), text, '已有卡文件不得被改写');
   } finally {
     db.close();
-    rmSync(dir, { recursive: true, force: true });
   }
 });
 
@@ -219,7 +212,6 @@ test('createPostCard：用别的文件名占用同 id 也判重；坏输入可�
     assert.equal(scanPostsDir(dir).cards.length, before, '被拒的输入不得产生文件');
   } finally {
     db.close();
-    rmSync(dir, { recursive: true, force: true });
   }
 });
 

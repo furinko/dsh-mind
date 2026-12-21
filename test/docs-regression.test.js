@@ -7,6 +7,7 @@ import {
 } from '../src/docs.js';
 import { proposeCandidate, listCandidates } from '../src/doc-candidates.js';
 import { executeBoardAction } from '../src/board-actions.js';
+import { createTempDir } from './helpers/temp-dir.js';
 
 const ROOT = { agent: { session: { id: 's-root', header: {} } } };
 const viewer = { member: 'lead', lead: true, projects: ['gameX'] };
@@ -447,12 +448,10 @@ test('D1 外层事务内默认 writeDoc 遇历史重名抛错：只回滚自身 
 });
 
 test('D1 生产入口 document 按标题写入遇历史重名返回失败：候选保持 open，不误记成功，原文/修订不动', async () => {
-  const { mkdtempSync, rmSync } = await import('node:fs');
-  const { tmpdir } = await import('node:os');
   const { join } = await import('node:path');
   const { DatabaseSync } = await import('node:sqlite');
   const { apply } = await import('../src/index.js');
-  const dir = mkdtempSync(join(tmpdir(), 'mind-docs-tool-'));
+  const dir = createTempDir('mind-docs-tool-');
   const dbPath = join(dir, 'idx.db');
   const envKeys = ['MIND_INDEX_DB', 'MIND_POSTS_DIR', 'DSH_HOME', 'MIND_EMBED_ENDPOINT', 'MIND_EMBED_MODEL', 'MIND_EMBED_KEY'];
   const prevEnv = Object.fromEntries(envKeys.map((k) => [k, process.env[k]]));
@@ -510,6 +509,5 @@ test('D1 生产入口 document 按标题写入遇历史重名返回失败：候�
     for (const k of envKeys) {
       if (prevEnv[k] === undefined) delete process.env[k]; else process.env[k] = prevEnv[k];
     }
-    try { rmSync(dir, { recursive: true, force: true }); } catch { /* 占用中 */ }
   }
 });

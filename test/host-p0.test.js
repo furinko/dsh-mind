@@ -8,10 +8,10 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { apply } from '../src/index.js';
+import { createTempDir } from './helpers/temp-dir.js';
 
 /** 只用于真实根 Lead 身份夹具；不绑任何真实会话。 */
 const ROOT_LEAD = {
@@ -91,9 +91,9 @@ function createHost() {
   return { ctx, tools, sections, logs, gets, effects, handlers, services };
 }
 
-/** 建临时库目录 / 岗位卡目录 / DSH_HOME，启动一次 apply；cleanup 负责关库、还原 env、删临时目录。 */
+/** 建临时库目录 / 岗位卡目录 / DSH_HOME，启动一次 apply；cleanup 负责关库、还原 env，临时目录由共享 helper 在文件结束时统一删。 */
 function isolatedBoot() {
-  const root = mkdtempSync(join(tmpdir(), 'mind-host-p0-'));
+  const root = createTempDir('mind-host-p0-');
   const dbDir = join(root, 'db');
   const postsDir = join(root, 'posts');
   const dshHome = join(root, 'dsh-home');
@@ -123,7 +123,6 @@ function isolatedBoot() {
         if (v === undefined) delete process.env[k];
         else process.env[k] = v;
       }
-      rmSync(root, { recursive: true, force: true });
     }
   };
   try {

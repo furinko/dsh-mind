@@ -1,7 +1,5 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { openIndex, SCHEMA_VERSION } from '../src/db.js';
@@ -13,6 +11,7 @@ import {
 import { executeDiscussion } from '../src/discussions.js';
 import { DDL_DISCUSSION_V15 } from '../src/discussion-store.js';
 import { invokeSubagent } from '../src/host/delegate.js';
+import { createTempDir } from './helpers/temp-dir.js';
 
 const ROOT = { agent: { session: { id: 'root-lead', header: {} } } };
 const MEMBER = { agent: { session: { id: 'member-session', header: { origin: 'subagent' } } } };
@@ -56,8 +55,7 @@ async function post(db, body, extra = {}) {
 }
 
 test('schema v16：项目讨论表随新库建立，v14 原位迁移且既有数据不丢', (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'mind-discussion-v15-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 20 }));
+  const dir = createTempDir('mind-discussion-v15-');
   const file = join(dir, 'idx.db');
   let db = openIndex(file);
   assert.ok(SCHEMA_VERSION >= 16, '该用例需要 v16 起的讨论 attempt 列');
@@ -84,8 +82,7 @@ test('schema v16：项目讨论表随新库建立，v14 原位迁移且既有数
 });
 
 test('v15→v16：保留讨论行，补 attempt 并允许同一 intent 的多次真实投影', (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'mind-discussion-v16-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 20 }));
+  const dir = createTempDir('mind-discussion-v16-');
   const file = join(dir, 'idx.db');
   let db = openIndex(file);
   db.exec('DROP TABLE b_project_discussion');
@@ -105,8 +102,7 @@ test('v15→v16：保留讨论行，补 attempt 并允许同一 intent 的多次
 });
 
 test('v15→v16：旧 dispatch/receipt 回填 attempt，在途提交与旧正文都不丢', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'mind-discussion-v16-links-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 20 }));
+  const dir = createTempDir('mind-discussion-v16-links-');
   const file = join(dir, 'idx.db');
   let db = openIndex(file);
   project(db);
@@ -149,8 +145,7 @@ test('v15→v16：旧 dispatch/receipt 回填 attempt，在途提交与旧正文
 });
 
 test('讨论消息：项目内 seq 递增、client_id 幂等、after 增量读取且重开库仍在', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'mind-discussion-store-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 20 }));
+  const dir = createTempDir('mind-discussion-store-');
   const file = join(dir, 'idx.db');
   let db = openIndex(file);
   project(db, 'p');

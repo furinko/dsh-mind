@@ -1,7 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { runInNewContext } from 'node:vm';
 import { openIndex } from '../src/db.js';
@@ -11,6 +10,7 @@ import {
 } from '../src/org.js';
 import { boardSnapshot, registerBoardRoute, BOARD_PATH } from '../src/board.js';
 import { createHostAdapter } from '../src/host/index.js';
+import { createTempDir } from './helpers/temp-dir.js';
 
 const fresh = () => openIndex(':memory:');
 const open = (db, seatId, roles = []) => openSeat(db, {
@@ -194,7 +194,7 @@ test('sessionBlock：透传活性回调，目录区分失效、未知与在线�
 });
 
 test('boardSnapshot：now/people 都输出三态活性，活性回调与快照保持只读', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'mind-seat-live-'));
+  const dir = createTempDir('mind-seat-live-');
   const file = join(dir, 'idx.db');
   const db = openIndex(file);
   try {
@@ -227,7 +227,6 @@ test('boardSnapshot：now/people 都输出三态活性，活性回调与快照�
     assert.equal(after.mtimeMs, before.mtimeMs);
   } finally {
     db.close();
-    rmSync(dir, { recursive: true, force: true });
   }
 });
 

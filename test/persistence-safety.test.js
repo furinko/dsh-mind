@@ -1,13 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 import { openIndex, SCHEMA_VERSION } from '../src/db.js';
 import { rebuild, replaySession, applyEvent, fingerprint } from '../src/replay.js';
 import { write } from '../src/memory.js';
+import { createTempDir } from './helpers/temp-dir.js';
 
 /**
  * 持久化安全 —— **这三条都是"静默丢数据"的形状，所以判据一律是"数据还在"**。
@@ -18,19 +17,12 @@ import { write } from '../src/memory.js';
  */
 
 /**
- * 在临时目录里造一个库，跑完就删。返回路径。
- *
- * ⚠ 清理要**容忍失败**：Windows 下 `openIndex` 把库设成 WAL，只要有句柄没释放，
- *   `rmSync` 就会 EPERM。临时目录里的残留不影响任何断言（每个用例都用新目录），
- *   所以这里不许因为"清理失败"把一条**真正生效**的用例判红——
- *   那正好是"断言钉错了东西"（钉现象，不钉真因）。
+ * 在 helper 管理的临时目录里造一个库，返回路径。
+ * 目录由共享 helper 在测试文件进程退出时统一删除；这里不需要也不该手写 rmSync 收尾。
  */
-const withTempDb = async (t, fn) => {
-  const dir = mkdtempSync(join(tmpdir(), 'mind-persist-'));
+const withTempDb = async (_t, fn) => {
+  const dir = createTempDir('mind-persist-');
   const path = join(dir, 'index.db');
-  t.after(() => {
-    try { rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 20 }); } catch { /* 见上 */ }
-  });
   return fn(path, dir);
 };
 

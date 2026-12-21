@@ -1,12 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 import { openIndex, SCHEMA_VERSION } from '../src/db.js';
 import { openProject, listProjects, closeProject, getProject, PROJECT_STATES } from '../src/projects.js';
+import { createTempDir } from './helpers/temp-dir.js';
 
 /**
  * 项目层：**契约全在"拒绝"那一半**。
@@ -221,8 +220,7 @@ CREATE INDEX b_intents_state ON b_intents(state);
 `;
 
 test('v10 带数据迁移到 v11：记忆/席位/任务都不丢，abandoned 拆成 rejected 与 cancelled', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'mind-v11-'));
-  t.after(() => { try { rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 20 }); } catch { /* WAL 句柄 */ } });
+  const dir = createTempDir('mind-v11-');
   const path = join(dir, 'index.db');
 
   // ── 造一个 v10 库 ──

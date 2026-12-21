@@ -1,7 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { zstdCompressSync } from 'node:zlib';
 import { openIndex } from '../src/db.js';
@@ -9,6 +8,7 @@ import {
   readSessionDigest, extractSessionDigest, composeCandidateDraft, splitZstdFrames,
 } from '../src/session-digest.js';
 import { proposeCandidate, prepareCandidate, listCandidates } from '../src/doc-candidates.js';
+import { createTempDir } from './helpers/temp-dir.js';
 
 const line = (obj) => JSON.stringify(obj);
 
@@ -36,7 +36,7 @@ test('会话摘要：只取 text block，跳过 reasoning/tool-call；标题/最
 });
 
 test('候选准备：老候选无 title/excerpt 时从会话 jsonl 提取并回填；新候选直接用已存摘要', () => {
-  const home = mkdtempSync(join(tmpdir(), 'mind-session-digest-'));
+  const home = createTempDir('mind-session-digest-');
   const oldHome = process.env.DSH_HOME;
   process.env.DSH_HOME = home;
   const db = openIndex(':memory:');
@@ -86,29 +86,24 @@ test('候选准备：老候选无 title/excerpt 时从会话 jsonl 提取并回�
   } finally {
     db.close();
     if (oldHome === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = oldHome;
-    rmSync(home, { recursive: true, force: true });
   }
 });
 
 test('zstd 多 frame session 文件：逐帧解压并取到后面的正文（修复只读第一帧 session 头）', () => {
-  const home = mkdtempSync(join(tmpdir(), 'mind-session-zstd-'));
-  try {
-    const dir = join(home, 'sessions', '--workspace--', 'sess-zstd');
-    mkdirSync(dir, { recursive: true });
-    const lines = [
-      line({ type: 'session', version: 4, id: 'sess-zstd' }),
-      line({ type: 'user/message', data: { content: [{ type: 'text', text: 'zstd 会话请求' }] } }),
-      line({ type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'zstd 会话正文答复' }] } } }),
-    ];
-    const frames = lines.map((l) => zstdCompressSync(Buffer.from(`${l}\n`, 'utf8')));
-    const combined = Buffer.concat(frames);
-    writeFileSync(join(dir, 'session.v4.jsonl.zstd'), combined);
-    assert.equal(splitZstdFrames(combined).length, frames.length);
-    const d = readSessionDigest('sess-zstd', { home });
-    assert.equal(d.found, true, d.reason);
-    assert.equal(d.userText, 'zstd 会话请求');
-    assert.equal(d.assistantText, 'zstd 会话正文答复');
-  } finally {
-    rmSync(home, { recursive: true, force: true });
-  }
+  const home = createTempDir('mind-session-zstd-');
+  const dir = join(home, 'sessions', '--workspace--', 'sess-zstd');
+  mkdirSync(dir, { recursive: true });
+  const lines = [
+    line({ type: 'session', version: 4, id: 'sess-zstd' }),
+    line({ type: 'user/message', data: { content: [{ type: 'text', text: 'zstd 会话请求' }] } }),
+    line({ type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'zstd 会话正文答复' }] } } }),
+  ];
+  const frames = lines.map((l) => zstdCompressSync(Buffer.from(`${l}\n`, 'utf8')));
+  const combined = Buffer.concat(frames);
+  writeFileSync(join(dir, 'session.v4.jsonl.zstd'), combined);
+  assert.equal(splitZstdFrames(combined).length, frames.length);
+  const d = readSessionDigest('sess-zstd', { home });
+  assert.equal(d.found, true, d.reason);
+  assert.equal(d.userText, 'zstd 会话请求');
+  assert.equal(d.assistantText, 'zstd 会话正文答复');
 });

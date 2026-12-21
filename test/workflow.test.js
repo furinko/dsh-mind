@@ -1,7 +1,5 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   openIndex, SCHEMA_VERSION, REQUIRED_SCHEMA_OBJECTS,
@@ -12,6 +10,7 @@ import {
   assignSlice, escalateSlice, progressPlan, completeSlice, fallbackSlice,
   promotePlan, closePlan, workflowTool,
 } from '../src/workflow.js';
+import { createTempDir } from './helpers/temp-dir.js';
 
 const ROOT = {
   agent: { session: { id: 'session-fixture-root-lead', header: {} } },
@@ -69,8 +68,7 @@ test('Schema v27：新库含 Work Plan 三张表与索引，结构清单对齐',
 });
 
 test('v25 → v27 迁移：旧库补齐路由账本三张表、保留原数据，重开通过结构证明', (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'mind-workflow-mig-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 20 }));
+  const dir = createTempDir('mind-workflow-mig-');
   const file = join(dir, 'idx.db');
   let db = openIndex(file);
   write(db, {

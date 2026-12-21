@@ -1,7 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { openIndex } from '../src/db.js';
 import { write } from '../src/memory.js';
@@ -10,6 +9,7 @@ import {
   saveSkillDraft, getSkillDraft, deleteSkillDraft,
   listExternalSkillFiles, importSkillFile,
 } from '../src/skill-mine.js';
+import { createTempDir } from './helpers/temp-dir.js';
 
 const base = (over = {}) => ({
   kind: 'lesson', sourceType: 'verified', evidence: '实测两次',
@@ -58,7 +58,7 @@ test('草稿：缺反事实的老条目不许沉淀', () => {
 });
 
 test('导出：写到 DSH_HOME/skills/<name>/SKILL.md，已存在则拒绝', () => {
-  const home = mkdtempSync(join(tmpdir(), 'mind-home-'));
+  const home = createTempDir('mind-home-');
   const prev = process.env.DSH_HOME;
   process.env.DSH_HOME = home;
   try {
@@ -76,12 +76,11 @@ test('导出：写到 DSH_HOME/skills/<name>/SKILL.md，已存在则拒绝', () 
     db.close();
   } finally {
     process.env.DSH_HOME = prev;
-    rmSync(home, { recursive: true, force: true });
   }
 });
 
 test('草稿列表：导出后状态转 accepted', () => {
-  const home = mkdtempSync(join(tmpdir(), 'mind-home2-'));
+  const home = createTempDir('mind-home2-');
   const prev = process.env.DSH_HOME;
   process.env.DSH_HOME = home;
   try {
@@ -94,12 +93,11 @@ test('草稿列表：导出后状态转 accepted', () => {
     db.close();
   } finally {
     process.env.DSH_HOME = prev;
-    rmSync(home, { recursive: true, force: true });
   }
 });
 
 test('薄草稿：没有步骤/前提要标 thin，且默认不许导出', () => {
-  const home = mkdtempSync(join(tmpdir(), 'mind-home3-'));
+  const home = createTempDir('mind-home3-');
   const prev = process.env.DSH_HOME;
   process.env.DSH_HOME = home;
   try {
@@ -116,7 +114,6 @@ test('薄草稿：没有步骤/前提要标 thin，且默认不许导出', () =>
     db.close();
   } finally {
     process.env.DSH_HOME = prev;
-    rmSync(home, { recursive: true, force: true });
   }
 });
 
@@ -129,7 +126,7 @@ test('有步骤的草稿 quality=ok', () => {
 });
 
 test('手动技能 CRUD：新建/编辑/导出/改已导出（备份旧版）/引用时拒绝删除；内建与同名不可占用', () => {
-  const home = mkdtempSync(join(tmpdir(), 'mind-home-manual-'));
+  const home = createTempDir('mind-home-manual-');
   const prev = process.env.DSH_HOME;
   process.env.DSH_HOME = home;
   const db = openIndex(':memory:');
@@ -181,12 +178,11 @@ test('手动技能 CRUD：新建/编辑/导出/改已导出（备份旧版）/�
   } finally {
     db.close();
     process.env.DSH_HOME = prev;
-    rmSync(home, { recursive: true, force: true });
   }
 });
 
 test('外部技能文件纳管：扫描 ~/.dsh/skills 下已有 SKILL.md；纳入后为 accepted 草稿且不重写文件', () => {
-  const home = mkdtempSync(join(tmpdir(), 'mind-home-ext-'));
+  const home = createTempDir('mind-home-ext-');
   const prev = process.env.DSH_HOME;
   process.env.DSH_HOME = home;
   const db = openIndex(':memory:');
@@ -213,6 +209,5 @@ test('外部技能文件纳管：扫描 ~/.dsh/skills 下已有 SKILL.md；纳�
   } finally {
     db.close();
     process.env.DSH_HOME = prev;
-    rmSync(home, { recursive: true, force: true });
   }
 });

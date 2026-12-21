@@ -2,9 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import {
-  existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync,
+  existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
@@ -13,17 +12,12 @@ import { openIndex, SCHEMA_VERSION } from '../src/db.js';
 import {
   AUTHORITY_TABLES, backupMind, compareSnapshots, formatBackupSummary,
 } from '../scripts/backup-mind.mjs';
+import { createTempDir } from './helpers/temp-dir.js';
 
 const SCRIPT = fileURLToPath(new URL('../scripts/backup-mind.mjs', import.meta.url));
 const LEGACY_BACKUP_SCRIPT = fileURLToPath(new URL('../scripts/check-backup.mjs', import.meta.url));
 
-function tempDir(t, prefix = 'mind-backup-') {
-  const dir = mkdtempSync(join(tmpdir(), prefix));
-  t.after(() => {
-    try { rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 20 }); } catch { /* Windows 句柄清理由测试进程退出后完成。 */ }
-  });
-  return dir;
-}
+const tempDir = (prefix = 'mind-backup-') => createTempDir(prefix);
 
 function makeCurrentDb(file) {
   mkdirSync(dirname(file), { recursive: true });
@@ -95,7 +89,7 @@ function counts(file) {
 }
 
 test('成功：按 DSH_HOME 默认路径在线备份，全部权威表逐表相等且源库字节不变', (t) => {
-  const home = tempDir(t, 'mind-backup-home-');
+  const home = tempDir('mind-backup-home-');
   const source = join(home, 'mind-data', 'mind-index.db');
   makeCurrentDb(source);
   const bytesBefore = readFileSync(source);
@@ -174,7 +168,7 @@ test('失败：新表在源库与备份间行数或存在性不一致时必须�
 });
 
 test('旧 check-backup 命令名只走安全备份，不删除固定目标', (t) => {
-  const home = tempDir(t, 'mind-backup-legacy-');
+  const home = tempDir('mind-backup-legacy-');
   const source = join(home, 'mind-data', 'mind-index.db');
   makeCurrentDb(source);
   const result = runCli([], { DSH_HOME: home }, LEGACY_BACKUP_SCRIPT);
@@ -186,7 +180,7 @@ test('旧 check-backup 命令名只走安全备份，不删除固定目标', (t)
 });
 
 test('拒绝覆盖：已有输出文件原样保留，CLI 非零退出', (t) => {
-  const dir = tempDir(t);
+  const dir = tempDir();
   const source = join(dir, 'source.db');
   const output = join(dir, 'existing.db');
   makeCurrentDb(source);
@@ -199,7 +193,7 @@ test('拒绝覆盖：已有输出文件原样保留，CLI 非零退出', (t) => 
 });
 
 test('失败：源库不存在时非零退出，不生成备份', (t) => {
-  const dir = tempDir(t);
+  const dir = tempDir();
   const source = join(dir, 'missing.db');
   const output = join(dir, 'backup.db');
   const result = runCli(['--source', source, '--output', output]);
@@ -209,7 +203,7 @@ test('失败：源库不存在时非零退出，不生成备份', (t) => {
 });
 
 test('失败：非 SQLite 坏源库非零退出，不留下伪备份', (t) => {
-  const dir = tempDir(t);
+  const dir = tempDir();
   const source = join(dir, 'bad.db');
   const output = join(dir, 'backup.db');
   writeFileSync(source, '这不是 SQLite 数据库');
@@ -221,7 +215,7 @@ test('失败：非 SQLite 坏源库非零退出，不留下伪备份', (t) => {
 });
 
 test('老库缺表：逐表明确报不适用，不把缺表冒充 0 行', (t) => {
-  const dir = tempDir(t);
+  const dir = tempDir();
   const source = join(dir, 'old.db');
   const output = join(dir, 'nested', 'old-backup.db');
   const db = new DatabaseSync(source);

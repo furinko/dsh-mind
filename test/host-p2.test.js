@@ -11,8 +11,7 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setImmediate } from 'node:timers/promises';
@@ -22,6 +21,7 @@ import { write } from '../src/memory.js';
 import { createHostAdapter } from '../src/host/index.js';
 import { SKILLS, SKILL_SOURCE } from '../src/skills.js';
 import { apply } from '../src/index.js';
+import { createTempDir } from './helpers/temp-dir.js';
 
 const NO_SKILLS = '宿主无 skills 服务';
 const NO_PROMPT = '宿主无 systemPrompt 服务';
@@ -1078,7 +1078,7 @@ const ENV_KEYS = [
 
 /** 隔离环境先交给测试准备；只运行真实 apply 登记的清理器，不预设其个数或位置。 */
 function isolatedHost(t, hostOpts = {}) {
-  const root = mkdtempSync(join(tmpdir(), 'mind-host-p2-'));
+  const root = createTempDir('mind-host-p2-');
   const dbDir = join(root, 'db');
   const postsDir = join(root, 'posts');
   const dshHome = join(root, 'dsh-home');
@@ -1105,7 +1105,6 @@ function isolatedHost(t, hostOpts = {}) {
         if (value === undefined) delete process.env[key];
         else process.env[key] = value;
       }
-      rmSync(root, { recursive: true, force: true });
     }
   });
   return { ...host, unload };

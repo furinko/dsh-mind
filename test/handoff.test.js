@@ -1,7 +1,5 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
@@ -10,6 +8,7 @@ import {
   openProject, recordHandoff, getProject, listProjects, closeProject, reopenProject, listProjectEvents,
 } from '../src/projects.js';
 import { continuationContext } from '../src/continuation.js';
+import { createTempDir } from './helpers/temp-dir.js';
 
 const PROJECT = 'gameX';
 
@@ -190,8 +189,7 @@ test('没有交接的项目关闭时可沿用 note 作为摘要，nextAction 仍
 });
 
 test('v13→当前 schema 保留旧项目/席位/任务/事件，重入不重复加列也不改交接数据', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'mind-handoff-v14-'));
-  t.after(() => { try { rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 20 }); } catch { /* WAL */ } });
+  const dir = createTempDir('mind-handoff-v14-');
   const path = join(dir, 'index.db');
 
   {

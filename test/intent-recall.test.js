@@ -1,7 +1,5 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { apply } from '../src/index.js';
 import { openIndex } from '../src/db.js';
@@ -9,6 +7,7 @@ import { write } from '../src/memory.js';
 import { openSeat } from '../src/org.js';
 import { openProject } from '../src/projects.js';
 import { openIntent } from '../src/intents.js';
+import { createTempDir } from './helpers/temp-dir.js';
 
 function boot() {
   const tools = new Map();
@@ -30,7 +29,7 @@ function boot() {
 }
 
 test('生产入口：确定性续接与受约束 recall，不再注册词面预注入', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'mind-intent-recall-'));
+  const dir = createTempDir('mind-intent-recall-');
   const file = join(dir, 'mind.db');
   const previous = { db: process.env.MIND_INDEX_DB, posts: process.env.MIND_POSTS_DIR };
   process.env.MIND_INDEX_DB = file;
@@ -104,6 +103,5 @@ test('生产入口：确定性续接与受约束 recall，不再注册词面预�
     }
     if (previous.db === undefined) delete process.env.MIND_INDEX_DB; else process.env.MIND_INDEX_DB = previous.db;
     if (previous.posts === undefined) delete process.env.MIND_POSTS_DIR; else process.env.MIND_POSTS_DIR = previous.posts;
-    rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -1,11 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 import { openIndex, SCHEMA_VERSION } from '../src/db.js';
+import { createTempDir } from './helpers/temp-dir.js';
 
 /**
  * v12：`b_attempts` 的**验收主体**三列。
@@ -20,13 +19,9 @@ import { openIndex, SCHEMA_VERSION } from '../src/db.js';
  * 另外还要保证梯级能走通：v10 的老库要能一路走到 v12，且 P1a 的迁移产物不丢。
  */
 
-const withTempDb = async (t, fn) => {
-  const dir = mkdtempSync(join(tmpdir(), 'mind-v12-'));
+const withTempDb = async (_t, fn) => {
+  const dir = createTempDir('mind-v12-');
   const path = join(dir, 'index.db');
-  t.after(() => {
-    // Windows 下 WAL 句柄未释放会让 rmSync 报 EPERM；临时目录残留不影响任何断言
-    try { rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 20 }); } catch { /* 见上 */ }
-  });
   return fn(path, dir);
 };
 

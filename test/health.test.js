@@ -1,13 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, statSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { statSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { openIndex, orphans } from '../src/db.js';
 import { write, setState, supersede } from '../src/memory.js';
 import { recall } from '../src/recall.js';
 import { memoryHealth, duplicateMemoryGroups } from '../src/health.js';
+import { createTempDir } from './helpers/temp-dir.js';
 
 let sequence = 0;
 
@@ -272,12 +272,11 @@ test('correct 的 supersedes 关系不会被体检误判为失效证据', (t) =>
 });
 
 test('文件只读：体检前后数据库文件 size 与 mtime 均不变', (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'mind-health-'));
+  const dir = createTempDir('mind-health-');
   const path = join(dir, 'index.db');
   const db = openIndex(path);
   t.after(() => {
     try { db.close(); } catch { /* 不影响已经完成的只读断言 */ }
-    try { rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 20 }); } catch { /* Windows 临时目录清理尽力而为 */ }
   });
   add(db, { id: 'i_file' });
   db.exec('PRAGMA wal_checkpoint(TRUNCATE)');

@@ -1,12 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { openIndex, catalog, stats, watermark, advanceWatermark, bigrams, analyzeText, indexTerms, stripQueryPayload, queryTerms, selectQueryTerms, SCHEMA_VERSION, REQUIRED_SCHEMA_OBJECTS } from '../src/db.js';
 import { write } from '../src/memory.js';
 import { writeDoc } from '../src/docs.js';
+import { createTempDir } from './helpers/temp-dir.js';
 
 const fresh = () => openIndex(':memory:');
 
@@ -140,8 +139,7 @@ test('结构证明：清单与新建库逐项一致（加表/索引/触发器必
 });
 
 test('结构证明：版本号正确但缺索引 → openIndex 拒绝，不等 catalog() 才炸', (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'mind-struct-index-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 20 }));
+  const dir = createTempDir('mind-struct-index-');
   const file = join(dir, 'idx.db');
   let db = openIndex(file);
   seed(db, '缺索引前写的一条');
@@ -163,8 +161,7 @@ test('结构证明：版本号正确但缺索引 → openIndex 拒绝，不等 c
 });
 
 test('结构证明：缺表或缺触发器同样拒绝，消息点名缺项', (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'mind-struct-table-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 20 }));
+  const dir = createTempDir('mind-struct-table-');
   const file = join(dir, 'idx.db');
   const db = openIndex(file);
   db.exec('DROP TABLE b_evolve');
@@ -178,8 +175,7 @@ test('结构证明：缺表或缺触发器同样拒绝，消息点名缺项', (t
 });
 
 test('版本线重排兼容：旧本地线 v16–v21 的库（没有讨论表）升级时补齐 b_project_discussion 与索引', (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'mind-oldline-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 20 }));
+  const dir = createTempDir('mind-oldline-');
   for (const oldVersion of [16, 17, 18, 19, 20, 21]) {
     const file = join(dir, `v${oldVersion}.db`);
     let db = openIndex(file);
@@ -204,8 +200,7 @@ test('版本线重排兼容：旧本地线 v16–v21 的库（没有讨论表）
 });
 
 test('版本线重排兼容：已到 v23 但缺讨论表的库（被旧梯子迁过）再次打开时自愈，其余缺项仍拒绝', (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'mind-v23-repair-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 20 }));
+  const dir = createTempDir('mind-v23-repair-');
   const file = join(dir, 'v23.db');
   let db = openIndex(file);
   seed(db, '修复前写入的记忆');
@@ -228,8 +223,7 @@ test('版本线重排兼容：已到 v23 但缺讨论表的库（被旧梯子迁
 });
 
 test('v23 → v24：旧 bigram search_text 重算为中文 bigram + 拉丁整词，并重建 b_items/b_docs 的 FTS', (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'mind-v24-tokenizer-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 20 }));
+  const dir = createTempDir('mind-v24-tokenizer-');
   const file = join(dir, 'v23.db');
   let db = openIndex(file);
   const item = seed(db, 'desktop 档记忆切到 dsh-mind');

@@ -6,8 +6,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, statSync, readFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { statSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { openIndex } from '../src/db.js';
 import { write } from '../src/memory.js';
@@ -17,6 +16,7 @@ import { openIntent, setIntentBlocked } from '../src/intents.js';
 import { getDoc } from '../src/docs.js';
 import { boardSnapshot, registerBoardRoute, BOARD_PATH, BOARD_ACTION_PATH } from '../src/board.js';
 import { createHostAdapter } from '../src/host/index.js';
+import { createTempDir } from './helpers/temp-dir.js';
 
 /** P3 新签名：board.js 只收适配层端口（路由挂载 + 单一软取），不再接收 raw ctx。 */
 const boardOpts = (ctx, extra = {}) => {
@@ -96,7 +96,7 @@ test('快照：Project 讨论序号与活动时刻驱动 UI 按需对账，不�
 });
 
 test('只读：快照跑完，库文件 size 与 mtime 都不变', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'mind-board-'));
+  const dir = createTempDir('mind-board-');
   const file = join(dir, 'idx.db');
   const db = openIndex(file);
   openSeat(db, { seat_id: 's1', post_id: 'p1', project_id: 'proj' });
@@ -110,7 +110,6 @@ test('只读：快照跑完，库文件 size 与 mtime 都不变', () => {
   assert.equal(after.size, before.size, '快照不许改库的大小');
   assert.equal(after.mtimeMs, before.mtimeMs, '快照不许触发写入');
   db.close();
-  rmSync(dir, { recursive: true, force: true });
 });
 
 test('路由：挂到 webServer 上的是 /mind-board/snapshot，且不经过 /api', () => {

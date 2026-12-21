@@ -1,18 +1,18 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { openIndex } from '../src/db.js';
 import { createPostCard, updatePostSkills, parseCard } from '../src/posts.js';
 import { indexPosts } from '../src/posts.js';
 import { openSeat, seatStatus, recomputeSeatSkillRefs } from '../src/org.js';
 import { setSeatSkillMounted, effectiveSeatSkills } from '../src/skill-mounts.js';
+import { createTempDir } from './helpers/temp-dir.js';
 
 const stubSkills = (...names) => ({ get: async (n) => (names.includes(n) ? { name: n } : undefined) });
 
 test('岗位级装载/卸载：改岗位卡技能段并保留正文，旧卡备份，重扫后所有继承席位同步', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'mind-mount-'));
+  const dir = createTempDir('mind-mount-');
   const db = openIndex(':memory:');
   try {
     const created = await createPostCard(db, {
@@ -47,12 +47,11 @@ test('岗位级装载/卸载：改岗位卡技能段并保留正文，旧卡备�
     }
   } finally {
     db.close();
-    rmSync(dir, { recursive: true, force: true });
   }
 });
 
 test('席位级覆盖：停用继承技能只影响该席位，追加技能只影响该席位；恢复继承删除覆盖；有效集合参与就绪判定', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'mind-mount-seat-'));
+  const dir = createTempDir('mind-mount-seat-');
   const db = openIndex(':memory:');
   try {
     await createPostCard(db, {
@@ -107,6 +106,5 @@ test('席位级覆盖：停用继承技能只影响该席位，追加技能只�
     assert.equal(setSeatSkillMounted(db, { seatId: 's-missing', name: 'x', mounted: true }).ok, false);
   } finally {
     db.close();
-    rmSync(dir, { recursive: true, force: true });
   }
 });

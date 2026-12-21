@@ -1,7 +1,5 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { openIndex } from '../src/db.js';
@@ -10,6 +8,7 @@ import { openProject } from '../src/projects.js';
 import { submitIntent } from '../src/intents.js';
 import { executeDiscussion } from '../src/discussions.js';
 import { invokeSubagent } from '../src/host/delegate.js';
+import { createTempDir } from './helpers/temp-dir.js';
 
 const ROOT = { agent: { session: { id: 'root-lead', header: {} } } };
 const MEMBER = { agent: { session: { id: 'member-session', header: { origin: 'subagent' } } } };
@@ -173,8 +172,7 @@ test('多 Peer：一次指定多个 ready 席位，每个席位各自唯一 disp
 });
 
 test('多 Peer：after 增量能看到每个席位各自的 receipt，重开库后仍持久', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'mind-discussion-multi-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 20 }));
+  const dir = createTempDir('mind-discussion-multi-');
   const file = join(dir, 'idx.db');
   let db = openIndex(file);
   project(db);

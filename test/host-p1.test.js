@@ -10,12 +10,12 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { apply } from '../src/index.js';
 import { textBlocks, toolOutput } from '../src/host/tool-contract.js';
 import { invokeSubagent } from '../src/host/delegate.js';
+import { createTempDir } from './helpers/temp-dir.js';
 
 const ENV_KEYS = [
   'MIND_INDEX_DB', 'MIND_POSTS_DIR', 'DSH_HOME',
@@ -100,9 +100,9 @@ function createHost() {
   return { ctx, tools, logs, effects, services };
 }
 
-/** 建临时库/岗位卡目录/DSH_HOME 后启动 apply；cleanup 关库、还原 env、删临时目录。 */
+/** 建临时库/岗位卡目录/DSH_HOME 后启动 apply；cleanup 关库、还原 env，临时目录由共享 helper 在文件结束时统一删。 */
 function isolatedBoot() {
-  const root = mkdtempSync(join(tmpdir(), 'mind-host-p1-'));
+  const root = createTempDir('mind-host-p1-');
   const dbDir = join(root, 'db');
   const postsDir = join(root, 'posts');
   const dshHome = join(root, 'dsh-home');
@@ -132,7 +132,6 @@ function isolatedBoot() {
         if (value === undefined) delete process.env[key];
         else process.env[key] = value;
       }
-      rmSync(root, { recursive: true, force: true });
     }
   };
   try {

@@ -1,7 +1,5 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { openIndex, SCHEMA_VERSION } from '../src/db.js';
@@ -10,6 +8,7 @@ import { openIntent } from '../src/intents.js';
 import {
   openProject, closeProject, reopenProject, listProjectEvents, getProject,
 } from '../src/projects.js';
+import { createTempDir } from './helpers/temp-dir.js';
 
 const fresh = () => openIndex(':memory:');
 const seedProject = (db, projectId = 'gameX') => {
@@ -88,8 +87,7 @@ test('事件表是 append-only：库里没有为改写历史留任何入口', ()
 });
 
 test('v12 迁移：状态是 done/cancelled 但没有 closed_at 的项目不补 closed 事件', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'mind-project-events2-'));
-  t.after(() => { try { rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 20 }); } catch { /* WAL */ } });
+  const dir = createTempDir('mind-project-events2-');
   const path = join(dir, 'idx.db');
   const raw = new DatabaseSync(path);
   raw.exec(`
@@ -114,8 +112,7 @@ test('v12 迁移：状态是 done/cancelled 但没有 closed_at 的项目不补 
 });
 
 test('v12 迁移可重入：重跑不补出第二份 opened/closed', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'mind-project-events3-'));
-  t.after(() => { try { rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 20 }); } catch { /* WAL */ } });
+  const dir = createTempDir('mind-project-events3-');
   const path = join(dir, 'idx.db');
   const raw = new DatabaseSync(path);
   raw.exec(`
@@ -218,8 +215,7 @@ test('重复 close 不产生重复事件；被拒的 close 也不产生事件', 
 });
 
 test('v10 沿梯级升到当前 schema：项目与事件都不丢，actor 一律 NULL', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'mind-v10-v13-'));
-  t.after(() => { try { rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 20 }); } catch { /* WAL */ } });
+  const dir = createTempDir('mind-v10-v13-');
   const path = join(dir, 'idx.db');
 
   // v10 的形状：没有 b_projects（那是 v11 才建的），也没有 b_attempts / b_project_events
@@ -287,8 +283,7 @@ test('v10 沿梯级升到当前 schema：项目与事件都不丢，actor 一律
 });
 
 test('v12 存量项目升级当前 schema：opened/closed 回填，actor 未知保持 NULL', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'mind-project-events-'));
-  t.after(() => { try { rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 20 }); } catch { /* WAL */ } });
+  const dir = createTempDir('mind-project-events-');
   const path = join(dir, 'idx.db');
   const raw = new DatabaseSync(path);
   raw.exec(`

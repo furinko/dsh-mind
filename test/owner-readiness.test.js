@@ -1,12 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { createRequire } from 'node:module';
 import { DatabaseSync } from 'node:sqlite';
 import { apply } from '../src/index.js';
 import { seatStatus, markAllSkillRefsStale } from '../src/org.js';
+import { createTempDir } from './helpers/temp-dir.js';
 
 const project = { project_id: 'fixture', owner_seat_id: 'owner', goal: '隔离验证' };
 const bootstrap = { ...project, action: 'project_bootstrap', post_id: 'planner', name: '负责人',
@@ -15,7 +15,7 @@ const summary = (name, source = 'bundled') => ({ name, provider: source, source,
   invocation: { modelInvocable: true, userInvocable: false } });
 
 function host(t) {
-  const dir = mkdtempSync(join(tmpdir(), 'mind-readiness-'));
+  const dir = createTempDir('mind-readiness-');
   const prev = { ...process.env };
   Object.assign(process.env, { DSH_HOME: dir, MIND_INDEX_DB: join(dir, 'index.db'),
     MIND_POSTS_DIR: join(dir, 'posts'), MIND_EMBED_MODEL: '', MIND_EMBED_ENDPOINT: '' });
@@ -61,7 +61,6 @@ function host(t) {
     for (const dispose of disposers.reverse()) dispose?.();
     for (const key of Object.keys(process.env)) if (!(key in prev)) delete process.env[key];
     Object.assign(process.env, prev);
-    rmSync(dir, { recursive: true, force: true });
   });
   const org = (input, ctx = exec) => tools.org.execute(input, ctx);
   const intent = (input, ctx = exec) => tools.intent.execute(input, ctx);

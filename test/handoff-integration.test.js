@@ -1,10 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { apply } from '../src/index.js';
 import { formatPostCard } from '../src/posts.js';
+import { createTempDir } from './helpers/temp-dir.js';
 
 function boot() {
   const tools = new Map();
@@ -27,7 +27,7 @@ function boot() {
 }
 
 test('生产入口：项目交接由结构化状态进入目录与 continue，不依赖句式', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'mind-handoff-integration-'));
+  const dir = createTempDir('mind-handoff-integration-');
   const previous = { db: process.env.MIND_INDEX_DB, posts: process.env.MIND_POSTS_DIR };
   process.env.MIND_INDEX_DB = join(dir, 'mind.db');
   process.env.MIND_POSTS_DIR = dir;
@@ -80,6 +80,5 @@ test('生产入口：项目交接由结构化状态进入目录与 continue，�
     }
     if (previous.db === undefined) delete process.env.MIND_INDEX_DB; else process.env.MIND_INDEX_DB = previous.db;
     if (previous.posts === undefined) delete process.env.MIND_POSTS_DIR; else process.env.MIND_POSTS_DIR = previous.posts;
-    rmSync(dir, { recursive: true, force: true });
   }
 });

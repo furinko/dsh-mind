@@ -1,12 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, utimesSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync, utimesSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { openIndex, SCHEMA_VERSION } from '../src/db.js';
 import { preflight, sig, verifyMigration } from '../scripts/preflight-migrate.mjs';
 import { snapDb } from '../scripts/verify-shared.mjs';
+import { createTempDir, withTempRoot } from './helpers/temp-dir.js';
 
 // v3 库的形态：b_items 已是两列 scope，b_vocab 还是单列 scope（v7 才拆），b_evolve 记扫描状态
 const V3_DDL = `
@@ -73,8 +73,8 @@ const snapOf = (file) => { const db = new DatabaseSync(file, { readOnly: true })
 let CACHED;
 function srcSnap() {
   if (CACHED) return CACHED;
-  const dir = mkdtempSync(join(tmpdir(), 'mind-pf-src-'));
-  try { CACHED = snapOf(makeV3(dir)); } finally { rmSync(dir, { recursive: true, force: true }); }
+  const dir = createTempDir('mind-pf-src-');
+  CACHED = snapOf(makeV3(dir));
   return CACHED;
 }
 
@@ -86,41 +86,38 @@ const afterOf = (src, over = {}) => ({
 });
 const check = (r, name) => r.checks.find((c) => c.name.includes(name));
 
+/** 生产 preflight 内部会在 os.tmpdir() 写 mind-preflight-* 副本目录；放进 helper 托管根，随文件退出递归删除。 */
+const preflightIsolated = (opts) => withTempRoot('mind-pf-stage-', () => preflight(opts));
+
 test('#0 帧：源库 0 行 → 必须仍是「无法判定」（不许被这次改动也变成「不适用」）', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'mind-pf-empty-'));
-  try {
-    makeV3(dir, []);
-    const r = preflight({ sourceDir: dir });
-    assert.equal(r.status, 'checked');
-    assert.equal(check(r.result, 'b_items 行数').state, 'unknown', '该判却缺依据（空集上比对无意义）——这一项要参与总结果');
-    assert.equal(r.result.state, 'unknown');
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+  const dir = createTempDir('mind-pf-empty-');
+  makeV3(dir, []);
+  const r = preflightIsolated({ sourceDir: dir });
+  assert.equal(r.status, 'checked');
+  assert.equal(check(r.result, 'b_items 行数').state, 'unknown', '该判却缺依据（空集上比对无意义）——这一项要参与总结果');
+  assert.equal(r.result.state, 'unknown');
 });
 
 test('生产入口：v3 临时库 → 全部通过，且源库一个字节没动', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'mind-pf-ok-'));
-  try {
-    const file = makeV3(dir);
-    const before = sig(file);
-    const r = preflight({ sourceDir: dir });
-    assert.equal(r.status, 'checked');
-    assert.equal(r.result.state, 'pass', JSON.stringify(r.result.checks.filter((c) => c.state !== 'pass')));
-    assert.equal(r.after.version, SCHEMA_VERSION);
-    assert.equal(r.after.items.length, 3);
-    assert.match(r.staged.dbPath, /mind-preflight-/, '实际打开的是临时副本，不是源库');
-    assert.equal(sig(file), before, '源库的版本/行数/schema 形态必须与跑前一致（语义量，不是 mtime）');
-    assert.equal(snapOf(file).version, 3, '源库仍是 v3——预检不许把真库迁了');
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+  const dir = createTempDir('mind-pf-ok-');
+  const file = makeV3(dir);
+  const before = sig(file);
+  const r = preflightIsolated({ sourceDir: dir });
+  assert.equal(r.status, 'checked');
+  assert.equal(r.result.state, 'pass', JSON.stringify(r.result.checks.filter((c) => c.state !== 'pass')));
+  assert.equal(r.after.version, SCHEMA_VERSION);
+  assert.equal(r.after.items.length, 3);
+  assert.match(r.staged.dbPath, /mind-preflight-/, '实际打开的是临时副本，不是源库');
+  assert.equal(sig(file), before, '源库的版本/行数/schema 形态必须与跑前一致（语义量，不是 mtime）');
+  assert.equal(snapOf(file).version, 3, '源库仍是 v3——预检不许把真库迁了');
 });
 
 test('#2 帧：源库已是 v8 → 拒绝出报告（梯子不会真跑，全绿毫无意义）', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'mind-pf-v8-'));
-  try {
-    openIndex(join(dir, 'mind-index.db')).close();
-    const r = preflight({ sourceDir: dir });
-    assert.equal(r.status, 'refused');
-    assert.match(r.reason, /只覆盖/);
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+  const dir = createTempDir('mind-pf-v8-');
+  openIndex(join(dir, 'mind-index.db')).close();
+  const r = preflightIsolated({ sourceDir: dir });
+  assert.equal(r.status, 'refused');
+  assert.match(r.reason, /只覆盖/);
 });
 
 test('#141 校准：fail 与 unknown 并存 → 总结果必须是 fail / exit 1（不是 2）', () => {
@@ -133,14 +130,12 @@ test('#141 校准：fail 与 unknown 并存 → 总结果必须是 fail / exit 1
 });
 
 test('#134 校准：「不适用」不许把「无法判定」洗成绿（同一份报告里两态必须分开）', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'mind-pf-mix-'));
-  try {
-    makeV3(dir, [], { scanned: false });                        // orphan 不适用；行数该判却缺依据
-    const r = preflight({ sourceDir: dir });
-    assert.equal(check(r.result, 'b_orphan_scope 为空').state, 'na');
-    assert.equal(check(r.result, 'b_items 行数').state, 'unknown');
-    assert.equal(r.result.state, 'unknown', '总结果取「无法判定」——「不适用」项不能把它洗成绿');
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+  const dir = createTempDir('mind-pf-mix-');
+  makeV3(dir, [], { scanned: false });                        // orphan 不适用；行数该判却缺依据
+  const r = preflightIsolated({ sourceDir: dir });
+  assert.equal(check(r.result, 'b_orphan_scope 为空').state, 'na');
+  assert.equal(check(r.result, 'b_items 行数').state, 'unknown');
+  assert.equal(r.result.state, 'unknown', '总结果取「无法判定」——「不适用」项不能把它洗成绿');
 });
 
 test('#2 帧：副本迁移前版本与源库不一致 → 基准被换掉，必须红', () => {  const src = srcSnap();
@@ -180,14 +175,12 @@ test('#5 帧：vocab 从丢过行的 b_items 重算 → 自洽项必须绿，与
 });
 
 test('#6 帧：停机前没扫过岗位卡 → orphan 项是「不适用」，不计入总结果，也不冒充 ✔', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'mind-pf-unscanned-'));
-  try {
-    makeV3(dir, ITEMS, { scanned: false });
-    const r = preflight({ sourceDir: dir });
-    assert.equal(r.status, 'checked');
-    assert.equal(check(r.result, 'b_orphan_scope 为空').state, 'na');
-    assert.equal(r.result.state, 'pass', '「不适用」不参与总结果——否则停机前永远 exit 2，人会开始忽略这个码');
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+  const dir = createTempDir('mind-pf-unscanned-');
+  makeV3(dir, ITEMS, { scanned: false });
+  const r = preflightIsolated({ sourceDir: dir });
+  assert.equal(r.status, 'checked');
+  assert.equal(check(r.result, 'b_orphan_scope 为空').state, 'na');
+  assert.equal(r.result.state, 'pass', '「不适用」不参与总结果——否则停机前永远 exit 2，人会开始忽略这个码');
 });
 
 test('#7 帧：b_posts 表不存在 → 「表存在」红，而「0 行」不许顶替它', () => {
@@ -198,29 +191,25 @@ test('#7 帧：b_posts 表不存在 → 「表存在」红，而「0 行」不�
 });
 
 test('#8 校准：只改 mtime（语义没变）→ 仍判通过；对源库跑一次 openIndex → 必须红', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'mind-pf-touch-'));
-  try {
-    const file = makeV3(dir);
-    const before = sig(file);
-    utimesSync(file, new Date(1e9), new Date(1e9));             // 碰文件：只有 mtime 变
-    assert.equal(sig(file), before, 'mtime 变了但语义没变——sig 必须一模一样（不许拿 mtime 当证据）');
-    assert.equal(check(preflight({ sourceDir: dir }).result, '源库未被改动').state, 'pass');
+  const dir = createTempDir('mind-pf-touch-');
+  const file = makeV3(dir);
+  const before = sig(file);
+  utimesSync(file, new Date(1e9), new Date(1e9));             // 碰文件：只有 mtime 变
+  assert.equal(sig(file), before, 'mtime 变了但语义没变——sig 必须一模一样（不许拿 mtime 当证据）');
+  assert.equal(check(preflightIsolated({ sourceDir: dir }).result, '源库未被改动').state, 'pass');
 
-    const src = snapOf(file);
-    openIndex(file).close();                                    // 这正是要防的 bug：预检把真库迁了
-    const stole = sig(file);
-    assert.notEqual(stole, before, '语义量必须能看出它被迁过');
-    const r = verifyMigration(src, afterOf(src), ctxOf({ sigBefore: before, sigAfter: stole }));
-    assert.equal(check(r, '源库未被改动').state, 'fail');
-    assert.match(check(r, '源库未被改动').detail, new RegExp(`v3.*v${SCHEMA_VERSION}`), '证据要点名版本被谁改了');
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+  const src = snapOf(file);
+  openIndex(file).close();                                    // 这正是要防的 bug：预检把真库迁了
+  const stole = sig(file);
+  assert.notEqual(stole, before, '语义量必须能看出它被迁过');
+  const r = verifyMigration(src, afterOf(src), ctxOf({ sigBefore: before, sigAfter: stole }));
+  assert.equal(check(r, '源库未被改动').state, 'fail');
+  assert.match(check(r, '源库未被改动').detail, new RegExp(`v3.*v${SCHEMA_VERSION}`), '证据要点名版本被谁改了');
 });
 
 test('#1 校准：源库打不开 → 「源库不可读」，既不崩，也不冒充「副本不完整」', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'mind-pf-unread-'));
-  try {
-    mkdirSync(join(dir, 'mind-index.db'));                      // 同名目录：存在但不是库
-    const r = preflight({ sourceDir: dir });
-    assert.equal(r.status, 'unreadable');
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+  const dir = createTempDir('mind-pf-unread-');
+  mkdirSync(join(dir, 'mind-index.db'));                      // 同名目录：存在但不是库
+  const r = preflightIsolated({ sourceDir: dir });
+  assert.equal(r.status, 'unreadable');
 });

@@ -11,8 +11,7 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
@@ -24,6 +23,7 @@ import { apply } from '../src/index.js';
 import { openIndex } from '../src/db.js';
 import { formatPostCard } from '../src/posts.js';
 import { configureEmbedder, getEmbedder, resetEmbedRuntime } from '../src/embed.js';
+import { createTempDir } from './helpers/temp-dir.js';
 
 // ════════════════════════════════════════════════════════════════════
 // A. 适配器新增能力单测
@@ -765,9 +765,9 @@ function fakeMindHost(options = {}) {
   return { ctx, tools, handlers, sections, effects, routes, commands, logs, warnings, sequence, injected, services };
 }
 
-/** 隔离环境：每个用例独立 %TEMP% 子目录与进程环境，t.after 中恢复并删除。 */
+/** 隔离环境：每个用例独立 %TEMP% 子目录与进程环境，t.after 负责释放并恢复 env，目录由共享 helper 在文件结束时统一删。 */
 function bootProduction(t, options = {}) {
-  const root = mkdtempSync(join(tmpdir(), 'mind-host-p3-'));
+  const root = createTempDir('mind-host-p3-');
   const dbDir = join(root, 'db');
   const postsDir = join(root, 'posts');
   const dshHome = join(root, 'dsh-home');
@@ -804,7 +804,6 @@ function bootProduction(t, options = {}) {
         if (value === undefined) delete process.env[key];
         else process.env[key] = value;
       }
-      rmSync(root, { recursive: true, force: true });
     }
   });
   apply(host.ctx);
