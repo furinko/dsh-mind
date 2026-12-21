@@ -938,7 +938,7 @@ test('host-p2 log：缺 logger 不抛；有 logger 原样转发并保留 this；
   assert.doesNotThrow(() => guarded.log.warn('z'));
 });
 
-test('host-p2 createHostAdapter：只暴露 10 个最小能力成员，不泄漏 raw ctx / get', () => {
+test('host-p2/P3 createHostAdapter：只暴露 18 个最小能力成员，不泄漏 raw ctx / get', () => {
   const ctx = {
     get() { return undefined; },
     logger: { info() {}, warn() {} },
@@ -946,10 +946,12 @@ test('host-p2 createHostAdapter：只暴露 10 个最小能力成员，不泄漏
   };
   const host = createHostAdapter(ctx);
   assert.deepEqual(Object.keys(host).sort(), [
-    'effect', 'hasSkills', 'invokeSubagent', 'isSessionLive', 'listAgents', 'log',
-    'registerCommands', 'registerPromptSections', 'registerSkills', 'registerTools',
+    'agentEffect', 'effect', 'getService', 'hasSkills', 'inject', 'installAgentGuard',
+    'invokeSubagent', 'isSessionLive', 'listAgents', 'log', 'on', 'pendingInboxMessages',
+    'registerCommands', 'registerPromptSections', 'registerRoutes', 'registerSkills',
+    'registerTools', 'withdrawInboxMessage',
   ]);
-  assert.equal(Object.keys(host).length, 10);
+  assert.equal(Object.keys(host).length, 18);
   assert.deepEqual(Object.keys(host.log).sort(), ['info', 'warn']);
   assert.equal(host.ctx, undefined);
   assert.equal(host.get, undefined);
@@ -995,11 +997,19 @@ test('host-p2 静态不变式：注册、日志、命令与清理调用点已从
   assert.equal((indexSource.match(/host\.registerCommands\(/g) ?? []).length, 1);
   assert.match(indexSource, /hasSkills: host\.hasSkills,/);
   assert.match(indexSource, /invokeSubagent: host\.invokeSubagent,/);
-  assert.equal((indexSource.match(/ctx\.inject\(/g) ?? []).length, 1, 'agents 注入订阅结构保持不动');
-  assert.equal((indexSource.match(/ctx\.effect\(/g) ?? []).length, 1, 'ctx.effect( 只剩讨论只读 guard 安装一处');
-  assert.equal((indexSource.match(/agent\.ctx\.effect\?\.\(/g) ?? []).length, 1, 'Agent 侧只读 guard 接线保持不动');
-  assert.ok(indexSource.includes("agent.ctx.effect?.(() => release, 'mind-discussion-readonly');"));
-  assert.ok(indexSource.includes("ctx.effect(() => release, 'mind-discussion-readonly');"));
+  // P3：events / inject / agent guard / agent lifecycle / 路由注册全部改走适配层能力；
+  // 原始 ctx 与 agent.ctx 访问在 index.js（去注释后）为零，细则由 host-p3 静态不变式与负控覆盖。
+  const indexCode = indexSource.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
+  for (const token of ['ctx.get', 'ctx.on', 'ctx.inject', 'ctx.effect', 'ctx.tools', 'ctx.logger', 'agent.ctx', 'agent?.ctx', 'agent.inbox', 'agent?.inbox']) {
+    assert.equal(indexCode.includes(token), false, `src/index.js 去注释后仍含：${token}`);
+  }
+  assert.equal((indexSource.match(/host\.on\(/g) ?? []).length, 5, '五个事件订阅全部经 host.on');
+  assert.equal((indexSource.match(/host\.inject\(/g) ?? []).length, 1, 'agents 注入经 host.inject');
+  assert.equal((indexSource.match(/host\.getService\b/g) ?? []).length, 2, 'env.get 与看板注册各引用同一软取端口');
+  assert.equal((indexSource.match(/host\.installAgentGuard\(/g) ?? []).length, 1);
+  assert.equal((indexSource.match(/host\.agentEffect\(/g) ?? []).length, 1);
+  assert.equal((indexSource.match(/host\.pendingInboxMessages\(/g) ?? []).length, 1);
+  assert.equal((indexSource.match(/host\.withdrawInboxMessage\(/g) ?? []).length, 1);
   assert.equal((indexSource.match(/env\.get\?\.\('skills'\)/g) ?? []).length, 2, '开席与列表软取技能服务；岗位创建和重扫经会话技能视图');
   assert.ok(indexSource.indexOf("name: 'mind-discussion'") < indexSource.indexOf("name: 'mind-board'"),
     '两条命令定义顺序保持 mind-discussion 在前、mind-board 在后');

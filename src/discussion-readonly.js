@@ -30,9 +30,13 @@ export function discussionReadOnlyGuard(intentId) {
   };
 }
 
-/** 冷恢复不会为重放 inbox 再发 inserted；宿主 Agent 自带 nextTurn/nextStep 待处理消息。 */
-export function discussionIntentFromPendingInbox(agent) {
-  for (const message of [...(agent?.inbox?.nextTurn ?? []), ...(agent?.inbox?.nextStep ?? [])]) {
+/**
+ * 从宿主适配层读出的待处理消息里找回派单 intent。
+ * 冷恢复不会为重放待处理消息再发 inserted；本函数只做纯解析，不读取任何宿主对象。
+ * @param {any[]} messages 已由适配层按 nextTurn、nextStep 顺序拼接好的消息
+ */
+export function discussionIntentFromPendingMessages(messages) {
+  for (const message of messages ?? []) {
     const intentId = discussionIntentFromMessage(message);
     if (intentId) return intentId;
   }

@@ -8,8 +8,15 @@
  * - 日志失败不影响插件行为。
  *
  * P2b1 追加三个能力方法（invokeSubagent / isSessionLive / listAgents）；P2b2a 追加
- * registerCommands / effect，把 Host 命令注册与生命周期清理也收回适配层。事件、路由、
- * 身份、guards、skills 服务传递等仍由组合根或既有模块处理，后续批次再迁入。
+ * registerCommands / effect，把 Host 命令注册与生命周期清理也收回适配层。
+ *
+ * P3 边界收口：再追加一组宿主接触面，业务层只拿最小能力端口——
+ * - getService：单一软取端口（env.get），每次现场读取，缺失/抛错归一 undefined；
+ * - on / inject：事件订阅与服务注入回调，原样委托并保留 ctx 作为 this；
+ * - registerRoutes：现场软取 webServer、按序挂路由、合并 disposer 并归属 ctx.effect；
+ * - installAgentGuard / agentEffect / pendingInboxMessages / withdrawInboxMessage：
+ *   Agent 级 guard、Agent 生命周期清理与 inbox 读取/撤回的唯一实现处。
+ * raw ctx 与原始 get 只在本闭包内，不通过返回值或新模块泄漏给业务层。
  */
 
 import { invokeSubagent as delegateSubagent, subagentContextProblem } from './delegate.js';
@@ -28,6 +35,14 @@ const DEFAULT_SKILL_SOURCE = 'runtime';
  *   registerSkills: (skillsDefs: Record<string, any>, source?: string) => {registered:number, reason?:string},
  *   registerCommands: (commands: {label:string, definition:any}[]) => {registered:number, failed?:string[], reason?:string},
  *   effect: (fn: () => any, label?: string) => any,
+ *   getService: (name: string) => any,
+ *   on: (event: string, handler: (...args:any[])=>any) => any,
+ *   inject: (names: string[], callback: ()=>any) => any,
+ *   registerRoutes: (routes: any[], label?: string) => {registered:boolean, reason?:string},
+ *   installAgentGuard: (agent: any, policy: (execution:any)=>any) => any,
+ *   agentEffect: (agent: any, fn: ()=>any, label?: string) => any,
+ *   pendingInboxMessages: (agent: any) => any[],
+ *   withdrawInboxMessage: (agent: any, messageId: any) => boolean,
  *   hasSkills: () => boolean,
  *   invokeSubagent: (payload: any, options?: any) => Promise<{ok:boolean, value?:any, error?:string}>,
  *   isSessionLive: (sessionId: string) => boolean|undefined,
@@ -36,14 +51,28 @@ const DEFAULT_SKILL_SOURCE = 'runtime';
  * }}
  */
 export function createHostAdapter(ctx) {
-  /** 现场软取宿主服务：没有 ctx.get 或它抛错都按「服务不在」处理。 */
-  const softGet = (name) => {
+  /**
+   * 现场探测宿主服务并保留失败原因：路由挂载要区分「get 抛错」与「服务缺失」。
+   * 每次调用重新读取 ctx.get（晚到/替换的服务立即可见），保留 ctx 作为 this；
+   * 不把 getter 或结果缓存到闭包外。
+   */
+  const probeService = (name) => {
     try {
-      return typeof ctx?.get === 'function' ? ctx.get(name) : undefined;
-    } catch {
-      return undefined;
+      const getter = ctx?.get;
+      return { ok: true, value: typeof getter === 'function' ? ctx.get(name) : undefined };
+    } catch (error) {
+      return { ok: false, error };
     }
   };
+
+  /** 单一软取端口：没有 ctx.get、它抛错或服务不在都归一 undefined；每次现场读取，不缓存。 */
+  const getService = (name) => {
+    const probe = probeService(name);
+    return probe.ok ? probe.value : undefined;
+  };
+
+  /** 既有能力方法沿用的内部软取名；与 getService 是同一份实现。 */
+  const softGet = getService;
 
   /** 日志失败不得影响调用方；按原方法名转发并保留 logger 作为 this。 */
   const writeLog = (level, msg) => {
@@ -200,6 +229,158 @@ export function createHostAdapter(ctx) {
     effect(fn, label) {
       if (typeof ctx?.effect !== 'function') throw new Error(NO_EFFECT_LIFECYCLE);
       return ctx.effect(fn, label);
+    },
+
+    /**
+     * 单一服务软取端口（业务层只把它当 env.get 消费）：每次现场读取，不缓存服务；
+     * get 缺失、服务缺失或 get 抛错一律归一 undefined（get 的 this 仍是 raw ctx）。
+     * @param {string} name
+     * @returns {any}
+     */
+    getService,
+
+    /**
+     * 订阅宿主事件：每次现场读取 ctx.on，原样传入 event/handler（同一函数引用），
+     * 保留 ctx 作为 this 与返回值；不包装、不吞 handler 的异常。
+     * 缺 ctx.on 时显式抛错（事件订阅是记忆折叠与 guard 接线的必需能力，不能静默丢）。
+     * @param {string} event
+     * @param {(...args:any[])=>any} handler
+     * @returns {any}
+     */
+    on(event, handler) {
+      if (typeof ctx?.on !== 'function') throw new Error('宿主无 on 事件订阅能力');
+      return ctx.on(event, handler);
+    },
+
+    /**
+     * 声明依赖服务并在其就绪后执行回调（本插件只用于 agents 的注入回调）。
+     * 每次现场读取 ctx.inject，保留 ctx 作为 this、原样传 names/callback 与返回值；
+     * 缺 ctx.inject 时按既有语义静默跳过，返回 undefined；ctx.inject 或回调抛错原样外传。
+     * @param {string[]} names
+     * @param {()=>any} callback
+     * @returns {any}
+     */
+    inject(names, callback) {
+      if (typeof ctx?.inject !== 'function') return undefined;
+      return ctx.inject(names, callback);
+    },
+
+    /**
+     * 把一组路由按传入顺序挂到现场软取的 webServer 上，并把各自 disposer 合并为一个清理函数。
+     * - get 缺失/无 webServer/无 register：`{registered:false, reason:'宿主无 webServer 服务'}`；
+     * - get('webServer') 抛错：`{registered:false, reason:'读取 webServer 失败：<原因>'}`；
+     * - 任一 register(ctx.effect) 抛错：`{registered:false, reason:'注册失败：<原因>'}`，不假装成功；
+     *   失败前的部分注册会回滚（逐个调用已拿到的 disposer，清理异常不影响其余清理）。
+     * - 生命周期：有 ctx.effect 时委托 `ctx.effect(register, label)`（保留 ctx 作为 this）；
+     *   没有 ctx.effect 时与旧看板注册一致直接挂载。正常卸载时合并 disposer 逐条调用、互不中断。
+     * 每次调用重新软取 webServer，晚到/替换的服务立即可见，不缓存。
+     * @param {any[]} routes
+     * @param {string} [label]
+     * @returns {{registered:boolean, reason?:string}}
+     */
+    registerRoutes(routes, label = 'mind-routes') {
+      const probe = probeService('webServer');
+      if (!probe.ok) return { registered: false, reason: `读取 webServer 失败：${errorDetail(probe.error)}` };
+      const webServer = probe.value;
+      if (!webServer) return { registered: false, reason: '宿主无 webServer 服务' };
+      let mounted = null;
+      const release = (disposers) => {
+        for (const dispose of disposers) {
+          try { dispose?.(); } catch { /* 已释放；单条清理失败不阻断其余释放 */ }
+        }
+      };
+      try {
+        if (typeof webServer.register !== 'function') return { registered: false, reason: '宿主无 webServer 服务' };
+        const register = () => {
+          const disposers = [];
+          try {
+            for (const route of routes ?? []) {
+              disposers.push(webServer.register(route));
+            }
+          } catch (error) {
+            release(disposers);
+            throw error;
+          }
+          mounted = disposers;
+          return () => release(disposers);
+        };
+        if (typeof ctx?.effect === 'function') ctx.effect(register, label);
+        else register();
+        return { registered: true };
+      } catch (error) {
+        if (mounted) {
+          release(mounted);
+          mounted = null;
+        }
+        return { registered: false, reason: `注册失败：${errorDetail(error)}` };
+      }
+    },
+
+    /**
+     * 在目标 Agent 自己的 tools 服务上安装守卫：`tools.guard(policy)`，保留 tools 作为 this，
+     * 返回宿主给的 disposer（原样返回，不包装、不缓存能力）。每次调用现场读取 agent.ctx.tools；
+     * 缺 guard 或调用抛错原样外传，由事件边界决定回滚与撤回。
+     * @param {any} agent
+     * @param {(execution:any)=>any} policy
+     * @returns {any}
+     */
+    installAgentGuard(agent, policy) {
+      const tools = agent?.ctx?.tools;
+      const guard = tools?.guard;
+      if (typeof guard !== 'function') {
+        const sessionId = agent?.session?.id ?? agent?.id ?? null;
+        throw new Error(`讨论子代理 ${sessionId} 没有 Agent 级 tools.guard`);
+      }
+      return guard.call(tools, policy);
+    },
+
+    /**
+     * 把一段清理归属到 Agent 的生命周期：有 agent.ctx.effect 时原样委托并保留 agent.ctx 作为 this；
+     * 缺 effect（或整个 agent.ctx/agent）时返回 undefined（可选能力），effect 自身抛错原样外传。
+     * 每次调用现场读取，不缓存。
+     * @param {any} agent
+     * @param {()=>any} fn
+     * @param {string} [label]
+     * @returns {any}
+     */
+    agentEffect(agent, fn, label) {
+      const agentCtx = agent?.ctx;
+      const effect = agentCtx?.effect;
+      if (typeof effect !== 'function') return undefined;
+      return effect.call(agentCtx, fn, label);
+    },
+
+    /**
+     * 读取 Agent 待处理 inbox 消息：先 nextTurn 再 nextStep，原样拼成一个数组返回；
+     * 缺 agent/inbox/队列归一空数组。属性读取抛错或队列不可迭代时原样外传——
+     * agent/created 必须因此阻断，绝不能把读取失败当成「没有待处理任务」而放行未受控子代理。
+     * 每次调用现场读取，不缓存数组或队列引用。
+     * @param {any} agent
+     * @returns {any[]}
+     */
+    pendingInboxMessages(agent) {
+      const inbox = agent?.inbox;
+      return [...(inbox?.nextTurn ?? []), ...(inbox?.nextStep ?? [])];
+    },
+
+    /**
+     * 在同一个同步窗口撤回一条待执行 inbox 消息：优先 inbox.remove(messageId)，保留 inbox 作为 this；
+     * remove 缺失或返回假值时兜底 inbox.clear()（保留 inbox 作为 this）。
+     * 缺 inbox 时返回 false 不抛；remove/clear 自身抛错原样外传，由事件 handler 捕获并 warn。
+     * @param {any} agent
+     * @param {any} messageId
+     * @returns {boolean} 是否已 remove 或已 clear
+     */
+    withdrawInboxMessage(agent, messageId) {
+      const inbox = agent?.inbox;
+      let removed = false;
+      if (typeof inbox?.remove === 'function') removed = Boolean(inbox.remove(messageId));
+      if (removed) return true;
+      if (typeof inbox?.clear === 'function') {
+        inbox.clear();
+        return true;
+      }
+      return false;
     },
 
     /**

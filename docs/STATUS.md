@@ -1,6 +1,6 @@
 # 当前状态（v3）
 
-Updated: 2026-12-16（工作流入常驻 + 账本工具改名之后）。**本文件只写代码与契约的现状；不记录任何本机运行数据——真库计数、本机路径、备份文件名、个人记忆 id 都不入库。历史见 git 与本地标签。**
+Updated: 2026-12-21（宿主适配器 Host-P0–P3 边界收口 + 文档对齐之后）。**本文件只写代码与契约的现状；不记录任何本机运行数据——真库计数、本机路径、备份文件名、个人记忆 id 都不入库。历史见 git 与本地标签。**
 
 ---
 
@@ -8,7 +8,7 @@ Updated: 2026-12-16（工作流入常驻 + 账本工具改名之后）。**本�
 
 ```
 分支 main（只保留这一条；合并前的本地状态只用本地标签保存，不入库）
-版本 3.0.0-alpha.1 · 测试全部通过（2026-12-16 实测 604 条；含 FTS、席位作用域、openIndex 结构证明、备份对账、语义增量补算、看板动作、岗位卡创建、文档修订、技能装载与工作流账本回归）
+版本 3.0.0-alpha.1 · 测试全部通过（2026-12-21 实测 727 条；含 FTS、席位作用域、openIndex 结构证明、备份对账、语义增量补算、看板动作、岗位卡创建、文档修订、技能装载、工作流账本与宿主适配器边界回归）
 schema 目标 **v27**（讨论时间线 v15/v16 + 语义通道两列 v17 + 交接契约列 v18 + v19–v23 文档层/档案候选/负信号/访问台账/技能草稿 + v24 检索分词 + v25 文档修订表/席位技能覆盖表 + v26 工作流计划/切片/路由事件三张表 + v27 b_doc_candidates 增加 title/excerpt）
 工具面 15 个名字：13 个实装 + 2 个指路空壳
   实装 remember / recall / forget / correct / status / org / intent / discussion / document / promote / report / skill_mine / work_plan
@@ -16,6 +16,8 @@ schema 目标 **v27**（讨论时间线 v15/v16 + 语义通道两列 v17 + 交�
 装配：3 段固定文本（**路由闸 mind:workflow** · 目录层 mind:catalog · 提炼指令 mind:extract）+ **5 张自产技能**
   mind-memory（记忆怎么用）· mind-org（席位与派活）· mind-workflow（接需求走的标准流程）· mind-verify（验证与取证）· mind-change-safety（改动安全与边界）
   当前上下文由 mind:catalog 确定性提供；recall search/continue 由模型理解意图后按需调用
+宿主边界（Host-P0–P3）：Cordis 原始 ctx 访问只在 src/host/**；src/index.js 代码里 ctx 只剩 apply(ctx) 入参与 createHostAdapter(ctx)。createHostAdapter(ctx) 集中 18 项能力：工具/提示段/技能/Host 命令/路由注册、effect 与 Agent 生命周期、日志、服务软取 getService、事件 on/inject、派活 invokeSubagent、会话活性/Agent 列表、Agent 级只读 guard 与 inbox 读写撤回。board.js 只收适配层端口、不接触 ctx；discussion-readonly.js 只留纯解析与 guard 策略。派活协议唯一适配入口是 src/host/delegate.js；工具返回的 ContentBlock[] 契约在 src/host/tool-contract.js。
+残留耦合（未在本批迁移）：caller.js 读调用参数里的会话身份；skill-view.js 深层读 session/workingDirectory/tools/skills/toolExecHosts 的服务对象形状；看板动作与事件载荷仍读宿主对象字段。
 运行边界：工具与装配有自动化测试覆盖；真实宿主装载、真实 GUI 点击等本机验收结论只留本机，不写进仓库
 ```
 
@@ -44,22 +46,24 @@ schema 目标 **v27**（讨论时间线 v15/v16 + 语义通道两列 v17 + 交�
 | 档案候选（v20） | 会话结束按关键词/篇幅留一条"待归档"提示；只是提醒，不生成文档 |
 | 技能沉淀（v23） | `skill_mine`：lesson/method → SKILL.md 草稿 → 确认后才写 `~/.dsh/skills/`，已存在拒绝覆盖 |
 | 跨 scope 升级（v21） | `promote` 三动作（升级/撤回/不适用）；post 由成员定、project 由 owner、org 仅 Lead；"不适用"是席位级负信号 |
-| 语义通道（v17） | `embed.js` 可选：只认 `MIND_EMBED_ENDPOINT/MODEL`，缺省完全走词面；命中与 bm25 用 RRF(k=60) 融合，不配 provider 时零开销。2026-12-15 用仓内种子集 + 本地 512 维中文模型实测（`eval.mjs --vector`，阈值 0.5）：Recall@5 0.882→**0.941**、MRR@10 0.853→**0.912**、paraphrase 6/8→**7/8**，误召回 0.333 不变、串项目 0；阈值 0.4 会把误召回升到 0.667，0.6 起收益消失，故保持 0.5。**向量新鲜度（2026-12-15）**：remember/correct/promote 成功后后台增量补算（`embedItems`）；合并改正文会清空旧向量，provider 等待期间内容再变则不写回过期响应；启动回填 + 每 5 分钟重试失败/遗漏（`createEmbeddingScheduler`）；失败不影响写入、查询退回词面并记日志，`status` 返回 `embedding{enabled,model,active,pending,lastSuccessAt,lastError,...}` 供观测 |
+| 语义通道（v17） | `embed.js` 可选：只认 `MIND_EMBED_ENDPOINT/MODEL`（可选 `MIND_EMBED_KEY` 鉴权），缺省完全走词面；命中与 bm25 用 RRF(k=60) 融合，不配 provider 时零开销。2026-12-15 用仓内种子集 + 本地 512 维中文模型实测（`eval.mjs --vector`，阈值 0.5）：Recall@5 0.882→**0.941**、MRR@10 0.853→**0.912**、paraphrase 6/8→**7/8**，误召回 0.333 不变、串项目 0；阈值 0.4 会把误召回升到 0.667，0.6 起收益消失，故保持 0.5。**向量新鲜度（2026-12-15）**：remember/correct/promote 成功后后台增量补算（`embedItems`）；合并改正文会清空旧向量，provider 等待期间内容再变则不写回过期响应；启动回填 + 每 5 分钟重试失败/遗漏（`createEmbeddingScheduler`）；失败不影响写入、查询退回词面并记日志，`status` 返回 `embedding{enabled,model,active,pending,lastSuccessAt,lastError,...}` 供观测 |
 | 访问台账（v22） | 召回命中留痕（同 item+session 一分钟一次）；`status` 报被多席位看过的条目；`recall cross_seat` 要 reason、只回标题、上限 5 |
 | 每轮标题层 | `turn-context.js` 只在**有用户原话**时给标题，收窄到当前项目 + org，太短或零命中不注入——与 memory-spec §六「top-20 每轮注入」不是同一件事 |
 | 节点汇报 / 巩固体检 | `report` 只按节点（立项/方案/交卷/验收/阻塞/结项）与待拍板清单，不做日报；`maintain` 装配时只读体检，`scripts/maintain.mjs` 管周期 |
 | 交接契约（v18） | `project_handoff` 可带五段 JSON（决策/假设/未决/风险/影响面），续接读回；同一 `b_projects` 行，不加五列 |
 | 判重保护 | 标题里数值或拉丁词不同 ⇒ 判为两条断言，不合并（参数被改值不再被吞） |
 | 备份对账（2026-12-15） | `AUTHORITY_TABLES` 扩到 18 张：v19–v23 的 `b_docs` / `b_doc_candidates` / `b_not_applicable` / `b_access_log` / `b_skill_drafts`、v25 的 `b_doc_revisions` / `b_seat_skill_overrides` 与 v26 的 `b_work_plans` / `b_work_slices` / `b_work_route_events` 也源库与备份逐项比行数，缺表/缺一侧仍报错或明示"不适用"；`b_docs_fts` 是 `b_docs` 的派生索引，不单列 |
-| 工作流路由账本（2026-12-15） | 新增认证工具 `workflow`（仅根 Lead）与账本：Work Plan（目标/档位/切片）+ 切片路由（self 需 M0 理由；delegate 需交付/写域/验收/角色）+ 路由事件；`assign` 只允许 seat/subagent 且校验独立评审；`complete` 要结果与证据、delegate 需独立 reviewer；`fallback` 显式记录降级并仍要独立评审；`escalate`/`add_slice` 支持动态升级并保留历史/revision；`progress` 记录 satisfied/in_loop/progressing，连续停滞触发自动 replan（有 max_stalls/max_resets，超限 blocked）；`promote` 支持 M2 立项；`close` 前校验切片完成与 gaps。内建 `mind-workflow` 改为“先判定→定边界→缺岗位/席位/子代理先创建→派单→独立验收”的顺序；看板总览新增只读「工作流路由」面板展示承接/评审/缺口/进度与降级 |
+| 工作流路由账本（2026-12-15） | 新增认证工具 `workflow`（仅根 Lead；2026-12-16 改名 `work_plan`）与账本：Work Plan（目标/档位/切片）+ 切片路由（self 需 M0 理由；delegate 需交付/写域/验收/角色）+ 路由事件；`assign` 只允许 seat/subagent 且校验独立评审；`complete` 要结果与证据、delegate 需独立 reviewer；`fallback` 显式记录降级并仍要独立评审；`escalate`/`add_slice` 支持动态升级并保留历史/revision；`progress` 记录 satisfied/in_loop/progressing，连续停滞触发自动 replan（有 max_stalls/max_resets，超限 blocked）；`promote` 支持 M2 立项；`close` 前校验切片完成与 gaps。内建 `mind-workflow` 改为“先判定→定边界→缺岗位/席位/子代理先创建→派单→独立验收”的顺序；看板总览新增只读「工作流路由」面板展示承接/评审/缺口/进度与降级 |
 | 版本线重排兼容（2026-12-15） | 合并前的本地线把 v16–v21 用作语义列/交接/文档层等，没有讨论表；合并后从这些版本升级会跳过 v14→v15 建表。`openIndex` 现在对 ≥16 且 ≤当前版本且缺讨论表的库幂等补 `DDL_DISCUSSION`（含 `attempt` 列与当前唯一索引）；已到 v23 但缺表的库再次打开也自愈；其余缺项仍由结构证明拒绝 |
-| 心智看板 UI 重做（2026-12-15） | 四屏（总览 / 讨论 / 记忆 / 组织）改用宿主原生主题变量与卡片层级；总览按待办优先，验收通过 / 打回 / 重开经认证 `mind-board` Host 命令写入（复用 `closeIntent`/`reopenIntent` 与 Lead/owner 判定，打回必填理由）；记忆页支持标题搜索（只读快照 `?q=`）与类型/范围前端筛选及详情展开；讨论页保留原多选/只读/游标契约；无鉴权路由仍只有 GET `/mind-board/snapshot` |
+| 心智看板 UI 重做（2026-12-15） | 原四屏（总览 / 讨论 / 记忆 / 组织；后增档案、技能两屏，现共六屏）改用宿主原生主题变量与卡片层级；总览按待办优先，验收通过 / 打回 / 重开经认证 `mind-board` Host 命令写入（复用 `closeIntent`/`reopenIntent` 与 Lead/owner 判定，打回必填理由）；记忆页支持标题搜索（只读快照 `?q=`）与类型/范围前端筛选及详情展开；讨论页保留原多选/只读/游标契约；无鉴权路由仍只有 GET `/mind-board/snapshot` |
 | 内建派活规则与决策表（2026-12-15） | 运行时技能 `mind-workflow` / `mind-org` 对所有用户给出派活优先决策表：G1 清晰度 → G2 写域冲突 → D1 M2 立项 → D2 M1 派席位 → D3 M1 派子代理 → D4 M0 自己做（须同时满足全部条件并先写例外理由）→ G3 缺能力兜底 → G4 执行中复判；统一记录路由、写域、验收证据与回退。新增 `org post_create`（仅根 Lead）：按模板创建岗位卡、校验必填与 id、同名/同 id 拒绝覆盖、写后立即 `indexPosts` 重扫并落库；缺技能只标待复验/缺技能，不谎称 ready。规则在插件内建技能与工具里，不依赖某个用户保存偏好 |
 | 内建通用技能与技能清单提示（2026-12-15） | 新增两张运行时技能：`mind-verify`（先复现、真命令/退出码、负控、分层、真实最小用户操作、未验证边界）与 `mind-change-safety`（改动前查状态、权威数据先备份、删除覆盖先核实、高危动作要明确授权、外部内容不可信、留回退点、并行写隔离）；共 5 张内建技能。派活首条消息新增岗位卡引用技能 id 清单与“先用宿主技能工具按需读取，读不到就报告”指令（`loadPostSkills` 投影读取，不内嵌技能正文）；无技能引用时不写空清单 |
-
 | 归档候选可提取草稿（2026-12-16） | v27：b_doc_candidates 新增 title/excerpt；新候选在会话触发时从会话摘取标题/用户请求/助手正文（仅 text block，排除 reasoning/tool-call）；老候选首次点「据此新建」时从本机会话存储（jsonl 或首尾相接多 frame zstd）提取并回填，再打开预填编辑器；看板候选列表显示标题/摘要，保存文档时带 candidate_id 自动标记候选 done；提取不到会话正文时返回可读错误，不静默改为空白 |
 | 工作流入常驻与账本工具改名（2026-12-16） | `systemPrompt` 新增静态段 `mind:workflow`（order 45，排在 `mind:catalog` / `mind:extract` 之前）：每轮常驻「接到需求先过 Lead 路由闸」——问建议只回答但仍按 Lead 口径给判断 / 边界与验收判据 / 承接建议 / 待拍板项；授权执行先看控制面；默认派活；自己做要过 M0 闸并先写例外理由；先记账再动手；点名「跳过路由直接自己下场」「给出方案又顺势说我来做」两种反模式；`header.origin === 'subagent'` 不注入。`mind-workflow` 技能保留为细则手册并修正「问建议」口径。账本工具 `workflow` 改名 `work_plan`：宿主编排器已占用 `workflow`，插件同名工具在真实工具面被遮蔽；测试断言不再注册 `workflow` |
-| 档案候选、修订回滚与技能纳管（2026-12-15） | 看板「档案」页接入 _doc_candidates 待归档候选（据此新建 / 忽略，保存时自动标 done），可见历史版本正文并一键恢复（恢复前内容继续入修订表，FTS 同步）；支持手动删除文档（编辑区二次确认，删除前当前版本完整写入 b_doc_revisions 审计快照，FTS 同步移除）；「技能」页扫描宿主技能目录中已有 SKILL.md，可纳入 _skill_drafts 管理（状态 accepted，不重写文件）；org project_bootstrap（仅根 Lead）一步创建岗位卡（缺时可建）+ 负责人席位 + M2 项目开立，可幂等重入 || 档案/技能管理面板（2026-12-15） | 看板新增「档案」「技能」两屏；读写正文与写操作走宿主 `auth:'required'` 的 POST `/mind-board/action` 认证路由（仅 root Lead；不写会话日志，替代原会污染会话区的 slash 命令调用；`mind-board` agent 命令保留兼容），快照仍只读且只带元数据：文档按 id 手动编辑（保留 id/owner/scope，旧版本写 b_doc_revisions，FTS 同步）；技能草稿手动新建/编辑/导出/删除（内建名只读、同名拒绝、导出已存在拒绝覆盖、改已导出先备份并同步 SKILL.md、仍被引用拒绝删除）；岗位级技能装载卸载写回岗位卡 `## 技能` 并备份旧卡+重扫；席位级采用继承+覆盖（b_seat_skill_overrides：追加/停用/恢复继承），有效技能投影到 b_skill_refs 并参与 seatStatus 就绪判定；快照新增 docs/skills 元数据，不吐正文 |
+| 档案候选、修订回滚与技能纳管（2026-12-15） | 看板「档案」页接入 b_doc_candidates 待归档候选（据此新建 / 忽略，保存时自动标 done），可见历史版本正文并一键恢复（恢复前内容继续入修订表，FTS 同步）；支持手动删除文档（编辑区二次确认，删除前当前版本完整写入 b_doc_revisions 审计快照，FTS 同步移除）；「技能」页扫描宿主技能目录中已有 SKILL.md，可纳入 b_skill_drafts 管理（状态 accepted，不重写文件）；org project_bootstrap（仅根 Lead）一步创建岗位卡（缺时可建）+ 负责人席位 + M2 项目开立，可幂等重入 |
+| 档案/技能管理面板（2026-12-15） | 看板新增「档案」「技能」两屏；读写正文与写操作走宿主 `auth:'required'` 的 POST `/mind-board/action` 认证路由（仅 root Lead；不写会话日志，替代原会污染会话区的 slash 命令调用；`mind-board` agent 命令保留兼容），快照仍只读且只带元数据：文档按 id 手动编辑（保留 id/owner/scope，旧版本写 b_doc_revisions，FTS 同步）；技能草稿手动新建/编辑/导出/删除（内建名只读、同名拒绝、导出已存在拒绝覆盖、改已导出先备份并同步 SKILL.md、仍被引用拒绝删除）；岗位级技能装载卸载写回岗位卡 `## 技能` 并备份旧卡+重扫；席位级采用继承+覆盖（b_seat_skill_overrides：追加/停用/恢复继承），有效技能投影到 b_skill_refs 并参与 seatStatus 就绪判定；快照新增 docs/skills 元数据，不吐正文 |
+| 宿主适配器收口（Host-P0–P3，2026-12-16→21） | 宿主接触面集中到 `src/host/`：`src/host/index.js` 的 `createHostAdapter(ctx)` 只暴露 18 项能力（工具/提示段/技能/Host 命令/路由注册、effect 与 Agent 生命周期、日志、服务软取 `getService`、事件 `on`/`inject`、派活 `invokeSubagent`、会话活性/Agent 列表、Agent 级只读 guard 与 inbox 读写撤回），不泄漏 raw ctx/get；`src/index.js` 去注释后 `ctx` 只剩 `apply(ctx)` 与 `createHostAdapter(ctx)`，`env.get` 用 `host.getService`；`board.js` 只收 `{registerRoutes,getService,…}` 端口、不接收也不接触 `ctx`，看板双路由及 405/403/413/400 语义保持；`discussion-readonly.js` 只留纯解析与 guard 策略；原始 ctx 成员访问与 `agent.ctx`/`agent.inbox` 访问只在 `src/host/**`（静态不变式 + 生产入口回归）。残留：`caller.js` 读调用参数会话身份；`skill-view.js` 的 session/workingDirectory/tools/skills/toolExecHosts 深层形状读取；看板动作与事件载荷的宿主对象字段（未在本批迁移）。 |
+| 会话级技能核验与负责人恢复（2026-12-17） | 根会话 `org reindex` 后按当前 Agent、工作目录与执行主机查宿主合并技能（模型调用权限、可见目录、定义可加载），岗位默认技能叠加席位增减项；blocked/pending/unverified 按序压过就绪，负责人未就绪时不开立/重开/派发，正式动作重新核验；详见 README「岗位技能核验与负责人恢复」 |
 
 > **不要在这个文件里追加新的流水节。** 每次施工的完整过程写在提交 message 里；
 > 这里只保留"现在是什么样"。要看某次为什么这么决定，用 `git log -S` 或 `git show`。
@@ -98,7 +102,7 @@ schema 目标 **v27**（讨论时间线 v15/v16 + 语义通道两列 v17 + 交�
 
 | 蓝图里的东西 | 为什么不做 | 依据 |
 |---|---|---|
-| **能力库**（宿主技能那一层） | **不建自有技能目录**：内容以运行时技能登记进宿主的 `ctx.skills`（`src/skills.js` 三张卡）；v3 只对岗位卡里的技能引用做"还在不在"的校验（`b_skill_refs`） | `README.md` 二；`@deepseek-ai/dsh-skill` 的 `SkillRegistry.register()` |
+| **能力库**（宿主技能那一层） | **不建自有技能目录**：内容以运行时技能登记进宿主的 `ctx.skills`（`src/skills.js` 五张卡）；v3 只对岗位卡里的技能引用做"还在不在"的校验（`b_skill_refs`） | `README.md` 二；`@deepseek-ai/dsh-skill` 的 `SkillRegistry.register()` |
 | 知识的**运行时动态注册** | 工具执行器住宿主的 `ctx.tools` / MCP；全仓只有一处 `ctx.tools.register`，没有"按需造工具再注册"的路 | `README.md`「自制脚本 + 用法卡，不动态注册」 |
 | 会审/debate、预算账本、审批 UI、宪章、岗位模板库、绩效考勤、指标型仪表盘、组织拓扑图、主题皮肤 | 判据一句话：**加进来是为了证明什么？答不上来就不做** | `README.md`「永远不做」（这份清单里**没有**"技能/工具"那一条） |
 
@@ -106,9 +110,9 @@ schema 目标 **v27**（讨论时间线 v15/v16 + 语义通道两列 v17 + 交�
 
 | 缺口 | 现在为什么不做 |
 |---|---|
-| **工具库的「用法卡」这半边** | `tools/` 下的脚本还没有一张把它们写成可复用做法的卡；三张技能卡管的是记忆 / 组织 / 流程的**规矩**，不是脚本用法 |
+| **工具库的「用法卡」这半边** | `tools/` 下的脚本还没有一张把它们写成可复用做法的卡；五张技能卡管的是记忆 / 组织 / 流程 / 验证 / 改动安全的**规矩**，不是脚本用法 |
 | **知识库的形态没定义** | 已由 v19 文档层回答：整篇 PRD/方案/纪要走 `b_docs`（独立 FTS），一条断言仍走 `b_items`。**仍未做的**是"哪段该进文档"的判定——候选只按关键词/篇幅提醒，不自动成文 |
-| 召回语义（只有词面 bigram） | 语义通道已落地（v17，`embed.js`）但**默认关闭**：不配 `MIND_EMBED_ENDPOINT/MODEL` 就完全走词面。缺的是真实 provider 上的增益与成本数据，不是代码骨架 |
+| 召回语义（默认仅词面 bigram，语义通道可选） | 语义通道已落地（v17，`embed.js`）但**默认关闭**：不配 `MIND_EMBED_ENDPOINT/MODEL`（及可选 `MIND_EMBED_KEY`）就完全走词面。缺的是真实 provider 上的增益与成本数据，不是代码骨架 |
 | 自动提炼与冲突归因 | P5 已有只读体检与可见待办；后台自动提炼、冲突归因和自动处置仍不实现，先让模型看到真实健康问题 |
 | 低信息输入的交接与澄清 | P8b 已独立复核，专用缺交接场景只问一个关键澄清；仍需积累自然缺交接项目、后续回答与其他措辞样本，不做句式路由 |
 | 记忆可见性的安全边界 | P3 已收口任务动作与席位绑定活性；但 scope 仍是检索过滤，显式 member/projects/ids 不能被当成安全授权 |

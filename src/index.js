@@ -47,7 +47,7 @@ import { executeDiscussion } from './discussions.js';
 import { toolOutput as out } from './host/tool-contract.js';
 import { checkSubagentContext, createHostAdapter } from './host/index.js';
 import {
-  discussionIntentFromMessage, discussionIntentFromPendingInbox, discussionReadOnlyGuard,
+  discussionIntentFromMessage, discussionIntentFromPendingMessages, discussionReadOnlyGuard,
 } from './discussion-readonly.js';
 
 export const name = 'dsh-mind';
@@ -55,7 +55,7 @@ export const name = 'dsh-mind';
  * 依赖的服务。
  *
  * ⚠ **`webServer` 必须在这里声明**：看板那条 `/mind-board/snapshot` 路由要经过它。
- * 宿主对**未 inject 的服务** `ctx.get()` 拿不到东西（这个项目栽过一次：`ctx.agent` 硬访问
+ * 宿主对**未 inject 的服务**软取拿不到东西（这个项目栽过一次：硬访问未 inject 的服务
  * 直接抛 `cannot get property … without inject`），所以不写 `inject` 就等于"看板永远挂不上"，
  * 而且不报错——只会静默地走 `registerBoardRoute` 的"宿主无 webServer"分支。
  *
@@ -67,15 +67,14 @@ export const inject = ['tools', 'webServer'];
 /**
  * 索引库路径。
  *
- * 之前的写法是 `ctx.profileDir ?? process.cwd()` ——**两个都不对**：
+ * 之前直接读宿主的 `profileDir` 或退回 `process.cwd()` ——**两个都不对**：
  * - cordis 的 Context 根本没有 `profileDir` 这个属性（我编的）
  * - 退到 `process.cwd()` 会落到 dsh 进程的启动目录，不可预测
  *
  * 改成 dsh 的约定位置 `~/.dsh/mind-data/`——v1.10 的数据也在这儿，将来迁移正好对上。
- * @param {any} ctx
  * @returns {string}
  */
-function dbPath(ctx) {
+function dbPath() {
   if (process.env.MIND_INDEX_DB) return process.env.MIND_INDEX_DB;
   const home = process.env.DSH_HOME ?? `${homedir()}/.dsh`;
   return `${home}/mind-data/mind-index.db`;
@@ -1303,7 +1302,7 @@ export function apply(ctx) {
   // 但所有记忆在重启后归零。那正是「静默失败」。
   //
   // 口径与组织模块一致：**引用不存在 → 报错，不降级**。
-  const indexPath = dbPath(ctx);
+  const indexPath = dbPath();
   try {
     mkdirSync(dirname(indexPath), { recursive: true });
     db = openIndex(indexPath);
@@ -1335,7 +1334,7 @@ export function apply(ctx) {
     } else {
       log.info('[mind] 语义通道未配置（MIND_EMBED_ENDPOINT/MODEL 为空），召回走词面');
     }
-    registerMind(ctx, host, db, indexPath, embeddingScheduler);
+    registerMind(host, db, indexPath, embeddingScheduler);
   } catch (error) {
     // 装配同步失败也走同一条清理路径；宿主随后再卸载不会重复关库。
     const warn = (e) => log.warn(`[mind] 装配回滚失败：${e?.message ?? e}`);
@@ -1344,7 +1343,7 @@ export function apply(ctx) {
   }
 }
 
-function registerMind(ctx, host, db, indexPath, embeddingScheduler) {
+function registerMind(host, db, indexPath, embeddingScheduler) {
   const { log } = host;
   // ── 巩固体检：装配时跑一次，**只报告不改库**（见 src/maintain.js）──
   // 真正的周期执行在 `scripts/maintain.mjs`（挂系统计划任务）；这里只是让"有没有积压"
@@ -1366,8 +1365,8 @@ function registerMind(ctx, host, db, indexPath, embeddingScheduler) {
   const hasSkills = host.hasSkills();
 
   const env = {
-    // `agents` 只能软取：未 inject 的服务硬访问会抛 `cannot get property … without inject`
-    get: (n) => { try { return typeof ctx.get === 'function' ? ctx.get(n) : undefined; } catch { return undefined; } },
+    // 可选宿主服务统一经适配层的单一软取端口：每次现场读取、不缓存，这里不另建闭包。
+    get: host.getService,
     log: (m) => log.warn(m),
     embed: embeddingScheduler,
     // 讨论等业务只拿能力端口，不直接接触宿主服务（函数闭包不依赖 this，可解构调用）。
@@ -1455,13 +1454,13 @@ function registerMind(ctx, host, db, indexPath, embeddingScheduler) {
   void refreshPosts();
 
   // 系统提示段：目录层（我知道有多少存货）。这一层一轮不变，吃满前缀缓存。
-  // ⚠ 必须用 ctx.get() 软取：cordis 对未 inject 的服务是**硬访问即抛错**
+  // ⚠ 必须用适配层软取：cordis 对未 inject 的服务是**硬访问即抛错**
   //   （`cannot get property "systemPrompt" without inject`）。
   //   而 systemPrompt 对我们是可选的，不该因为它没装就让整个插件不加载。
   if (hasSkills) {
     try { noteSkillsSeen(db); } catch { /* 只是个标记，写失败不影响装配 */ }
   }
-  // 自产技能（能力库）：登记进宿主 `ctx.skills`，不是自己建一套技能目录。
+  // 自产技能（能力库）：登记进宿主的 skills 服务，不是自己建一套技能目录。
   // 见 `src/skills.js` 顶部「为什么用运行时注册而不是 .dsh/skills/」。
   // ⚠ **不挂在 `if (hasSkills)` 下面**：那是 `apply()` 那一拍的快照，而 `dsh-skill` 完全可能
   //   晚于本插件加载。挂在快照下面 = 迟到的技能服务永远拿不到这两张卡，而且没有任何信号。
@@ -1478,7 +1477,9 @@ function registerMind(ctx, host, db, indexPath, embeddingScheduler) {
   // **不碰 `/api`**——那条通道被 `dsh-api-*` 官方插件占着，一个通道只容一个拦截器。
   // 失败不许让插件不加载：看板是补充，记忆才是主功能。
   try {
-    const r = registerBoardRoute(ctx, db, {
+    const r = registerBoardRoute(db, {
+      registerRoutes: host.registerRoutes,
+      getService: host.getService,
       isSessionLive: (id) => host.isSessionLive(id),
       // 会话只用来选技能视图，绝不替换 webServer 认证出的操作者。
       skillViewFor: id => boardSkillView(env, id),
@@ -1563,18 +1564,22 @@ function registerMind(ctx, host, db, indexPath, embeddingScheduler) {
       "SELECT 1 AS x FROM b_project_discussion WHERE intent_id = ? AND kind = 'dispatch' LIMIT 1",
     ).get(intentId);
     if (!linked) return;
-    const guard = agent?.ctx?.tools?.guard;
-    if (typeof guard !== 'function') throw new Error(`讨论子代理 ${sessionId} 没有 Agent 级 tools.guard`);
-    const dispose = guard.call(agent.ctx.tools, discussionReadOnlyGuard(intentId));
+    const dispose = host.installAgentGuard(agent, discussionReadOnlyGuard(intentId));
     readOnlyGuards.set(sessionId, dispose);
     const release = () => {
       if (readOnlyGuards.get(sessionId) !== dispose) return;
       readOnlyGuards.delete(sessionId);
       dispose();
     };
-    // 两个所有者都能拆：Agent 销毁或本插件卸载都不留权限副作用。
-    agent.ctx.effect?.(() => release, 'mind-discussion-readonly');
-    ctx.effect(() => release, 'mind-discussion-readonly');
+    try {
+      // 两个所有者都能拆：Agent 销毁或本插件卸载都不留权限副作用。
+      host.agentEffect(agent, () => release, 'mind-discussion-readonly');
+      host.effect(() => release, 'mind-discussion-readonly');
+    } catch (error) {
+      // 任一侧生命周期登记失败都立即撤掉已装 guard，再把原错交给事件边界回滚。
+      try { release(); } catch { /* 保留原始登记错误 */ }
+      throw error;
+    }
     log.info(`[mind] 讨论子代理只读 guard 已接线：${intentId}`);
   }
   function restoreDiscussionGuard(agent) {
@@ -1585,10 +1590,10 @@ function registerMind(ctx, host, db, indexPath, embeddingScheduler) {
       JOIN b_intents i ON i.id = d.intent_id
       WHERE i.child_session_id = ? AND d.kind = 'dispatch' ORDER BY d.seq DESC LIMIT 1
     `).get(sessionId);
-    const intentId = persisted?.intent_id ?? discussionIntentFromPendingInbox(agent);
+    const intentId = persisted?.intent_id ?? discussionIntentFromPendingMessages(host.pendingInboxMessages(agent));
     if (intentId) installDiscussionGuard(agent, intentId);
   }
-  ctx.on('agent/inbox/inserted', (payload) => {
+  host.on('agent/inbox/inserted', (payload) => {
     let intentId = null;
     try {
       intentId = discussionIntentFromMessage(payload?.message);
@@ -1600,15 +1605,13 @@ function registerMind(ctx, host, db, indexPath, embeddingScheduler) {
       // emit 会吞 listener 异常，不能靠 throw；宿主在 emit 后仍 wakeDriver()。
       // 必须在同一同步窗口撤回消息；remove 未命中时用宿主 clear 清掉待执行项。
       try {
-        const inbox = payload?.agent?.inbox;
-        const removed = inbox?.remove?.(payload?.message?.id);
-        if (!removed && typeof inbox?.clear === 'function') inbox.clear();
+        host.withdrawInboxMessage(payload?.agent, payload?.message?.id);
       } catch (removeError) {
         log.warn(`[mind] 讨论消息撤回失败：${removeError?.message ?? removeError}`);
       }
     }
   });
-  ctx.on('agent/created', (payload) => {
+  host.on('agent/created', (payload) => {
     try {
       restoreDiscussionGuard(payload?.agent);
     } catch (e) {
@@ -1617,15 +1620,13 @@ function registerMind(ctx, host, db, indexPath, embeddingScheduler) {
     }
   });
   // 插件重载不会给现存 Agent 再发 created；依赖激活时扫描一次真实注册表。
-  if (typeof ctx.inject === 'function') {
-    ctx.inject(['agents'], () => {
-      for (const agent of host.listAgents()) restoreDiscussionGuard(agent);
-    });
-  }
+  host.inject(['agents'], () => {
+    for (const agent of host.listAgents()) restoreDiscussionGuard(agent);
+  });
 
   // 活指针与生命周期绑定：agent 销毁时只清理该会话持有的活跃席位绑定。
   // 归档席位和任务保持原样；无法取到会话 id 时不清，避免误伤别人的绑定。
-  ctx.on('agent/disposed', (payload) => {
+  host.on('agent/disposed', (payload) => {
     try {
       forgetSkillScope(env, payload?.agent);
       skillEpoch(db).delete(payload?.agent?.session);
@@ -1645,7 +1646,7 @@ function registerMind(ctx, host, db, indexPath, embeddingScheduler) {
   // mind:catalog 中提供；模型先理解意图，再通过受约束的 recall 工具取详情。
 
   // 订阅会话事件流，增量折叠进索引。只认 mind/* 类型。
-  ctx.on('session/event', (session, event) => {
+  host.on('session/event', (session, event) => {
     if (event?.type === 'workspace-root/change' || (event?.type === 'user/message' && event.data?.source?.kind === 'skill-catalog')) {
       skillEpoch(db).delete(session);
     }
@@ -1686,8 +1687,8 @@ function registerMind(ctx, host, db, indexPath, embeddingScheduler) {
 
   // 技能失效通知：宿主技能增删改后发 skills/change。
   // ⚠ 不用 inject: ['skills'] ——没装 dsh-skill 的 profile 会整个插件不加载；
-  //    需要技能服务时用 ctx.get('skills') 软取。
-  ctx.on('skills/change', () => {
+  //    需要技能服务时用适配层的软取端口。
+  host.on('skills/change', () => {
     // 这条 handler 会在任何时刻触发，**包括 db 已被 effect 关掉之后**。
     // 和 session/event 那条同一标准：不许抛。
     try {

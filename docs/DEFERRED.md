@@ -1,39 +1,30 @@
 # 已延期 / 已接受的事项（带重开条件）
 
-> 写于 2026-11-30，组织层第一次闭环跑通之后；2026-12-03 复核并移除已解决的 pinned / abandoned 条目。
+> 写于 2026-11-30，组织层第一次闭环跑通之后；2026-12-03 复核并移除已解决的 pinned / abandoned 条目；2026-12-21 复核，把已由后续提交解决的条目改为现状并保留重开条件。
 > 规则：**每条只写"现在为什么不做"和"什么条件下重开"**，不写待办清单式的愿望。
 
-## 一、主路授权（`child_session_id`）——**已接受现状**
+## 一、主路授权（`child_session_id`）——**已由绑定回填解决**
 
-- **2026-12-01 P0 更新**：子代理可用派活首条消息的 `seat_id + intent id + token` 完成 `org bind`；绑定后由当前责任席位以 `auth='seat'` 跨 root 交卷。`close` 已收窄为当前根会话 Lead，新的根会话自然接管处置权；不再需要用旧 root id 永久限制验收。
-- **历史事实**：宿主 `subagent` 工具未回传会话 id，`child_session_id` 因此为空。
-- **后果**：交卷主路（`callerSessionId === child_session_id`）在生产上不可用；**口令备路 `submit_token` 是实际生效的那条**，`submit_auth` 记录是哪条。
-- **`submit_auth` 的正确读法**（覆盖旧口径）：全是 `token` **且** `child_session_id` 全为 NULL ⇒ **环境事实，不是实现缺陷**，不要据此删掉主路。
-  ⚠ **本条权威在代码里**：`src/intents.js` 的 `submitIntent` JSDoc（读这条 SQL 的人就在那儿看列）。**本文只做索引**——两处措辞若不一致，以代码注释为准，并回来改这里。
-  只有"`token` 与 `session` 混着出现"才说明主路在部分路径上活着。
-- **重开条件**：子会话头可包含 `parentSession` 和 `origin:'subagent'`，可通过前者核对派发方会话。
-  ⇒ 恢复主路**不需要事件认领、不需要并发判据**：交卷时读调用方会话的 `header.parentSession`，与"该任务的派发方会话"比一次即可。**代价是 `b_intents` 加一列 `parent_session_id`（schema v10）。**
-  ⚠ **不许**用"探针字段前后 diff"这种办法：原 `host-probe` 的 `sessionsSeen` 诊断字段已随 2026-12-16 P0 整体移除，不要再引入同类探针字段，更不要把它变成依赖——那会是 `checked_at` 的第二次。
-  ⚠ `parentSession` 只出现在**有父的会话**上（根会话没有这个键），所以判据必须写成"**存在且相等**"，不能写成反向的 `!==`。
-- **原延期理由已结束**：token 备路已验证；P0 已补 seat 交卷与根会话验收，不再等待“出现用户”才收权限。
-- **而且"会话 id 主路"并不比 token 更强**（2026-11-30 追加）：同一 Lead 连续派两条任务时，两个子会话的 `header.parentSession` **都是这个 Lead**，仅凭父会话无法区分两项任务。
-  而 `submit_token` **是每任务一串**，天然不串。**所以在"谁的活谁交"这件事上，token 实际比会话 id 更准。**
-  ⇒ **该旧方向已被 P0 替换**：`close` 直接校验当前调用方是根会话，避免旧 root 失效后无法验收；交卷仍保留逐任务 token，并新增绑定责任席位路径。
+- **现状**：派发回执仍不含子会话 id（`delegate` 回执 `child:null`），所以“回执直接给出子会话 id”并不存在；但子代理按首条消息完成 `org bind` 后，绑定在同一事务回填真实 `child_session_id`（`src/index.js` 的 bind 分支），之后不带 token 交卷可按 `auth='session'` 通过；`org bind` 的 `seat_id + intent id + token`/根会话路径仍是授权依据。
+- **`submit_auth` 的正确读法**：可能是 `session`（绑定回填后的子会话主路）、`owner`（项目负责人汇总）、`seat`（责任席位跨 root）或 `token`（一次性备路）之一。不要用“全是 token 且 `child_session_id` 全 NULL”推断主路缺陷——那是旧环境或未绑定样本的事实。⚠ 权威在 `src/intents.js` 的 `submitIntent` JSDoc，本文只做索引。
+- **验收权限现状**：任一 Lead 根窗口可验收/打回/取消；已绑定活跃的项目 owner 席位可验收/打回本项目其他成员提交，但 owner 自交或本席位任务不能自审；`cancelled` 仅 Lead。
+- **不再实施的原方向**：不需要 `b_intents.parent_session_id`，也不需要重引入 `host-probe` 一类探针字段（已随 Host-P0 移除，不要把它变成依赖）。
+- **重开条件**：若未来需要在 `org bind` 之前就观测“已派发、目标会话尚无事件”，才需请宿主在派发回执里返回子会话 id；在此之前只做绑定后的关联与观测。
 
 ## 二、「已派发、目标会话尚无事件」告警——**未实现（有意）**
 
-- 判据需要 `child_session_id`，而它是 NULL ⇒ 该告警**上线即死**。
-- **重开条件**：同第一节——先能拿到子会话 id。
+- **现状**：`child_session_id` 只在 `org bind` 成功后回填；绑定前没有权威子会话 id，不能按“尚无事件”告警。
+- **重开条件**：宿主派发回执直接返回子会话 id，或出现绑定前的真实观测需求并能拿到该 id；届时再定判据。
 
 ## 三、其余已接受项
 
 | 项 | 现状 | 重开条件 |
 |---|---|---|
-| `closed_at` 只写不读 | 无消费者 | `intent list` 需要按完成时间排序时 |
-| `tool_verify_at` 空列 | 无写入入口，`expired` 不降级 | 出现"工具过期"的真实场景 |
-| 自动提炼与 `maturity` 自运转 | 已有真实 `derived_from` 与 pinned 入口，但仍靠模型在对话内主动建边；没有后台对齐、冲突归因和定期体检 | 有稳定抽取质量与可归因反馈后，再实现自动管线 |
+| `closed_at` | 已写可读：`getIntent`/`closeIntent` 返回 `closedAt`；仅未用于 `intent list` 排序 | `intent list` 需要按完成时间排序时 |
+| `tool_verify_at` | `remember`/`correct`/去重合并可写入（`toolVerifyAt → tool_verify_at`）；过期的诊断在 `health`/`maintain` 标 stale，不降成熟度 | 出现“工具过期要降级”的真实场景 |
+| 自动提炼与 `maturity` 自运转 | 自动提炼、冲突归因与后台自动处置仍未实现；只读体检已有 `runMaintain`/`health` 与 `scripts/maintain.mjs`（可挂外部计划任务） | 有稳定抽取质量与可归因反馈后，再实现自动管线 |
 | `## 待处理` 的 ⏳ 行不带项目前缀 | 只有 id | 多项目并行、id 不足以定位时 |
-| 召回只有词面 | **词面本身刚修好**（见 STATUS §三），语义仍只有 bigram | `b_edges` 有真实边、或查询量足够调权重 |
+| 召回只有词面 | **默认**仍只有词面 bigram；可选语义通道 v17 已落地（`embed.js`，未配 `MIND_EMBED_ENDPOINT/MODEL` 时零开销、全走词面） | 有真实误召回/漏召回查询集与 provider 成本数据后再调阈值权重 |
 | **按人/按项目归档岗位经验** | 岗位级条目的 `owner` **默认是 `lead`**，写入时显式填 `owner: project:<id>` 才会投影到所属项目 | 出现"按项目回看某岗位经验"的真实需求时——那需要补写 `owner`，或改 remember 的缺省（缺省一改，旧数据仍不投影，得同时想清楚迁移） |
 
 ## 四、这一栏存在的理由

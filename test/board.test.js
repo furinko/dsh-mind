@@ -16,6 +16,13 @@ import { openProject } from '../src/projects.js';
 import { openIntent, setIntentBlocked } from '../src/intents.js';
 import { getDoc } from '../src/docs.js';
 import { boardSnapshot, registerBoardRoute, BOARD_PATH, BOARD_ACTION_PATH } from '../src/board.js';
+import { createHostAdapter } from '../src/host/index.js';
+
+/** P3 新签名：board.js 只收适配层端口（路由挂载 + 单一软取），不再接收 raw ctx。 */
+const boardOpts = (ctx, extra = {}) => {
+  const host = createHostAdapter(ctx);
+  return { registerRoutes: host.registerRoutes, getService: host.getService, ...extra };
+};
 
 test('快照：席位 / 任务 / 记忆三块都在，且不吐正文', () => {
   const db = openIndex(':memory:');
@@ -110,7 +117,7 @@ test('路由：挂到 webServer 上的是 /mind-board/snapshot，且不经过 /a
   const registered = [];
   const ctx = { get: (name) => (name === 'webServer' ? { register: (r) => { registered.push(r); return () => {}; } } : undefined) };
   const db = openIndex(':memory:');
-  const r = registerBoardRoute(ctx, db);
+  const r = registerBoardRoute(db, boardOpts(ctx));
   assert.equal(r.registered, true);
   assert.equal(registered.length, 2);
   const snapRoute = registered.find((r) => r.path === BOARD_PATH);
@@ -127,7 +134,7 @@ test('路由：GET 由插件 handler 返回 200 + JSON，POST 命中自己的 40
   const routes = [];
   const ctx = { get: () => ({ register: (route) => { routes.push(route); return () => {}; } }) };
   const db = openIndex(':memory:');
-  assert.equal(registerBoardRoute(ctx, db).registered, true);
+  assert.equal(registerBoardRoute(db, boardOpts(ctx)).registered, true);
   const respond = async (method) => {
     const out = { status: null, headers: null, body: null };
     const res = {
@@ -164,7 +171,7 @@ test('路由：disposer 交给 ctx.effect，卸载时不留死路由', () => {
     },
   };
   const db = openIndex(':memory:');
-  assert.equal(registerBoardRoute(ctx, db).registered, true);
+  assert.equal(registerBoardRoute(db, boardOpts(ctx)).registered, true);
   assert.equal(routes.has(BOARD_PATH), true);
   assert.equal(routes.has(BOARD_ACTION_PATH), true);
   dispose();
@@ -175,9 +182,9 @@ test('路由：disposer 交给 ctx.effect，卸载时不留死路由', () => {
 
 test('路由：读取 webServer 抛错时保留真实原因，且不影响插件继续装配', () => {
   const db = openIndex(':memory:');
-  const r = registerBoardRoute({
+  const r = registerBoardRoute(db, boardOpts({
     get() { throw new Error('cannot get required service "webServer" in inactive context'); },
-  }, db);
+  }));
   assert.equal(r.registered, false);
   assert.match(r.reason, /读取 webServer 失败/);
   assert.match(r.reason, /inactive context/);
@@ -186,7 +193,7 @@ test('路由：读取 webServer 抛错时保留真实原因，且不影响插件
 
 test('路由：宿主没有 webServer 时如实说没挂上，不假装成功', () => {
   const db = openIndex(':memory:');
-  const r = registerBoardRoute({ get: () => undefined }, db);
+  const r = registerBoardRoute(db, boardOpts({ get: () => undefined }));
   assert.equal(r.registered, false);
   assert.match(r.reason, /webServer/);
   db.close();
@@ -195,7 +202,7 @@ test('路由：宿主没有 webServer 时如实说没挂上，不假装成功', 
 test('路由：撞车（宿主抛）时如实报错，不静默', () => {
   const ctx = { get: () => ({ register: () => { throw new Error('duplicate exact route "/mind-board/snapshot"'); } }) };
   const db = openIndex(':memory:');
-  const r = registerBoardRoute(ctx, db);
+  const r = registerBoardRoute(db, boardOpts(ctx));
   assert.equal(r.registered, false);
   assert.match(r.reason, /duplicate/);
   db.close();
@@ -224,7 +231,7 @@ test('认证动作路由：非 owner 403、非 POST 405、坏 JSON 400；owner �
   const ctx = { get: () => ({ register: (route) => { routes.push(route); return () => {}; } }) };
   const db = openIndex(':memory:');
   try {
-    assert.equal(registerBoardRoute(ctx, db).registered, true);
+    assert.equal(registerBoardRoute(db, boardOpts(ctx)).registered, true);
     const actionRoute = routes.find((r) => r.path === BOARD_ACTION_PATH);
     assert.ok(actionRoute);
     const call = async (method, body, peer) => {

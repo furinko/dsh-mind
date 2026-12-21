@@ -4,7 +4,7 @@
  * 数据源只有一处：dsh-mind 自己的索引库（本插件打开的那一个，`db`）。
  * 这个模块不打开第二个连接、不写任何一行——它拿到的 `db` 就是 `apply()` 里那个。
  *
- * 路由走 `ctx.get('webServer').register()`（宿主的路由注册插件，见
+ * 路由经宿主适配层挂到 `webServer.register()`（宿主的路由注册插件，见
  * `@deepseek-ai/dsh-host-webserver` 的 `register()`）：**自己一条 `/mind-board/*`，
  * 不碰 `/api`**。`/api` 是 `dsh-api-*` 那一批官方插件共用的拦截器通道，一个通道一个拦截器，
  * 新插件挤不进去——这是 2026-12-01 真机撞过的墙。
@@ -339,107 +339,95 @@ export function boardSnapshot(db, opts = {}) {
 }
 
 /**
- * 把 `/mind-board/snapshot` 挂到宿主路由上。**任何失败都不许让插件不加载**——
+ * 把看板两条路由交给宿主适配层的路由端口挂到 webServer 上。**任何失败都不许让插件不加载**——
  * 看板是补充能力，记忆才是主功能。
  *
- * @param {any} ctx
+ * 本函数只产出路由定义与 HTTP 行为，不接收也不接触原始 Cordis Context：
+ * - `opts.registerRoutes(routes, label)`：适配层负责现场软取 webServer、按序注册、合并
+ *   disposer，并把清理归属到生命周期；缺 webServer、软取抛错、注册抛错的降级理由由它返回；
+ * - `opts.getService(name)`：适配层提供的单一软取端口，供快照探测 skills 与动作 env.get 使用，
+ *   这里不再自建读取闭包。
+ *
  * @param {any} db
- * @param {{isSessionLive?:(sessionId:string)=>boolean|undefined, skillViewFor?:(sessionId:string)=>object|undefined}} [opts]
+ * @param {{
+ *   registerRoutes?: (routes:any[], label?:string)=>{registered:boolean, reason?:string},
+ *   getService?: (name:string)=>any,
+ *   isSessionLive?: (sessionId:string)=>boolean|undefined,
+ *   skillViewFor?: (sessionId:string)=>object|undefined,
+ * }} [opts]
  * @returns {{registered:boolean, reason?:string}}
  */
-export function registerBoardRoute(ctx, db, opts = {}) {
-  let webServer;
-  try {
-    webServer = typeof ctx.get === 'function' ? ctx.get('webServer') : undefined;
-  } catch (e) {
-    // 软取本身也可能抛（例如服务正处于重载）：保留真实原因，不许伪装成"宿主没装"。
-    return { registered: false, reason: `读取 webServer 失败：${e?.message ?? e}` };
-  }
-  if (!webServer || typeof webServer.register !== 'function') {
+export function registerBoardRoute(db, opts = {}) {
+  const { registerRoutes, getService } = opts ?? {};
+  if (typeof registerRoutes !== 'function') {
     return { registered: false, reason: '宿主无 webServer 服务' };
   }
-  try {
-    const route = {
-      kind: 'exact',
-      path: BOARD_PATH,
-      handler: async (req, res) => {
-        // 只读 GET；其他方法明确拒（不在 handler 里假装支持）。
-        // **405 的 body 写一个独特标记**：宿主 `serveResource` 对非 GET/HEAD 也回 405、
-        // `allow` 头同样是 "GET, HEAD"，光看状态码分不清是谁在应答。带上这行字，
-        // 一次 POST 就能判定"我的路由到底注册上没有"。2026-12-01 排查用。
-        if (req.method !== 'GET' && req.method !== 'HEAD') {
-          res.writeHead(405, { allow: 'GET, HEAD', 'content-type': 'text/plain; charset=utf-8' });
-          res.end(`mind-board-route-alive (${req.method} not allowed)`);
-          return;
-        }
-        let body;
-        try {
-          const url = new URL(req.url ?? BOARD_PATH, 'http://local');
-          body = JSON.stringify(boardSnapshot(db, {
-            query: url.searchParams.get('q') ?? '', isSessionLive: opts.isSessionLive,
-            hasSkills: Boolean(ctx.get?.('skills')),
-          }));
-        } catch (e) {
-          body = JSON.stringify({ ok: false, error: String(e?.message ?? e) });
-        }
-        res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
-        res.end(req.method === 'HEAD' ? undefined : body);
-      },
-    };
-    const actionRoute = {
-      kind: 'exact',
-      path: BOARD_ACTION_PATH,
-      auth: 'required',
-      handler: async (req, res, peer) => {
-        const send = (status, payload) => {
-          res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
-          res.end(JSON.stringify(payload));
-        };
-        if (req.method !== 'POST') {
-          res.writeHead(405, { allow: 'POST', 'content-type': 'application/json; charset=utf-8' });
-          res.end(JSON.stringify({ ok: false, reason: 'mind-board/action 只接受 POST' }));
-          return;
-        }
-        if (!peer || peer.principal?.kind !== 'owner') {
-          send(403, { ok: false, reason: '看板动作需要已认证的本机用户身份' });
-          return;
-        }
-        let raw = '';
-        try {
-          for await (const chunk of req) {
-            raw += chunk;
-            if (raw.length > 2_000_000) { send(413, { ok: false, reason: '请求体过大' }); return; }
-          }
-        } catch { send(400, { ok: false, reason: '读取请求体失败' }); return; }
-        let input;
-        try { input = JSON.parse(raw || '{}'); }
-        catch { send(400, { ok: false, reason: '看板动作需要 JSON 请求体' }); return; }
-        // 认证由 webServer auth:'required' + peer.principal==='owner' 完成；根 Lead 身份由内部固定提供。
-        const env = { withoutAgent: true, get: (n) => { try { return typeof ctx.get === 'function' ? ctx.get(n) : undefined; } catch { return undefined; } } };
-        if (typeof input?.skillSessionId === 'string' && input.skillSessionId &&
-          (input.action === 'reopen' || /^(post|seat)_skill_(mount|unmount)$/.test(input.action))) {
-          try { env.boardSkillView = opts.skillViewFor?.(input.skillSessionId); } catch { /* 无在线根视图：不借用其他窗口 */ }
-        }
-        const result = await executeBoardAction(db, input, {
-          agent: { session: { id: `mind-board-web:${peer.id ?? 'owner'}`, header: {} } },
-        }, env);
-        send(200, result);
-      },
-    };
-    // register() 的返回值是卸载路由的 disposer；交给 cordis 管理，插件卸载后不留死路由。
-    const register = () => {
-      const d1 = webServer.register(route);
-      const d2 = webServer.register(actionRoute);
-      return () => {
-        try { d1?.(); } catch { /* 已释放 */ }
-        try { d2?.(); } catch { /* 已释放 */ }
+  const route = {
+    kind: 'exact',
+    path: BOARD_PATH,
+    handler: async (req, res) => {
+      // 只读 GET；其他方法明确拒（不在 handler 里假装支持）。
+      // **405 的 body 写一个独特标记**：宿主 `serveResource` 对非 GET/HEAD 也回 405、
+      // `allow` 头同样是 "GET, HEAD"，光看状态码分不清是谁在应答。带上这行字，
+      // 一次 POST 就能判定"我的路由到底注册上没有"。2026-12-01 排查用。
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        res.writeHead(405, { allow: 'GET, HEAD', 'content-type': 'text/plain; charset=utf-8' });
+        res.end(`mind-board-route-alive (${req.method} not allowed)`);
+        return;
+      }
+      let body;
+      try {
+        const url = new URL(req.url ?? BOARD_PATH, 'http://local');
+        body = JSON.stringify(boardSnapshot(db, {
+          query: url.searchParams.get('q') ?? '', isSessionLive: opts.isSessionLive,
+          hasSkills: Boolean(getService?.('skills')),
+        }));
+      } catch (e) {
+        body = JSON.stringify({ ok: false, error: String(e?.message ?? e) });
+      }
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+      res.end(req.method === 'HEAD' ? undefined : body);
+    },
+  };
+  const actionRoute = {
+    kind: 'exact',
+    path: BOARD_ACTION_PATH,
+    auth: 'required',
+    handler: async (req, res, peer) => {
+      const send = (status, payload) => {
+        res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+        res.end(JSON.stringify(payload));
       };
-    };
-    if (typeof ctx.effect === 'function') ctx.effect(register, 'mind-board-route');
-    else register();
-    return { registered: true };
-  } catch (e) {
-    // 路由撞车会抛（宿主对重复 (kind, path) 直接抛）：报出来，别假装成功
-    return { registered: false, reason: `注册失败：${e?.message ?? e}` };
-  }
+      if (req.method !== 'POST') {
+        res.writeHead(405, { allow: 'POST', 'content-type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, reason: 'mind-board/action 只接受 POST' }));
+        return;
+      }
+      if (!peer || peer.principal?.kind !== 'owner') {
+        send(403, { ok: false, reason: '看板动作需要已认证的本机用户身份' });
+        return;
+      }
+      let raw = '';
+      try {
+        for await (const chunk of req) {
+          raw += chunk;
+          if (raw.length > 2_000_000) { send(413, { ok: false, reason: '请求体过大' }); return; }
+        }
+      } catch { send(400, { ok: false, reason: '读取请求体失败' }); return; }
+      let input;
+      try { input = JSON.parse(raw || '{}'); }
+      catch { send(400, { ok: false, reason: '看板动作需要 JSON 请求体' }); return; }
+      // 认证由 webServer auth:'required' + peer.principal==='owner' 完成；根 Lead 身份由内部固定提供。
+      const env = { withoutAgent: true, get: getService };
+      if (typeof input?.skillSessionId === 'string' && input.skillSessionId &&
+        (input.action === 'reopen' || /^(post|seat)_skill_(mount|unmount)$/.test(input.action))) {
+        try { env.boardSkillView = opts.skillViewFor?.(input.skillSessionId); } catch { /* 无在线根视图：不借用其他窗口 */ }
+      }
+      const result = await executeBoardAction(db, input, {
+        agent: { session: { id: `mind-board-web:${peer.id ?? 'owner'}`, header: {} } },
+      }, env);
+      send(200, result);
+    },
+  };
+  return registerRoutes([route, actionRoute], 'mind-board-route');
 }

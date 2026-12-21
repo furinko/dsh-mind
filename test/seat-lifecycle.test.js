@@ -10,6 +10,7 @@ import {
   seatStatus, sessionBlock, setSkillRefs, unbindSeat,
 } from '../src/org.js';
 import { boardSnapshot, registerBoardRoute, BOARD_PATH } from '../src/board.js';
+import { createHostAdapter } from '../src/host/index.js';
 
 const fresh = () => openIndex(':memory:');
 const open = (db, seatId, roles = []) => openSeat(db, {
@@ -237,7 +238,10 @@ test('看板路由可选接收活性回调，供 index 接线后输出失效状�
   try {
     open(db, 'dead');
     bindSeat(db, { seat_id: 'dead', sessionId: 'session-dead' });
-    assert.equal(registerBoardRoute(ctx, db, { isSessionLive: () => false }).registered, true);
+    const host = createHostAdapter(ctx);
+    assert.equal(registerBoardRoute(db, {
+      registerRoutes: host.registerRoutes, getService: host.getService, isSessionLive: () => false,
+    }).registered, true);
     let body;
     const res = {
       writeHead() {},
