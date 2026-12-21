@@ -446,6 +446,60 @@ function promoteTool(db, env = {}) {
   };
 }
 
+/**
+ * 工具面写记忆的字段白名单（唯一一份）：remember 单条、remember 批量、correct patch 共用。
+ *
+ * 只放行写记忆的业务字段。`origin` 与 `id` / `skipDedup` / `now` 属于
+ * `memory.write()` 的内部/事件路径契约——尤其 `origin:'event'` 会让 write() 豁免 ifWrong，
+ * 不能由工具调用方自报。`replay.js` 直接调用 write() 声明 origin，不经过这里。
+ * `toolVerifyAt` 是 remember 单条 / correct 可写的业务字段（docs/DEFERRED：tool_verify_at）。
+ */
+const MEMORY_TOOL_FIELDS = [
+  'kind', 'title', 'body', 'sourceType', 'evidence', 'ifWrong', 'sourceRef', 'scope', 'owner',
+  'pinned', 'supports', 'derivedFrom', 'outcome', 'precondition', 'exception', 'steps', 'toolVersion',
+  'toolVerifyAt',
+];
+/**
+ * 批量 items 排除这五项（保持旧 writeBatch 的真实字段集合）：
+ * `precondition`/`exception`/`steps`/`toolVersion` 旧批量不收；`toolVerifyAt` 也不新增进批量，
+ * 不借收敛 helper 扩大批量入参面。
+ * `owner` 旧 writeBatch 会明确写入（并投影项目 vocab），必须留在批量白名单，不能放进这里。
+ */
+const SINGLE_ONLY_TOOL_FIELDS = new Set(['precondition', 'exception', 'steps', 'toolVersion', 'toolVerifyAt']);
+const BATCH_TOOL_FIELDS = MEMORY_TOOL_FIELDS.filter((field) => !SINGLE_ONLY_TOOL_FIELDS.has(field));
+
+/**
+ * 按白名单收敛工具入参：未声明字段（含 origin）一律不向下传，其余原样保留。
+ * 非对象原样返回，让 write() 的「input 为空」等既有拒绝理由保持不变。
+ * @param {unknown} raw
+ * @param {readonly string[]} [fields]
+ * @returns {any}
+ */
+function pickToolFields(raw, fields = MEMORY_TOOL_FIELDS) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw;
+  const picked = Object.create(null);
+  for (const field of fields) {
+    if (Object.hasOwn(raw, field)) picked[field] = raw[field];
+  }
+  return picked;
+}
+
+/**
+ * remember 的唯一入参收敛口：单条与批量共用同一份字段白名单；
+ * 批量额外兼容旧别名 claim（title）与 scopeKind+scopeId（scope）。
+ * @param {unknown} raw
+ * @param {{ batch?: boolean }} [options]
+ */
+function rememberInputOf(raw, { batch = false } = {}) {
+  if (!batch) return pickToolFields(raw);
+  const x = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  const input = pickToolFields(x, BATCH_TOOL_FIELDS);
+  if (x.title == null && x.claim !== undefined) input.title = x.claim;
+  // 用 db.js 的 scopeKey 拼——这里以前内联写过一遍同样的编码（第八次"两套实现"）
+  if (x.scope == null && x.scopeKind) input.scope = scopeKey(x.scopeKind, x.scopeId ?? '');
+  return input;
+}
+
 function buildTools(db, rejectMemory, hasSkills = false, indexPath = '', env = {}, host) {
   return [
     {
@@ -583,6 +637,10 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '', env = {
           exception: { type: 'string' },
           steps: { type: 'array', items: { type: 'string' } },
           toolVersion: { type: 'string' },
+          toolVerifyAt: {
+            type: 'number',
+            description: '工具复验期（毫秒时间戳）；过期只标 stale，不降成熟度。',
+          },
           items: {
             type: 'array',
             description: '批量写入（对话内提炼用）：一次报 1–8 条。逐条写、逐条报，'
@@ -627,7 +685,7 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '', env = {
           env.embed?.schedule?.(result.results.filter((r) => r.ok).map((r) => r.id));
           return result;
         }
-        const result = write(db, args);
+        const result = write(db, rememberInputOf(args));
         if (result.ok) env.embed?.schedule?.([result.id]);
         return result;
       },
@@ -656,13 +714,21 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '', env = {
           evidence: { type: 'string' },
           sourceRef: { type: 'string' },
           body: { type: 'string' },
+          ifWrong: {
+            type: 'string',
+            description: '反事实：旧条没有 ifWrong 时更正必须补；不给则继承旧条。',
+          },
+          toolVerifyAt: {
+            type: 'number',
+            description: '工具复验期（毫秒时间戳）；过期只标 stale，不降成熟度。',
+          },
         },
         required: ['id', 'kind', 'title', 'sourceType', 'evidence'],
       },
       output: out({ type: 'object', properties: { ok: { type: 'boolean' }, id: { type: 'string' } } }),
       async execute(args) {
         const { id, ...patch } = args;
-        const result = supersede(db, id, patch);
+        const result = supersede(db, id, pickToolFields(patch));
         if (result.ok) env.embed?.schedule?.([result.id]);
         return result;
       },
@@ -1743,7 +1809,8 @@ function bumpReject(memory, rawClaim) {
  * 批量写入：**逐条写、逐条报，不整批回滚**。
  *
  * `ifWrong` 的闸在 `write()`（默认必填、事件路径由 `origin` 豁免），这里**不重复判**——
- * 两处判同一件事就是两处漂移，这个仓库已经栽过三回。
+ * 两处判同一件事就是两处漂移，这个仓库已经栽过三回。工具面与单条共用
+ * `rememberInputOf()` 白名单收敛：`origin` 等额外字段不会透传，批量同样不能自报豁免。
  *
  * `summary.total` 是**提交次数**，不是唯一候选数；首次命中率要按 `claim` 去重后算。
  * `dropped[].attempt` 是**本会话内该候选第几次被拒**（跨批次累计、重启归零）。
@@ -1757,25 +1824,9 @@ function writeBatch(db, items, rejectMemory) {
   for (const raw of items) {
     const x = raw ?? {};
     const claimText = String(x.title ?? x.claim ?? '').slice(0, 40);
-    // 用 db.js 的 scopeKey 拼——这里以前内联写过一遍同样的编码（第八次"两套实现"）
-    const scope = x.scope ?? (x.scopeKind ? scopeKey(x.scopeKind, x.scopeId ?? '') : undefined);
     let r;
     try {
-      r = write(db, {
-        kind: x.kind,
-        title: x.title ?? x.claim,      // claim 是旧叫法，P0 的提炼稿里用的是它
-        body: x.body,
-        sourceType: x.sourceType,
-        evidence: x.evidence,
-        ifWrong: x.ifWrong,
-        sourceRef: x.sourceRef,
-        scope,
-        owner: x.owner,
-        pinned: x.pinned,
-        supports: x.supports,
-        derivedFrom: x.derivedFrom,
-        outcome: x.outcome,
-      });
+      r = write(db, rememberInputOf(x, { batch: true }));
     } catch (e) {
       // 单条抛错不许炸整批
       r = { ok: false, action: 'rejected', reason: e?.message ?? String(e) };

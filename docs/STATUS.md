@@ -1,6 +1,6 @@
 # 当前状态（v3）
 
-Updated: 2026-12-21（宿主适配器 Host-P0–P3 边界收口 + 测试临时目录零泄漏、边界加固与清理收尾 T3 + 宿主形状边界 P4 + 文档对齐之后）。**本文件只写代码与契约的现状；不记录任何本机运行数据——真库计数、本机路径、备份文件名、个人记忆 id 都不入库。历史见 git 与本地标签。**
+Updated: 2026-12-21（宿主适配器 Host-P0–P3 边界收口 + 测试临时目录零泄漏、边界加固与清理收尾 T3 + 宿主形状边界 P4 + 记忆写入 origin 闸门 M1 + 文档对齐之后）。**本文件只写代码与契约的现状；不记录任何本机运行数据——真库计数、本机路径、备份文件名、个人记忆 id 都不入库。历史见 git 与本地标签。**
 
 ---
 
@@ -8,7 +8,7 @@ Updated: 2026-12-21（宿主适配器 Host-P0–P3 边界收口 + 测试临时�
 
 ```
 分支 main（只保留这一条；合并前的本地状态只用本地标签保存，不入库）
-版本 3.0.0-alpha.1 · 测试全部通过（2026-12-21 实测 765 条；含 FTS、席位作用域、openIndex 结构证明、备份对账、语义增量补算、看板动作、岗位卡创建、文档修订、技能装载、工作流账本、宿主适配器边界、宿主形状深层边界、测试临时目录生命周期、脚本清理与 preflight CLI 自清回归）
+版本 3.0.0-alpha.1 · 测试全部通过（2026-12-21 实测 771 条；含 FTS、席位作用域、openIndex 结构证明、备份对账、语义增量补算、看板动作、岗位卡创建、文档修订、技能装载、工作流账本、宿主适配器边界、宿主形状深层边界、记忆写入 origin 闸门、测试临时目录生命周期、脚本清理与 preflight CLI 自清回归）
 schema 目标 **v27**（讨论时间线 v15/v16 + 语义通道两列 v17 + 交接契约列 v18 + v19–v23 文档层/档案候选/负信号/访问台账/技能草稿 + v24 检索分词 + v25 文档修订表/席位技能覆盖表 + v26 工作流计划/切片/路由事件三张表 + v27 b_doc_candidates 增加 title/excerpt）
 工具面 15 个名字：13 个实装 + 2 个指路空壳
   实装 remember / recall / forget / correct / status / org / intent / discussion / document / promote / report / skill_mine / work_plan
@@ -68,6 +68,7 @@ schema 目标 **v27**（讨论时间线 v15/v16 + 语义通道两列 v17 + 交�
 | 临时目录清理边界加固（T2，2026-12-21） | 静态扫描器改为 token + 别名不动点：覆盖成员链、重赋值、可选链、字符串下标、`.call`/`.apply`/`.bind`、`Reflect.apply`、解构、动态 import 与别名组合，并修复 `if (cond) /re/` 后的正则失同步；多行 finding 按源码字符偏移计算 `line`/`column`/`index`（7 个多行样本逐项断言）。`temp-dir.js` 退出清理先调度延迟重试，再用 try/catch/finally 写 stderr 诊断：诊断写失败不跳过延迟清理、不从 exit handler 抛出、不覆盖原始断言与退出码（Windows 只读 fd 实测 EBADF + SQLite 句柄阻挡子进程回归；非 Windows 显式 skip 不假绿）。`scripts/snapshot-baseline.mjs` 只读路径不建临时目录，copy 回退的 `mind-snapshot-*` 在成功、采集体抛错及复制/打开/integrity 失败时先关库再删除；`scripts/eval.mjs` 把 `mkdtemp`/`openIndex` 纳入 try/finally，关库与删目录各自兜底，正常摘要数字与阈值不变（含 `--min-recall=0.999` 退出 1）。防回归：新增 7 项守护（`temp-dir-lifecycle.test.js` +4、`snapshot-baseline.test.js` +3），全量 745 项测试后新增 `%TEMP%` 下 `mind-*` 目录为 0。原边界（扫描器参数/解构/逻辑赋值/for await 正则、`scripts/preflight-migrate.mjs` CLI 清理）已在下一行 T3 补齐；`verify-profile-install --selftest` 的临时根已有 finally 清理。 |
 | 临时目录清理收尾（T3，2026-12-21） | `scripts/preflight-migrate.mjs`：`stageCopy` 复制中途失败先递归删除已建 `mind-preflight-*` 再抛原始错误；CLI `main()` 用 `finally` 清理所有已建 `staged.destDir`（checked/refused/unreadable/torn/migration-error/意外抛错），保留原退出码与诊断、不删源库；库函数 `preflight()`/`stageCopy()` 成功契约不变（`preflight()` 仍返回 `staged` 由调用方托管）。扫描器补齐函数/箭头/方法参数、catch、for-of 解构别名，逻辑赋值 `??=`/`||=`/`&&=`，`for await (...)` 后正则同步，具名 `default`（含字符串键）导入、无插值模板模块路径、`import(...).then(回调形参)`；改用正向花括号上下文区分 class/object/block 方法定义，`;`/`}`/`{` 后及已闭合 `class` 后普通函数/if/裸块中的 ASI 裸调用不再被吞，私有/对象/类方法定义不误报；控制块 `{}` 后正则同步。防回归：新增 11 项自测（`preflight.test.js` +5、`temp-dir-lifecycle.test.js` +6），全量 756 项测试后新增 `%TEMP%` 下 `mind-*` 目录为 0。边界：扫描器仍是词法启发式非 AST（变量 shadowing、对象/数组包装、跨函数返回、动态属性名、下标成员别名、可选 `.then?.()`、未括号函数或带插值标签模板作为 `extends`、`catch/switch/function/class {}` 后正则等未完全覆盖）；CLI `torn`/`result=FAIL` 走同一 finally 但未逐条单测，`stageCopy` 清理失败诊断未单独注入。 |
 | 宿主形状边界 P4（2026-12-21） | `src/caller.js`、`src/skill-view.js` 整体迁入 `src/host/caller.js`、`src/host/skill-view.js`（旧文件删除；`index`/`board-actions`/`discussions`/`org`/`workflow` 共 8 行 import 改 `./host/**`；导出名/签名/行为与 package exports 不变）。原三处业务残留改经 host helper：`callerCwd(args2)` 供 `viewerOf` 派生 cwd 项目；`hasSkillSnapshot(env)` 供 org open 技能快照探测；`hasSkillResolver(skills)` 供 `refreshSkillRefs` 的 get/resolve 协议判定（原早退返回值与异常传播保持一致）。新增 `test/host-p4.test.js` 9 项与 `test/helpers/skill-alias-scan.js`：旧路径/旧 import 零引用；22 条非 host 深层形状规则 + 精确行指纹白名单仅剩 12 条/13 次允许命中（`db.js` SQL 注释 2、派活 `args2.agent` 透传 2、P3 prompt/事件载荷 9）；别名扫描覆盖 `env.get('skills')` 别名链、`??`/逻辑或包装、对象解构与下标访问，复核别名样本命中 5 条、安全样例 0 误报；负控注入旧 import、cwd、snapshot 与完整别名样本均先红后绿。全量 765 项测试后新增 `%TEMP%` 下 `mind-*` 目录 0。边界：静态深层形状与别名扫描均为词法/正则启发式而非 AST（参数遮蔽可误报，rest/跨函数/对象包装/`(env).get` 等未覆盖）；看板动作、事件/prompt 载荷、派活透传等 P3 已登记宿主形状仍在业务层。 |
+| 记忆写入 origin 闸门（M1，2026-12-21） | `src/index.js` 工具边界新增唯一业务字段白名单 `MEMORY_TOOL_FIELDS`、`pickToolFields()`（`Object.create(null)`）与 `rememberInputOf()`：`remember` 单条、批量 `items` 与 `correct` patch 一律按白名单收敛，`origin`（及内部 `id`/`skipDedup`/`now`）不再从工具入参透传；`origin:'event'` 不能豁免 `ifWrong`，缺 `ifWrong` 返回 `ok:false`/`rejected` 且原因含「缺 ifWrong」，合法 `ifWrong` 与不传 `origin` 行为/存储一致。兼容旧可写字段：批量保留旧 13 字段（含 `owner`，排除 `precondition`/`exception`/`steps`/`toolVersion`/`toolVerifyAt`），单条 `remember`/`correct` 保留 `toolVerifyAt` 并在 schema 声明可选 number；`src/replay.js` 显式 `origin:'event'` 与 `memory.write()` 直接契约不变；`promoteTool` 固定字段不接受用户 `origin`。新增 `test/memory-origin-gate.test.js` 6 项生产入口回归（单条/批量/更正/拒绝前后快照/replay/静态不变式与字段兼容）；恢复旧直传负控 4 项变红，字段 parity 探针与旧路径一致。全量 771 项后新增 `%TEMP%` 下 `mind-*` 目录 0。边界：静态不变式为词法/正则级；`id`/`skipDedup`/`now` 属主动收紧（原可被工具自报）；批量 `owner` 仍运行时透传未写批量 schema。 |
 
 > **不要在这个文件里追加新的流水节。** 每次施工的完整过程写在提交 message 里；
 > 这里只保留"现在是什么样"。要看某次为什么这么决定，用 `git log -S` 或 `git show`。
