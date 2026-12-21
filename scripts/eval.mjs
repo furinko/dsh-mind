@@ -38,13 +38,16 @@ const read = (f) => readFileSync(join(HERE, '..', 'eval', f), 'utf8').trim().spl
 const corpus = read('corpus.jsonl');
 const queries = read('queries.jsonl');
 
-const dir = mkdtempSync(join(tmpdir(), 'mind-eval-'));
-const db = openIndex(join(dir, 'eval.db'));
-
-/** key → 写入后的真实 id；不建这层映射，金标永远对不上。 */
-const idOf = new Map();
-const scopeOf = new Map();
+let dir = null;
+let db = null;
 try {
+  dir = mkdtempSync(join(tmpdir(), 'mind-eval-'));
+  db = openIndex(join(dir, 'eval.db'));
+
+  /** key → 写入后的真实 id；不建这层映射，金标永远对不上。 */
+  const idOf = new Map();
+  const scopeOf = new Map();
+
   for (const item of corpus) {
     const { key, state, ...input } = item;
     const r = write(db, input);
@@ -132,6 +135,10 @@ try {
     process.exitCode = 1;
   }
 } finally {
-  db.close();
-  rmSync(dir, { recursive: true, force: true });
+  // 关库与删目录各自兜底：db.close 抛错也要删掉 mind-eval-*，不留下半截临时库。
+  try {
+    db?.close();
+  } finally {
+    if (dir) rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 25 });
+  }
 }

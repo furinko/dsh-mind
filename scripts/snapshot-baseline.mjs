@@ -13,7 +13,7 @@
  */
 import { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
-import { copyFileSync, existsSync, mkdtempSync, statSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -22,20 +22,31 @@ import { mindDbPath } from './mind-paths.mjs';
 
 const DEFAULT_DB = mindDbPath();
 const PARTS = ['', '-wal', '-shm'];
+const REMOVE_OPTIONS = { recursive: true, force: true, maxRetries: 10, retryDelay: 25 };
 
 /** 只读打开；打不开就复制三件再读（活库的 -shm 可能被独占）。 */
 function openSource(dbPath) {
+  let db;
   try {
-    const db = new DatabaseSync(dbPath, { readOnly: true });
+    db = new DatabaseSync(dbPath, { readOnly: true });
     db.prepare('SELECT 1 AS x').get();                 // 真正触发打开，别等第一次查询才炸
     return { db, mode: 'readonly', note: '' };
   } catch (e) {
+    if (db) { try { db.close(); } catch { /* 关闭失败不掩盖回退路径的原始错误 */ } }
     const dir = mkdtempSync(join(tmpdir(), 'mind-snapshot-'));
-    const name = basename(dbPath);
-    for (const suf of PARTS) if (existsSync(dbPath + suf)) copyFileSync(dbPath + suf, join(dir, name + suf));
-    const db = new DatabaseSync(join(dir, name));
-    const integrity = String(one(db, 'PRAGMA integrity_check').integrity_check);
-    return { db, mode: 'copy', note: `源库只读打不开(${e.message})，改用副本；integrity=${integrity}`, dir };
+    let copyDb;
+    try {
+      const name = basename(dbPath);
+      for (const suf of PARTS) if (existsSync(dbPath + suf)) copyFileSync(dbPath + suf, join(dir, name + suf));
+      copyDb = new DatabaseSync(join(dir, name));
+      const integrity = String(one(copyDb, 'PRAGMA integrity_check').integrity_check);
+      return { db: copyDb, mode: 'copy', note: `源库只读打不开(${e.message})，改用副本；integrity=${integrity}`, dir };
+    } catch (copyError) {
+      // 复制/打开/integrity 任一环节失败都不能留下 mind-snapshot-*；先关库再删目录。
+      if (copyDb) { try { copyDb.close(); } catch { /* 保留 copyError */ } }
+      try { rmSync(dir, REMOVE_OPTIONS); } catch { /* 保留 copyError */ }
+      throw copyError;
+    }
   }
 }
 
@@ -90,7 +101,10 @@ export function snapshot(dbPath = DEFAULT_DB, { legacy = false } = {}) {
       titles: snap.items.map((i) => i.title),
       files,
     };
-  } finally { db.close(); }
+  } finally {
+    // 先关库再删临时副本：Windows 上未释放的 sqlite 句柄会让目录删不掉。
+    try { db.close(); } finally { if (opened.dir) rmSync(opened.dir, REMOVE_OPTIONS); }
+  }
 }
 
 /** 语义签名：版本 + 行数。只读自证用，不看 mtime（活库 mtime 没有信息量）。 */

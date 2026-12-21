@@ -72,15 +72,21 @@ function scheduleDeferredCleanup(paths) {
 function onProcessExit() {
   const { failed } = cleanupTempDirs();
   if (!failed.length) return;
-  const details = failed.map(({ path, error }) => `  - ${path}: ${error?.message ?? String(error)}`).join('\n');
   const retry = failed.filter((entry) => entry.deferred).map((entry) => entry.path);
-  const note = retry.length
-    ? `\n[temp-dir] 其中 ${retry.length} 个可能只是句柄尚未释放，已交给退出后清理进程按确定路径重试。`
-    : '';
-  writeSync(2, `[temp-dir] 自动清理失败 ${failed.length} 个临时目录：\n${details}${note}\n`);
-  // 主流程已经失败（exitCode 非 0）时保持原退出码；主流程通过时清理失败也不能算通过。
-  if (!process.exitCode) process.exitCode = 1;
+  // 先登记退出后重试：后面的 stderr 诊断即使写失败（fd 2 已关闭/写抛错），也不能跳过延迟清理。
   if (retry.length) scheduleDeferredCleanup(retry);
+  try {
+    const details = failed.map(({ path, error }) => `  - ${path}: ${error?.message ?? String(error)}`).join('\n');
+    const note = retry.length
+      ? `\n[temp-dir] 其中 ${retry.length} 个可能只是句柄尚未释放，已交给退出后清理进程按确定路径重试。`
+      : '';
+    writeSync(2, `[temp-dir] 自动清理失败 ${failed.length} 个临时目录：\n${details}${note}\n`);
+  } catch {
+    /* stderr 不可写或写入抛错时不从 exit handler 抛出，也不覆盖原始失败；退出码照旧保留。 */
+  } finally {
+    // 主流程已经失败（exitCode 非 0）时保持原退出码；主流程通过时清理失败也不能算通过。
+    if (!process.exitCode) process.exitCode = 1;
+  }
 }
 
 function installExitHook() {

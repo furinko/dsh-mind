@@ -1,6 +1,6 @@
 # 当前状态（v3）
 
-Updated: 2026-12-21（宿主适配器 Host-P0–P3 边界收口 + 测试临时目录零泄漏 + 文档对齐之后）。**本文件只写代码与契约的现状；不记录任何本机运行数据——真库计数、本机路径、备份文件名、个人记忆 id 都不入库。历史见 git 与本地标签。**
+Updated: 2026-12-21（宿主适配器 Host-P0–P3 边界收口 + 测试临时目录零泄漏与边界加固 + 文档对齐之后）。**本文件只写代码与契约的现状；不记录任何本机运行数据——真库计数、本机路径、备份文件名、个人记忆 id 都不入库。历史见 git 与本地标签。**
 
 ---
 
@@ -8,7 +8,7 @@ Updated: 2026-12-21（宿主适配器 Host-P0–P3 边界收口 + 测试临时�
 
 ```
 分支 main（只保留这一条；合并前的本地状态只用本地标签保存，不入库）
-版本 3.0.0-alpha.1 · 测试全部通过（2026-12-21 实测 738 条；含 FTS、席位作用域、openIndex 结构证明、备份对账、语义增量补算、看板动作、岗位卡创建、文档修订、技能装载、工作流账本、宿主适配器边界与测试临时目录生命周期回归）
+版本 3.0.0-alpha.1 · 测试全部通过（2026-12-21 实测 745 条；含 FTS、席位作用域、openIndex 结构证明、备份对账、语义增量补算、看板动作、岗位卡创建、文档修订、技能装载、工作流账本、宿主适配器边界、测试临时目录生命周期与脚本清理回归）
 schema 目标 **v27**（讨论时间线 v15/v16 + 语义通道两列 v17 + 交接契约列 v18 + v19–v23 文档层/档案候选/负信号/访问台账/技能草稿 + v24 检索分词 + v25 文档修订表/席位技能覆盖表 + v26 工作流计划/切片/路由事件三张表 + v27 b_doc_candidates 增加 title/excerpt）
 工具面 15 个名字：13 个实装 + 2 个指路空壳
   实装 remember / recall / forget / correct / status / org / intent / discussion / document / promote / report / skill_mine / work_plan
@@ -64,7 +64,8 @@ schema 目标 **v27**（讨论时间线 v15/v16 + 语义通道两列 v17 + 交�
 | 档案/技能管理面板（2026-12-15） | 看板新增「档案」「技能」两屏；读写正文与写操作走宿主 `auth:'required'` 的 POST `/mind-board/action` 认证路由（仅 root Lead；不写会话日志，替代原会污染会话区的 slash 命令调用；`mind-board` agent 命令保留兼容），快照仍只读且只带元数据：文档按 id 手动编辑（保留 id/owner/scope，旧版本写 b_doc_revisions，FTS 同步）；技能草稿手动新建/编辑/导出/删除（内建名只读、同名拒绝、导出已存在拒绝覆盖、改已导出先备份并同步 SKILL.md、仍被引用拒绝删除）；岗位级技能装载卸载写回岗位卡 `## 技能` 并备份旧卡+重扫；席位级采用继承+覆盖（b_seat_skill_overrides：追加/停用/恢复继承），有效技能投影到 b_skill_refs 并参与 seatStatus 就绪判定；快照新增 docs/skills 元数据，不吐正文 |
 | 宿主适配器收口（Host-P0–P3，2026-12-16→21） | 宿主接触面集中到 `src/host/`：`src/host/index.js` 的 `createHostAdapter(ctx)` 只暴露 18 项能力（工具/提示段/技能/Host 命令/路由注册、effect 与 Agent 生命周期、日志、服务软取 `getService`、事件 `on`/`inject`、派活 `invokeSubagent`、会话活性/Agent 列表、Agent 级只读 guard 与 inbox 读写撤回），不泄漏 raw ctx/get；`src/index.js` 去注释后 `ctx` 只剩 `apply(ctx)` 与 `createHostAdapter(ctx)`，`env.get` 用 `host.getService`；`board.js` 只收 `{registerRoutes,getService,…}` 端口、不接收也不接触 `ctx`，看板双路由及 405/403/413/400 语义保持；`discussion-readonly.js` 只留纯解析与 guard 策略；原始 ctx 成员访问与 `agent.ctx`/`agent.inbox` 访问只在 `src/host/**`（静态不变式 + 生产入口回归）。残留：`caller.js` 读调用参数会话身份；`skill-view.js` 的 session/workingDirectory/tools/skills/toolExecHosts 深层形状读取；看板动作与事件载荷的宿主对象字段（未在本批迁移）。 |
 | 会话级技能核验与负责人恢复（2026-12-17） | 根会话 `org reindex` 后按当前 Agent、工作目录与执行主机查宿主合并技能（模型调用权限、可见目录、定义可加载），岗位默认技能叠加席位增减项；blocked/pending/unverified 按序压过就绪，负责人未就绪时不开立/重开/派发，正式动作重新核验；详见 README「岗位技能核验与负责人恢复」 |
-| 测试临时目录零泄漏（2026-12-21） | 测试临时目录统一经 `test/helpers/temp-dir.js` 的 `createTempDir(prefix)` 创建并登记（保留原前缀），在测试文件进程退出时按记录路径逆序递归清理；只清 helper 自建目录，不按通配符扫 `%TEMP%`；失败/抛错仍清理且保留原始错误与非零退出码；Windows 下 SQLite 句柄未释放时由只接收记录路径的延迟重试进程在父进程退出后清理。`withTempRoot(prefix, fn)` 把生产脚本内部按 `os.tmpdir()` 建的 staging 收进托管根（`preflight.test.js`）。34 个测试文件共 106 处 `mkdtempSync` 迁到该 helper。防回归：`test/temp-dir-lifecycle.test.js` 11 项（含子进程通过/断言失败/抛错/顶层抛错/清理失败/未关 sqlite 句柄/扫描器自证/静态不变式）；`test/helpers/temp-dir-scan.js` 扫 `test/*.test.js` 裸 `mkdtempSync`/`mkdtemp`（含常见别名），副本注入裸调用与禁用 exit hook 的负控均先红后绿；全量 738 项测试后新增 `%TEMP%` 下 `mind-*` 目录为 0。边界：扫描器是词法启发式（多层别名/可选链/下标/`.call` 未覆盖）；`scripts/snapshot-baseline.mjs` 错误分支的 `mind-snapshot-*` 副本与 `scripts/eval.mjs` 的开放早退不在本批 test/** 修复范围。 |
+| 测试临时目录零泄漏（2026-12-21） | 测试临时目录统一经 `test/helpers/temp-dir.js` 的 `createTempDir(prefix)` 创建并登记（保留原前缀），在测试文件进程退出时按记录路径逆序递归清理；只清 helper 自建目录，不按通配符扫 `%TEMP%`；失败/抛错仍清理且保留原始错误与非零退出码；Windows 下 SQLite 句柄未释放时由只接收记录路径的延迟重试进程在父进程退出后清理。`withTempRoot(prefix, fn)` 把生产脚本内部按 `os.tmpdir()` 建的 staging 收进托管根（`preflight.test.js`）。34 个测试文件共 106 处 `mkdtempSync` 迁到该 helper。防回归：`test/temp-dir-lifecycle.test.js` 初版 11 项（含子进程通过/断言失败/抛错/顶层抛错/清理失败/未关 sqlite 句柄/扫描器自证/静态不变式）；`test/helpers/temp-dir-scan.js` 扫 `test/*.test.js` 裸 `mkdtempSync`/`mkdtemp`，副本注入裸调用与禁用 exit hook 的负控均先红后绿；全量 738 项测试后新增 `%TEMP%` 下 `mind-*` 目录为 0。原边界（扫描器别名/可选链/下标/成员调用、两脚本清理、helper 诊断容错）已在下一行 T2 关闭。 |
+| 临时目录清理边界加固（T2，2026-12-21） | 静态扫描器改为 token + 别名不动点：覆盖成员链、重赋值、可选链、字符串下标、`.call`/`.apply`/`.bind`、`Reflect.apply`、解构、动态 import 与别名组合，并修复 `if (cond) /re/` 后的正则失同步；多行 finding 按源码字符偏移计算 `line`/`column`/`index`（7 个多行样本逐项断言）。`temp-dir.js` 退出清理先调度延迟重试，再用 try/catch/finally 写 stderr 诊断：诊断写失败不跳过延迟清理、不从 exit handler 抛出、不覆盖原始断言与退出码（Windows 只读 fd 实测 EBADF + SQLite 句柄阻挡子进程回归；非 Windows 显式 skip 不假绿）。`scripts/snapshot-baseline.mjs` 只读路径不建临时目录，copy 回退的 `mind-snapshot-*` 在成功、采集体抛错及复制/打开/integrity 失败时先关库再删除；`scripts/eval.mjs` 把 `mkdtemp`/`openIndex` 纳入 try/finally，关库与删目录各自兜底，正常摘要数字与阈值不变（含 `--min-recall=0.999` 退出 1）。防回归：新增 7 项守护（`temp-dir-lifecycle.test.js` +4、`snapshot-baseline.test.js` +3），全量 745 项测试后新增 `%TEMP%` 下 `mind-*` 目录为 0。边界：扫描器是词法启发式而非 AST（函数参数解构、逻辑赋值 `??=`/`||=`、变量 shadowing、`for await` 后正则、运行时动态属性/包装返回等未完全覆盖，可能保守多报同名变量）；`scripts/preflight-migrate.mjs` CLI 的 `mind-preflight-*` 仍由调用方清理（本批只报不改）；`verify-profile-install --selftest` 的临时根已有 finally 清理。 |
 
 > **不要在这个文件里追加新的流水节。** 每次施工的完整过程写在提交 message 里；
 > 这里只保留"现在是什么样"。要看某次为什么这么决定，用 `git log -S` 或 `git show`。

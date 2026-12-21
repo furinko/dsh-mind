@@ -9,7 +9,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  closeSync, cpSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync, writeFileSync, writeSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -19,6 +21,7 @@ import {
 import { scanSourceForTempDirCalls, scanTestDir } from './helpers/temp-dir-scan.js';
 
 const TEST_DIR = fileURLToPath(new URL('.', import.meta.url));
+const REPO_DIR = fileURLToPath(new URL('..', import.meta.url));
 const HELPER_URL = new URL('./helpers/temp-dir.js', import.meta.url).href;
 
 /** 迁移前 34 个直接创建临时目录的测试文件：它们必须继续使用共享 helper（防回退成各自实现）。 */
@@ -285,6 +288,272 @@ test('静态扫描器自证：直调、成员调用、import 别名与解构别�
   for (const [source, expected, label] of samples) {
     const findings = scanSourceForTempDirCalls(source, 'sample.js');
     assert.equal(findings.length, expected, `${label}：期望 ${expected} 处，实际 ${JSON.stringify(findings)}`);
+  }
+});
+
+test('静态扫描器自证：成员链/重赋值/可选链/下标/call/apply/bind/解构/动态 import 绕过全部检出，文本与正则不误报', () => {
+  const samples = [
+    ["const mk = fs.promises.mkdtemp; await mk('x')", 1, '多层成员链取别名'],
+    ['let mk; mk = mkdtempSync; mk(\'x\')', 1, 'let 先声明后赋值'],
+    ["let mk; mk = fs.promises?.mkdtemp; await mk('x')", 1, '重赋值 + 可选链成员'],
+    ["import fs from 'node:fs';\nfs?.mkdtempSync?.('x')", 1, '可选链调用'],
+    ["import fs from 'node:fs';\nfs['mkdtempSync']('x')", 1, '下标字符串成员调用'],
+    ["import fs from 'node:fs';\nfs[\"mkdtempSync\"]?.('x')", 1, '双引号下标 + 可选调用'],
+    ["import fs from 'node:fs';\nfs.mkdtempSync.call(fs, 'x')", 1, '.call'],
+    ["import fs from 'node:fs';\nfs.mkdtemp?.apply(fs, ['x'])", 1, '.apply'],
+    ["import fs from 'node:fs';\nconst mk = fs.mkdtempSync.bind(fs); mk('x')", 1, '.bind 取别名'],
+    ["import fs from 'node:fs';\nfs.mkdtempSync.bind(fs)('x')", 1, '.bind 结果直接调用'],
+    ["const fs = require('node:fs');\nconst { promises: { mkdtemp: hidden } } = fs; await hidden('x')", 1, '嵌套解构改名'],
+    ["const { mkdtempSync: mk } = fs.promises; mk('x')", 1, 'require 链上的解构改名'],
+    ['let mk; ({ mkdtempSync: mk } = fs); mk(\'x\')', 1, '解构赋值（无声明）'],
+    ["const { ['mkdtempSync']: mk } = fs; mk('x')", 1, '计算字符串键解构'],
+    ["const { mkdtempSync: mk } = (await import('node:fs')).default; mk('x')", 1, '动态 import + .default 解构'],
+    ["const mk = (await import('node:fs')).promises.mkdtemp; await mk('x')", 1, '动态 import 成员链别名'],
+    ["const mk = fs.promises.mkdtemp; const mk2 = mk; await mk2('x')", 1, '别名链'],
+    ["import fs, { mkdtempSync as mk } from 'node:fs'; mk('x')", 1, '默认 + 命名混合 import'],
+    ["const mk = fs['mkdtempSync']; mk('x')", 1, '下标取别名'],
+    ["const mk = fs?.mkdtempSync; mk?.('x')", 1, '可选链取别名 + 可选调用'],
+    ["const mk = fs.mkdtempSync; (0, mk)('x')", 1, '逗号序列间接调用'],
+    ["const [mk] = [fs.mkdtempSync]; mk('x')", 1, '数组解构'],
+    ["const mk = fs.promises.mkdtemp; mk.call(fs, 'x')", 1, '别名上的 .call'],
+    ["Reflect.apply(fs.mkdtempSync, fs, ['x'])", 1, 'Reflect.apply'],
+    ["const mk = fs.mkdtempSync; const fsp = fs; const mk2 = mk; mk2.apply(fsp, ['x'])", 1, '多层别名组合 + apply'],
+    ["const obj = { mkdtempSync: 'doc' };", 0, '普通属性值不算调用'],
+    ["const fake = { mkdtempSync() { return 'x'; } };", 0, '方法定义不算调用'],
+    ["const re = /mkdtempSync\\('x'\\)/;", 0, '正则字面量不算'],
+    ["const text = \"fs['mkdtempSync']('x')\";", 0, '字符串里的下标文本不算'],
+    ["// fs['mkdtempSync']('x')\nconst t = `mkdtempSync('x')`;", 0, '注释与模板文本不算'],
+    ["if (cond) /['`]/.test(s);\nconst mk = fs.promises.mkdtemp;\nawait mk('x');", 1, 'if (cond) 后的正则不失同步'],
+    ['const ratio = a / b; fs.mkdtempSync(\'x\');', 1, '除号不被误判为正则'],
+  ];
+  for (const [source, expected, label] of samples) {
+    const findings = scanSourceForTempDirCalls(source, 'sample.js');
+    assert.equal(findings.length, expected, `${label}：期望 ${expected} 处，实际 ${JSON.stringify(findings)}`);
+  }
+});
+
+test('静态扫描器自证：多行源码违规定位按源码字符偏移计算（name/line/column/index）', () => {
+  const cases = [
+    {
+      label: '多层成员别名',
+      lines: [
+        "import fs from 'node:fs';",
+        'const mk = fs.promises.mkdtemp;',
+        "await mk('x');",
+      ],
+      name: 'mk', line: 3, column: 7, snippet: 'mk',
+    },
+    {
+      label: '可选链',
+      lines: [
+        "import fs from 'node:fs';",
+        '',
+        "fs?.mkdtempSync?.('x');",
+      ],
+      name: 'mkdtempSync', line: 3, column: 5, snippet: 'mkdtempSync',
+    },
+    {
+      label: '字符串下标属性',
+      lines: [
+        "import fs from 'node:fs';",
+        '// string index',
+        "  fs['mkdtempSync']('x');",
+      ],
+      name: 'mkdtempSync', line: 3, column: 6, snippet: "'mkdtempSync'",
+    },
+    {
+      label: '.call',
+      lines: [
+        "import fs from 'node:fs';",
+        'const run = () => {',
+        "  fs.mkdtempSync.call(fs, 'x');",
+        '};',
+      ],
+      name: 'mkdtempSync', line: 3, column: 6, snippet: 'mkdtempSync',
+    },
+    {
+      label: '别名 .apply',
+      lines: [
+        "import fs from 'node:fs';",
+        'const mk = fs.mkdtempSync;',
+        "mk.apply(fs, ['x']);",
+      ],
+      name: 'mk', line: 3, column: 1, snippet: 'mk',
+    },
+    {
+      label: '.bind 结果直接调用',
+      lines: [
+        "import fs from 'node:fs';",
+        '// bind result',
+        "fs.mkdtempSync.bind(fs)('x');",
+      ],
+      name: 'mkdtempSync', line: 3, column: 4, snippet: 'mkdtempSync',
+    },
+    {
+      label: '解构别名',
+      lines: [
+        "import fsp from 'node:fs/promises';",
+        'const { mkdtemp: hidden } = fsp;',
+        "await hidden('x');",
+      ],
+      name: 'hidden', line: 3, column: 7, snippet: 'hidden',
+    },
+  ];
+  for (const { label, lines, name, line, column, snippet } of cases) {
+    const source = lines.join('\n');
+    const before = lines.slice(0, line - 1);
+    const lineStart = before.length ? before.join('\n').length + 1 : 0;
+    const index = lineStart + column - 1;
+    const findings = scanSourceForTempDirCalls(source, 'multiline-sample.js');
+    assert.deepEqual(findings, [{ name, line, column, index }],
+      `${label}：多行违规必须定位到真实 name/line/column/index（源码字符偏移）`);
+    assert.equal(source.slice(index, index + snippet.length), snippet,
+      `${label}：index 必须直接指向违规源码字符`);
+  }
+});
+
+test('子进程：stderr 写失败 + Windows 句柄阻挡默认删除 → 不抛错、保留原断言与非零退出码、退出后仍清理', {
+  skip: process.platform !== 'win32'
+    ? '仅 Windows 的删除共享语义会让打开的 SQLite 句柄挡住默认 rmSync；其他平台不假绿'
+    : false,
+}, async () => {
+  const sandbox = createTempDir('mind-guard-diagfail-');
+  const roFile = join(sandbox, 'readonly.txt');
+  const fixture = join(sandbox, 'child.mjs');
+  const report = join(sandbox, 'report.json');
+  const failure = join(sandbox, 'failure.json');
+  const prefix = `mind-guard-child-diagfail-${randomBytes(4).toString('hex')}-`;
+  writeFileSync(roFile, 'read-only placeholder\n', 'utf8');
+  writeFileSync(fixture, [
+    "import assert from 'node:assert/strict';",
+    "import { existsSync, writeFileSync } from 'node:fs';",
+    "import { join } from 'node:path';",
+    `import { createTempDir } from ${JSON.stringify(HELPER_URL)};`,
+    "process.on('uncaughtExceptionMonitor', (error) => {",
+    "  writeFileSync(process.env.MIND_GUARD_FAIL, JSON.stringify({ name: error.name, message: error.message }), 'utf8');",
+    '});',
+    `const dir = createTempDir(${JSON.stringify(prefix)});`,
+    "writeFileSync(process.env.MIND_GUARD_REPORT, JSON.stringify({ dir, existed: existsSync(dir) }), 'utf8');",
+    "const { DatabaseSync } = await import('node:sqlite');",
+    "const db = new DatabaseSync(join(dir, 'locked.db'));",
+    "db.exec('CREATE TABLE t(x); INSERT INTO t VALUES (1);');",
+    "assert.equal(1, 2, 'INTENTIONAL_DIAGNOSTIC_AND_HANDLE_FAILURE');",
+  ].join('\n') + '\n', 'utf8');
+  const roFd = openSync(roFile, 'r');
+  try {
+    assert.throws(() => writeSync(roFd, 'x'), (error) => error?.code === 'EBADF',
+      '只读 fd 写入必须失败，子进程的 stderr 才会真实触发 writeSync(2) 抛错');
+  } catch (error) {
+    closeSync(roFd);
+    throw error;
+  }
+  let run;
+  try {
+    const env = { ...process.env, MIND_GUARD_REPORT: report, MIND_GUARD_FAIL: failure };
+    delete env.NODE_TEST_CONTEXT;
+    run = spawnSync(process.execPath, [fixture], {
+      encoding: 'utf8',
+      env,
+      stdio: ['ignore', 'pipe', roFd],                      // 子进程 fd 2 继承只读文件句柄：写诊断必抛 EBADF
+      timeout: 30000,
+    });
+  } finally {
+    closeSync(roFd);
+  }
+  assert.equal(run.error, undefined, `子进程启动失败：${run.error?.message ?? ''}`);
+  assert.equal(existsSync(report), true, '子进程未写出报告');
+  const info = JSON.parse(readFileSync(report, 'utf8'));
+  assert.equal(info.existed, true, '临时目录必须先真实创建');
+  const dir = info.dir;
+  let removed = false;
+  try {
+    assert.equal(run.status, 1, '原始断言失败的退出码 1 必须保留，exit handler 的写入失败不得改写它');
+    const failed = JSON.parse(readFileSync(failure, 'utf8'));
+    assert.equal(failed.name, 'AssertionError');
+    assert.match(failed.message, /INTENTIONAL_DIAGNOSTIC_AND_HANDLE_FAILURE/, '原始断言错误必须保留');
+    const deadline = Date.now() + 8000;
+    while ((existsSync(dir) || dirsWithPrefix(prefix).length) && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    }
+    removed = !existsSync(dir) && dirsWithPrefix(prefix).length === 0;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    for (const leftover of dirsWithPrefix(prefix)) rmSync(join(tmpdir(), leftover), { recursive: true, force: true });
+  }
+  assert.equal(removed, true, 'stderr 写失败时仍必须调度并完成退出后清理，不遗留被句柄挡住的目录');
+});
+
+function makeEvalFixture(root, { patchDb = null, patchMemory = null, patchEval = null } = {}) {
+  const dir = join(root, 'eval-fixture');
+  mkdirSync(join(dir, 'scripts'), { recursive: true });
+  cpSync(join(REPO_DIR, 'src'), join(dir, 'src'), { recursive: true });
+  cpSync(join(REPO_DIR, 'eval'), join(dir, 'eval'), { recursive: true });
+  cpSync(join(REPO_DIR, 'scripts', 'eval.mjs'), join(dir, 'scripts', 'eval.mjs'));
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ type: 'module' }), 'utf8');
+  const patch = (rel, from, to) => {
+    const path = join(dir, rel);
+    const before = readFileSync(path, 'utf8');
+    assert.ok(before.includes(from), `夹具补丁锚点不存在：${rel}`);
+    writeFileSync(path, before.replace(from, to), 'utf8');
+  };
+  if (patchDb) patch('src/db.js', 'export function openIndex(path) {',
+    'export function openIndex(path) {\n  throw new Error(\'INJECTED_OPENINDEX_FAILURE\');');
+  if (patchMemory) patch('src/memory.js', 'export function write(db, input) {',
+    'export function write(db, input) {\n  throw new Error(\'INJECTED_SEED_WRITE_FAILURE\');');
+  if (patchEval) patch('scripts/eval.mjs', "db = openIndex(join(dir, 'eval.db'));",
+    "db = openIndex(join(dir, 'eval.db'));\n  { const __realClose = db.close.bind(db); db.close = () => { __realClose(); throw new Error('INJECTED_DB_CLOSE_FAILURE'); }; }");
+  return dir;
+}
+
+test('eval.mjs：正常评测输出不变，隔离副本注入 openIndex/种子写入/db.close 抛错都非零退出且不留 mind-eval-*', () => {
+  withTempRoot('mind-guard-eval-normal-', (root) => {
+    const env = { ...process.env };
+    delete env.NODE_TEST_CONTEXT;
+    const run = spawnSync(process.execPath, [join(REPO_DIR, 'scripts', 'eval.mjs'), '--json', '--min-recall=0.85'], {
+      cwd: REPO_DIR, encoding: 'utf8', env, timeout: 60000,
+    });
+    assert.equal(run.error, undefined, `eval 子进程启动失败：${run.error?.message ?? ''}`);
+    assert.equal(run.status, 0, `正常 eval 应退出 0：${run.stderr}`);
+    const summary = JSON.parse(run.stdout);
+    assert.deepEqual(summary, {
+      corpus: 18,
+      queries: 20,
+      recall_at_5: 0.882,
+      mrr_at_10: 0.853,
+      false_recall: 0.333,
+      cross_project_rate: 0,
+      buckets: { exact: '8/8', paraphrase: '6/8', temporal: '1/1', negative: '0/3' },
+    }, '正常评测摘要必须与完整基线数字一致');
+    assert.deepEqual(readdirSync(root).filter((name) => name.startsWith('mind-eval-')), [], '正常评测后不得残留 mind-eval-*');
+
+    const gate = spawnSync(process.execPath, [join(REPO_DIR, 'scripts', 'eval.mjs'), '--json', '--min-recall=0.999'], {
+      cwd: REPO_DIR, encoding: 'utf8', env, timeout: 60000,
+    });
+    assert.equal(gate.error, undefined, `eval 门槛子进程启动失败：${gate.error?.message ?? ''}`);
+    assert.equal(gate.status, 1, `--min-recall=0.999 低于门槛必须退出 1：${gate.stderr}`);
+    assert.match(gate.stderr, /Recall@5 0\.882 低于门槛 0\.999/, '门槛失败应报告实际 Recall@5 与门槛');
+    assert.deepEqual(JSON.parse(gate.stdout), summary, '门槛失败时仍应输出同一份基线摘要');
+    assert.deepEqual(readdirSync(root).filter((name) => name.startsWith('mind-eval-')), [], '门槛失败后不得残留 mind-eval-*');
+  });
+
+  for (const [label, options] of [
+    ['openIndex 抛错', { patchDb: true }],
+    ['种子写入失败', { patchMemory: true }],
+    ['db.close 抛错', { patchEval: true }],
+  ]) {
+    withTempRoot(`mind-guard-eval-fail-${randomBytes(3).toString('hex')}-`, (root) => {
+      const fixture = makeEvalFixture(root, options);
+      const env = { ...process.env };
+      delete env.NODE_TEST_CONTEXT;
+      const run = spawnSync(process.execPath, [join(fixture, 'scripts', 'eval.mjs'), '--json', '--min-recall=0.85'], {
+        cwd: fixture, encoding: 'utf8', env, timeout: 60000,
+      });
+      assert.equal(run.error, undefined, `${label}：子进程启动失败：${run.error?.message ?? ''}`);
+      assert.notEqual(run.status, 0, `${label}：必须非零退出`);
+      assert.match(run.stderr, /INJECTED_/, `${label}：应看到注入的原始错误：${run.stderr}`);
+      assert.deepEqual(readdirSync(root).filter((name) => name.startsWith('mind-eval-')), [],
+        `${label}：失败后不得残留 mind-eval-* 目录`);
+    });
   }
 });
 
