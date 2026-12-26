@@ -41,6 +41,7 @@ import { linkIntentTeam, listIntentTeamLinks } from './team-links.js';
 import { indexPosts, createPostCard } from './posts.js';
 import { memoryHealth } from './health.js';
 import { continuationContext } from './continuation.js';
+import { intentReadScope } from './intent-scope.js';
 import { callerCwd, callerIsRoot, callerSessionId } from './host/caller.js';
 import { executeDiscussion } from './discussions.js';
 import { toolOutput as out } from './host/tool-contract.js';
@@ -183,70 +184,48 @@ const WORKFLOW_HINT = [
   '路由记录一行：`M?｜依据：…｜承接：…｜写域：…｜验收/证据：…｜回退/阻塞：…`。',
 ].join('\n');
 
-/**
- * 本会话的**默认视角**——「我现在在哪个项目、戴的是哪个席位」。
- *
- * 为什么需要它：若把缺省的 `projects` 直接当作 `[]`，忽略会话绑定，
- * 目录层虽然能列出项目记忆，`recall` 却可能查不到，也不会报错。
- *
- * 取值顺序（**会话 id 只认宿主**，不从 args 读）：
- * 1. `member`：本会话在 `b_seats` 里绑定的活跃席位（没有就 `lead`）
- * 2. `projects`：该席位的 `project_id` + 会话 header 里的 `cwd` 末段（git 根之前的目录名）
- * 3. 未绑席位且未显式指定视角的根会话：`lead:true`，由 viewerScopes 扩为全组织项目与岗位；
- *    未绑子会话没有这一项，显式 member/projects 也不会被自动扩宽。
- *
- * 子会话缺线索时**返回空数组而不是猜一个**：猜错的项目名 = 静默查错范围，
- * 比"只看到 org"更难发现。`status.callerSession` 能让人看出这一路是不是真拿到了会话。
- *
- * @param {import('node:sqlite').DatabaseSync} db
- * @param {any} args2 - 宿主传给 execute 的第二个参数
- * @param {{member?:string, projects?:string[]}} args - 调用方显式给的就**不覆盖**
- * @returns {{member:string, projects:string[], auto:boolean, lead:boolean}}
- */
 function projectOfCwd(cwd) {
   if (typeof cwd !== 'string' || !cwd) return null;
   return cwd.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || null;
 }
 
-function viewerOf(db, args2, args = {}) {
+/**
+ * 默认视角取首个活跃席位和 cwd。续接可指定任一绑定项目，显式 projects 只做收窄。
+ * 根 Lead 未绑定且没有指定视角时可读全组织。普通会话不能用参数换身份。
+ */
+function viewerOf(db, args2, args = {}, { continuation = false } = {}) {
   const sessionId = callerSessionId(args2);
   const isRoot = callerIsRoot(args2);
-  let seatMember = null;
-  let seatProject = null;
-  if (sessionId) {
-    try {
-      const row = db.prepare(
-        "SELECT seat_id, project_id FROM b_seats WHERE session_id = ? AND state = 'active' ORDER BY project_id, seat_id LIMIT 1",
-      ).get(sessionId);
-      if (row) { seatMember = row.seat_id; seatProject = row.project_id; }
-    } catch { /* 读不出来就当没绑：不猜 */ }
+  let scope;
+  try {
+    scope = intentReadScope(db, { callerSessionId: sessionId, callerIsLead: isRoot });
+  } catch {
+    return { error: '无法核实当前会话的席位绑定' };
   }
+  const seatMember = scope.seatIds[0] ?? null;
+  const seatProject = scope.projectIds[0] ?? null;
 
   if (!isRoot && args.member !== undefined && args.member !== seatMember) {
     return { error: '普通子代理不能通过 member 换成其他身份；只能使用当前绑定席位' };
   }
   const member = isRoot ? (args.member ?? seatMember ?? 'lead') : (seatMember ?? 'lead');
   const cwdProject = projectOfCwd(callerCwd(args2));
-  const allowedProjects = new Set([seatProject, cwdProject].filter(Boolean));
-  let projects = [];
-  if (Array.isArray(args.projects)) {
-    projects = [...new Set(args.projects.map((p) => String(p).trim()).filter(Boolean))];
-    if (!isRoot) {
-      const denied = projects.filter((p) => !allowedProjects.has(p));
-      if (denied.length) {
-        return { error: `当前会话不能读取项目：${denied.join(', ')}；projects 不能越过席位与 cwd 范围` };
-      }
+  const allowed = new Set(continuation ? scope.projectIds : scope.projectIds.slice(0, 1));
+  if (cwdProject) allowed.add(cwdProject);
+  const projects = Array.isArray(args.projects)
+    ? [...new Set(args.projects.map((p) => String(p).trim()).filter(Boolean))]
+    : [...allowed];
+  if (!isRoot) {
+    const denied = projects.filter((p) => !allowed.has(p));
+    if (denied.length) {
+      return { error: `当前会话不能读取项目：${denied.join(', ')}；projects 不能越过席位与 cwd 范围` };
     }
-  } else {
-    if (seatProject) projects.push(seatProject);
-    if (cwdProject && !projects.includes(cwdProject)) projects.push(cwdProject);
   }
   const lead = !seatMember && args.member === undefined && !Array.isArray(args.projects) && isRoot;
   return {
-    member, projects, lead,
-    auto: !Array.isArray(args.projects),
+    member, projects, lead, sessionId,
     currentProject: seatProject ?? cwdProject,
-    sessionId,
+    taskScope: continuation ? scope : null,
   };
 }
 
@@ -511,14 +490,13 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '', env = {
           mode: { type: 'string', enum: ['search', 'continue'], description: 'search 默认；continue 用于项目续接' },
           need: { type: 'boolean', description: '理解后判断无需记忆时传 false' },
           projectId: { type: 'string', description: 'continue 的目标项目；缺省取当前席位或 cwd 项目' },
-          reason: { type: 'string', description: '一句话说明为什么需要这次召回' },
           ids: { type: 'array', items: { type: 'string' }, description: '已知且当前视角可读的条目 id' },
           query: { type: 'string', description: '没看到想要的标题时，换个说法再查' },
           limit: { type: 'number', description: '默认 8，上限 32' },
           member: { type: 'string', description: '根 Lead 可指定其他成员视角；普通子代理不可换身份' },
           projects: { type: 'array', items: { type: 'string' }, description: '可选项目子集；普通子代理不能越过席位与 cwd 范围' },
           cross_seat: { type: 'boolean', description: '跨席位/跨项目查一次（越界要理由，会留痕）' },
-          reason: { type: 'string', description: 'cross_seat 必填：为什么需要越界' },
+          reason: { type: 'string', description: '说明本次召回或跳过的理由。cross_seat 必填，须说明跨范围原因' },
         },
       },
       output: out({
@@ -533,22 +511,16 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '', env = {
         if (args.need === false) {
           return { ok: true, skipped: true, reason: args.reason ?? '当前问题不需要历史记忆' };
         }
-        const viewer = viewerOf(db, args2, args);
+        const viewer = viewerOf(db, args2, args, { continuation: args.mode === 'continue' });
         if (viewer.error) return { ok: false, reason: viewer.error };
-        if (args.mode === 'continue') {
+        if (viewer.taskScope) {
           const projectId = String(args.projectId ?? viewer.currentProject ?? '').trim();
           if (!projectId) return { ok: false, reason: 'continue 需要 projectId，或当前席位/cwd 项目线索' };
           if (!viewer.lead && !viewer.projects.includes(projectId)) {
             return { ok: false, reason: `当前会话不能续接项目 ${projectId}` };
           }
-          const context = continuationContext(db, { projectId, limit: args.limit });
+          const context = continuationContext(db, { projectId, limit: args.limit }, viewer.taskScope);
           if (!context.ok) return context;
-          // P3 的任务读域不能因 continue 旁路失效；项目记忆已经过 viewer.projects 约束。
-          const readable = listIntents(db, {
-            callerIsLead: callerIsRoot(args2), callerSessionId: callerSessionId(args2),
-          });
-          const readableIds = new Set(readable.map((task) => task.id));
-          context.tasks = context.tasks.filter((task) => readableIds.has(task.id));
           return { ...context, mode: 'continue', ...(args.reason ? { reason: args.reason } : {}) };
         }
 
@@ -625,7 +597,7 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '', env = {
           pinned: {
             type: 'boolean',
             description: '用户明确说"这条别忘 / 很重要 / 钉住"时才给 true。'
-              + '钉住的条目会在标题层「你钉住的」里一直出现，不按时间淘汰。',
+              + '目录优先显示当前可见的钉住条目，最多三条。',
           },
           supports: { type: 'array', items: { type: 'string' } },
           derivedFrom: { type: 'array', items: DERIVED_FROM_ITEM_SCHEMA },

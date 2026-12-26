@@ -21,6 +21,7 @@
 import { randomBytes } from 'node:crypto';
 import { loadPostBody } from './posts.js';
 import { projectProblem, seatProblem, seatStatus } from './org.js';
+import { intentReadScope } from './intent-scope.js';
 import { effectiveSeatSkills } from './skill-mounts.js';
 import { projectDiscussionReceipt } from './discussion-store.js';
 
@@ -277,40 +278,10 @@ export function submitIntent(db, input = {}) {
   }
 }
 
-/**
- * 任务可读域的唯一构造点。根 Lead 读全组织；其他会话只能凭当前活跃绑定得到
- * 责任席位与所拥有的项目。没有会话身份时不猜 Lead，也不把组织目录当授权。
- */
-function intentReadScope(db, input = {}) {
-  if (input.callerIsLead === true) {
-    return { lead: true, seatIds: new Set(), ownerProjectIds: new Set() };
-  }
-  const sessionId = typeof input.callerSessionId === 'string' && input.callerSessionId.trim()
-    ? input.callerSessionId.trim()
-    : null;
-  if (!sessionId) return { lead: false, seatIds: new Set(), ownerProjectIds: new Set() };
-  const seatIds = new Set(db.prepare(
-    "SELECT seat_id FROM b_seats WHERE session_id = ? AND state = 'active'",
-  ).all(sessionId).map((row) => row.seat_id));
-  const ownerProjectIds = new Set(db.prepare(`
-    SELECT p.project_id FROM b_projects p
-    JOIN b_seats s ON s.seat_id = p.owner_seat_id AND s.project_id = p.project_id
-    WHERE s.session_id = ? AND s.state = 'active'
-  `).all(sessionId).map((row) => row.project_id));
-  return { lead: false, seatIds, ownerProjectIds };
-}
-
-function intentReadRole(row, scope) {
-  if (scope.lead) return 'lead';
-  if (row.seat_id && scope.seatIds.has(row.seat_id)) return 'seat';
-  if (row.project_id && scope.ownerProjectIds.has(row.project_id)) return 'owner';
-  return null;
-}
-
 function readableIntentRow(db, key, input = {}) {
   const row = db.prepare('SELECT * FROM b_intents WHERE id = ?').get(key);
   if (!row) return { ok: false, id: key, reason: `无此任务：${key}` };
-  const auth = intentReadRole(row, intentReadScope(db, input));
+  const auth = intentReadScope(db, input).role(row);
   if (!auth) {
     return {
       ok: false,
@@ -352,7 +323,7 @@ export function listIntents(db, input = {}) {
   const rows = (state
     ? db.prepare(`${cols} WHERE state = ? ORDER BY created_at, id`).all(state)
     : db.prepare(`${cols} ORDER BY created_at, id`).all())
-    .filter((row) => intentReadRole(row, scope));
+    .filter((row) => scope.role(row));
   return rows.map((r) => ({
     id: r.id,
     title: r.title,

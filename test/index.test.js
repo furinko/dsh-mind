@@ -2944,6 +2944,71 @@ test('【生产入口·判据3/5】岗位身份层：没有卡 → 不存在；�
   }
 });
 
+test('钉住「将来」：目录与续接按任务读域取摘要，其他席位不能挤占名额', async (t) => {
+  const file = join(createTempDir('mind-task-scope-'), 'index.db');
+  const h = boot({ db: file });
+  const db = new DatabaseSync(file);
+  t.after(() => db.close());
+  db.exec(`
+    INSERT INTO b_seats(seat_id, post_id, project_id, session_id, state, created_at, updated_at) VALUES
+      ('owner', 'eng', 'demo', 'manager', 'active', 1, 1),
+      ('first', 'eng', 'demo', 'worker', 'active', 1, 1),
+      ('second', 'eng', 'demo', 'worker', 'active', 1, 1),
+      ('old', 'eng', 'demo', 'worker', 'archived', 1, 1);
+    INSERT INTO b_projects(project_id, goal, owner_seat_id, state, created_at)
+      VALUES ('demo', '测试范围', 'owner', 'active', 1);
+    INSERT INTO b_intents(id, title, criteria, state, seat_id, project_id, created_at) VALUES
+      ('t-1', '本人负责', '原始判据', 'delegated', 'second', 'demo', 1),
+      ('t-2', '归档席位负责', '旧判据', 'delegated', 'old', 'demo', 2),
+      ('t-3', '负责人自办', '内部判据', 'delegated', 'owner', 'demo', 3),
+      ('t-4', '待指派', '新判据', 'open', NULL, 'demo', 4);
+  `);
+  const child = (id) => ({ agent: { session: { id, header: { origin: 'subagent', cwd: 'C:/demo' } } } });
+  const worker = child('worker');
+  const catalog = h.sections.find((s) => s.name === 'mind:catalog').text;
+  const resume = async (ctx) => (await h.tools.get('recall').execute({ mode: 'continue', limit: 1 }, ctx)).tasks;
+  const show = (id) => h.tools.get('intent').execute({ action: 'show', id }, worker);
+
+  await t.test('目录仅列可读标题，每个任务只出现一次', () => {
+    const mine = catalog(worker);
+    assert.deepEqual(mine.match(/\[t-\d+\]/g), ['[t-1]']);
+    assert.doesNotMatch(mine, /归档席位负责|负责人自办|待指派|原始判据/);
+    const owner = catalog(child('manager'));
+    assert.equal(owner.match(/\[t-3\]/g)?.length, 1);
+    assert.match(owner, /待指派/);
+    assert.match(owner, /本人负责/);
+  });
+  await t.test('先鉴权再截断，原始判据须按 id 单独获取', async () => {
+    const tasks = await resume(worker);
+    assert.deepEqual(tasks.map((item) => item.id), ['t-1']);
+    assert.ok(!('criteria' in tasks[0]));
+    assert.equal((await show('t-1')).criteria, '原始判据');
+    assert.equal((await show('t-3')).ok, false);
+    assert.equal((await resume(child('manager')))[0].id, 't-4');
+    assert.deepEqual(await resume(child('unknown')), []);
+    assert.deepEqual(await resume(child(' worker ')), [], '会话 id 不能去掉字符后匹配另一个绑定');
+    const root = { agent: { session: { id: 'worker', header: { cwd: 'C:/demo' } } } };
+    assert.equal((await resume(root))[0].id, 't-4', '已绑席位的根 Lead 仍可读全项目');
+  });
+  await t.test('可续接第二个绑定项目，显式 projects 仍然收窄范围', async () => {
+    db.exec(`
+      INSERT INTO b_seats(seat_id, post_id, project_id, session_id, created_at, updated_at)
+        VALUES ('extra', 'eng', 'second-project', 'worker', 1, 1);
+      INSERT INTO b_intents(id, title, criteria, state, seat_id, project_id, created_at)
+        VALUES ('t-5', '另一项目', '另一判据', 'delegated', 'extra', 'second-project', 5);
+    `);
+    const other = (projects) => h.tools.get('recall').execute({
+      mode: 'continue', projectId: 'second-project', projects,
+    }, worker);
+    assert.deepEqual((await other()).tasks?.map((task) => task.id), ['t-5']);
+    assert.equal((await other(['demo'])).ok, false);
+    const search = await h.tools.get('recall').execute({ query: '任务', projects: ['second-project'] }, worker);
+    assert.equal(search.ok, false, '续接的项目范围不改变普通检索视角');
+    db.exec("UPDATE b_seats SET session_id = NULL WHERE seat_id = 'extra'");
+    assert.equal((await other()).ok, false);
+  });
+});
+
 /*
  * 目录层按会话过滤：**绑定了才叫「我的」**。
  * 真机实测 `systemPrompt.section({text})` 的 thunk 收 `context`，`context.agent.session.id` 就是当前会话，

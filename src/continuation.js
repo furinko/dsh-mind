@@ -22,6 +22,7 @@ function continuationLimit(value) {
  *
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {{projectId?:string, limit?:number}} [input]
+ * @param {ReturnType<typeof import('./intent-scope.js').intentReadScope>} [scope] 宿主入口必传，省略仅供内部读取。
  * @returns {{ok:false, reason:'missing_project'}|{
  *   ok:true, projectId:string,
  *   project:{goal:string, state:string, owner:string,
@@ -34,7 +35,7 @@ function continuationLimit(value) {
  *   gaps:('no_project'|'no_handoff'|'no_next_action')[]
  * }}
  */
-export function continuationContext(db, input = {}) {
+export function continuationContext(db, input = {}, scope) {
   const projectId = String(input?.projectId ?? '').trim();
   if (!projectId) return { ok: false, reason: 'missing_project' };
   const limit = continuationLimit(input?.limit);
@@ -67,15 +68,18 @@ export function continuationContext(db, input = {}) {
 
   // 老任务可能没有 last_activity_at；排序与展示都使用同一个真实创建时刻兜底。
   // SELECT 故意不含 criteria / result / artifacts，避免摘要成为正文旁路。
+  // 在 LIMIT 前限定读域，其他席位的任务不能占掉可读任务的名额。
+  const seats = scope && !scope.canReadProject(projectId) ? JSON.stringify(scope.seatIds) : null;
   const tasks = db.prepare(`
     SELECT id, title, state, seat_id, project_id,
            COALESCE(last_activity_at, created_at) AS activity_at
       FROM b_intents
-     WHERE project_id = ?
+     WHERE project_id = :projectId
        AND state IN ('open','delegated','submitted','rejected')
+       AND (:seats IS NULL OR seat_id IN (SELECT value FROM json_each(:seats)))
      ORDER BY activity_at DESC, id ASC
-     LIMIT ?
-  `).all(projectId, limit).map((row) => ({
+     LIMIT :limit
+  `).all({ projectId, seats, limit }).map((row) => ({
     id: row.id,
     title: row.title,
     state: row.state,

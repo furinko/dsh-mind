@@ -13,6 +13,7 @@
  */
 import { catalog, orphans, postsUsable, scopeKey, viewerScopes } from './db.js';
 import { duplicateMemoryGroups } from './health.js';
+import { intentReadScope } from './intent-scope.js';
 import { applySeatSkillOverrides, effectiveSeatSkills, getSeatSkillOverrides } from './skill-mounts.js';
 import { hasSkillResolver, resolveSkills, skillView } from './host/skill-view.js';
 import { callerIsRoot } from './host/caller.js';
@@ -625,30 +626,27 @@ const MY_TASKS_LIMIT = 3;
  * 将来要加的索引：`b_intents(seat_id, state, created_at)`（现在是几行，等上千行再谈）。
  *
  * @param {import('node:sqlite').DatabaseSync} db
- * @param {string[]} seatIds 本会话绑定的全部活跃席位（≥1 个才有意义）
- * @returns {string}
+ * @param {string[]} seatIds 本会话绑定的全部活跃席位
  */
 function renderMyTasks(db, seatIds) {
-  const ids = (seatIds ?? []).filter((s) => typeof s === 'string' && s);
-  if (!ids.length) return '';
-  const marks = ids.map(() => '?').join(',');
   const rows = db.prepare(`
-    SELECT i.id, i.title, i.state, i.seat_id, s.project_id
-    FROM b_intents i LEFT JOIN b_seats s ON s.seat_id = i.seat_id
-    WHERE i.seat_id IN (${marks}) AND i.state NOT IN ('done','cancelled','abandoned')
-    ORDER BY i.created_at DESC, i.id DESC
-  `).all(...ids);
-  if (!rows.length) return '';
-  const multi = ids.length > 1;
+    SELECT i.id, i.title, i.state, i.seat_id, s.project_id, count(*) OVER () AS total
+    FROM b_intents i JOIN b_seats s ON s.seat_id = i.seat_id
+    WHERE i.seat_id IN (SELECT value FROM json_each(?)) AND i.state NOT IN ('done','cancelled','abandoned')
+    ORDER BY i.created_at DESC, i.id DESC LIMIT ?
+  `).all(JSON.stringify(seatIds), MY_TASKS_LIMIT);
+  if (!rows.length) return null;
+  const multi = seatIds.length > 1;
   // **"未结"用补集写**（`NOT IN ('done','cancelled','abandoned')`）：枚举写法在加 `submitted` 那一刻就漏过一次；
   // 加第 6 态时补集不会静默漏掉。**状态照原样打**（open / delegated / submitted），
   // 不另造"待派/待验收"这套中文词——模型读得懂原值，两套词表只会漂移。
-  const lines = ['## 我的任务', ...rows.slice(0, MY_TASKS_LIMIT).map((r) => {
+  const lines = ['## 我的任务', ...rows.map((r) => {
     const label = multi ? `${r.project_id ?? '?'}/${r.seat_id ?? '?'} · ` : '';
     return `[${r.id}] ${label}${r.title} · ${r.state}`;
   })];
-  if (rows.length > MY_TASKS_LIMIT) lines.push(`还有 ${rows.length - MY_TASKS_LIMIT} 条`);
-  return lines.join('\n');
+  const more = rows[0].total - rows.length;
+  if (more) lines.push(`还有 ${more} 条`);
+  return { text: lines.join('\n'), ids: rows.map((r) => r.id) };
 }
 
 /**
@@ -736,7 +734,7 @@ function renderPending(db) {
  * 理解前的确定性上下文：当前项目、有效任务与用户 pinned。
  * 不做词面猜测；任务只对根 Lead 或已绑定席位展示。
  */
-function currentContextBlock(db, { projectHint, visible, canReadTasks }) {
+function currentContextBlock(db, { projectHint, visible, scope, shownIds }) {
   const lines = [];
   if (projectHint) {
     const project = db.prepare(
@@ -748,17 +746,16 @@ function currentContextBlock(db, { projectHint, visible, canReadTasks }) {
       lines.push(`交接：${project.handoff_summary ?? '未记录'}`);
       lines.push(`下一步：${project.next_action ?? '未记录'}`);
     }
-    if (canReadTasks) {
+    // 普通席位只看「我的任务」。Lead 和项目 owner 额外可见本项目其余任务。
+    if (scope.canReadProject(projectHint)) {
       const tasks = db.prepare(`
-        SELECT id, title, state FROM b_intents
+        SELECT id, title, state, count(*) OVER () AS total FROM b_intents
         WHERE project_id = ? AND state NOT IN ('done','cancelled','abandoned')
-        ORDER BY last_activity_at DESC, created_at DESC LIMIT 3
-      `).all(projectHint);
-      const count = Number(db.prepare(`
-        SELECT COUNT(*) AS n FROM b_intents
-        WHERE project_id = ? AND state NOT IN ('done','cancelled','abandoned')
-      `).get(projectHint)?.n ?? 0);
-      lines.push(`未结任务：${count} 条${tasks.map((t) => ` · [${t.id}] ${t.title} · ${t.state}`).join('')}`);
+          AND id NOT IN (SELECT value FROM json_each(?))
+        ORDER BY COALESCE(last_activity_at, created_at) DESC, id LIMIT ?
+      `).all(projectHint, JSON.stringify(shownIds), MY_TASKS_LIMIT);
+      const label = shownIds.length ? '其他未结任务' : '未结任务';
+      lines.push(`${label}：${tasks[0]?.total ?? 0} 条${tasks.map((t) => ` · [${t.id}] ${t.title} · ${t.state}`).join('')}`);
     }
   }
   if (visible) {
@@ -796,17 +793,13 @@ export function sessionBlock(db, opts = {}) {
   // 本会话绑定的**全部**活跃席位（不是只取一个）：席位展示可折叠，任务不能折叠。
   // 取不到会话 id / 没绑 / 绑了但席位已归档 → 都走"未绑定"分支，**不许抛**
   // （这是每轮装配都要跑的一段，抛一次就把用户整轮主干弄崩）。
-  let mySeatIds = [];
-  let myProjects = [];
-  if (sessionId) {
-    try {
-      const bound = db.prepare(
-        "SELECT seat_id, project_id FROM b_seats WHERE session_id = ? AND state = 'active' ORDER BY project_id, seat_id",
-      ).all(sessionId);
-      mySeatIds = bound.map((r) => r.seat_id);
-      myProjects = [...new Set(bound.map((r) => r.project_id))];
-    } catch { mySeatIds = []; myProjects = []; }
+  let scope;
+  try {
+    scope = intentReadScope(db, { callerSessionId: sessionId, callerIsLead: opts.isRoot });
+  } catch {
+    scope = intentReadScope(db, { callerIsLead: opts.isRoot });
   }
+  const { seatIds: mySeatIds, projectIds: myProjects } = scope;
 
   // 绑定席位时按席位与所属项目收窄。未绑定的根会话 Lead 用组织级全视角；
   // 未绑定的子会话仍退回全量目录并明写默认不可取，不继承 Lead 权限。
@@ -826,19 +819,14 @@ export function sessionBlock(db, opts = {}) {
         : `## 记忆存量（全部 scope）\n${shown.map((r) => `${r.scope}(${r.n})`).join(' · ')}\n（本会话未绑席位：这些默认不可见，要取先 \`org bind\`）`)
     : '';
 
-  const current = currentContextBlock(db, {
-    projectHint: opts.projectHint ?? myProjects[0] ?? null,
-    visible,
-    canReadTasks: opts.isRoot === true || mySeatIds.length > 0,
-  });
   const seatsAll = seatStatus(db, opts);
 
   const mine = mySeatIds.length ? seatsAll.find((s) => s.seatId === mySeatIds[0]) : undefined;
   let seatText;
-  let taskText = '';
+  let tasks;
   if (mine) {
     seatText = renderMySeat(mine, seatsAll.length);
-    try { taskText = renderMyTasks(db, mySeatIds); } catch { taskText = ''; }
+    try { tasks = renderMyTasks(db, mySeatIds); } catch { /* 任务不可用时保留目录其余部分 */ }
   } else {
     seatText = [
       '## 我的席位',
@@ -847,10 +835,14 @@ export function sessionBlock(db, opts = {}) {
     ].filter(Boolean).join('\n\n');
   }
 
+  const current = currentContextBlock(db, {
+    projectHint: opts.projectHint ?? myProjects[0] ?? null,
+    visible, scope, shownIds: tasks?.ids ?? [],
+  });
   const pending = renderPending(db);
   const prefs = renderPreferences(db, opts);
   const docPending = sessionId ? renderDocCandidates(db, sessionId) : '';
-  return [current, prefs, memory, seatText, taskText, pending, docPending].filter(Boolean).join('\n\n');
+  return [current, prefs, memory, seatText, tasks?.text, pending, docPending].filter(Boolean).join('\n\n');
 }
 
 /**
