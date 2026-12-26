@@ -13,37 +13,13 @@
  * @module mind/doc-candidates
  */
 import { randomUUID } from 'node:crypto';
-import { composeCandidateDraft, readSessionDigest } from './session-digest.js';
+import { candidateView, composeCandidateDraft, readSessionDigest, stripReminders, textOfEvent } from './session-digest.js';
+export { textOfEvent };
 
 const KEYWORDS = ['定稿', '方案', '纪要', '设计文档', 'PRD', '验收标准', '复盘', '决议'];
 const HIT_THRESHOLD = 2;
 const CHAR_THRESHOLD = 3000;
 const MSG_THRESHOLD = 4;
-
-/** 从会话事件里取纯文本；不是消息事件返回 ''。 */
-export function textOfEvent(event) {
-  const data = event?.data ?? {};
-  const blocks = Array.isArray(data.content) ? data.content : [];
-  const text = blocks
-    .filter((b) => b && b.type === 'text' && typeof b.text === 'string')
-    .map((b) => b.text)
-    .join('\n')
-    .trim();
-  if (text) return text;
-  return typeof data.text === 'string' ? data.text : '';
-}
-
-/** 助手消息的正文：只取 text block（reasoning / tool-call 不进文档草稿）。 */
-function assistantTextOfEvent(event) {
-  const data = event?.data ?? {};
-  const msg = data.message ?? data;
-  const content = Array.isArray(msg.content) ? msg.content : [];
-  return content
-    .filter((b) => b && b.type === 'text' && typeof b.text === 'string')
-    .map((b) => b.text)
-    .join('\n')
-    .trim();
-}
 
 /**
  * 每会话的轻量计数器（只在内存里，重启归零——候选表才是持久的那一份）。
@@ -62,19 +38,18 @@ export function createDocTracker() {
 
   return {
     /** 吃一条会话事件；会话 id 缺失时忽略（不猜）。 */
-    note(sessionId, event) {
+    note(sessionId, event, text = textOfEvent(event)) {
       if (!sessionId) return;
-      const text = textOfEvent(event);
-      const s = get(sessionId);
       if (event?.type === 'session/title' && typeof event?.data?.title === 'string' && event.data.title.trim()) {
-        s.sessionTitle = event.data.title.trim();
+        get(sessionId).sessionTitle = stripReminders(event.data.title);
+        return;
       }
-      if (event?.type === 'assistant/message') {
-        const at = assistantTextOfEvent(event);
-        if (at.length > s.bestAssistant.length) s.bestAssistant = at;
-      }
+      // 至少有一条真实请求，才累计后续答复。转发唤醒的代理不因长交卷反复触发归档。
+      if (event?.type === 'assistant/message' && !bySession.get(sessionId)?.bestUser) return;
       if (!text) return;
-      if (event?.type === 'user/message' && text.length > s.bestUser.length) s.bestUser = text;
+      const s = get(sessionId);
+      if (event.type === 'user/message' && text.length > s.bestUser.length) s.bestUser = text;
+      if (event.type === 'assistant/message' && text.length > s.bestAssistant.length) s.bestAssistant = text;
       s.msgs += 1;
       s.chars += text.length;
       for (const k of KEYWORDS) if (text.includes(k)) s.hits += 1;
@@ -114,14 +89,15 @@ export function proposeCandidate(db, { sessionId, reason, title = null, excerpt 
   return { ok: true, id };
 }
 
-/** 待归档候选（目录层与工具都用它，只有一处口径）。 */
-export function listCandidates(db, { limit = 5 } = {}) {
+/** 看板和显式请求全局的根会话可省略 sessionId。按会话过滤必须在截断前完成。 */
+export function listCandidates(db, { limit = 5, sessionId = null } = {}) {
   return db.prepare(`
     SELECT id, session_id, reason, title, excerpt, created_at FROM b_doc_candidates
-    WHERE status = 'open' ORDER BY created_at DESC LIMIT ?
-  `).all(Math.max(1, Math.min(Number(limit) || 5, 20))).map((r) => ({
+    WHERE status = 'open' AND (? IS NULL OR session_id = ?)
+    ORDER BY created_at DESC LIMIT ?
+  `).all(sessionId, sessionId, Math.max(1, Math.min(Number(limit) || 5, 20))).map((r) => ({
     id: r.id, sessionId: r.session_id, reason: r.reason,
-    title: r.title ?? null, excerpt: r.excerpt ?? null, createdAt: Number(r.created_at),
+    ...candidateView(r.title, r.excerpt, r.session_id), createdAt: Number(r.created_at),
   }));
 }
 
@@ -169,6 +145,7 @@ export function prepareCandidate(db, { id, now = Date.now() } = {}) {
       hydrated = true;
     }
   }
+  ({ title, excerpt } = candidateView(title, excerpt, row.session_id));
   if (!title || !excerpt) {
     return {
       ok: false, id: cid,

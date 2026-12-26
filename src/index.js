@@ -12,7 +12,7 @@ import { homedir } from 'node:os';
 import { openIndex, stats, catalog, scopeKey } from './db.js';
 import { recall } from './recall.js';
 import { MATURITY_WEIGHT } from './maturity.js';
-import { SKILLS, SKILL_SOURCE } from './skills.js';
+import { REMEMBER_FIELDS, SKILLS, SKILL_SOURCE } from './skills.js';
 import { registerBoardRoute, BOARD_PATH } from './board.js';
 import { workflowTool } from './workflow.js';
 import { executeBoardAction } from './board-actions.js';
@@ -30,14 +30,13 @@ import { openIntent, submitIntent, closeIntent, reopenIntent, setIntentBlocked,
   getIntent, listIntents, delegateIntent, authorizeIntentRead, rollbackDelegatedIntent, INTENT_STATES } from './intents.js';
 import { openProject, listProjects, closeProject, reopenProject, listProjectEvents, recordHandoff } from './projects.js';
 import { writeDoc, searchDocs, getDoc, docCount } from './docs.js';
-import { createDocTracker, proposeCandidate, listCandidates, markSessionDocumented } from './doc-candidates.js';
+import { createDocTracker, proposeCandidate, listCandidates, markSessionDocumented, textOfEvent } from './doc-candidates.js';
 import { composeCandidateDraft } from './session-digest.js';
 import { actorOf, promote, rollbackPromotion, markNotApplicable, reviewCandidates } from './promote.js';
 import { turnHeadlines, visibleUserText } from './turn-context.js';
 import { logAccess, accessReport, shapeCrossSeat, CROSS_SEAT_LIMIT } from './access-log.js';
 import { nodeReport, pendingDecisions, NODES } from './report.js';
 import { skillCandidates, draftSkill, listDrafts, exportDraft } from './skill-mine.js';
-import { textOfEvent } from './doc-candidates.js';
 import { linkIntentTeam, listIntentTeamLinks } from './team-links.js';
 import { indexPosts, createPostCard } from './posts.js';
 import { memoryHealth } from './health.js';
@@ -120,14 +119,9 @@ const EXTRACT_HINT = [
   '· 你发现某处说法与现状不一致（文档过期、路径不存在、接口变了）',
   '· 踩到一个可复用的坑',
   '',
-  '每条必须给这些（字段名照抄，写错会被拒）：',
-  '· `kind`：fact / preference / decision / lesson / method / tool（经验用 lesson）',
-  '· `title`：≤60 字，自包含，不许出现「这个 / 它 / 上面说的」',
-  '· `evidence`：逐字引原文，≤50 字',
-  '· `ifWrong`：如果这条是错的，哪个**具体行为**会不同',
-  '· `supports`：这次服务于哪些任务；不确定就给空数组（= 不服务任何任务）',
-  '· `scope`：岗位级写 post:<岗位 id>；本会话私有写 seat:<项目>/<席位>',
-  '· 若这条是做法（lesson / method）：尽量给 steps（步骤数组）和 precondition（什么时候用）——没有步骤的经验沉淀不出技能，只能当结论存着',
+  '单条和批量写入都要逐条检查字段。',
+  REMEMBER_FIELDS,
+  '有可复用的做法时，用单条写入补充 steps（步骤数组）和 precondition（适用条件）。',
   '',
   // 总括句必须和新条目同口径：原来写"用户没表态的，都不记"，正好把上面那条
   // 「不必等用户确认」否掉（同一件事的正反两面），而总括句覆盖全部、最会被服从。
@@ -147,10 +141,8 @@ const EXTRACT_HINT = [
   '',
   '## 何时归档文档',
   '',
-  '出现下列任一情况，用 `document`（op=write）存一篇：',
-  '· 本轮把某个方案 / 设计 / 流程**定稿**了',
-  '· 用户说「整理成文档」「写个纪要」',
-  '· 目录层出现「待归档文档」提示（会话候选，用 op=candidates 看）',
+  '方案、设计或流程定稿，或用户要求整理成文档时，用 `document`（op=write）归档。',
+  '「待归档文档」仅供核对（op=candidates），有候选不代表已定稿。',
   '',
   '文档放整篇正文；**不要把长文塞进 remember**。结论仍用 remember 记一条，标题指回文档。',
   '',
@@ -274,11 +266,12 @@ function viewerOf(db, args2, args = {}) {
  * 单独一个工具而不是塞进 `remember`：文档和断言是两种东西，
  * 塞进去会让"写一条记忆"和"存一篇文档"共用一套参数，两边都别扭。
  */
-function documentTool(db) {
+function documentTool(db, tracker) {
   return {
     name: 'document',
     description: '文档层：整篇 PRD / 方案 / 会议纪要。op=write 写入或覆盖（同 scope 同名是覆盖，不堆副本）；'
-      + 'op=search 检索（空 query = 最近文档）；op=read 按 id 读全文。可见性规则与记忆相同。',
+      + 'op=search 检索（空 query = 最近文档）；op=read 按 id 读全文。可见性规则与记忆相同。'
+      + 'op=candidates 查看本会话待归档草稿，根会话可传 scope=org 查看全部。',
     parameters: {
       type: 'object',
       properties: {
@@ -302,12 +295,16 @@ function documentTool(db) {
           const written = writeDoc(db, {
             title: args.title, body: args.body, scope: args.scope, sourceRef: args.source_ref,
           });
-          // 写了文档 → 本会话的候选自动收口，避免下一轮又被提醒。
-          markSessionDocumented(db, callerSessionId(args2));
+          // 已归档的内容在 turn/end 时不应再触发一次候选。
+          markSessionDocumented(db, viewer.sessionId);
+          tracker.forget(viewer.sessionId);
           return { ok: true, ...written };
         }
         if (args.op === 'candidates') {
-          return { ok: true, candidates: listCandidates(db, { limit: args.limit }) };
+          if (!viewer.sessionId) return { ok: true, candidates: [] };
+          if (args.scope === 'org' && !callerIsRoot(args2)) return { ok: false, reason: '只有根会话可查看全部归档候选' };
+          const sessionId = args.scope === 'org' ? null : viewer.sessionId;
+          return { ok: true, candidates: listCandidates(db, { limit: args.limit, sessionId }) };
         }
         if (args.op === 'read') {
           const doc = getDoc(db, { id: args.id, viewer });
@@ -623,7 +620,7 @@ function buildTools(db, rejectMemory, hasSkills = false, indexPath = '', env = {
               + '填不出这一句，说明这条大概率不重要，那就别记。',
           },
           sourceRef: { type: 'string', description: '定位：文件路径 / 命令 / URL' },
-          scope: { type: 'string', description: 'org | project:x | seat:x:y | post:<post_id>（lesson 必填，岗位级）' },
+          scope: { type: 'string', description: 'org | project:<项目> | seat:<项目>/<席位> | post:<岗位>（lesson 必填）' },
           owner: { type: 'string' },
           pinned: {
             type: 'boolean',
@@ -1442,7 +1439,7 @@ function registerMind(host, db, indexPath, embeddingScheduler) {
   };
   host.registerTools([
     ...buildTools(db, rejectMemory, hasSkills, indexPath, env, host),
-    documentTool(db),
+    documentTool(db, docTracker),
     promoteTool(db, env),
     reportTool(db),
     skillTool(db),
@@ -1697,6 +1694,8 @@ function registerMind(host, db, indexPath, embeddingScheduler) {
       forgetSkillScope(env, payload?.agent);
       skillEpoch(db).delete(payload?.agent?.session);
       const id = payload?.agent?.session?.id ?? payload?.agent?.id ?? null;
+      lastUserText.delete(id);
+      docTracker.forget(id);
       const dispose = readOnlyGuards.get(id);
       if (dispose) { readOnlyGuards.delete(id); dispose(); }
       const result = clearSeatBinding(db, id);
@@ -1708,10 +1707,7 @@ function registerMind(host, db, indexPath, embeddingScheduler) {
     }
   });
 
-  // P6 不再从原始用户消息自动撒词面候选。确定性项目/席位/任务上下文在
-  // mind:catalog 中提供；模型先理解意图，再通过受约束的 recall 工具取详情。
-
-  // 订阅会话事件流，增量折叠进索引。只认 mind/* 类型。
+  // 标题提示和文档候选取同一份消息正文；下方 replaySession 独立消费 mind/* 事件。
   host.on('session/event', (session, event) => {
     if (event?.type === 'workspace-root/change' || (event?.type === 'user/message' && event.data?.source?.kind === 'skill-catalog')) {
       skillEpoch(db).delete(session);
@@ -1721,11 +1717,13 @@ function registerMind(host, db, indexPath, embeddingScheduler) {
     try {
       const candidateSid = session?.header?.id ?? session?.id;
       if (candidateSid) {
-        docTracker.note(candidateSid, event);
+        const text = textOfEvent(event);
+        docTracker.note(candidateSid, event, text);
         if (event?.type === 'user/message') {
-          const said = visibleUserText(textOfEvent(event));
+          const said = visibleUserText(text);
           if (said) lastUserText.set(candidateSid, said);
         }
+        if (event?.type === 'turn/end') lastUserText.delete(candidateSid);
         if (event?.type === 'turn/end' && docTracker.shouldPropose(candidateSid)) {
           const st = docTracker.stats(candidateSid) ?? {};
           const draft = composeCandidateDraft({

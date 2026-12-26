@@ -45,8 +45,10 @@ test('候选：同会话不重复写，写完文档自动收口', () => {
 
 test('目录层：有候选时出现「待归档文档」，没有时不出现', () => {
   const db = openIndex(':memory:');
-  assert.doesNotMatch(sessionBlock(db, { isRoot: true }), /待归档文档/);
+  const viewer = { isRoot: true, sessionId: 's9' };
+  assert.doesNotMatch(sessionBlock(db, viewer), /待归档文档/);
   proposeCandidate(db, { sessionId: 's9', reason: 'r' });
-  assert.match(sessionBlock(db, { isRoot: true }), /待归档文档[\s\S]*1 篇候选/);
+  assert.match(sessionBlock(db, viewer), /待归档文档[\s\S]*1 篇候选/);
+  assert.doesNotMatch(sessionBlock(db, { isRoot: true }), /待归档文档/);
   db.close();
 });

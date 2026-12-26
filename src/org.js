@@ -849,7 +849,7 @@ export function sessionBlock(db, opts = {}) {
 
   const pending = renderPending(db);
   const prefs = renderPreferences(db, opts);
-  const docPending = renderDocCandidates(db);
+  const docPending = sessionId ? renderDocCandidates(db, sessionId) : '';
   return [current, prefs, memory, seatText, taskText, pending, docPending].filter(Boolean).join('\n\n');
 }
 
@@ -858,13 +858,13 @@ export function sessionBlock(db, opts = {}) {
  *
  * 报内容会把目录层变成一屏清单；数量足够让模型想起来"该归档了"。
  */
-function renderDocCandidates(db) {
+function renderDocCandidates(db, sessionId) {
   try {
     const n = Number(db.prepare(
-      "SELECT COUNT(*) AS n FROM b_doc_candidates WHERE status = 'open'",
-    ).get().n);
+      "SELECT COUNT(*) AS n FROM b_doc_candidates WHERE status = 'open' AND session_id = ?",
+    ).get(sessionId).n);
     if (!n) return '';
-    return `## 待归档文档\n${n} 篇候选（\`document\` op=candidates 查看，op=write 归档）`;
+    return `## 待归档文档\n本会话 ${n} 篇候选（\`document\` op=candidates 查看）`;
   } catch {
     return '';
   }

@@ -465,7 +465,7 @@ test('生产入口：有 skills 服务时，apply 把五张自产技能登记进
   assert.match(mindOrg, /ref/, '产物必须说明要给 ref（能直接打开的定位）');
 
   const mindMem = registered.find((d) => d.name === 'mind-memory').content;
-  for (const f of ['derivedFrom', 'outcome', 'pinned']) {
+  for (const f of ['sourceType', 'supports', 'evidence', 'ifWrong', 'derivedFrom', 'outcome', 'pinned']) {
     assert.match(mindMem, new RegExp(f), `mind-memory 应提到 ${f}`);
     assert.ok(rememberProps.has(f), `remember 必须真的有 ${f} 参数`);
   }
@@ -785,6 +785,85 @@ test('【生产入口】submit 未提供 artifacts → 正常交卷且不覆盖�
   assert.deepEqual(shown.artifacts, [{ ref: 'docs/keep.md', kind: 'file', note: '既有登记' }]);
 });
 
+test('归档入口：宿主通知、代理转发和没有用户请求的答复都不能单独触发候选', async () => {
+  const h = boot();
+  const session = { id: 'topic-a', header: { id: 'topic-a' } };
+  const emit = h.handlers.get('session/event');
+  let seq = 0;
+  const send = (type, data) => emit(session, { seq: ++seq, time: Date.now(), type, data });
+  const text = (s) => [{ type: 'text', text: s }];
+  const caller = { agent: { session } };
+  const doc = h.tools.get('document');
+  const query = async () => (await doc.execute({ op: 'candidates' }, caller)).candidates;
+  send('user/message', { source: { kind: 'skill-catalog' }, content: text('<system-reminder>方案定稿</system-reminder>') });
+  send('user/message', { source: { kind: 'agent-message' }, content: text('请整理纪要和验收标准') });
+  send('user/message', { source: { kind: 'subagent-settled' }, text: '方案定稿' });
+  send('tool/result', { text: '方案定稿' });
+  send('assistant/message', { message: { content: text('没有请求的方案复盘') } });
+  send('turn/end', {});
+  assert.deepEqual(await query(), []);
+  send('user/message', { source: { kind: 'user' }, content: text('## 更新范围\n\n保留格式<system-reminder>纪要</system-reminder>') });
+  send('assistant/message', { message: { content: [{ type: 'reasoning', text: '方案定稿' }] } });
+  send('turn/end', {});
+  assert.deepEqual(await query(), [], '只有真实正文参与计数');
+  send('assistant/message', { message: { content: text('这是方案定稿') } });
+  send('turn/end', {});
+  const rows = await query();
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].title, '## 更新范围');
+  assert.match(rows[0].excerpt, /## 更新范围\n\n保留格式/);
+  assert.match(rows[0].excerpt, /这是方案定稿/);
+  assert.doesNotMatch(rows[0].excerpt, /system-reminder|纪要|没有请求/);
+  send('user/message', { text: '请保存方案定稿' });
+  const saved = await doc.execute({ op: 'write', title: '更新范围', body: '正文', scope: 'org' }, caller);
+  assert.equal(saved.ok, true);
+  send('assistant/message', { message: { content: text('方案定稿已保存') } });
+  send('turn/end', {});
+  assert.deepEqual(await query(), [], '同轮归档完成时不应重新提议');
+});
+
+test('归档入口：候选数量和列表同域，子代理只见本会话，缺身份不开放', async () => {
+  const h = boot();
+  const emit = h.handlers.get('session/event');
+  const caller = (id) => ({ agent: { session: { id, header: { id, origin: 'subagent' } } } });
+  const list = async (who, extra = {}) =>
+    (await h.tools.get('document').execute({ op: 'candidates', ...extra }, who)).candidates;
+  const catalog = h.sections.find((s) => s.name === 'mind:catalog').text;
+  for (const id of ['first', 'second']) {
+    emit(caller(id).agent.session, { type: 'user/message', seq: 1, data: { text: id + ' 方案定稿' } });
+    emit(caller(id).agent.session, { type: 'turn/end', seq: 2, data: {} });
+  }
+  assert.deepEqual(await list(ROOT_LEAD), []);
+  assert.doesNotMatch(catalog(ROOT_LEAD), /待归档文档/);
+  assert.equal((await list(ROOT_LEAD, { scope: 'org' })).length, 2);
+  const denied = await h.tools.get('document').execute({ op: 'candidates', scope: 'org' }, caller('first'));
+  assert.equal(denied.ok, false);
+  assert.equal(denied.candidates, undefined);
+  assert.deepEqual((await list(caller('first'), { sessionId: 'second' })).map((x) => x.sessionId), ['first']);
+  assert.deepEqual((await list(caller('second'), { limit: 1 })).map((x) => x.sessionId), ['second']);
+  assert.match(catalog(caller('first')), /1 篇候选/);
+  assert.doesNotMatch(catalog(caller('third')), /待归档文档/);
+  assert.deepEqual(await list({}), []);
+  assert.doesNotMatch(catalog({}), /待归档文档/);
+});
+
+test('标题层入口：自动转发不替换本轮用户查询，结束后不带入下一轮', async () => {
+  const h = boot();
+  const session = { id: 'headlines-user', header: { id: 'headlines-user' } };
+  const emit = h.handlers.get('session/event');
+  const catalog = () => h.sections.find((s) => s.name === 'mind:catalog').text({ agent: { session } });
+  const item = await h.tools.get('remember').execute({
+    kind: 'fact', title: '光栅缓存', body: '光栅缓存', scope: 'org',
+    sourceType: 'verified', evidence: '测试通过', ifWrong: '重新渲染', supports: [],
+  }, ROOT_LEAD);
+  assert.equal(item.ok, true);
+  emit(session, { seq: 1, type: 'user/message', data: { source: { kind: 'user' }, text: '光栅缓存' } });
+  emit(session, { seq: 2, type: 'user/message', data: { source: { kind: 'agent-message' }, text: '其它通知' } });
+  assert.match(catalog(), /可能相关[\s\S]*光栅缓存/);
+  emit(session, { seq: 3, type: 'turn/end', data: {} });
+  assert.doesNotMatch(catalog(), /可能相关/);
+});
+
 test('session/event 能把 mind/* 事件折进索引（按 id 可回读）', async () => {
   const h = boot();
   const handler = h.handlers.get('session/event');
@@ -874,7 +953,10 @@ test('提示词里的字段名必须和 remember 的 schema 一字不差（防�
   const schemaKeys = new Set(Object.keys(h.tools.get('remember').parameters.properties));
   const allow = new Set(['remember', 'document']);           // 允许提到的非字段标识符
   const names = [...hint.matchAll(/`([a-z][A-Za-z0-9_]*)`/g)].map((m) => m[1]);
-  assert.ok(names.length >= 6, `提示词里应至少抽出 6 个字段名，实际：${names.join(',') || '(无)'}`);
+  for (const field of ['kind', 'title', 'sourceType', 'evidence', 'supports', 'ifWrong', 'scope']) {
+    assert.ok(names.includes(field), '写入提示漏了 ' + field);
+  }
+  assert.doesNotMatch(hint, /^· .*待归档文档/m, '看到候选不等于已经定稿');
   for (const n of names) {
     assert.ok(allow.has(n) || schemaKeys.has(n),
       `提示词里的字段名 \`${n}\` 不在 remember schema 里——模型会照着提示词写，写错就被拒（schema: ${[...schemaKeys].join(',')}）`);

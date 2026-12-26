@@ -10,6 +10,7 @@
  * @module mind/turn-context
  */
 import { headlines, renderHeadlines } from './headlines.js';
+import { stripReminders } from './session-digest.js';
 
 /** 标题层每轮最多几条。目录段本来就只有 ~100 字，标题再多就把预算吃掉了。 */
 export const TURN_TITLE_LIMIT = 8;
@@ -25,7 +26,7 @@ export const TURN_TITLE_LIMIT = 8;
  * @returns {string} 空串表示这条不是"人说的话"
  */
 export function visibleUserText(raw) {
-  const stripped = String(raw ?? '').replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, ' ').trim();
+  const stripped = stripReminders(raw);
   if (!stripped) return '';
   // 注入段和用户原话常在同一条消息里，中间用空行分隔：逐段判断，只留人写的那段。
   const paragraphs = stripped.split(/\n{2,}/).map((p) => p.trim()).filter(Boolean);

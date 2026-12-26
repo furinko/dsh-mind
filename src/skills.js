@@ -20,6 +20,17 @@
  */
 export const SKILL_SOURCE = 'runtime';
 
+/** 常驻提示和按需技能共用，单条与批量都按同一份字段说明填写。 */
+export const REMEMBER_FIELDS = [
+  '- `kind` 用 fact / preference / decision / lesson / method / tool。',
+  '- `title` ≤60 字，脱离上下文也能读懂。',
+  '- `sourceType` 用户原话用 user-stated，实际验证用 verified，直接观察用 observed。',
+  '- `evidence` 逐字摘录 ≤50 字，长定位放 `sourceRef`。',
+  '- `ifWrong` 写明判断有误时会改变的具体行为。',
+  '- `supports` 传关联任务 ID 数组，无关联也要传 []。',
+  '- `scope` 用 project:<项目>、post:<岗位> 或 seat:<项目>/<席位>。lesson 必须显式指定范围。',
+].join('\n');
+
 /** 每张卡的正文。key = 技能名。 */
 export const SKILLS = {
   'mind-memory': {
@@ -43,10 +54,8 @@ export const SKILLS = {
 - 一次性的、下次不会再遇到的东西
 - 已经有一条几乎一样的记忆 —— 先 \`recall\` 查，别堆重复
 
-## 每条必须给
-- \`evidence\`：**逐字摘录**，≤50 字。写不出原文说明你没有出处
-- \`ifWrong\`：这条若是错的，哪个**具体行为**会不同。填不出这句，说明它不重要，别记
-- \`scope\`：跨项目复用写 \`post:<岗位>\`；本项目通用写 \`project:<项目>\`；只对某个席位有用写 \`seat:<项目>/<席位>\`
+## 写入字段
+${REMEMBER_FIELDS}
 
 ## 什么时候该把观察升级成结论
 单独一条观察只能算「单次观察」。当你手里已经有两条**都验证过**的观察支持同一个结论时，

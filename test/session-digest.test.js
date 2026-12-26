@@ -12,6 +12,39 @@ import { createTempDir } from './helpers/temp-dir.js';
 
 const line = (obj) => JSON.stringify(obj);
 
+test('会话摘要：历史与实时同样忽略宿主塞入的提示、转发和非正文块', () => {
+  const d = extractSessionDigest([
+    { type: 'user/message', data: { source: { kind: 'runtime-context' }, text: '非常长的无标签运行时上下文' } },
+    { type: 'user/message', data: { text: '<system-reminder>很长的截断内容' } },
+    { type: 'user/message', data: { source: { kind: 'agent-message' }, text: '代理转发的长内容' } },
+    { type: 'user/message', data: { text: '原始\n\n请求<system-reminder>丢弃</system-reminder>' } },
+    { type: 'assistant/message', data: { message: { content: [{ type: 'tool-call', text: '不该进入正文' }] } } },
+    { type: 'assistant/message', data: { message: { text: '答复中解释 <system-reminder> 标签' } } },
+  ]);
+  assert.deepEqual(d, { sessionTitle: '', userText: '原始\n\n请求', assistantText: '答复中解释 <system-reminder> 标签' });
+});
+
+test('旧候选：预览和准备均去掉被截断的提醒，保留答复，原记录不改写', () => {
+  const db = openIndex(':memory:');
+  try {
+    const draft = composeCandidateDraft({
+      sessionId: 'old', userText: '<system-reminder>' + '内部提示'.repeat(1500) + '</system-reminder>',
+      assistantText: '需要保留的方案\n正文举例 <system-reminder>示意</system-reminder>',
+    });
+    const row = proposeCandidate(db, { sessionId: 'old', title: draft.title, excerpt: draft.body });
+    const before = db.prepare('SELECT * FROM b_doc_candidates').get();
+    const [preview] = listCandidates(db);
+    const prepared = prepareCandidate(db, { id: row.id });
+    assert.equal(prepared.ok, true);
+    assert.equal(preview.title, '需要保留的方案');
+    assert.doesNotMatch(preview.excerpt, /内部提示/);
+    assert.match(preview.excerpt, /需要保留的方案\n正文举例 <system-reminder>示意<\/system-reminder>/);
+    assert.equal(prepared.title, preview.title);
+    assert.equal(prepared.body, preview.excerpt);
+    assert.deepEqual(db.prepare('SELECT * FROM b_doc_candidates').get(), before);
+  } finally { db.close(); }
+});
+
 test('会话摘要：只取 text block，跳过 reasoning/tool-call；标题/最长请求/主要答复可用', () => {
   const events = [
     { type: 'session/title', data: { title: '方案定稿' } },

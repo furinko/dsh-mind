@@ -58,13 +58,25 @@ export function decodeSessionFile(file) {
   return chunks.join('\n');
 }
 
-function textBlocks(content) {
-  if (!Array.isArray(content)) return '';
-  return content
-    .filter((b) => b && b.type === 'text' && typeof b.text === 'string')
-    .map((b) => b.text)
-    .join('\n')
-    .trim();
+/** 旧宿主有纯文本消息；旧草稿里的提醒可能在结束标签前被截断。 */
+export function stripReminders(text) {
+  return String(text ?? '').replace(/<system-reminder\b[^>]*>[\s\S]*?(?:<\/system-reminder>|$)/gi, ' ').trim();
+}
+
+/** 实时计数、标题检索和历史草稿共用。宿主也用 user/message 承载通知和转发。 */
+export function textOfEvent(event) {
+  const user = event?.type === 'user/message';
+  if (!user && event?.type !== 'assistant/message') return '';
+  const data = event?.data ?? {};
+  if (user && data.source?.kind != null && data.source.kind !== 'user') return '';
+  const msg = user ? data : data.message ?? data;
+  const content = msg.content ?? data.content;
+  // 有结构化内容时只认 text 块，不能再从混合文本里带回推理或工具调用。
+  const raw = Array.isArray(content)
+    ? content.filter((b) => b?.type === 'text' && typeof b.text === 'string').map((b) => b.text).join('\n')
+    : typeof msg.text === 'string' ? msg.text : '';
+  // 提醒来自宿主的 user/message。助手正文可能正在解释这个标签，保留原文。
+  return user ? stripReminders(raw) : raw.trim();
 }
 
 /** 从事件数组里取最新标题、最长用户请求、最长助手答复。 */
@@ -76,17 +88,11 @@ export function extractSessionDigest(events = []) {
     if (!ev || typeof ev !== 'object') continue;
     const data = ev.data ?? {};
     if (ev.type === 'session/title' && typeof data.title === 'string' && data.title.trim()) {
-      sessionTitle = data.title.trim();
+      sessionTitle = stripReminders(data.title);
     }
-    if (ev.type === 'user/message') {
-      const text = textBlocks(data.content) || (typeof data.text === 'string' ? data.text.trim() : '');
-      if (text.length > userText.length) userText = text;
-    }
-    if (ev.type === 'assistant/message') {
-      const msg = data.message ?? data;
-      const text = textBlocks(msg.content) || textBlocks(data.content) || (typeof msg.text === 'string' ? msg.text.trim() : '');
-      if (text.length > assistantText.length) assistantText = text;
-    }
+    const text = textOfEvent(ev);
+    if (ev.type === 'user/message' && text.length > userText.length) userText = text;
+    if (ev.type === 'assistant/message' && text.length > assistantText.length) assistantText = text;
   }
   return { sessionTitle, userText, assistantText };
 }
@@ -94,6 +100,22 @@ export function extractSessionDigest(events = []) {
 function clip(text, max) {
   const s = String(text ?? '');
   return s.length > max ? `${s.slice(0, max)}…` : s;
+}
+
+const ANSWER_HEADING = '## 会话中的主要答复';
+
+/** 旧候选只清理请求段，避免截断的提醒吞掉答复。预览和准备草稿共用，不回写存量。 */
+export function candidateView(title, excerpt, sessionId) {
+  if (!/<system-reminder\b/i.test(title) && !/<system-reminder\b/i.test(excerpt)) return { title, excerpt };
+  const separator = '\n\n' + ANSWER_HEADING + '\n\n';
+  const split = excerpt?.lastIndexOf(separator) ?? -1;
+  const request = stripReminders(split < 0 ? excerpt : excerpt.slice(0, split)).replace(/\s*## 相关请求$/, '');
+  const answer = split < 0 ? '' : excerpt.slice(split + separator.length);
+  const firstLine = answer.split(/\r?\n/, 1)[0].replace(/^#+\s*/, '').trim().slice(0, 60);
+  return {
+    title: stripReminders(title) || firstLine || '待整理会话 ' + sessionId.slice(0, 12),
+    excerpt: (answer ? request + separator + answer : request) || null,
+  };
 }
 
 /** 由会话摘要生成可编辑的文档草稿（title/body/sourceRef）。 */
@@ -105,7 +127,7 @@ export function composeCandidateDraft({ sessionId, sessionTitle, userText, assis
     || (firstLine ? firstLine.slice(0, 60) : `待归档会话 ${String(sessionId ?? '').slice(0, 12)}`);
   const parts = [`> 来源会话：${sessionId}（自动提取，请整理后保存）`];
   if (cleanUser) parts.push('', '## 相关请求', '', cleanUser);
-  if (cleanAssistant) parts.push('', '## 会话中的主要答复', '', cleanAssistant);
+  if (cleanAssistant) parts.push('', ANSWER_HEADING, '', cleanAssistant);
   if (!cleanUser && !cleanAssistant) parts.push('', '（会话记录里暂未提取到正文，请手动补充。）');
   return { title, body: parts.join('\n'), sourceRef: `session:${sessionId}` };
 }
