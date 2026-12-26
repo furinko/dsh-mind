@@ -43,7 +43,7 @@ function hash(text) {
  * 不任取一篇、不自动合并/删重，让调用方停止而不是误记成功。
  *
  * @param {import('node:sqlite').DatabaseSync} db
- * @param {{title:string, body:string, scope?:string, sourceRef?:string|null, owner?:string, editor?:string, createOnly?:boolean, now?:number}} input
+ * @param {{title:string, body:string, scope?:string, sourceRef?:string|null, viewer?:object, owner?:string, editor?:string, createOnly?:boolean, now?:number}} input
  * @returns {{ok:boolean, id?:string, action?:'added'|'updated'|'conflict', reason?:string, existingIds?:string[], revisionId?:number, previousTitle?:string}}
  */
 export function writeDoc(db, input = {}) {
@@ -58,6 +58,11 @@ export function writeDoc(db, input = {}) {
   const createOnly = input.createOnly === true;
 
   return withDocTransaction(db, () => {
+    // 工具调用在查重前就要校验读域，避免同名覆盖不可见文档或泄露冲突信息。
+    const { viewer } = input;
+    if (viewer && !viewer.lead && !viewerScopes(db, viewer).some(s => s.kind === scope.kind && s.id === scope.id)) {
+      throw new Error('当前会话不能写入该文档范围');
+    }
     const now = input.now ?? Date.now();
     const owner = String(input.owner ?? 'lead');
     const editor = String(input.editor ?? 'lead');

@@ -76,6 +76,7 @@ function boot(opts = {}) {
   if (opts.postsDir !== undefined) process.env.MIND_POSTS_DIR = opts.postsDir;
   else delete process.env.MIND_POSTS_DIR;
   const host = fakeHost(opts.services ?? {});
+  if (opts.include) host.ctx.tools.include = opts.include;
   apply(host.ctx);
   bootedHosts.push(host);
   // 壳：`dbFile` 是这次装配实际用的库文件（`:memory:` 时不可另开连接，用例按需换成文件库）
@@ -95,7 +96,8 @@ afterAllTests(async () => {
 const settle = () => new Promise((r) => setTimeout(r, 15));
 
 /** 只用于需要真实根 Lead 的生产入口夹具；submit/bind 的缺会话反例仍显式传 {}。 */
-const ROOT_LEAD = { agent: { session: { id: 'session-fixture-root-lead', header: {} } } };
+const rootCaller = (id) => ({ agent: { session: { id, header: {} } } });
+const ROOT_LEAD = rootCaller('session-fixture-root-lead');
 
 /** 造一张合法的岗位卡（格式与 members/_template.md 同构）。 */
 const cardText = ({ id, skills = [], identity, rules }) => [
@@ -163,6 +165,27 @@ test('apply 注册 15 个原语，且都带 output {schema, render}', () => {
     'artifact', 'correct', 'delegate', 'discussion', 'document', 'forget', 'intent', 'org',
     'promote', 'recall', 'remember', 'report', 'skill_mine', 'status', 'work_plan',
   ]);
+});
+
+test('支持按会话列工具时，work_plan 只向根会话提供，直接调用仍要验权', async () => {
+  const sources = [];
+  const h = boot({ include: (registry) => sources.push(registry) });
+  assert.equal(sources.length, 1);
+  assert.equal(h.tools.has('work_plan'), false);
+  assert.equal(h.tools.size, 14);
+  const [registry] = sources;
+  const tool = registry.get('work_plan', ROOT_LEAD.agent);
+  assert.equal(tool.name, 'work_plan');
+  assert.deepEqual(registry.getAll(ROOT_LEAD.agent), [tool]);
+  assert.deepEqual(registry.getAll(), [tool], '全局工具目录仍能发现工具');
+  assert.equal(registry.get('recall', ROOT_LEAD.agent), undefined);
+  const child = { session: { id: 'child', header: { origin: 'subagent' } } };
+  for (const agent of [child, {}, { session: { id: 'no-header' } }]) {
+    assert.deepEqual(registry.getAll(agent), []);
+    assert.equal(registry.get('work_plan', agent), undefined);
+    assert.equal((await tool.execute({ action: 'list' }, { agent })).ok, false);
+  }
+  assert.equal((await tool.execute({ action: 'list' }, ROOT_LEAD)).ok, true);
 });
 
 test('【生产入口】intent 九个需 id 的操作缺 id 时错误回执无损、可渲染，原理由与权限不变', async () => {
@@ -426,7 +449,7 @@ test('生产入口：recall 工具把 MATURITY_WEIGHT 传下去了（以前它�
   });
   for (let i = 0; i < 6; i++) await mk(`召回填充条目${i}`);
 
-  const r = await h.tools.get('recall').execute({ query: '召回', limit: 2 }, {});
+  const r = await h.tools.get('recall').execute({ query: '召回', limit: 2 }, { agent: { session: { id: 'lead', header: {} } } });
   assert.equal(r.items.length, 2, 'limit 生效');
   assert.equal(r.items[0].stage, 'concluded',
     `工具入口必须按成熟度排序——第一页应是结论级，实际 ${r.items.map((x) => x.stage).join(',')}`);
@@ -496,7 +519,7 @@ test('生产入口：有 skills 服务时，apply 把五张自产技能登记进
   assert.match(mindOrg, /可并行的活默认走派活线/, '组织卡也要在派活纪律里给出同一条默认规则');
   assert.match(mindOrg, /自己做要先说明权衡/, '组织卡必须要求 Lead 自己动手前说明理由');
   const mindVerify = registered.find((d) => d.name === 'mind-verify').content;
-  for (const needle of ['先复现', '负控', '未验证', '最小用户操作']) {
+  for (const needle of ['先复现', '独立推导', '旧断言', '负控', '未验证', '最小用户操作']) {
     assert.ok(mindVerify.includes(needle), `mind-verify 必须包含关键做法：${needle}`);
   }
   const mindSafety = registered.find((d) => d.name === 'mind-change-safety').content;
@@ -665,7 +688,7 @@ test('【生产入口】交卷带 artifacts → 落库；intent show 能回看�
   const dir = createTempDir('mind-art-');
   const h = boot({ db: join(dir, 'idx.db'), postsDir: join(dir, 'no-posts') });
   const intent = h.tools.get('intent');
-  const asHost = { agent: { session: { id: 'session-art-1' } } };
+  const asHost = rootCaller('session-art-1');
 
   await h.tools.get('org').execute({ action: 'open', seat_id: 'art-p1', post_id: 'plugin-eng', project_id: 'repos' }, ROOT_LEAD);
   const t = await intent.execute({ action: 'open', title: '写发布说明', criteria: '发布说明覆盖三条变化' }, asHost);
@@ -700,7 +723,7 @@ test('【生产入口】不登记产物 ≠ 没有产物：artifactsRegistered �
   const dir = createTempDir('mind-art-');
   const h = boot({ db: join(dir, 'idx.db'), postsDir: join(dir, 'no-posts') });
   const intent = h.tools.get('intent');
-  const asHost = { agent: { session: { id: 'session-art-2' } } };
+  const asHost = rootCaller('session-art-2');
   await h.tools.get('org').execute({ action: 'open', seat_id: 'a2', post_id: 'plugin-eng', project_id: 'repos' }, ROOT_LEAD);
   const t = await intent.execute({ action: 'open', title: '无产物任务', criteria: '结论即可' }, asHost);
   const cred = setDelegated(h.dbFile, t.id, 'a2');
@@ -715,7 +738,7 @@ test('【生产入口】artifacts 已提供但非法 → 拒收，state/result/a
   const dir = createTempDir('mind-art-invalid-');
   const h = boot({ db: join(dir, 'idx.db'), postsDir: join(dir, 'no-posts') });
   const intent = h.tools.get('intent');
-  const asHost = { agent: { session: { id: 'session-art-invalid' } } };
+  const asHost = rootCaller('session-art-invalid');
   await h.tools.get('org').execute({ action: 'open', seat_id: 'a3', post_id: 'plugin-eng', project_id: 'repos' }, ROOT_LEAD);
   const t = await intent.execute({ action: 'open', title: '坏产物', criteria: '任意' }, asHost);
   const cred = setDelegated(h.dbFile, t.id, 'a3');
@@ -762,7 +785,7 @@ test('【生产入口】submit 未提供 artifacts → 正常交卷且不覆盖�
   const dir = createTempDir('mind-art-omit-');
   const h = boot({ db: join(dir, 'idx.db'), postsDir: join(dir, 'no-posts') });
   const intent = h.tools.get('intent');
-  const asHost = { agent: { session: { id: 'session-art-omit' } } };
+  const asHost = rootCaller('session-art-omit');
   await h.tools.get('org').execute({ action: 'open', seat_id: 'a4', post_id: 'plugin-eng', project_id: 'repos' }, ROOT_LEAD);
   const t = await intent.execute({ action: 'open', title: '保留旧产物', criteria: '任意' }, asHost);
   const cred = setDelegated(h.dbFile, t.id, 'a4');
@@ -857,10 +880,23 @@ test('标题层入口：自动转发不替换本轮用户查询，结束后不�
     sourceType: 'verified', evidence: '测试通过', ifWrong: '重新渲染', supports: [],
   }, ROOT_LEAD);
   assert.equal(item.ok, true);
-  emit(session, { seq: 1, type: 'user/message', data: { source: { kind: 'user' }, text: '光栅缓存' } });
+  const message = { role: 'user', source: { kind: 'user' }, content: [
+    { type: 'text', text: '光栅缓存\n\n请简答。' },
+  ] };
+  const claimed = h.handlers.get('agent/inbox/claimed');
+  const claim = (msg) => claimed({ agent: { session }, message: msg, turn: 1 });
+  claim({ ...message, source: { kind: 'agent-message' } });
+  assert.doesNotMatch(catalog(), /可能相关/);
+  claim(message);
+  assert.match(catalog(), /可能相关[\s\S]*光栅缓存/, '宿主先领取消息并组装首步，再发 user/message');
+  emit(session, { seq: 1, type: 'user/message', data: message });
   emit(session, { seq: 2, type: 'user/message', data: { source: { kind: 'agent-message' }, text: '其它通知' } });
   assert.match(catalog(), /可能相关[\s\S]*光栅缓存/);
   emit(session, { seq: 3, type: 'turn/end', data: {} });
+  assert.doesNotMatch(catalog(), /可能相关/);
+  emit(session, { seq: 4, type: 'user/message', data: message });
+  assert.match(catalog(), /可能相关[\s\S]*光栅缓存/, '兼容没有 claimed 的宿主');
+  h.handlers.get('agent/disposed')({ agent: { session } });
   assert.doesNotMatch(catalog(), /可能相关/);
 });
 
@@ -1028,7 +1064,7 @@ test('【生产入口】提示词教了"把两条观察收成一条结论"，且
     derivedFrom: [{ id: e1, polarity: 'supports' }, { id: e2, polarity: 'supports' }],
   }), {});
   assert.equal(c.ok, true, `结论条目没写进去：${c.reason ?? JSON.stringify(c)}`);
-  const r = await h.tools.get('recall').execute({ ids: [c.id] }, {});
+  const r = await h.tools.get('recall').execute({ ids: [c.id] }, { agent: { session: { id: 'lead', header: {} } } });
   assert.equal(r.items[0].stage, 'concluded', `照提示词写出来的条目必须升到结论级，实际 ${r.items[0].stage}`);
   assert.match(r.items[0].why, /结论级/, 'why 要能自解释');
 });
@@ -2089,7 +2125,7 @@ test('派活首条消息带上身份核心与规则（子代理读不到卡，�
   };
   await settle();   // 等岗位卡扫描（apply 之后异步跑的）
 
-  const asHost = { agent: { session: { id: 'session-card-1' } } };
+  const asHost = rootCaller('session-card-1');
   await h.tools.get('org').execute({ action: 'open', seat_id: 's1', post_id: 'art-lead', project_id: 'repos' }, ROOT_LEAD);
   const t = await h.tools.get('intent').execute({ action: 'open', title: '写一张图', criteria: '图能打开' }, asHost);
   const d = await h.tools.get('intent').execute({ action: 'delegate', id: t.id, seat_id: 's1' }, asHost);
@@ -2123,7 +2159,7 @@ test('岗位卡不存在 / 卡被删 → 不带身份，也不冒充（不许塞
     },
   };
   await settle();
-  const asHost = { agent: { session: { id: 'session-card-2' } } };
+  const asHost = rootCaller('session-card-2');
   await h.tools.get('org').execute({ action: 'open', seat_id: 's2', post_id: 'ghost-post', project_id: 'repos' }, ROOT_LEAD);
   const t = await h.tools.get('intent').execute({ action: 'open', title: '无卡任务', criteria: '任意' }, asHost);
   await h.tools.get('intent').execute({ action: 'delegate', id: t.id, seat_id: 's2' }, asHost);
@@ -2168,7 +2204,7 @@ test('【生产入口】org bind / intent submit / intent delegate（共用一�
     try { return side.prepare(q).run(...p); } finally { side.close(); }
   };
   const hostSess = 'session-65e5d8cf-1111-2222-3333-444455556666';
-  const asHost = { agent: { session: { id: hostSess } } };
+  const asHost = rootCaller(hostSess);
   const openSeat = (seat) => org.execute({ action: 'open', seat_id: seat, post_id: 'art-lead', project_id: 'gameX' }, ROOT_LEAD);
 
   assert.equal((await openSeat('art-p1')).ok, true);
@@ -2366,7 +2402,7 @@ test('【生产入口】org bind / intent submit / intent delegate（共用一�
     const outerExec = {
       token: Symbol('outer-token'), callId: 'outer-1', rootCallId: 'root-1',
       toolSet: { set: 'legacy-should-not-be-sent' },
-      agent: { session: { id: parent } }, signal: outerSignal, name: 'mind',
+      ...rootCaller(parent), signal: outerSignal, name: 'mind',
     };
     // 回执 value 故意夹带各种 id 字段：业务一律不采用，child_session_id 保持 NULL。
     h.services.tools = {
@@ -2963,7 +2999,7 @@ test('钉住「将来」：目录与续接按任务读域取摘要，其他席�
       ('t-3', '负责人自办', '内部判据', 'delegated', 'owner', 'demo', 3),
       ('t-4', '待指派', '新判据', 'open', NULL, 'demo', 4);
   `);
-  const child = (id) => ({ agent: { session: { id, header: { origin: 'subagent', cwd: 'C:/demo' } } } });
+  const child = (id, cwd = 'C:/demo') => ({ agent: { session: { id, header: { origin: 'subagent', cwd } } } });
   const worker = child('worker');
   const catalog = h.sections.find((s) => s.name === 'mind:catalog').text;
   const resume = async (ctx) => (await h.tools.get('recall').execute({ mode: 'continue', limit: 1 }, ctx)).tasks;
@@ -3004,6 +3040,17 @@ test('钉住「将来」：目录与续接按任务读域取摘要，其他席�
     assert.equal((await other(['demo'])).ok, false);
     const search = await h.tools.get('recall').execute({ query: '任务', projects: ['second-project'] }, worker);
     assert.equal(search.ok, false, '续接的项目范围不改变普通检索视角');
+    const second = child('worker', 'C:/second-project');
+    assert.match(catalog(second), /我的席位\n[^\n]*extra/);
+    assert.deepEqual((await resume(second)).map((task) => task.id), ['t-5']);
+    const pin = await h.tools.get('remember').execute(single('仅限首项目的约定', { scope: 'project:demo', pinned: true }), worker);
+    assert.ok(pin.ok);
+    assert.match(catalog(worker), /仅限首项目的约定/);
+    assert.doesNotMatch(catalog(second), /仅限首项目的约定/);
+    assert.deepEqual((await h.tools.get('recall').execute({ ids: [pin.id] }, second)).denied, [pin.id]);
+    const shared = child('worker', 'C:/shared');
+    assert.equal((await h.tools.get('recall').execute({ query: '项目', projects: ['shared'] }, shared)).ok, false);
+    assert.equal((await h.tools.get('recall').execute({ mode: 'continue', projectId: 'shared' }, shared)).ok, false);
     db.exec("UPDATE b_seats SET session_id = NULL WHERE seat_id = 'extra'");
     assert.equal((await other()).ok, false);
   });
@@ -3033,7 +3080,8 @@ test('【生产入口】目录层按会话过滤：绑定了才叫「我的」�
 
   await org.execute({ action: 'open', seat_id: 'me-1', post_id: 'art-lead', project_id: 'gameX' }, ROOT_LEAD);
   await org.execute({ action: 'open', seat_id: 'other-1', post_id: 'art-lead', project_id: 'gameX' }, ROOT_LEAD);
-  assert.equal((await org.execute({ action: 'bind', seat_id: 'me-1' }, { agent: { session: { id: mySess } } })).ok, true);
+  assert.equal((await org.execute({ action: 'bind', seat_id: 'me-1' }, { agent: { session: { id: mySess } } })).ok, false);
+  assert.equal((await org.execute({ action: 'bind', seat_id: 'me-1' }, rootCaller(mySess))).ok, true);
 
   await t.test('已绑定：只出现本席位那一行 + 我的任务只给本席位', async () => {
     const t1 = await intent.execute({ action: 'open', title: '整理过期部署步骤', criteria: '过期步骤删掉' }, ROOT_LEAD);
@@ -3111,7 +3159,7 @@ test('【生产入口】多席位绑定：第二个席位的任务不许静默�
   try {
     await org.execute({ action: 'open', seat_id: 'sa', post_id: 'art-lead', project_id: 'gameX' }, ROOT_LEAD);
     await org.execute({ action: 'open', seat_id: 'sb', post_id: 'art-lead', project_id: 'gameX' }, ROOT_LEAD);
-    assert.equal((await org.execute({ action: 'bind', seat_id: 'sa' }, { agent: { session: { id: sess } } })).ok, true);
+    assert.equal((await org.execute({ action: 'bind', seat_id: 'sa' }, rootCaller(sess))).ok, true);
 
     await t.test('单席位：任务行不带席位前缀（不多花 token）', async () => {
       const a = await intent.execute({ action: 'open', title: 'A 席位的任务', criteria: '判据' }, ROOT_LEAD);
@@ -3121,7 +3169,7 @@ test('【生产入口】多席位绑定：第二个席位的任务不许静默�
     });
 
     await t.test('绑了第二个席位：它的任务必须出现，且带 project/seat 前缀', async () => {
-      assert.equal((await org.execute({ action: 'bind', seat_id: 'sb' }, { agent: { session: { id: sess } } })).ok, true);
+    assert.equal((await org.execute({ action: 'bind', seat_id: 'sb' }, rootCaller(sess))).ok, true);
       const b = await intent.execute({ action: 'open', title: 'B 席位的任务', criteria: '判据' }, ROOT_LEAD);
       sql("UPDATE b_intents SET seat_id='sb', state='delegated' WHERE id=?", b.id);
 

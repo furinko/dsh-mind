@@ -549,7 +549,7 @@ test('host-p3 静态不变式：raw ctx/agent.ctx/inbox 访问只在 src/host/**
   }
   assert.ok(indexCode.includes('get: host.getService'), 'env.get 来自适配层的单一软取端口');
   assert.ok(indexCode.includes('registerRoutes: host.registerRoutes'), '看板路由经适配层端口挂载');
-  assert.equal((indexCode.match(/host\.on\(/g) ?? []).length, 5, '五个事件订阅全部走 host.on');
+  assert.equal((indexCode.match(/host\.on\(/g) ?? []).length, 6, '事件订阅全部走 host.on');
   assert.equal((indexCode.match(/host\.inject\(/g) ?? []).length, 1, 'agents 注入走 host.inject');
   assert.equal((indexCode.match(/host\.installAgentGuard\(/g) ?? []).length, 1);
   assert.equal((indexCode.match(/host\.agentEffect\(/g) ?? []).length, 1);
@@ -739,6 +739,7 @@ test('host-p3 生产入口：apply 经适配层同步挂看板双路由；GET/HE
     { kind: 'effect', label: 'mind-discussion-command' },
     { kind: 'effect', label: 'mind-board-command' },
     { kind: 'effect', label: 'mind-board-route' },
+    { kind: 'on', event: 'agent/inbox/claimed' },
     { kind: 'on', event: 'agent/inbox/inserted' },
     { kind: 'on', event: 'agent/created' },
     { kind: 'inject', names: ['agents'] },
@@ -847,7 +848,7 @@ for (const variant of ['missing', 'soft-get-throws', 'register-throws']) {
     const h = bootProduction(t, options);
     assert.equal(h.tools.size, 15, '看板降级不影响 15 个工具注册');
     assert.ok(h.logs.some((message) => message.includes('[mind] ready')));
-    assert.equal(h.handlers.size, 5, '五个事件订阅照常注册');
+    assert.equal(h.handlers.size, 6, '看板降级不影响任何事件订阅');
     assert.deepEqual(h.injected.map((record) => record.names), [['agents']]);
     assert.ok(h.commands.size === 0 || h.commands.size === 2);
     if (variant === 'missing') {
@@ -1159,7 +1160,7 @@ test('host-p3 生产入口：session/event 与 skills/change 经适配层订阅�
   });
   await settle();
   assert.deepEqual([...h.handlers.keys()], [
-    'agent/inbox/inserted', 'agent/created', 'agent/disposed', 'session/event', 'skills/change',
+    'agent/inbox/claimed', 'agent/inbox/inserted', 'agent/created', 'agent/disposed', 'session/event', 'skills/change',
   ], '事件订阅经适配层且顺序不变');
   const eventHandler = h.handlers.get('session/event');
   const skillsHandler = h.handlers.get('skills/change');

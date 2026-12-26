@@ -14,7 +14,8 @@
 import { catalog, orphans, postsUsable, scopeKey, viewerScopes } from './db.js';
 import { duplicateMemoryGroups } from './health.js';
 import { intentReadScope } from './intent-scope.js';
-import { applySeatSkillOverrides, effectiveSeatSkills, getSeatSkillOverrides } from './skill-mounts.js';
+import { turnHeadlines } from './turn-context.js';
+import { allSeatSkillOverrides, applySeatSkillOverrides, effectiveSeatSkills } from './skill-mounts.js';
 import { hasSkillResolver, resolveSkills, skillView } from './host/skill-view.js';
 import { callerIsRoot } from './host/caller.js';
 /** 席位状态枚举。 */
@@ -473,13 +474,18 @@ export function seatStatus(db, opts = {}) {
     SELECT seat_id, post_id, project_id, session_id, bound_at FROM b_seats WHERE state = 'active'
     ORDER BY project_id, seat_id
   `).all();
-  const refs = db.prepare('SELECT name, resolved, checked_at FROM b_skill_refs WHERE seat_id = ? ORDER BY name');
+  if (!seats.length) return [];
+  const refs = Map.groupBy(db.prepare(`
+    SELECT r.seat_id, r.name, r.resolved, r.checked_at FROM b_skill_refs r
+    JOIN b_seats s ON s.seat_id = r.seat_id WHERE s.state = 'active'
+    ORDER BY r.seat_id, r.name
+  `).all(), (r) => r.seat_id);
+  const overrides = allSeatSkillOverrides(db);
 
-  // 只要宿主曾经有过 skills 服务（或本轮探到了），才谈得上"校验过/过期"。
-  const everChecked = Number(db.prepare('SELECT COUNT(*) AS n FROM b_skill_refs WHERE checked_at != 0').get().n) > 0;
   // **当前探测在场时以它为准**：`opts.hasSkills === false` 意味着"现在没有这个能力"，
   // 不许被 `skills.seen`（曾经见过）顶成"能校验"——用过去时回答现在时，结果一定偏乐观。
-  const canVerify = opts.hasSkills ?? (skillsSeen(db) || everChecked);
+  const canVerify = opts.hasSkills ?? (skillsSeen(db) ||
+    Boolean(db.prepare('SELECT 1 FROM b_skill_refs WHERE checked_at != 0 LIMIT 1').get()));
 
   return seats.map((s) => {
     const reasons = [];                 // [{ code, text }]：**code 是判据，text 只影响显示**
@@ -503,8 +509,8 @@ export function seatStatus(db, opts = {}) {
     // 按有效名字逐个核对；同样行数的旧引用、失效的负结论都不构成证据。
     const card = postsInfo.posts.get(s.post_id);
     const skillsUnreadable = Boolean(card && card.skills == null);
-    const stored = new Map(refs.all(s.seat_id).map(r => [r.name, r.checked_at ? Boolean(r.resolved) : null]));
-    const names = card?.skills ? applySeatSkillOverrides(card.skills, getSeatSkillOverrides(db, s.seat_id)) : [...stored.keys()];
+    const stored = new Map((refs.get(s.seat_id) ?? []).map(r => [r.name, r.checked_at ? Boolean(r.resolved) : null]));
+    const names = card?.skills ? applySeatSkillOverrides(card.skills, overrides.get(s.seat_id)) : [...stored.keys()];
     const checks = names.map(name => ({ name, resolved: !canVerify || opts.current?.() === false ? null
       : (opts.results ?? stored).get(name) ?? null }));
     const lost = checks.filter(r => r.resolved === false).map(r => `\`${r.name}\``);
@@ -715,11 +721,7 @@ function renderPending(db) {
   // ③ 重复与争议：目录只跑轻量重复检测，不在这里做全量成熟度扫描。
   try {
     const duplicates = duplicateMemoryGroups(db);
-    if (duplicates.length) {
-      const names = duplicates.slice(0, 2).map((x) => x.title);
-      const more = duplicates.length > 2 ? ` 等 ${duplicates.length} 组` : '';
-      lines.push(`⚠️ ${duplicates.length} 组重复记忆（${names.join('、')}${more}；status 的 health.duplicates 可定位）`);
-    }
+    if (duplicates.length) lines.push(`⚠️ ${duplicates.length} 组重复记忆（status 的 health.duplicates 可定位）`);
     const disputed = Number(db.prepare("SELECT COUNT(*) AS n FROM b_items WHERE state = 'disputed'").get()?.n ?? 0);
     if (disputed) lines.push(`⚠️ ${disputed} 条争议记忆待裁决（status 的 health.disputed 可定位）`);
   } catch (e) {
@@ -784,7 +786,7 @@ function currentContextBlock(db, { projectHint, visible, scope, shownIds }) {
  *
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {{knownPosts?:Set<string>, hasSkills?:boolean, sessionId?:string|null, isRoot?:boolean,
- *   projectHint?:string|null, isSessionLive?:(sessionId:string)=>boolean|undefined}} [opts]
+ *   projectHint?:string|null, query?:string, isSessionLive?:(sessionId:string)=>boolean|undefined}} [opts]
  * @returns {string}
  */
 export function sessionBlock(db, opts = {}) {
@@ -795,17 +797,18 @@ export function sessionBlock(db, opts = {}) {
   // （这是每轮装配都要跑的一段，抛一次就把用户整轮主干弄崩）。
   let scope;
   try {
-    scope = intentReadScope(db, { callerSessionId: sessionId, callerIsLead: opts.isRoot });
+    scope = intentReadScope(db, { callerSessionId: sessionId, callerIsLead: opts.isRoot, projectHint: opts.projectHint });
   } catch {
     scope = intentReadScope(db, { callerIsLead: opts.isRoot });
   }
-  const { seatIds: mySeatIds, projectIds: myProjects } = scope;
+  const { seatIds: mySeatIds, currentProject: projectHint } = scope;
 
-  // 绑定席位时按席位与所属项目收窄。未绑定的根会话 Lead 用组织级全视角；
+  // 存量和钉住项与普通 recall 共用当前席位视角，工单仍取全部绑定席位。
+  // 未绑定的根会话 Lead 用组织级全视角；
   // 未绑定的子会话仍退回全量目录并明写默认不可取，不继承 Lead 权限。
   // 可见集统一复用 viewerScopes，项目、规范/旧席位 scope 与岗位不再各拼一份。
   const visible = mySeatIds.length
-    ? new Set(mySeatIds.flatMap((member) => viewerScopes(db, { member, projects: myProjects }))
+    ? new Set(viewerScopes(db, { member: mySeatIds[0], projects: [projectHint] })
       .map((s) => scopeKey(s.kind, s.id)))
     : opts.isRoot === true
       ? new Set(viewerScopes(db, { member: 'lead', lead: true }).map((s) => scopeKey(s.kind, s.id)))
@@ -835,14 +838,12 @@ export function sessionBlock(db, opts = {}) {
     ].filter(Boolean).join('\n\n');
   }
 
-  const current = currentContextBlock(db, {
-    projectHint: opts.projectHint ?? myProjects[0] ?? null,
-    visible, scope, shownIds: tasks?.ids ?? [],
-  });
+  const current = currentContextBlock(db, { projectHint, visible, scope, shownIds: tasks?.ids ?? [] });
   const pending = renderPending(db);
-  const prefs = renderPreferences(db, opts);
+  const prefs = renderPreferences(db, projectHint);
   const docPending = sessionId ? renderDocCandidates(db, sessionId) : '';
-  return [current, prefs, memory, seatText, tasks?.text, pending, docPending].filter(Boolean).join('\n\n');
+  const titles = turnHeadlines(db, { query: opts.query, projectHint, isRoot: opts.isRoot && !mySeatIds.length });
+  return [current, prefs, memory, seatText, tasks?.text, pending, docPending, titles].filter(Boolean).join('\n\n');
 }
 
 /**
@@ -871,14 +872,14 @@ function renderDocCandidates(db, sessionId) {
  *
  * 只取 org 级 + 当前项目的偏好：别的项目的偏好不该在本项目里执行。
  */
-function renderPreferences(db, opts = {}) {
+function renderPreferences(db, projectHint) {
   try {
     const rows = db.prepare(`
       SELECT title FROM b_items
       WHERE state = 'active' AND kind = 'preference'
         AND (scope_kind = 'org' OR (scope_kind = 'project' AND scope_id = ?))
       ORDER BY pinned DESC, updated_at DESC LIMIT 8
-    `).all(opts.projectHint ?? '');
+    `).all(projectHint ?? '');
     if (!rows.length) return '';
     return ['## 你的偏好', ...rows.map((r) => `- ${r.title}`)].join('\n');
   } catch {

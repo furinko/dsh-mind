@@ -13,7 +13,7 @@
 export function textBlocks(v) {
   if (typeof v === 'string') return [{ type: 'text', text: v }];
   try {
-    const json = JSON.stringify(v, null, 2);
+    const json = JSON.stringify(v);
     if (typeof json === 'string') return [{ type: 'text', text: json }];
   } catch { /* 循环引用 / BigInt 等：下面退回字符串 */ }
   let fallback;

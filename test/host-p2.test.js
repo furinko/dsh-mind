@@ -1003,7 +1003,7 @@ test('host-p2 静态不变式：注册、日志、命令与清理调用点已从
   for (const token of ['ctx.get', 'ctx.on', 'ctx.inject', 'ctx.effect', 'ctx.tools', 'ctx.logger', 'agent.ctx', 'agent?.ctx', 'agent.inbox', 'agent?.inbox']) {
     assert.equal(indexCode.includes(token), false, `src/index.js 去注释后仍含：${token}`);
   }
-  assert.equal((indexSource.match(/host\.on\(/g) ?? []).length, 5, '五个事件订阅全部经 host.on');
+  assert.equal((indexSource.match(/host\.on\(/g) ?? []).length, 6, '事件订阅全部经 host.on');
   assert.equal((indexSource.match(/host\.inject\(/g) ?? []).length, 1, 'agents 注入经 host.inject');
   assert.equal((indexSource.match(/host\.getService\b/g) ?? []).length, 2, 'env.get 与看板注册各引用同一软取端口');
   assert.equal((indexSource.match(/host\.installAgentGuard\(/g) ?? []).length, 1);

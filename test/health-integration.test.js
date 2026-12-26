@@ -54,6 +54,7 @@ test('生产入口：status、目录待办和看板共享重复记忆体检，�
 
     const catalog = h.sections.find((section) => section.name === 'mind:catalog').text();
     assert.match(catalog, /重复记忆/);
+    assert.doesNotMatch(catalog, /重复部署规则/, '全局告警不附其他项目的记忆标题');
     assert.match(catalog, /status/);
 
     const route = h.routes.find((item) => item.path === '/mind-board/snapshot');

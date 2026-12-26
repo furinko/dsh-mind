@@ -79,6 +79,31 @@ test('生产入口：确定性续接与受约束 recall，不再注册词面预�
     assert.match(catalog, /用户钉住的部署红线/);
 
     const recall = h.tools.get('recall');
+    const personal = await h.tools.get('remember').execute({
+      kind: 'fact', title: '个人待核对清单', scope: 'seat:lead',
+      sourceType: 'verified', evidence: '已核对', ifWrong: '清单会变化', supports: [],
+    }, rootArgs);
+    const docs = h.tools.get('document');
+    const doc = await docs.execute({ op: 'write', scope: 'seat:lead', title: '笔记', body: '待补充' }, rootArgs);
+    assert.ok(personal.ok && doc.ok);
+    assert.deepEqual((await recall.execute({ ids: [personal.id] }, childArgs)).denied, [personal.id]);
+    assert.equal((await docs.execute({ op: 'read', id: doc.id }, childArgs)).ok, false);
+    for (const scope of ['seat:lead', 'member:lead', 'project:other']) {
+      const denied = await docs.execute({ op: 'write', scope, title: '笔记', body: '越界' }, childArgs);
+      assert.equal(denied.ok, false, scope);
+    }
+    assert.equal((await docs.execute({ op: 'read', id: doc.id }, rootArgs)).doc.body, '待补充');
+    const local = { op: 'write', scope: 'project:repos', title: '清单', body: '初稿' };
+    assert.equal((await docs.execute(local, {})).ok, false);
+    const added = await docs.execute(local, childArgs);
+    assert.equal(added.action, 'added');
+    assert.equal((await docs.execute({ ...local, body: '修订' }, childArgs)).action, 'updated');
+    const check = openIndex(file);
+    try {
+      assert.deepEqual(check.prepare('SELECT doc_id, replaced_by FROM b_doc_revisions').all()
+        .map(r => [r.doc_id, r.replaced_by]), [[added.id, 'child']]);
+      assert.equal(check.prepare('SELECT owner FROM b_docs WHERE id = ?').get(added.id).owner, 'child');
+    } finally { check.close(); }
     const context = await recall.execute({ mode: 'continue', reason: '继续当前项目' }, rootArgs);
     assert.equal(context.ok, true, context.reason);
     assert.equal(context.project.goal, '完成项目续接');

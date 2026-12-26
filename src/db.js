@@ -741,15 +741,16 @@ const HAN_STOP_SINGLE = new Set([...'的是了在有和与及或也而就都我�
  *
  * 返回值是**FTS5 查询片段**（已加引号的 bigram，或 `字*` 前缀），调用方用 ` OR ` 拼起来。
  *
- * @param {string} text
- * @returns {string[]} 去重后的片段，保持出现顺序
+ * @param {string} t 已分词的单个查询词
+ * @returns {string} 可直接组合的 FTS5 片段
  */
-function ftsTerm(t) {
+export function ftsTerm(t) {
   return t.length === 1 && HAN_CHAR.test(t)
     ? `${t.replace(/"/g, '""')}*`
     : `"${t.replace(/"/g, '""')}"`;
 }
 
+/** @returns {string[]} 去重后的查询片段，保持出现顺序 */
 export function queryTerms(text) {
   return queryTokens(text).map(ftsTerm);
 }

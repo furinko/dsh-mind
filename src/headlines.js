@@ -8,7 +8,7 @@
  *
  * @module mind/headlines
  */
-import { scopeKey, viewerScopes, queryTokens, selectQueryTokens, selectQueryTerms, analyzeText } from './db.js';
+import { scopeKey, viewerScopes, queryTokens, selectQueryTokens, ftsTerm, analyzeText } from './db.js';
 
 /** 图扩展最多占几个名额。高 degree 节点不限槽会把词面命中全挤掉。 */
 const GRAPH_SLOTS = 5;
@@ -16,7 +16,7 @@ const HAN_RE = /\p{Script=Han}/u;
 
 /**
  * @typedef {object} Viewer
- * @property {string} member      成员 id，如 'gameX/art'
+ * @property {string} [member]    成员 id，如 'gameX/art'
  * @property {string[]} projects  可访问的项目
  */
 
@@ -28,6 +28,7 @@ const HAN_RE = /\p{Script=Han}/u;
  * @param {string} q.query
  * @param {Viewer} q.viewer
  * @param {number} [q.limit=20]
+ * @param {boolean} [q.titlesOnly] 自动提示零命中时不计算全库分布
  * @returns {{mode:'titles'|'vocab', items:object[], vocab?:object, lexicalError?:string}}
  *   `lexicalError` 非空 = **词面查询本身坏了**（不是"没命中"）。此时 `mode` 仍是 `vocab`，
  *   但退化的原因必须一路带到渲染层——否则"检索坏了"会被读成"我什么都不记得"。
@@ -42,6 +43,7 @@ export function headlines(db, q) {
   // 只有“完全没有词面命中”才退回坐标系。少量精准命中本身就是最该展示的内容，
   // 不能因为不到 8 条就把它们全部藏起来；坐标系只是零命中时的地图，不是低命中的替代品。
   if (!Array.isArray(lexical) || lexical.length === 0) {
+    if (q.titlesOnly) return { mode: 'titles', items: [], lexicalError };
     return {
       mode: 'vocab',
       items: pinnedHits(db, scopes).map((r) => toHeadline(r, 'pinned', q.query)),
@@ -50,7 +52,8 @@ export function headlines(db, q) {
     };
   }
 
-  const pinned = pinnedHits(db, scopes);
+  // 自动目录已有独立的钉住区，无关钉住项不再挤占本轮命中。
+  const pinned = q.titlesOnly ? [] : pinnedHits(db, scopes);
   const graph = graphHits(db, lexical.slice(0, 3), scopes, GRAPH_SLOTS);
 
   const out = [];
@@ -111,8 +114,7 @@ function lexicalHits(db, query, scopes, limit) {
   // （如「开机自启项」抽样后丢掉「自启」），闸门就看不到完整覆盖度。
   const tokens = selectQueryTokens(query, 12);
   if (tokens.length === 0) return [];
-  const bis = selectQueryTerms(query, 12);
-  // `queryTerms` 返回的就是 FTS5 片段（bigram 已加引号，单字是 `x*`），这里只拼 OR
+  const bis = tokens.map(ftsTerm);
   const expr = bis.join(' OR ');
   const cond = scopePairs(scopes, 'i');
   try {
@@ -122,10 +124,21 @@ function lexicalHits(db, query, scopes, limit) {
       WHERE b_fts MATCH ? AND i.state IN ('active','disputed') AND (${cond.sql})
       ORDER BY bm25(b_fts) LIMIT ?
     `).all(expr, ...cond.params, Math.max(limit * 4, 24));
-    // 相关性闸门：
-    // 1. 覆盖度：单词项查询命中 1 个即可；多词项查询至少命中 max(2, ceil(40% 词项数))。
-    // 2. 相对分：IDF 加权命中分不得低于首条的 40%（绝对 bm25 分不可跨库比较，用相对值）。
-    // 排序按 IDF 加权命中分，而不是“命中了哪一个碎片”。
+    // 先过覆盖度门槛。没有竞争项时无需为每个词查询文档频率。
+    const minMatch = tokens.length === 1 ? 1 : Math.max(2, Math.ceil(tokens.length * 0.4));
+    const graded = [];
+    for (const row of rows) {
+      const words = String(row.search_text ?? '').split(' ');
+      const hits = [];
+      tokens.forEach((t, i) => {
+        const prefix = t.length === 1 && HAN_RE.test(t);
+        if (prefix ? words.some((w) => w.startsWith(t)) : words.includes(t)) hits.push(i);
+      });
+      if (hits.length >= minMatch) graded.push({ row, hits });
+    }
+    if (graded.length < 2) return graded.slice(0, limit).map((x) => x.row);
+
+    // 只在可见范围内计算 IDF，保留首条得分 40% 以上的候选。平局沿用 bm25 顺序。
     const total = Number(db.prepare(`
       SELECT COUNT(*) AS n FROM b_items i
       WHERE i.state IN ('active','disputed') AND (${cond.sql})
@@ -139,22 +152,9 @@ function lexicalHits(db, query, scopes, limit) {
       const df = Number(dfStmt.get(term, ...cond.params).n);
       return Math.log(1 + N / (df + 0.5));
     });
-    const minMatch = tokens.length === 1 ? 1 : Math.max(2, Math.ceil(tokens.length * 0.4));
-    const graded = [];
-    rows.forEach((row, idx) => {
-      const titleTokens = String(row.search_text ?? '').split(' ').filter(Boolean);
-      let matched = 0;
-      let score = 0;
-      tokens.forEach((t, i) => {
-        const hit = titleTokens.some((x) => (
-          t.length === 1 && HAN_RE.test(t) ? x.startsWith(t) : x === t
-        ));
-        if (hit) { matched += 1; score += weights[i]; }
-      });
-      if (matched >= minMatch) graded.push({ row, idx, matched, score });
-    });
-    graded.sort((a, b) => (b.score - a.score) || (b.matched - a.matched) || (a.idx - b.idx));
-    const floor = (graded[0]?.score ?? 0) * 0.4;
+    for (const item of graded) item.score = item.hits.reduce((sum, i) => sum + weights[i], 0);
+    graded.sort((a, b) => b.score - a.score || b.hits.length - a.hits.length);
+    const floor = graded[0].score * 0.4;
     return graded
       .filter((x) => x.score >= floor)
       .slice(0, limit)

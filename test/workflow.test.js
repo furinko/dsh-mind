@@ -898,6 +898,8 @@ test('progress：轮次/停滞计数、连续停滞自动 replan，超过 max_re
   assert.equal(r8.plan.revision, 3, 'blocked 不再算重规划，revision 不增');
   assert.equal(r8.plan.stallCount, 2);
   assert.equal(r8.events.at(-1).kind, 'blocked');
+  const [block] = workflowTool(db).projectContent({}, { isError: false, value: r8 });
+  assert.equal(JSON.parse(block.text).blockedReason, r8.events.at(-1).reason);
   assert.equal(r8.events.at(-1).payload.attempt, 3, 'payload 记录第 3 次重规划尝试被拒');
   assert.equal(r8.events.at(-1).payload.resetAttempt, 3);
   assert.equal(r8.events.at(-1).payload.resetCount, 2);
@@ -954,6 +956,8 @@ test('progress：max_rounds 轮次上限——未满足到上限即 blocked，sa
   assert.equal(a2.plan.resetCount, 0, '轮次上限阻塞不消耗重规划次数');
   assert.equal(a2.plan.stallCount, 0);
   const blockEv = a2.events.at(-1);
+  const [notice] = workflowTool(db).projectContent({}, { isError: false, value: a2 });
+  assert.equal(JSON.parse(notice.text).blockedReason, blockEv.reason);
   assert.equal(blockEv.kind, 'blocked');
   assert.equal(blockEv.payload.reason, '达到轮次上限');
   assert.equal(blockEv.payload.round, 2);
@@ -1133,6 +1137,16 @@ test('workflowTool：仅根 Lead 可用；output.render 产出宿主 content 数
   assert.equal(rendered[0].type, 'text');
   assert.equal(typeof rendered[0].text, 'string');
   assert.deepEqual(JSON.parse(rendered[0].text), planned);
+  const receipt = (value) => tool.projectContent({}, { isError: false, value });
+  const summary = JSON.parse(receipt(planned)[0].text);
+  assert.equal(summary.planId, planId);
+  assert.equal(summary.slices[0].id, sliceId);
+  assert.deepEqual(summary.gaps, planned.gaps);
+  assert.ok(!('events' in summary) && !('write_scope' in summary.slices[0]));
+  assert.equal(summary.slices[0].writeScope, planned.slices[0].writeScope);
+  assert.ok(planned.events.length > 0, '投影不能裁剪原始账本');
+  assert.equal(tool.projectContent({}, { isError: true }), undefined);
+  assert.equal(receipt({ ok: false, action: 'plan', reason: 'invalid' }), undefined);
   assert.doesNotThrow(() => rendered.some((block) => block.type === 'image'),
     '宿主会对 render 的返回值调用 .some()');
 
@@ -1144,6 +1158,7 @@ test('workflowTool：仅根 Lead 可用；output.render 产出宿主 content 数
   assert.equal(added.action, 'add_slice');
   assert.equal(added.slice.assigneeKind, 'lead');
   assert.equal(added.slice.assigneeRef, 'session-fixture-root-lead');
+  assert.equal(JSON.parse(receipt(added)[0].text).sliceId, added.slice.id);
 
   // show/list
   const shown = await tool.execute({ action: 'show', planId }, ROOT);
@@ -1153,6 +1168,7 @@ test('workflowTool：仅根 Lead 可用；output.render 产出宿主 content 数
   assert.equal(shown.slices.length, 2);
   assert.equal(shown.events.length >= 2, true);
   assert.equal(Array.isArray(shown.gaps), true);
+  assert.equal(receipt(shown), undefined, 'show 保留完整记录');
   looseCheck(shown);
   const missingId = await tool.execute({ action: 'show', plan_id: 'wp_missing' }, ROOT);
   assert.equal(missingId.ok, false);
@@ -1163,6 +1179,7 @@ test('workflowTool：仅根 Lead 可用；output.render 产出宿主 content 数
   const listed = await tool.execute({ action: 'list', limit: 5 }, ROOT);
   assert.equal(listed.ok, true);
   assert.equal(listed.action, 'list');
+  assert.equal(receipt(listed), undefined, 'list 不裁剪');
   assert.equal(listed.plans.length, 1);
   assert.equal(listed.plans[0].id, planId);
   assert.equal(listed.plans[0].slices.length, 2);

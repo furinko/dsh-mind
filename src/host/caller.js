@@ -14,7 +14,8 @@ export function callerSessionId(args2) {
 export function callerIsRoot(args2) {
   if (!callerSessionId(args2)) return false;
   try {
-    return args2?.agent?.session?.header?.origin !== 'subagent';
+    const { session } = args2.agent;
+    return Boolean(session.header && session.header.origin !== 'subagent');
   } catch {
     return false;
   }

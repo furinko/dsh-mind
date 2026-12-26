@@ -161,6 +161,7 @@ test('host-p1 工具返回契约：textBlocks 永远产出合法 text 块，tool
   assert.equal(blocks[0].type, 'text');
   assert.equal(typeof blocks[0].text, 'string');
   assert.deepEqual(JSON.parse(blocks[0].text), sample);
+  assert.equal(blocks[0].text, JSON.stringify(sample), '模型结果按紧凑 JSON 传输');
 
   // 危险标量 / 结构：都不能产生 text:undefined 或非字符串块。
   for (const [label, value] of [

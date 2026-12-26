@@ -20,6 +20,7 @@
  */
 
 import { invokeSubagent as delegateSubagent, subagentContextProblem } from './delegate.js';
+import { callerIsRoot } from './caller.js';
 
 const NO_SKILLS_SERVICE = '宿主无 skills 服务';
 const NO_SYSTEM_PROMPT_SERVICE = '宿主无 systemPrompt 服务';
@@ -30,7 +31,7 @@ const DEFAULT_SKILL_SOURCE = 'runtime';
 /**
  * @param {any} ctx - Cordis Context（只在本闭包内使用，不通过返回值泄漏）
  * @returns {{
- *   registerTools: (tools: any[]) => {registered:number, names:string[]},
+ *   registerTools: (tools: any[], opts?: {rootOnly?:string[]}) => {registered:number, names:string[]},
  *   registerPromptSections: (sections: any[]) => {registered:number, reason?:string},
  *   registerSkills: (skillsDefs: Record<string, any>, source?: string) => {registered:number, reason?:string},
  *   registerCommands: (commands: {label:string, definition:any}[]) => {registered:number, failed?:string[], reason?:string},
@@ -109,18 +110,28 @@ export function createHostAdapter(ctx) {
 
   return {
     /**
-     * 逐个注册工具（保持传入顺序与 `ctx.tools.register` 的调用上下文）。
+     * 全局目录保留所有工具。支持按会话查询时，省去子代理不可用的定义。
+     * 这里只管展示，执行入口仍独立鉴权。旧宿主沿用逐个注册。
      * 宿主必有 tools 服务：缺失时显式抛错，不静默吞掉整批工具。
      * @param {any[]} tools
+     * @param {{rootOnly?:string[]}} [opts]
      * @returns {{registered:number, names:string[]}}
      */
-    registerTools(tools) {
+    registerTools(tools, { rootOnly = [] } = {}) {
       if (typeof ctx?.tools?.register !== 'function') {
         throw new Error('宿主无 tools.register 服务');
       }
       const names = [];
       for (const tool of tools ?? []) {
-        ctx.tools.register(tool);
+        if (rootOnly.includes(tool.name) && typeof ctx.tools.include === 'function') {
+          const visible = (agent) => agent === undefined || callerIsRoot({ agent });
+          ctx.tools.include({
+            get: (name, agent) => name === tool.name && visible(agent) ? tool : undefined,
+            getAll: (agent) => visible(agent) ? [tool] : [],
+          });
+        } else {
+          ctx.tools.register(tool);
+        }
         names.push(tool?.name);
       }
       return { registered: names.length, names };

@@ -11,6 +11,7 @@
  */
 import { headlines, renderHeadlines } from './headlines.js';
 import { stripReminders } from './session-digest.js';
+import { stripQueryPayload } from './db.js';
 
 /** 标题层每轮最多几条。目录段本来就只有 ~100 字，标题再多就把预算吃掉了。 */
 export const TURN_TITLE_LIMIT = 8;
@@ -26,18 +27,17 @@ export const TURN_TITLE_LIMIT = 8;
  * @returns {string} 空串表示这条不是"人说的话"
  */
 export function visibleUserText(raw) {
-  const stripped = stripReminders(raw);
+  // 先剥掉整段代码与路径，避免截断后丢失围栏而把片段当作自然语言。
+  const stripped = stripQueryPayload(stripReminders(raw));
   if (!stripped) return '';
-  // 注入段和用户原话常在同一条消息里，中间用空行分隔：逐段判断，只留人写的那段。
-  const paragraphs = stripped.split(/\n{2,}/).map((p) => p.trim()).filter(Boolean);
+  // 多段请求的主题常写在开头，末段可能只有格式要求。
+  const paragraphs = stripped.split(/(?:\r?\n){2,}/).map((p) => p.trim()).filter(Boolean);
   const injected = (p) => p.startsWith('The following replaces')
     || p.startsWith('## ')            // 目录层快照
     || p.startsWith('[pinned')        // 固定记忆
     || p.startsWith('MNEMON');        // 记忆注入
-  const kept = paragraphs.filter((p) => !injected(p));
-  const text = (kept[kept.length - 1] ?? '').trim();
-  if (!text) return '';
-  return text.slice(0, 300);
+  const text = paragraphs.filter((p) => !injected(p)).join('\n');
+  return text.length <= 300 ? text : text.slice(0, 150) + '\n' + text.slice(-149);
 }
 
 /**
@@ -55,15 +55,21 @@ export function turnHeadlines(db, { query, projectHint = null, isRoot = false, l
 
   // 有当前项目：收窄到「项目 + org」；没有：只有根会话才给全视角。
   const viewer = projectHint
-    ? { member: 'lead', projects: [projectHint], lead: false }
-    : { member: 'lead', projects: [], lead: Boolean(isRoot) };
+    ? { projects: [projectHint] }
+    : { lead: true };
 
   try {
-    const r = headlines(db, { query: text, viewer, limit });
-    // 零命中时 `headlines` 会退回坐标系模式（"我的记忆分布"）。
-    // 那是**主动浏览**时该看的东西，不是每轮都该塞进上下文的——所以这里只取标题模式。
-    if (r.mode !== 'titles') return '';
-    return renderHeadlines(r);
+    // 整句优先，余量留给末段问题与开头主题。各段共用读域和相关性门槛。
+    const lines = text.split('\n');
+    const items = new Map();
+    for (const part of new Set([text, lines.at(-1).trim(), lines[0].trim()])) {
+      if (part.length < 4) continue;
+      const result = headlines(db, { query: part, viewer, limit, titlesOnly: true });
+      if (result.lexicalError) return `⚠️ 标题检索暂不可用：${result.lexicalError}`;
+      for (const item of result.items) items.set(item.id, item);
+      if (items.size >= limit) break;
+    }
+    return items.size ? renderHeadlines({ mode: 'titles', items: [...items.values()].slice(0, limit) }) : '';
   } catch (e) {
     // 每轮都跑，抛一次就把用户整轮弄崩——降级成空串，但要说实话
     return `⚠️ 标题层暂不可用：${e?.message ?? e}`;

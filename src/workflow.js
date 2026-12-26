@@ -14,7 +14,7 @@
  */
 import { randomBytes } from 'node:crypto';
 import { callerIsRoot, callerSessionId } from './host/caller.js';
-import { toolOutput } from './host/tool-contract.js';
+import { textBlocks, toolOutput } from './host/tool-contract.js';
 
 /** 工具 action 全集（顺序即 schema enum）。 */
 export const WORKFLOW_ACTIONS = [
@@ -1347,6 +1347,17 @@ export function closePlan(db, input = {}) {
   }
 }
 
+// 写操作只向模型回传当前状态。mapPlan / mapSlice 的蛇形兼容别名、重复切片
+// 和事件历史仍保留在原始结果里，需追溯时用 show 读取完整账本。
+function planReceipt(_exec, { value }) {
+  if (!value?.ok || !value.planId || value.action === 'show') return;
+  const { plan, slices, events, slice, ...receipt } = value;
+  if (value.blocked) receipt.blockedReason = events.at(-1)?.reason;
+  const compact = (row) => Object.fromEntries(Object.entries(row)
+    .filter(([key, v]) => !key.includes('_') && v != null && v !== ''));
+  return textBlocks({ ...receipt, plan: compact(plan), slices: slices.map(compact), sliceId: slice?.id });
+}
+
 /**
  * 宿主工具定义：`work_plan`。仅根 Lead（callerIsRoot(args2)）可调用。
  * 不叫 `workflow`：宿主（DSH 编排器）已注册同名工具 `workflow`（跑 JS 子代理脚本），
@@ -1356,68 +1367,60 @@ export function workflowTool(db) {
   const sliceSchema = {
     type: 'object',
     properties: {
-      title: { type: 'string', description: '切片标题（必填）' },
-      route: { type: 'string', enum: ['self', 'delegate'], description: '默认 self；self 须 m0_reason，delegate 须 deliverable/write_scope/acceptance/required_role' },
-      deliverable: { type: 'string', description: 'delegate：交付物' },
-      write_scope: { type: 'string', description: 'delegate：写入范围（互斥写域）' },
-      acceptance: { type: 'string', description: 'delegate：验收判据' },
-      required_role: { type: 'string', description: 'delegate：承接角色/岗位' },
-      m0_reason: { type: 'string', description: 'self：不派理由（必填）' },
-      reviewer: { type: 'string', description: '独立验收人（不能等于承接者）' },
-      intent_id: { type: 'string', description: '关联 intent id' },
+      title: { type: 'string' },
+      route: { type: 'string', enum: SLICE_ROUTES },
+      deliverable: { type: 'string' },
+      write_scope: { type: 'string' },
+      acceptance: { type: 'string' },
+      required_role: { type: 'string' },
+      m0_reason: { type: 'string' },
+      reviewer: { type: 'string' },
+      intent_id: { type: 'string' },
     },
     required: ['title'],
   };
   return {
     name: 'work_plan',
-    description: 'Lead 工作路由账本：先判定→缺承接者先建岗位/席位/子代理→派单→独立验收；动态升级/停滞重规划。仅根 Lead 可用。'
-      + 'plan=建计划(goal+slices)；show/list=只读；assign=派 delegate 给 seat/subagent；add_slice=追加切片；'
-      + 'escalate=升级路由/角色/写域/reviewer；progress=记录一轮进展（未满足到 max_rounds 即 blocked；连续停滞自动重规划，重规划尝试超 max_resets 则 blocked）；'
-      + 'complete=完成并留证据（delegate 须独立 reviewer，作者不能自评）；fallback=显式降级 Lead 兜底（仍须独立 reviewer）；'
-      + 'promote=立项到 project；close=收口（active 须无未完成切片与缺口）。',
+    description: '工作路由账本，仅根 Lead 可用。plan 用 goal 和非空 slices 建计划，add_slice 传 slice 或平铺字段。'
+      + '每片必填 title，默认 self 须 m0_reason，delegate 须 deliverable、互斥 write_scope、acceptance、required_role。'
+      + 'assign 须 assignee_kind 和 assignee_ref，escalate 须 to_route，progress 记进度，complete 交证据。'
+      + '委派或 fallback 完成时另交 result_ref 和非 Lead 的独立 reviewer。promote 立项，active 计划 close 须无未完成切片或缺口。show 查完整账本，list 列计划。',
     parameters: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: WORKFLOW_ACTIONS, description: '要执行的动作' },
-        plan_id: { type: 'string', description: 'show/assign/add_slice/escalate/progress/complete/fallback/promote/close 必填：计划 id（wp_…）' },
-        slice_id: { type: 'string', description: 'assign/escalate/complete/fallback 必填：切片 id（ws_…）' },
-        goal: { type: 'string', description: 'plan：计划目标（必填）' },
-        profile: { type: 'string', enum: WORK_PLAN_PROFILES, description: 'plan：档位，默认 standard' },
-        slices: { type: 'array', description: 'plan：至少一个切片', items: sliceSchema },
-        slice: { ...sliceSchema, description: 'add_slice：单个切片（也可把切片字段平铺在顶层）' },
-        title: { type: 'string', description: 'add_slice（平铺写法）：切片标题' },
-        route: { type: 'string', enum: ['self', 'delegate'], description: 'add_slice（平铺写法）：切片路由' },
-        deliverable: { type: 'string', description: '切片交付物（add_slice / escalate 补齐）' },
-        write_scope: { type: 'string', description: '切片写入范围（add_slice / escalate 补齐或升级）' },
-        acceptance: { type: 'string', description: '切片验收判据（add_slice / escalate 补齐）' },
-        required_role: { type: 'string', description: 'delegate 必需角色（add_slice / escalate 补齐或升级）' },
-        m0_reason: { type: 'string', description: 'self 不派理由（create/add_slice；转 self 时必填）' },
-        assignee_kind: { type: 'string', enum: ['seat', 'subagent'], description: 'assign：承接者类型（不允许 lead；Lead 兜底走 fallback）' },
-        assignee_ref: { type: 'string', description: 'assign：承接者引用（席位 id 或子代理名）' },
-        reviewer: { type: 'string', description: 'assign/escalate/complete：独立 reviewer（不能等于 assignee_ref）' },
-        intent_id: { type: 'string', description: 'assign：关联的 intent id' },
-        to_route: { type: 'string', enum: ['self', 'delegate'], description: 'escalate：目标路由' },
-        trigger: { type: 'string', description: 'escalate：触发信号（必填）' },
-        reason: { type: 'string', description: 'escalate/fallback/promote 必填；close 可选' },
-        satisfied: { type: 'boolean', description: 'progress：目标是否已满足' },
-        in_loop: { type: 'boolean', description: 'progress：是否检测到打转' },
-        progressing: { type: 'boolean', description: 'progress：本轮是否有进展（默认 true；false 计为停滞）' },
-        next_actor: { type: 'string', description: 'progress：下一棒谁接手' },
-        instruction: { type: 'string', description: 'progress：下一步指令' },
-        result_ref: { type: 'string', description: 'complete：交付物去向/引用' },
-        evidence: { type: 'string', description: 'complete：验收证据（必填非空）' },
-        approved_by: { type: 'string', description: 'fallback：谁批准 Lead 兜底（默认 actor）' },
-        project_id: { type: 'string', description: 'promote：立项到哪个项目' },
-        status: { type: 'string', description: 'list：按状态筛选 active/blocked/promoted/done/all' },
-        limit: { type: 'number', description: 'list：返回条数，默认 5，上限 50' },
-        max_rounds: { type: 'number', description: 'plan：最大轮次，默认 20；satisfied 不为 true 且 round_count 达到上限即 blocked' },
-        max_stalls: { type: 'number', description: 'plan：允许连续停滞轮数，默认 2' },
-        max_resets: { type: 'number', description: 'plan：最大真实重规划次数，默认 3；再次触发尝试即 blocked 且 reset_count 不增' },
+        action: { type: 'string', enum: WORKFLOW_ACTIONS },
+        plan_id: { type: 'string', description: '除 plan/list 外必填' },
+        slice_id: { type: 'string', description: 'assign/escalate/complete/fallback 必填' },
+        goal: { type: 'string' },
+        profile: { type: 'string', enum: WORK_PLAN_PROFILES, description: '默认 standard' },
+        slices: { type: 'array', items: sliceSchema },
+        slice: sliceSchema,
+        ...sliceSchema.properties,
+        assignee_kind: { type: 'string', enum: ['seat', 'subagent'] },
+        assignee_ref: { type: 'string', description: '席位 id 或子代理名，不能是 Lead 或 reviewer' },
+        to_route: { type: 'string', enum: SLICE_ROUTES },
+        trigger: { type: 'string', description: 'escalate 必填' },
+        reason: { type: 'string', description: 'escalate/fallback/promote 必填，close 可选' },
+        satisfied: { type: 'boolean' },
+        in_loop: { type: 'boolean' },
+        progressing: { type: 'boolean', description: '默认 true，false 计停滞' },
+        next_actor: { type: 'string' },
+        instruction: { type: 'string' },
+        result_ref: { type: 'string' },
+        evidence: { type: 'string', description: 'complete 必填验收证据' },
+        approved_by: { type: 'string', description: 'fallback 批准人，默认 actor' },
+        project_id: { type: 'string', description: 'promote 目标项目' },
+        status: { type: 'string', description: 'list 可筛选 active/blocked/promoted/done/all' },
+        limit: { type: 'number', description: '默认 5，上限 50' },
+        max_rounds: { type: 'number', description: '默认 20，达到上限仍未满足则 blocked' },
+        max_stalls: { type: 'number', description: '默认 2，连续停滞触发重规划' },
+        max_resets: { type: 'number', description: '默认 3，超过重规划次数则 blocked' },
       },
       required: ['action'],
     },
     // 宿主契约唯一实现：render 返回模型内容块数组（见 src/host/tool-contract.js）。
     output: toolOutput({ type: 'object' }),
+    projectContent: planReceipt,
     async execute(args, args2) {
       const a = isObj(args) ? args : {};
       const action = txt(a.action).toLowerCase();

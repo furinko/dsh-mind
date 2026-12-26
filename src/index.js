@@ -33,7 +33,7 @@ import { writeDoc, searchDocs, getDoc, docCount } from './docs.js';
 import { createDocTracker, proposeCandidate, listCandidates, markSessionDocumented, textOfEvent } from './doc-candidates.js';
 import { composeCandidateDraft } from './session-digest.js';
 import { actorOf, promote, rollbackPromotion, markNotApplicable, reviewCandidates } from './promote.js';
-import { turnHeadlines, visibleUserText } from './turn-context.js';
+import { visibleUserText } from './turn-context.js';
 import { logAccess, accessReport, shapeCrossSeat, CROSS_SEAT_LIMIT } from './access-log.js';
 import { nodeReport, pendingDecisions, NODES } from './report.js';
 import { skillCandidates, draftSkill, listDrafts, exportDraft } from './skill-mine.js';
@@ -108,58 +108,22 @@ const DERIVED_FROM_ITEM_SCHEMA = {
  */
 const EXTRACT_HINT = [
   '## 何时写记忆',
-  '',
-  // **元指令管整张表 → 放在表头之前，且不占 `· ` 行。**
-  // 放进"情况"列表的两种读法都错：当成情况 → "我逐条判断了"成了记录理由（荒谬）；
-  // 当不成情况 → 整条被略过（等于没加）。等于"前置条件写在函数体第一行，不混在 switch 分支里"。
-  '逐条判断，不要对整个任务下结论——「这轮只是整理 / 核对」不是不记的理由。',
-  '',
-  '出现下列任一情况，用 remember 记一条（一次最多 3 条，宁少勿多）：',
-  '· 用户明确表态、纠正你、或定下一个偏好',
-  '· 你做了一个判断，并且**自己用检出 / 运行 / 读码验证过**（不必等用户确认）',
-  '· 你发现某处说法与现状不一致（文档过期、路径不存在、接口变了）',
-  '· 踩到一个可复用的坑',
-  '',
-  '单条和批量写入都要逐条检查字段。',
+  '逐条判断，整理和核对时也适用。出现下列任一情况用 remember，每次最多 3 条，宁少勿多。',
+  '用户明确表态、纠正或定偏好。经检出、运行或读码验证的判断（不必等用户确认）。发现说法与现状不一致，或踩到可复用的坑。',
+  '单条和批量都要逐条核对字段。',
   REMEMBER_FIELDS,
-  '有可复用的做法时，用单条写入补充 steps（步骤数组）和 precondition（适用条件）。',
+  '可复用做法用单条补 steps 和 precondition。写不出 ifWrong、过程细节、猜测、没有验证过的都不记。',
   '',
-  // 总括句必须和新条目同口径：原来写"用户没表态的，都不记"，正好把上面那条
-  // 「不必等用户确认」否掉（同一件事的正反两面），而总括句覆盖全部、最会被服从。
-  '填不出 ifWrong 就别记。过程性细节、你的猜测、没有验证过的，都不记。',
-  '',
-  // ── 沉淀：从"两条观察"到"一条结论" ──
-  // 成熟度由证据边计算。只写平行观察、不用 `derivedFrom` 关联证据，
-  // 条目就无法升为结论，因此这里要明确何时建边。
   '## 什么时候把观察升级成结论',
-  '单独一条观察只能是「单次观察」。当你手里**已有两条各自验证过、且指向同一判断**的观察时，',
-  '不要再写第三条平行观察——用 `derivedFrom` 把它们收成一条结论（`kind` 用 lesson / method）：',
-  '`derivedFrom: [{ id: "<观察A的id>", polarity: "supports" }, { id: "<观察B的id>", polarity: "supports" }]`',
-  '· `derivedFrom`：证据方向写 supports（支持）或 refutes（推翻）——没有方向就不算证据',
-  '· 结论的 `evidence` 仍是**逐字原文**：写你翻转的那条观察，或用户的原话',
-  '· 一次失败就是负证据：观察上记 `outcome: "failure"`，指向它的结论会**自动降回**单次观察',
-  '· 升级不是删除证据：支持结论的观察保持 active；只有同义重复才合并，事实被推翻时才 correct / forget。',
+  '两条独立验证的观察支持同一判断时，用 lesson 或 method 收成结论，支持结论的观察保持 active。',
+  '用 `derivedFrom` 关联证据，如 [{id:"i_A",polarity:"supports"},{id:"i_B",polarity:"supports"}]。反证用 refutes，失败观察标 outcome="failure"，结论会降级。',
+  'evidence 逐字引述观察或用户原话。只合并同义重复，事实被推翻才 correct / forget。',
   '',
-  '## 何时归档文档',
-  '',
-  '方案、设计或流程定稿，或用户要求整理成文档时，用 `document`（op=write）归档。',
-  '「待归档文档」仅供核对（op=candidates），有候选不代表已定稿。',
-  '',
-  '文档放整篇正文；**不要把长文塞进 remember**。结论仍用 remember 记一条，标题指回文档。',
-  '',
-  '## 标题层怎么用',
-  '',
-  '目录段里「可能相关」每行末尾的 [i_xxx] 就是条目 id：要看正文就用 recall 的 ids 参数取，不要凭标题猜内容。',
-  '标题旁的方括号是命中词——它说明这条为什么被选中，判断该不该打开时先看它。',
-  '',
-  '## 什么时候汇报',
-  '',
-  '按节点汇报，不做日报——时间到了但什么都没发生，日报就是噪声。',
-  '节点：立项 / 方案定稿 / 交卷 / 验收 / 阻塞 / 结项。到节点就用 report（op=node）组装事实，把 markdown 交给用户。',
-  '需要用户拍板的事（争议条目、阻塞任务）另用 report（op=pending）列出来，同样不按时间。',
-  '汇报只答三件事：到哪一步、产出了什么、下一步要谁做什么。不写评价，不写计划。',
-  '',
-  '任务收尾时输出一行：`记忆：N 条（一句话原因）`——N 为 0 也要写。',
+  '## 文档、召回与汇报',
+  '定稿或用户要求整理时用 document op=write 归档全文，remember 只写结论并指回文档。op=candidates 只供核对。',
+  '「可能相关」的方括号标明命中词和条目 id。按需用 recall 的 ids 取正文，不凭标题推断。',
+  '立项、定稿、交卷、验收、阻塞和结项用 report op=node 生成事实，交付 markdown。待拍板事项用 op=pending。只报进展、产物和下一棒。',
+  '任务收尾写一行「记忆：N 条（一句话原因）」，0 条也写。',
 ].join('\n');
 
 /**
@@ -172,16 +136,14 @@ const EXTRACT_HINT = [
  */
 const WORKFLOW_HINT = [
   '## 接到需求先过 Lead 路由闸',
-  '',
-  '这条对每一轮生效，先于任何读码、跑测、改动或派活；细则见技能 `mind-workflow` 与 `mind-org`。',
-  '',
-  '· 先判请求类型：**问进度 / 问建议**只回答，不建任务、不改文件；但答复仍按 Lead 口径：判断 → 边界与验收判据 → 承接建议 → 要用户拍板什么。**授权执行**时先看控制面（已登记的项目、交接 / nextAction、任务）：已有交接就接原任务；没有承接结构就先立项或说明缺口，不直接下场。',
-  '· **默认派活**：多模块、可并行、需独立调研或评审 → 先定判据、写域、承接者，再派席位或子代理。Lead 负责契约、整合、验收，不亲自做专业取证或生产改动。',
-  '· **自己做要过 M0 闸**：同时满足「单个可验收交付物、写域小且集中、强耦合硬拆不划算、无需独立调研或评审、无并行必要、低风险可逆、无写冲突」，并**先向用户写一行 M0 例外理由**；缺人 / 缺技能 / 席位没 ready 不是自己上的理由。',
-  '· **先记账再动手**：开工前把计划、承接、验收判据落成账本或任务；完成带证据（命令输出 / 路径 / 读数），验收看证据、不采信自述，作者不能自评。',
-  '· **禁止**：跳过判活与路由，自己先读码、复跑验证或改文件，事后补流程；产出具体方案后又顺势说「我可以接着做」。',
-  '',
-  '路由记录一行：`M?｜依据：…｜承接：…｜写域：…｜验收/证据：…｜回退/阻塞：…`。',
+  '每轮先判请求，再读码、测试、改动或派活。',
+  '· 问进度 / 问建议只回答，不建任务、不改文件。给判断、边界与验收判据、承接建议和待拍板事项。',
+  '· 授权执行先看项目、交接和任务，已有交接就续接。缺承接结构先立项或说明缺口。低信息续接、路由不明或需派活时查 mind-workflow，涉及席位交接再查 mind-org。',
+  '· 默认派活。多模块、可并行、需独立调研或评审时，先定判据、写域与承接者。Lead 负责契约、整合和验收，不代做专业取证或生产改动。',
+  '· 自己做须过 M0 闸。仅限单一可验收产物、写域小且集中、强耦合、无需独立调研或评审、无并行必要、拆分成本高于收益、低风险可逆且无写冲突、信息足够自验。先向用户写一行理由，条件失效即停手改派。缺人 / 缺技能 / 席位没 ready 不是自己上的理由。',
+  '· 先记账再动手。记录计划、承接与验收判据。M0 判据明确时直接用 work_plan 记账和收口，无需通读组织手册。验收看命令、路径和实测证据，作者不能自评。',
+  '· 禁止先动手后补流程，或给完方案就说「我可以接着做」。',
+  '路由一行列明 M 级、依据、承接、写域、验收证据、回退或阻塞。',
 ].join('\n');
 
 function projectOfCwd(cwd) {
@@ -190,7 +152,8 @@ function projectOfCwd(cwd) {
 }
 
 /**
- * 默认视角取首个活跃席位和 cwd。续接可指定任一绑定项目，显式 projects 只做收窄。
+ * 默认视角与目录一致：cwd 在绑定项目间消歧，未绑定时才单独定位项目。
+ * 续接可指定任一绑定项目，普通检索只取当前项目。
  * 根 Lead 未绑定且没有指定视角时可读全组织。普通会话不能用参数换身份。
  */
 function viewerOf(db, args2, args = {}, { continuation = false } = {}) {
@@ -198,25 +161,24 @@ function viewerOf(db, args2, args = {}, { continuation = false } = {}) {
   const isRoot = callerIsRoot(args2);
   let scope;
   try {
-    scope = intentReadScope(db, { callerSessionId: sessionId, callerIsLead: isRoot });
+    const cwdProject = projectOfCwd(callerCwd(args2));
+    scope = intentReadScope(db, { callerSessionId: sessionId, callerIsLead: isRoot, projectHint: cwdProject });
   } catch {
     return { error: '无法核实当前会话的席位绑定' };
   }
   const seatMember = scope.seatIds[0] ?? null;
-  const seatProject = scope.projectIds[0] ?? null;
+  const { currentProject } = scope;
 
   if (!isRoot && args.member !== undefined && args.member !== seatMember) {
     return { error: '普通子代理不能通过 member 换成其他身份；只能使用当前绑定席位' };
   }
-  const member = isRoot ? (args.member ?? seatMember ?? 'lead') : (seatMember ?? 'lead');
-  const cwdProject = projectOfCwd(callerCwd(args2));
-  const allowed = new Set(continuation ? scope.projectIds : scope.projectIds.slice(0, 1));
-  if (cwdProject) allowed.add(cwdProject);
+  const member = isRoot ? (args.member ?? seatMember ?? 'lead') : seatMember;
+  const allowed = continuation && scope.projectIds.length ? scope.projectIds : [currentProject].filter(Boolean);
   const projects = Array.isArray(args.projects)
     ? [...new Set(args.projects.map((p) => String(p).trim()).filter(Boolean))]
-    : [...allowed];
+    : allowed;
   if (!isRoot) {
-    const denied = projects.filter((p) => !allowed.has(p));
+    const denied = projects.filter((p) => !allowed.includes(p));
     if (denied.length) {
       return { error: `当前会话不能读取项目：${denied.join(', ')}；projects 不能越过席位与 cwd 范围` };
     }
@@ -224,7 +186,7 @@ function viewerOf(db, args2, args = {}, { continuation = false } = {}) {
   const lead = !seatMember && args.member === undefined && !Array.isArray(args.projects) && isRoot;
   return {
     member, projects, lead, sessionId,
-    currentProject: seatProject ?? cwdProject,
+    currentProject,
     taskScope: continuation ? scope : null,
   };
 }
@@ -271,8 +233,10 @@ function documentTool(db, tracker) {
       if (viewer.error) return { ok: false, reason: viewer.error };
       try {
         if (args.op === 'write') {
+          if (!viewer.sessionId) return { ok: false, reason: '写入文档需要宿主会话身份' };
           const written = writeDoc(db, {
             title: args.title, body: args.body, scope: args.scope, sourceRef: args.source_ref,
+            viewer, owner: viewer.member ?? viewer.sessionId, editor: viewer.sessionId,
           });
           // 已归档的内容在 turn/end 时不应再触发一次候选。
           markSessionDocumented(db, viewer.sessionId);
@@ -1394,8 +1358,12 @@ function registerMind(host, db, indexPath, embeddingScheduler) {
   const rejectMemory = new Map();
   // 文档候选的会话级计数器（内存；持久的是 b_doc_candidates 表）
   const docTracker = createDocTracker();
-  // 每条会话最后一句用户原话：标题层要用它当查询词（宿主不给"当前用户消息"）
+  // 仅保留当轮用户原话的检索片段，供提示装配读取。
   const lastUserText = new Map();
+  function noteQuery(id, text) {
+    const query = visibleUserText(text);
+    if (id && query) lastUserText.set(id, query);
+  }
   // 探一次「宿主有没有 skills 服务」：工具面 list 与目录层都要用它（取不到不是错误）。
   const hasSkills = host.hasSkills();
 
@@ -1417,7 +1385,7 @@ function registerMind(host, db, indexPath, embeddingScheduler) {
     skillTool(db),
     // 工作流账本：与 org / intent 同一套组织控制面，动作全在一个工具里（见 src/workflow.js）。
     workflowTool(db),
-  ]);
+  ], { rootOnly: ['work_plan'] });
 
   // UI 写操作走宿主认证 commands Remote，与 agent discussion 工具共用 executeDiscussion。
   // 不在现有无鉴权 /mind-board/snapshot 旁再开任何 POST 路由。
@@ -1561,17 +1529,12 @@ function registerMind(host, db, indexPath, embeddingScheduler) {
           const header = context?.agent?.session?.header;
           const isRoot = Boolean(sessionId && header && header.origin !== 'subagent');
           const projectHint = projectOfCwd(header?.cwd);
-          const base = sessionBlock(db, {
+          return sessionBlock(db, {
             hasSkills: live, sessionId, isRoot, projectHint,
+            query: lastUserText.get(sessionId),
             results: requiresSkillScope(env, context) ? catalogSkillResults(env, context, skillEpoch(db)) : undefined,
             isSessionLive: (id) => host.isSessionLive(id),
           });
-          // 标题层：只在这一轮有用户原话时给，且收窄到「当前项目 + org」。
-          const titles = turnHeadlines(db, {
-            query: sessionId ? lastUserText.get(sessionId) : null,
-            projectHint, isRoot,
-          });
-          return titles ? `${base}\n\n${titles}` : base;
         } catch (e) {
           return `⚠️ 目录层暂不可用：${e?.message ?? e}`;
         }
@@ -1628,6 +1591,11 @@ function registerMind(host, db, indexPath, embeddingScheduler) {
     const intentId = persisted?.intent_id ?? discussionIntentFromPendingMessages(host.pendingInboxMessages(agent));
     if (intentId) installDiscussionGuard(agent, intentId);
   }
+  // DSH 先领取本步消息并组装提示，再写 user/message。排队时消息仍可能被改写或撤回。
+  host.on('agent/inbox/claimed', (payload) => {
+    if (payload?.message?.source?.kind !== 'user') return;
+    noteQuery(callerSessionId(payload), textOfEvent({ type: 'user/message', data: payload.message }));
+  });
   host.on('agent/inbox/inserted', (payload) => {
     let intentId = null;
     try {
@@ -1691,10 +1659,7 @@ function registerMind(host, db, indexPath, embeddingScheduler) {
       if (candidateSid) {
         const text = textOfEvent(event);
         docTracker.note(candidateSid, event, text);
-        if (event?.type === 'user/message') {
-          const said = visibleUserText(text);
-          if (said) lastUserText.set(candidateSid, said);
-        }
+        if (event?.type === 'user/message') noteQuery(candidateSid, text);
         if (event?.type === 'turn/end') lastUserText.delete(candidateSid);
         if (event?.type === 'turn/end' && docTracker.shouldPropose(candidateSid)) {
           const st = docTracker.stats(candidateSid) ?? {};
