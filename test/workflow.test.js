@@ -1179,7 +1179,16 @@ test('workflowTool：仅根 Lead 可用；output.render 产出宿主 content 数
   const listed = await tool.execute({ action: 'list', limit: 5 }, ROOT);
   assert.equal(listed.ok, true);
   assert.equal(listed.action, 'list');
-  assert.equal(receipt(listed), undefined, 'list 不裁剪');
+  const [entry] = JSON.parse(receipt(listed)[0].text).plans;
+  assert.equal(entry.id, planId);
+  assert.deepEqual(entry.gaps, listed.plans[0].gaps);
+  assert.equal(entry.slices[0].writeScope, 'src/a.js');
+  assert.equal(entry.slices[0].intentId, null);
+  assert.equal(entry.slices[1].id, added.slice.id);
+  assert.ok(!('write_scope' in entry.slices[0]) && !('root_session_id' in entry));
+  assert.equal(listed.plans[0].slices[0].write_scope, 'src/a.js', '原始结果仍有兼容别名');
+  const empty = await tool.execute({ action: 'list', status: 'done' }, ROOT);
+  assert.equal(receipt(empty), undefined, '空列表的说明原样保留');
   assert.equal(listed.plans.length, 1);
   assert.equal(listed.plans[0].id, planId);
   assert.equal(listed.plans[0].slices.length, 2);

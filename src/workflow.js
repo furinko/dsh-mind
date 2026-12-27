@@ -1357,13 +1357,20 @@ export function ledgerList(field, rows) {
   };
 }
 
+// mapPlan / mapSlice 的蛇形字段是兼容别名。列表保留全部计划、切片与缺口。
 // 单片写入只回传该片、全局缺口与剩余数。原始结果和 show 保留完整账本。
 function planReceipt(_exec, { value }) {
-  if (!value?.ok || !value.planId || value.action === 'show') return;
+  if (!value?.ok || value.action === 'show') return;
+  const list = value.action === 'list';
+  const compact = (row) => Object.fromEntries(Object.entries(row)
+    .filter(([key, v]) => !key.includes('_') && (list || (v != null && v !== ''))));
+  if (list && value.plans?.length) {
+    const plans = value.plans.map(p => ({ ...compact(p), slices: p.slices.map(compact) }));
+    return textBlocks({ ...value, plans });
+  }
+  if (!value.planId) return;
   const { plan, slices, events, slice, ...receipt } = value;
   if (value.blocked) receipt.blockedReason = events.at(-1)?.reason;
-  const compact = (row) => Object.fromEntries(Object.entries(row)
-    .filter(([key, v]) => !key.includes('_') && v != null && v !== ''));
   if (slice) {
     const remaining = slices.filter(s => s.status !== 'done').length;
     return textBlocks({ ...receipt, sliceId: slice.id, slice: compact(slice), remaining });
