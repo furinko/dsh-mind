@@ -490,7 +490,7 @@ export function firstContactMessage(v) {
     `你被派了一件事：任务 id ${v.id}；要做：${v.title}；判据：${v.criteria}`,
     ...(v.brief ? [
       v.brief,
-      'Mind 随本次派发自动绑定席位。若提示未绑定，才用下行 id、token 和本席位 seat_id 调 org bind。凭据勿转发。',
+      '已自动绑定席位；仅当提示未绑定时，用本席位 seat_id、任务 id 和下行 token 调 org bind。凭据勿转发。',
       `Mind 派单 ${v.id} ${v.token}`,
     ] : [
       `交卷凭据：${v.token}（下面调用若被拒，把它原样带上）`,

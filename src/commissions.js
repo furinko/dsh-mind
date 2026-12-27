@@ -17,15 +17,21 @@ function checked(r) {
 function ownerBrief(c) {
   return [
     '你负责分工、集成判断与返工，不写产物。读原始任务，明确接口、互斥写域、集成人与回归责任。各成员独立启动，给全接口约定。尽量平衡实现、集成和自测工作量。',
-    `只调一次 intent schedule，id=${c.intent_id}，jobs 数组每人一项 {seat_id,title,write_scope,criteria}，须覆盖 ${c.authors.join('、')}，勿把评审 ${c.reviewer} 放入。`,
+    `只调一次 intent schedule，id=${c.intent_id}，jobs 每人一项 {seat_id,title,write_scope,criteria}；criteria 写全本片验收与须遵守的全局硬约束（成员只收本片判据，不会自动附总单判据全文），须覆盖 ${c.authors.join('、')}，勿把评审 ${c.reviewer} 放入。`,
     'Mind 记计划、并行派发并等待，收齐后自动发起独立实测。无需自行开单、轮询、转述或调用 subagent。中断后仅用 schedule 加原 id 续接。',
-    '读返回的证据。若有缺陷，intent rework 带总单 id、最新 review_id 和 jobs:[{seat_id,note}]，只列须返工者和可复验的修复要求。Mind 打回原单并自动复验。只需补验时只列评审。',
-    '独立实测通过且你确认后，intent submit 带总单 id、review_id、verdict=done、result（判据、实测及局限）、artifacts:[{ref}]。Mind 同步验收成员并收口计划。受阻请报具体障碍，勿签字。',
+    '读返回的证据。若有缺陷，intent rework 带总单 id、最新 review_id 和 jobs:[{seat_id,note}]，只列须返工者和可复验要求（修复与补测要求一次列全，勿留到下轮追加）。Mind 打回原单并自动复验。只需补验时只列评审。',
+    '独立实测通过后核对证据是否覆盖判据，仅对未覆盖或存疑点抽查（不重读全部产物、不重跑复验已通过的全量测试），再 intent submit 带总单 id、review_id、verdict=done、result（判据覆盖、采信证据与局限）、artifacts:[{ref}]。Mind 同步验收成员并收口计划。受阻报具体障碍，勿签字。',
     '工单回执会自动送达。按宿主要求报告里程碑，只有需要裁决的异常才请 Lead 介入。勿转发凭据。',
   ].join('\n');
 }
 const receipt = '完成后调 intent submit 带本单 id、result（结论、可复跑步骤、预期与实测、未覆盖项）和 artifacts:[{ref}]（文件或命令）。受阻也须交卷说明。提交后停止操作，回复只报单号和结论。';
-const reviewBrief = '只读独立实测最终集成版本，核对原始要求、边界与失败路径，验证随附测试能捕获关键回归。不得替作者改产物。submit 须另带 verdict，全部通过为 done，失败、受阻或证据不足为 rejected，附可复现反例。\n' + receipt;
+const reviewBrief = [
+  '只读独立实测最终集成版本，核对原始要求、边界与失败路径，不得替作者改产物。',
+  '核实随附测试能捕获关键回归：对外门面/接线出口的计数、统计、版本、游标等公开字段须对字面量或独立计算值断言，禁止前后两次状态快照自比；门面关键退化测不出时按证据不足判 rejected，一次性列全须补断言清单，由作者补入测试后再验。',
+  '判据含「先完整回归，再重点验证」上轮意见即为复验：只核对上轮列出的缺口是否补齐与代码回归，不得再追加新的非阻断断言要求；新发现的非阻断建议写进 result 即可，不据此判 rejected。',
+  'submit 须另带 verdict：全通过 done，否则 rejected 并附可复现反例。',
+  receipt,
+].join('\n');
 
 function roster(c) {
   return [c.owner_seat_id, ...c.authors, c.reviewer];
@@ -89,7 +95,7 @@ function schedule(db, c, caller, jobs) {
   for (const s of slices) {
     const sliceId = plan.slices.find(x => x.requiredRole === s.requiredRole).id;
     const intentId = addJob(db, c, caller, s.requiredRole, s.title,
-      `只写 ${s.writeScope}。\n${s.acceptance}\n总单要求：${c.criteria}`);
+      `只写 ${s.writeScope}。\n本片判据（含须遵守的全局约束）：${s.acceptance}\n原始任务与接口边界见工作区 TASK.md 等任务文件（如存在）；有歧义交卷时写明或请负责人澄清，勿扩大写域。`);
     checked(assignSlice(db, { planId: c.plan_id, sliceId, actor, intentId, assigneeKind: 'seat',
       assigneeRef: s.requiredRole, reviewer: c.reviewer }));
   }
@@ -151,7 +157,7 @@ function decisionReceipt(db, order) {
     ok: true, ...summary(order), state: order.state, plan_id: c.plan_id,
     authors: authors.map(j => ({ id: j.id, seat_id: j.seat_id, state: j.state, refs: refs(j) })),
     returned, review: { ...summary(review), round: review.review_round, verdict: review.finding },
-    next: '以上为已提交的工单与独立复验记录，负责人已验收成员并关闭计划。核对实物，复跑关键路径和反例，仅 close 总单。有疑点再查对应工单。',
+    next: '以上为已提交的工单与独立复验记录，负责人已验收成员并关闭计划。核对总单判据与复验结论、证据是否对应，仅 close 总单；仅对未覆盖或存疑点抽查，不必重读全部交付文件或重跑复验已通过的全量测试。有疑点先查对应工单。',
   };
 }
 

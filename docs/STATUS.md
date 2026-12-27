@@ -13,7 +13,9 @@ schema 目标 **v27**（讨论时间线 v15/v16 + 语义通道两列 v17 + 交�
 工具面 15 个名字：13 个实装 + 2 个指路空壳
   实装 remember / recall / forget / correct / status / org / intent / discussion / document / promote / report / skill_mine / work_plan
   空壳 artifact → intent submit / show、delegate → intent delegate（同一动作不开第二个入口）
+  可见性：宿主支持 `tools.include` 时 `work_plan`/`discussion`/`report`/`skill_mine` 为 `rootOnly`（仅根会话可见，子代理见其余 11 个）；`promote` 保留给子代理（`not_applicable`/post/project 分支依赖成员或 owner 席位身份）；无 `include` 时回退全量普通注册
 装配：3 段固定文本（**路由闸 mind:workflow** · 目录层 mind:catalog · 提炼指令 mind:extract）+ **5 张自产技能**
+  `mind:workflow` 与 `mind:extract` 对子代理分流：`mind:workflow` 子代理为空串；`mind:extract` 子代理版不含 `report` 指令，保留召回与写记忆规则
   mind-memory（记忆怎么用）· mind-org（席位与派活）· mind-workflow（接需求走的标准流程）· mind-verify（验证与取证）· mind-change-safety（改动安全与边界）
   当前上下文由 mind:catalog 确定性提供；recall search/continue 由模型理解意图后按需调用
 宿主边界（Host-P0–P3）：Cordis 原始 ctx 访问只在 src/host/**；src/index.js 代码里 ctx 只剩 apply(ctx) 入参与 createHostAdapter(ctx)。createHostAdapter(ctx) 集中 18 项能力：工具/提示段/技能/Host 命令/路由注册、effect 与 Agent 生命周期、日志、服务软取 getService、事件 on/inject、派活 invokeSubagent、会话活性/Agent 列表、Agent 级只读 guard 与 inbox 读写撤回。board.js 只收适配层端口、不接触 ctx；discussion-readonly.js 只留纯解析与 guard 策略。派活协议唯一适配入口是 src/host/delegate.js；工具返回的 ContentBlock[] 契约在 src/host/tool-contract.js。

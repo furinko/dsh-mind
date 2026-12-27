@@ -129,10 +129,16 @@ const MEMORY_HINT = [
   '获准归档时用 document op=write 保存全文，remember 只写结论并指回文档。op=candidates 只供核对。',
 ].join('\n');
 
+const REPORT_HINT_LINE = '仅在获准执行的任务中，立项、定稿、交卷、验收、阻塞和结项用 report op=node 生成事实，交付 markdown。待拍板事项用 op=pending。只报进展、产物和下一棒。';
+const EXTRACT_CLOSE_LINE = '执行任务收尾写一行「记忆：N 条（一句话原因）」，0 条也写。只读答复或有指定交付格式时省略。';
 const EXTRACT_HINT = [
   MEMORY_HINT,
-  '仅在获准执行的任务中，立项、定稿、交卷、验收、阻塞和结项用 report op=node 生成事实，交付 markdown。待拍板事项用 op=pending。只报进展、产物和下一棒。',
-  '执行任务收尾写一行「记忆：N 条（一句话原因）」，0 条也写。只读答复或有指定交付格式时省略。',
+  REPORT_HINT_LINE,
+  EXTRACT_CLOSE_LINE,
+].join('\n');
+const SUBAGENT_EXTRACT_HINT = [
+  MEMORY_HINT,
+  EXTRACT_CLOSE_LINE,
 ].join('\n');
 
 /**
@@ -150,7 +156,7 @@ const WORKFLOW_HINT = [
   '· 以下仅适用于获准执行的工作。按需用 org 查项目、work_plan 查计划账本、intent 查项目工作单。已知项目时带 project_id 查席位和工单，已有交接就续接。低信息续接、路由不明或需派活时查 mind-workflow，缺席位、交接或权限不明再查 mind-org。',
   '· 默认派活。多模块、可并行、需独立调研或评审时，先定判据、接口与互斥写域。按总工作量分工，集成较重时把可并行的测试或说明交给另一位实现者。Lead 负责契约、整合和验收，不代做专业取证或生产改动。',
   '· 按交付物建切片。集成后由独立 reviewer 实测，可一张复核单覆盖多片，证据归入原切片。仅在证据不足、有争议或明确要求时追加复核。',
-  '· 有独立负责人、作者和验收人的多席位项目，优先 intent commission 一次交代目标、契约与验收。负责人调度和返工，Mind 自动记计划、派发与复验。等负责人回执，Lead 核实关键证据并终审总单，不另建账或代派。',
+  '· 有独立负责人、作者和验收人的多席位项目，优先 intent commission 一次交代目标、契约与验收。负责人调度和返工，Mind 自动记计划、派发与复验。等负责人回执，Lead 核对判据、复验结论与交付证据一致性后终审总单（仅对存疑点抽查，不重复全量实测），不另建账或代派。',
   '· 自己做须过 M0 闸。仅限单一可验收产物、写域小且集中、强耦合、无需独立调研或评审、无并行必要、拆分成本高于收益、低风险可逆且无写冲突、信息足够自验。先向用户写一行理由，条件失效即停手改派。缺人 / 缺技能 / 席位没 ready 不是自己上的理由。',
   '· 先记账再动手。记录计划、承接与验收判据。M0 判据明确时直接用 work_plan 记账和收口，无需通读组织手册。验收看命令、路径和实测证据，作者不能自评。',
   '· 禁止先动手后补流程，或给完方案就说「我可以接着做」。',
@@ -1419,11 +1425,14 @@ function registerMind(host, db, indexPath, embeddingScheduler, mode, signal) {
     }),
   };
   const commissions = collaboration ? createCommissions(db, env) : null;
+  // 仅根会话可见的 4 个工具：work_plan、discussion、report、skill_mine。
+  // report 定位就是 Lead 汇报、discussion 的 post/reply 本就限根 Lead、skill_mine 面向 Lead 沉淀草稿。
+  // promote 必须留给子代理：not_applicable（未绑席位不可调）、post 升级与 project 升级都依赖成员/owner 席位身份。
   host.registerTools([
     ...memoryTools(db, env, collaboration),
     documentTool(db, docTracker),
     ...(collaboration ? collaborationTools(db, indexPath, env, host, commissions) : []),
-  ], { rootOnly: ['work_plan'] });
+  ], { rootOnly: ['work_plan', 'discussion', 'report', 'skill_mine'] });
   const refreshPosts = collaboration ? registerCollaboration(host, db, env) : null;
 
   // 自产技能（能力库）：登记进宿主的 skills 服务，不是自己建一套技能目录。
@@ -1502,14 +1511,16 @@ function registerMind(host, db, indexPath, embeddingScheduler, mode, signal) {
       },
     },
 
-    // 第二个段：**何时该写记忆**。与目录层并列但生命周期不同——
-    // 目录层是每轮算出来的数据，这是固定指令；所以它是静态常量、不读库、不做 IO。
-    // 注册 `remember` 只说明工具可用，这一段明确何时应当调用。
+    // 目录层是每轮算出来的数据，这段是按根/子代理分支的固定指令；两者生命周期不同。
+    // 根版含 report 节点汇报引导；子代理工具面不含 report（rootOnly），只保留召回与写记忆规则。
     {
       name: 'mind:extract',
       order: 60,                            // 排在目录层之后：先看有什么，再决定记什么
       interpolate: false,
-      text: () => collaboration ? EXTRACT_HINT : MEMORY_HINT,
+      text: (context) => {
+        if (!collaboration) return MEMORY_HINT;
+        return !context?.agent || callerIsRoot(context) ? EXTRACT_HINT : SUBAGENT_EXTRACT_HINT;
+      },
     },
   ]);
 

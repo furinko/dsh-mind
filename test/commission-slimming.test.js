@@ -1,0 +1,240 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { apply } from '../src/index.js';
+import { createTempDir } from './helpers/temp-dir.js';
+
+const ROOT_NAMES = ['discussion', 'report', 'skill_mine', 'work_plan'];
+const ROOT_AGENT = { session: { id: 'lead', header: { cwd: 'D:/fixture-work' } } };
+
+const LONG_CRITERIA = '全局硬约束：离线可复验、禁止联网、只用内置库。' + '详细接口与边界条款须逐条满足。'.repeat(30);
+
+const request = {
+  action: 'commission', project_id: 'p', title: '交付导出程序', criteria: LONG_CRITERIA,
+  seat_ids: ['writer', 'reader'], reviewer: 'qa',
+};
+const jobs = [
+  { seat_id: 'writer', title: '实现导出主流程', write_scope: 'src/export.mjs', criteria: '导出主流程往返正确，且遵守全局离线约束' },
+  { seat_id: 'reader', title: '实现读取适配', write_scope: 'src/read.mjs', criteria: '读取适配兼容边界输入，且不引入网络依赖' },
+];
+const evidence = { result: '已运行正反例与全量套件，退出码 0', artifacts: [{ ref: 'deliver/out.mjs', kind: 'file' }] };
+const ok = (r) => { assert.equal(r.ok, true, r.reason); return r; };
+const countOf = (haystack, needle) => haystack.split(needle).length - 1;
+const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+async function fixture(t, { withInclude = true } = {}) {
+  const dir = createTempDir('mind-slimming-');
+  const prev = { ...process.env };
+  Object.assign(process.env, {
+    DSH_HOME: dir, MIND_INDEX_DB: join(dir, 'index.db'), MIND_POSTS_DIR: join(dir, 'posts'),
+    MIND_EMBED_ENDPOINT: '', MIND_EMBED_MODEL: '', MIND_EMBED_KEY: '',
+  });
+  delete process.env.MIND_EMBED_ENDPOINT;
+  delete process.env.MIND_EMBED_MODEL;
+
+  const seen = [];
+  const registered = new Map();
+  const registries = [];
+  const sections = {};
+  const skills = {};
+  const events = {};
+  const disposers = [];
+  const state = { deliver: null, fail: null };
+  const services = {
+    systemPrompt: { section(def) { sections[def.name] = def; } },
+    skills: { register(def) { skills[def.name] = def; }, async snapshot() { return { complete: true, skills: [] }; } },
+    tools: {
+      async execute({ calls, agent }) {
+        const [{ id, arguments: args }] = calls;
+        const { description, prompt } = JSON.parse(args);
+        const seat = description.split(' · ')[0];
+        seen.push({ seat, prompt, parent: agent.session.id });
+        state.deliver?.(seat, prompt, agent.session.id);
+        if (state.fail === seat) throw new Error('拒绝唤醒');
+        return { results: [{ callId: id, result: { isError: false, value: { kind: 'activation', name: seat } } }] };
+      },
+    },
+  };
+  const ctx = {
+    get: (k) => services[k],
+    systemPrompt: services.systemPrompt,
+    skills: services.skills,
+    tools: {
+      register(v) { registered.set(v.name, v); },
+      ...(withInclude ? { include(reg) { registries.push(reg); } } : {}),
+    },
+    on(name, fn) { events[name] = fn; },
+    effect(fn) { const d = fn(); if (typeof d === 'function') disposers.push(d); return d; },
+    logger: { info() {}, warn() {} },
+  };
+  apply(ctx, { mode: 'full' });
+  const db = new DatabaseSync(process.env.MIND_INDEX_DB);
+  t.after(() => {
+    try { db.close(); } catch {}
+    for (const stop of disposers.reverse()) { try { stop?.(); } catch {} }
+    for (const key of Object.keys(process.env)) if (!(key in prev)) delete process.env[key];
+    Object.assign(process.env, prev);
+  });
+
+  const sessionCtx = (id) => ({
+    agent: {
+      session: {
+        id,
+        header: id === 'lead' ? { cwd: dir } : { origin: 'subagent', parentSession: id.startsWith('owner') ? 'lead' : 'owner' },
+      },
+    },
+    signal: new AbortController().signal,
+  });
+  const org = (args, id = 'lead') => registered.get('org').execute(args, sessionCtx(id));
+  const act = (id, args) => registered.get('intent').execute(args, sessionCtx(id));
+
+  const stateObj = { db, org, act, seen, registered, registries, sections, skills, ctx: sessionCtx };
+  for (const seat of ['owner', ...request.seat_ids, 'qa']) {
+    ok(await org({ action: 'post_create', post_id: seat, name: seat, identity: '岗位', rules: ['先读工作区 TASK.md'], skills: [] }));
+    ok(await org({ action: 'open', seat_id: seat, post_id: seat, project_id: 'p' }));
+  }
+  ok(await org({ action: 'project_open', project_id: 'p', owner_seat_id: 'owner', goal: '测试' }));
+  stateObj.bind = async (seat, session = seat) => {
+    const job = db.prepare("SELECT id, submit_token FROM b_intents WHERE state='delegated' AND seat_id=? AND id NOT IN (SELECT intent_id FROM b_attempts) ORDER BY created_at DESC").get(seat);
+    assert.ok(job, '未派到 ' + seat);
+    ok(await org({ action: 'bind', id: job.id, seat_id: seat, token: job.submit_token }, session));
+    return job.id;
+  };
+  stateObj.handIn = async (seat, fields = {}) => {
+    const id = await stateObj.bind(seat);
+    return ok(await act(seat, { action: 'submit', id, ...evidence, ...fields })).id;
+  };
+  return stateObj;
+}
+
+test('【生产入口】rootOnly 仅含 work_plan/discussion/report/skill_mine：根可见、子代理与无 header 会话不可见，promote 等仍普通注册', async (t) => {
+  const h = await fixture(t, { withInclude: true });
+  assert.equal(h.registries.length, 4, 'include 只应收到 4 个 rootOnly 工具');
+  assert.equal(h.registered.size, 11, '普通 register 剩 11 个工具');
+  assert.equal(h.registered.has('work_plan'), false);
+  assert.equal(h.registered.has('discussion'), false);
+  assert.equal(h.registered.has('report'), false);
+  assert.equal(h.registered.has('skill_mine'), false);
+
+  for (const keep of ['promote', 'intent', 'org', 'recall', 'remember', 'document', 'correct', 'forget', 'status', 'artifact', 'delegate']) {
+    assert.equal(h.registered.has(keep), true, `${keep} 必须留在子代理可见的普通注册列表里`);
+  }
+
+  const subAgent = { session: { id: 'sub-1', header: { origin: 'subagent' } } };
+  const noHeader = { session: { id: 'sub-2' } };
+  for (const reg of h.registries) {
+    const rootVisible = reg.getAll(ROOT_AGENT);
+    assert.equal(rootVisible.length, 1, '每个 registry 对根只暴露自己的一个工具');
+    const tool = rootVisible[0];
+    assert.ok(ROOT_NAMES.includes(tool.name));
+    assert.equal(reg.get(tool.name, ROOT_AGENT), tool);
+    assert.ok(reg.getAll(undefined).includes(tool), '全局目录无参 getAll 仍应发现工具');
+    for (const agent of [subAgent, noHeader, {}]) {
+      assert.equal(reg.get(tool.name, agent), undefined, `${tool.name} 不得对非根暴露`);
+      assert.deepEqual(reg.getAll(agent), [], `${tool.name} getAll 对非根必须为空`);
+    }
+  }
+
+  // 根会话照常能调用这四个工具的业务逻辑（不是只藏起来但根也用不了）。
+  assert.equal((await h.registered.get('intent').execute({ action: 'list', project_id: 'p' }, h.ctx('lead'))).ok, true);
+  const listResult = h.registries.flatMap((r) => r.getAll(ROOT_AGENT));
+  const byName = Object.fromEntries(listResult.map((tool) => [tool.name, tool]));
+  assert.equal((await byName.report.execute({ op: 'pending' }, h.ctx('lead'))).ok, true);
+  assert.equal((await byName.skill_mine.execute({ op: 'list' }, h.ctx('lead'))).ok, true);
+  assert.equal((await byName.work_plan.execute({ action: 'list' }, h.ctx('lead'))).ok, true);
+  assert.equal((await byName.discussion.execute({ action: 'list', project_id: 'p' }, h.ctx('lead'))).ok, true);
+
+  // 无 include 的旧宿主回退：15 个全部走普通 register，不丢工具。
+  const fallback = await fixture(t, { withInclude: false });
+  assert.equal(fallback.registered.size, 15, '无 include 的宿主必须回退为普通注册全部工具');
+});
+
+test('【生产入口】mind:extract 对子代理不再下发 report 指令，但保留召回与写记忆引导；根会话保持原样', async (t) => {
+  const h = await fixture(t);
+  const ext = h.sections['mind:extract'];
+  assert.ok(ext, '必须注册 mind:extract');
+  const rootText = ext.text(ROOT_AGENT);
+  assert.match(rootText, /report op=node/, '根会话仍保留 report 节点汇报引导');
+  assert.match(rootText, /## 何时写记忆/);
+
+  const subText = ext.text({ agent: { session: { id: 'sub-x', header: { origin: 'subagent' } } } });
+  assert.doesNotMatch(subText, /report op=node/, '子代理已看不到 report 工具，提示里不得再叫它用 report');
+  assert.doesNotMatch(subText, /待拍板事项用 op=pending/);
+  assert.match(subText, /## 何时召回和查档/, '子代理仍保留召回引导');
+  assert.match(subText, /## 何时写记忆/, '子代理仍保留写记忆引导');
+  assert.match(subText, /ifWrong/);
+  assert.match(subText, /记忆：N 条/);
+  assert.ok(subText.length < rootText.length, '子代理版必须比根版更短');
+});
+
+test('【生产入口】M2 全链路首包与终审文本：总单判据不机械复制进作者子单、QA 保留完整判据并带门面断言规矩、去重复终审', async (t) => {
+  const h = await fixture(t);
+  const { act, seen } = h;
+  const decision = act('lead', request);
+  await tick();
+  const ownerJobId = h.db.prepare("SELECT id FROM b_intents WHERE seat_id='owner' AND state='delegated'").get().id;
+  ok(await h.org({ action: 'bind', id: ownerJobId, seat_id: 'owner', token: h.db.prepare('SELECT submit_token FROM b_intents WHERE id=?').get(ownerJobId).submit_token }, 'owner'));
+
+  const schedulePromise = act('owner', { action: 'schedule', id: ownerJobId, jobs });
+  await tick();
+  await h.handIn('writer');
+  await h.handIn('reader');
+  await tick();
+  const reviewId = await h.handIn('qa', { verdict: 'done' });
+  const ownerReceipt = ok(await schedulePromise);
+  assert.equal(ownerReceipt.review_id, reviewId);
+
+  ok(await act('owner', { action: 'submit', id: ownerJobId, review_id: reviewId, verdict: 'done', ...evidence }));
+  const forLead = ok(await decision);
+  ok(await act('lead', { action: 'close', id: ownerJobId, verdict: 'done' }));
+
+  const promptFor = (seat) => seen.filter((s) => s.seat === seat).map((s) => s.prompt).at(-1);
+
+  const ownerPrompt = promptFor('owner');
+  assert.equal(countOf(ownerPrompt, LONG_CRITERIA), 1, 'Owner 是拆单人，首包保留恰好一份总单判据');
+  assert.match(ownerPrompt, /成员只收本片判据|成员只收本片|不会自动附总单判据全文/, 'Owner 必须知道子单不会自动附总单判据全文，需自行写全本片约束');
+  assert.match(ownerPrompt, /一次列全/, 'Owner 下发 rework 意见须一次列全补测要求');
+  assert.match(ownerPrompt, /不重读全部产物|不必重读全部产物/);
+  assert.match(ownerPrompt, /不重跑复验已通过的全量测试|不重跑.*全量测试/);
+  assert.match(ownerPrompt, /\nMind 派单 t-\d+ [\w-]+$/, '首条末尾的自动绑定凭据行格式必须原样保留');
+
+  for (const seat of ['writer', 'reader']) {
+    const p = promptFor(seat);
+    assert.doesNotMatch(p, /总单要求：/, `作者子单不得再机械拼接「总单要求：」全文段：${seat}`);
+    assert.equal(countOf(p, LONG_CRITERIA), 0, `作者首包不得整段重复总单 criteria：${seat}`);
+    assert.ok(p.includes(seat === 'writer' ? 'src/export.mjs' : 'src/read.mjs'), '本片写域必须保留');
+    assert.ok(p.includes(seat === 'writer' ? '导出主流程往返正确' : '读取适配兼容边界输入'), '本片验收判据必须保留');
+    assert.match(p, /TASK\.md/, '须指明原始任务材料在工作区任务文件');
+    assert.match(p, /\nMind 派单 t-\d+ [\w-]+$/, '作者首条末尾自动绑定凭据行不得破坏');
+  }
+
+  const qaPrompt = promptFor('qa');
+  assert.equal(countOf(qaPrompt, LONG_CRITERIA), 1, 'QA 做总单验收，首包必须保留一份完整总单判据');
+  assert.match(qaPrompt, /字面量或独立计算值/, 'QA 须要求公开字段对独立期望值断言');
+  assert.match(qaPrompt, /快照自比/, 'QA 须识别并拒绝快照自比断言');
+  assert.match(qaPrompt, /补入测试|补进.*测试/, 'QA 须写明测试缺漏时补测后再验');
+  assert.match(qaPrompt, /一次性列全/, 'QA 首轮打回补测须一次性列全清单');
+  assert.match(qaPrompt, /不得再追加新的非阻断断言要求/, 'QA 复验不得追加非阻断断言要求');
+  assert.match(qaPrompt, /先完整回归，再重点验证/, '复验约束须指明在工单判据哪里读取上轮清单');
+  assert.match(qaPrompt, /不得替作者改产物/);
+
+  assert.match(forLead.next, /仅 close 总单/);
+  assert.doesNotMatch(forLead.next, /核对实物，复跑关键路径和反例/, 'Lead 终审回执不得再默认要求重读重跑全套实物');
+  assert.match(forLead.next, /不必重读全部交付文件|不重复重读全部/);
+});
+
+test('【生产入口】技能卡 mind-verify 与 mind-workflow 同步门面独立断言、禁快照自比与 Lead 非重复终审口径', async (t) => {
+  const h = await fixture(t);
+  const verify = h.skills['mind-verify']?.content;
+  const workflow = h.skills['mind-workflow']?.content;
+  assert.ok(verify && workflow, 'full 模式须注册 5 张技能卡');
+  assert.match(verify, /故意破坏关键行为，确认测试会失败/, '保留原有负控要求');
+  assert.match(verify, /快照自比/);
+  assert.match(verify, /字面量或独立计算值/);
+  assert.match(verify, /固化进交付测试|固化.*测试/);
+
+  assert.doesNotMatch(workflow, /Lead 核对总单和实物，实测关键路径与反例/);
+  assert.match(workflow, /仅 close 总单/);
+  assert.match(workflow, /不重复重读全部产物|不必重读全部产物|不重复全量实测/);
+});

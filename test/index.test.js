@@ -167,25 +167,33 @@ test('apply 注册 15 个原语，且都带 output {schema, render}', () => {
   ]);
 });
 
-test('支持按会话列工具时，work_plan 只向根会话提供，直接调用仍要验权', async () => {
+test('支持按会话列工具时，work_plan/discussion/report/skill_mine 只向根会话提供，promote 等仍向子代理开放', async () => {
   const sources = [];
   const h = boot({ include: (registry) => sources.push(registry) });
-  assert.equal(sources.length, 1);
-  assert.equal(h.tools.has('work_plan'), false);
-  assert.equal(h.tools.size, 14);
-  const [registry] = sources;
-  const tool = registry.get('work_plan', ROOT_LEAD.agent);
-  assert.equal(tool.name, 'work_plan');
-  assert.deepEqual(registry.getAll(ROOT_LEAD.agent), [tool]);
-  assert.deepEqual(registry.getAll(), [tool], '全局工具目录仍能发现工具');
-  assert.equal(registry.get('recall', ROOT_LEAD.agent), undefined);
+  assert.equal(sources.length, 4, 'work_plan、discussion、report、skill_mine 四个 rootOnly 工具各进一个 include');
+  assert.equal(h.tools.size, 11);
   const child = { session: { id: 'child', header: { origin: 'subagent' } } };
-  for (const agent of [child, {}, { session: { id: 'no-header' } }]) {
-    assert.deepEqual(registry.getAll(agent), []);
-    assert.equal(registry.get('work_plan', agent), undefined);
-    assert.equal((await tool.execute({ action: 'list' }, { agent })).ok, false);
+  for (const name of ['work_plan', 'discussion', 'report', 'skill_mine']) {
+    const registry = sources.find((r) => r.get(name, ROOT_LEAD.agent)?.name === name);
+    assert.ok(registry, `${name} 应有一个对根可见的 include registry`);
+    const tool = registry.get(name, ROOT_LEAD.agent);
+    assert.equal(tool.name, name);
+    assert.deepEqual(registry.getAll(ROOT_LEAD.agent), [tool]);
+    assert.deepEqual(registry.getAll(), [tool], '全局工具目录仍能发现工具');
+    assert.equal(registry.get('recall', ROOT_LEAD.agent), undefined);
+    for (const agent of [child, {}, { session: { id: 'no-header' } }]) {
+      assert.deepEqual(registry.getAll(agent), []);
+      assert.equal(registry.get(name, agent), undefined);
+    }
   }
-  assert.equal((await tool.execute({ action: 'list' }, ROOT_LEAD)).ok, true);
+  for (const openName of ['promote', 'recall', 'intent', 'org']) {
+    assert.equal(h.tools.has(openName), true, `${openName} 仍走普通注册供子代理使用`);
+  }
+  const workPlanTool = sources.map((r) => r.get('work_plan', ROOT_LEAD.agent)).find(Boolean);
+  for (const agent of [child, {}, { session: { id: 'no-header' } }]) {
+    assert.equal((await workPlanTool.execute({ action: 'list' }, { agent })).ok, false);
+  }
+  assert.equal((await workPlanTool.execute({ action: 'list' }, ROOT_LEAD)).ok, true);
 });
 
 test('【生产入口】intent 九个需 id 的操作缺 id 时错误回执无损、可渲染，原理由与权限不变', async () => {
