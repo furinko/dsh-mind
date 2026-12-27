@@ -145,8 +145,9 @@ const WORKFLOW_HINT = [
   '## 接到需求先过 Lead 路由闸',
   '每轮先判请求，再读码、测试、改动或派活。',
   '· 问进度 / 问建议、只读复盘和基于资料的答复，缺历史依据先用 recall 查证，直接回答，不建任务、不改文件，不派活或输出路由。建议说明边界与验收判据。',
-  '· 以下仅适用于获准执行的工作。按需用 org 查项目、work_plan 查计划账本、intent 查项目工作单，已有交接就续接。缺承接结构先立项或说明缺口。低信息续接、路由不明或需派活时查 mind-workflow，涉及席位交接再查 mind-org。',
-  '· 默认派活。多模块、可并行、需独立调研或评审时，先定判据、写域与承接者。Lead 负责契约、整合和验收，不代做专业取证或生产改动。',
+  '· 以下仅适用于获准执行的工作。按需用 org 查项目、work_plan 查计划账本、intent 查项目工作单。已知项目时带 project_id 查席位和工单，已有交接就续接。低信息续接、路由不明或需派活时查 mind-workflow，缺席位、交接或权限不明再查 mind-org。',
+  '· 默认派活。多模块、可并行、需独立调研或评审时，先定判据、接口与互斥写域。按总工作量分工，集成较重时把可并行的测试或说明交给另一位实现者。Lead 负责契约、整合和验收，不代做专业取证或生产改动。',
+  '· 按交付物建切片。集成后由独立 reviewer 实测，可一张复核单覆盖多片，证据归入原切片。仅在证据不足、有争议或明确要求时追加复核。',
   '· 自己做须过 M0 闸。仅限单一可验收产物、写域小且集中、强耦合、无需独立调研或评审、无并行必要、拆分成本高于收益、低风险可逆且无写冲突、信息足够自验。先向用户写一行理由，条件失效即停手改派。缺人 / 缺技能 / 席位没 ready 不是自己上的理由。',
   '· 先记账再动手。记录计划、承接与验收判据。M0 判据明确时直接用 work_plan 记账和收口，无需通读组织手册。验收看命令、路径和实测证据，作者不能自评。',
   '· 禁止先动手后补流程，或给完方案就说「我可以接着做」。',
@@ -698,6 +699,12 @@ function memoryTools(db, env, collaboration) {
   ];
 }
 
+// 只有省略筛选条件才列出全部，空白或非法值不能意外扩大查询范围。
+function projectFilter(id) {
+  if (id === undefined) return undefined;
+  return typeof id === 'string' ? id.trim() : '';
+}
+
 function collaborationTools(db, indexPath, env, host) {
   return [
     {
@@ -799,7 +806,7 @@ function collaborationTools(db, indexPath, env, host) {
             type: 'array', items: { type: 'string' },
             description: 'post_create 用：引用的技能 id 列表（只存 id；解析与待复验由扫描器负责）',
           },
-          project_id: { type: 'string' },
+          project_id: { type: 'string', description: 'list / project_list 可按项目筛选' },
           summary: { type: 'string', description: 'project_handoff 用：当前完成状态与已验证结论' },
           next_action: { type: 'string', description: 'project_handoff 用：下一次续接可直接推进的动作' },
           source_ref: { type: 'string', description: 'project_handoff 用：交接对应的提交/文件/命令定位' },
@@ -991,9 +998,10 @@ function collaborationTools(db, indexPath, env, host) {
           }
         }
         if (a.action === 'project_list') {
-          const projects = listProjects(db, { state: a.state });
+          const project = projectFilter(a.project_id);
+          const projects = listProjects(db, { state: a.state, projectId: project });
           const view = await liveReadiness(db, env, args2, { seatIds: projects.map(p => p.owner) });
-          const seats = seatStatus(db, view);
+          const seats = seatStatus(db, { ...view, project });
           return { ok: true, action: a.action, projects: projects.map(p => ({ ...p, ownerReady: ownerReady(p, seats) })) };
         }
         if (['project_open', 'project_close', 'project_reopen'].includes(a.action)) {
@@ -1054,10 +1062,13 @@ function collaborationTools(db, indexPath, env, host) {
           }
         }
         if (a.action === 'list') {
-          const view = env.get?.('skills') && requiresSkillScope(env, args2) ? await liveReadiness(db, env, args2) : null;
+          const project = projectFilter(a.project_id);
+          const view = env.get?.('skills') && requiresSkillScope(env, args2)
+            ? await liveReadiness(db, env, args2, project == null ? undefined : { membersOf: project }) : null;
           return {
             ok: true, action: 'list',
             seats: seatStatus(db, {
+              project,
               hasSkills: host.hasSkills(),
               ...view,
               isSessionLive: (id) => host.isSessionLive(id),
@@ -1089,7 +1100,7 @@ function collaborationTools(db, indexPath, env, host) {
           },
           title: { type: 'string', description: 'open 用：一行说清要做什么' },
           criteria: { type: 'string', description: 'open 用，必填：怎样算完成（写不出就不许开）' },
-          project_id: { type: 'string', description: 'open 用：可选，所属 active Project；delegate 时校验/继承席位项目' },
+          project_id: { type: 'string', description: 'list 按项目筛选；open 可指定 active 项目，delegate 校验或继承席位项目' },
           seat_id: { type: 'string', description: 'delegate 用：派给哪个席位（须已 open 且未归档）' },
           note: { type: 'string', description: 'close rejected 用：验收打回意见，必填并写入当前 attempt' },
           reason: { type: 'string', description: 'block 用：控制面阻塞原因；unblock 不需要' },
@@ -1252,7 +1263,7 @@ function collaborationTools(db, indexPath, env, host) {
         }
         if (a.action === 'list') {
           try {
-            return ledgerList('intents', listIntents(db, { state: a.state, ...caller }));
+            return ledgerList('intents', listIntents(db, { state: a.state, projectId: projectFilter(a.project_id), ...caller }));
           } catch (e) {
             return { ok: false, action: 'list', reason: e.message };
           }

@@ -1201,6 +1201,13 @@ test('workflowTool：仅根 Lead 可用；output.render 产出宿主 content 数
   assert.equal(assigned.slice.status, 'in_progress');
   assert.equal(assigned.slice.reviewer, 'rev-1');
   assert.equal(assigned.slice.intentId, 'intent-tool');
+  const update = JSON.parse(receipt(assigned)[0].text);
+  assert.equal(update.slice.intentId, 'intent-tool');
+  assert.equal(update.slice.reviewer, 'rev-1');
+  assert.equal(update.remaining, 2);
+  assert.deepEqual(update.gaps, assigned.gaps);
+  assert.ok(!('slices' in update), '单片回执不应重发其他切片的判据和证据');
+  assert.equal(assigned.slices.length, 2, '原始账本不受模型回执影响');
   assert.equal(assignSlice(db, { planId, sliceId, assignee_kind: 'seat', assignee_ref: 'dev-1' }).ok, true, 'camel/snake 混用也接受');
   // 该切片重新派单并完成
   const completed = await tool.execute({
@@ -1209,6 +1216,10 @@ test('workflowTool：仅根 Lead 可用；output.render 产出宿主 content 数
   assert.equal(completed.ok, true, completed.reason);
   assert.equal(completed.action, 'complete');
   assert.equal(completed.slice.status, 'done');
+  const proof = JSON.parse(receipt(completed)[0].text);
+  assert.equal(proof.remaining, 1);
+  assert.equal(proof.slice.evidence, '测试输出全绿');
+  assert.equal(proof.slice.resultRef, 'docs/out.md');
   // self 切片仍需证据
   const selfId = added.slice.id;
   assert.equal((await tool.execute({ action: 'complete', planId, sliceId: selfId, evidence: '' }, ROOT)).ok, false);

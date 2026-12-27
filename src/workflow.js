@@ -1357,15 +1357,18 @@ export function ledgerList(field, rows) {
   };
 }
 
-// 写操作只向模型回传当前状态。mapPlan / mapSlice 的蛇形兼容别名、重复切片
-// 和事件历史仍保留在原始结果里，需追溯时用 show 读取完整账本。
+// 单片写入只回传该片、全局缺口与剩余数。原始结果和 show 保留完整账本。
 function planReceipt(_exec, { value }) {
   if (!value?.ok || !value.planId || value.action === 'show') return;
   const { plan, slices, events, slice, ...receipt } = value;
   if (value.blocked) receipt.blockedReason = events.at(-1)?.reason;
   const compact = (row) => Object.fromEntries(Object.entries(row)
     .filter(([key, v]) => !key.includes('_') && v != null && v !== ''));
-  return textBlocks({ ...receipt, plan: compact(plan), slices: slices.map(compact), sliceId: slice?.id });
+  if (slice) {
+    const remaining = slices.filter(s => s.status !== 'done').length;
+    return textBlocks({ ...receipt, sliceId: slice.id, slice: compact(slice), remaining });
+  }
+  return textBlocks({ ...receipt, plan: compact(plan), slices: slices.map(compact) });
 }
 
 /**
@@ -1385,7 +1388,7 @@ export function workflowTool(db) {
       required_role: { type: 'string' },
       m0_reason: { type: 'string' },
       reviewer: { type: 'string' },
-      intent_id: { type: 'string' },
+      intent_id: { type: 'string', description: 'assign 时关联实际工作单 id，仅登记引用，不会发起派单' },
     },
     required: ['title'],
   };

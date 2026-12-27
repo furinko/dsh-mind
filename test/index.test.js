@@ -516,6 +516,10 @@ test('生产入口：有 skills 服务时，apply 把五张自产技能登记进
   }
   assert.match(mindFlow, /org post_create \{ post_id, name, identity, rules, skills \}/, '流程卡必须教 Lead 如何创建缺失的岗位卡');
   assert.match(mindFlow, /作者不能自评/, '独立评审边界要写在流程卡里');
+  assert.match(mindFlow, /assign.*intent_id/, '计划切片应关联实际工作单');
+  assert.match(mindFlow, /复核是原切片的验收步骤/, '独立复核不能默认地产生下一轮复核');
+  assert.match(mindFlow, /联调、测试与说明一起估算/, '分工应计入集成与验证成本');
+  assert.match(mindFlow, /独立挑反例.*退化能否被测出/, '独立验收还要检查回归保护');
   assert.match(mindOrg, /可并行的活默认走派活线/, '组织卡也要在派活纪律里给出同一条默认规则');
   assert.match(mindOrg, /自己做要先说明权衡/, '组织卡必须要求 Lead 自己动手前说明理由');
   const mindVerify = registered.find((d) => d.name === 'mind-verify').content;
@@ -1903,7 +1907,7 @@ test('生产入口：P3 show/team_links/list 共用 Lead、责任席位与项目
   };
   const show = (id, exec) => intent.execute({ action: 'show', id }, exec);
   const links = (id, exec) => intent.execute({ action: 'team_links', id }, exec);
-  const listedIds = async (exec) => (await intent.execute({ action: 'list' }, exec)).intents.map((x) => x.id).sort();
+  const listedIds = async (exec, filters) => (await intent.execute({ action: 'list', ...filters }, exec)).intents.map((x) => x.id).sort();
 
   try {
     await settle();
@@ -1972,6 +1976,12 @@ test('生产入口：P3 show/team_links/list 共用 Lead、责任席位与项目
     assert.equal((await show(orphan.id, asOwnerA)).ok, false);
     assert.deepEqual(await listedIds(asOwnerA), [own.id, sibling.id, ownerTask.id, projectOpen.id].sort());
     assert.deepEqual(await listedIds(asDevB), [cross.id]);
+    assert.deepEqual(await listedIds(asRoot, { project_id: ' gameB ' }), [cross.id]);
+    assert.deepEqual(await listedIds(asRoot, { project_id: 'gameA', state: 'open' }), [projectOpen.id]);
+    assert.deepEqual(await listedIds(asOwnerA, { project_id: 'gameB' }), []);
+    assert.deepEqual(await listedIds(asDevA, { project_id: 'gameA' }), [own.id]);
+    assert.deepEqual(await listedIds(asRoot, { project_id: '  ' }), []);
+    assert.deepEqual(await listedIds(asRoot, { project_id: null }), []);
     assert.equal((await show(own.id, asDevB)).ok, false, '跨项目责任席位不能读 gameA');
 
     // 未绑定/缺会话没有任何任务读域；根 Lead 可读全部，包括无项目未派任务。
@@ -2642,6 +2652,8 @@ test('【生产入口】org bind / intent submit / intent delegate（共用一�
     const msg = firstContactMessage({ seatId: 'dg-p1', postId: 'art-lead', id: 't-9', title: 'x', criteria: 'y', token: 'tk' });
     assert.match(msg.content[0].text, /org bind/, '首条消息必须要求先绑定席位');
     assert.match(msg.content[0].text, /开工前必须先绑定席位/);
+    assert.match(msg.content[0].text, /可复跑.*实测结果.*未覆盖项/);
+    assert.match(msg.content[0].text, /无产物时省略 artifacts/);
     for (const field of ['seat_id', 'id', 'token']) {
       assert.ok(org.parameters.properties[field], `org bind 缺少契约字段 ${field}`);
     }

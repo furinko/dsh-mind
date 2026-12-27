@@ -86,6 +86,28 @@ function host(t) {
   return { db, dir, services, skills, state, calls, org, owner, exec, intent, discussion, command, action, scan, board, events, catalog };
 }
 
+test('按项目查席位和负责人，只验证目标项目，未知项目不回退到全组织', async t => {
+  const x = host(t);
+  assert.ok((await x.org(bootstrap)).ok);
+  assert.ok((await x.org({ ...bootstrap, project_id: 'other', owner_seat_id: 'second',
+    post_id: 'second-planner', skills: ['runtime-one'] })).ok);
+  await x.org({ action: 'open', project_id: 'fixture', seat_id: 'peer', post_id: 'planner' });
+  x.state.loads.length = 0;
+  const list = project_id => x.org({ action: 'list', project_id });
+  const scoped = await list(' fixture ');
+  assert.deepEqual(scoped.seats.map(s => s.seatId), ['owner', 'peer']);
+  assert.ok(scoped.seats.every(s => s.ready));
+  const { projects } = await x.org({ action: 'project_list', project_id: 'fixture', state: 'all' });
+  assert.deepEqual(projects.map(p => p.projectId), ['fixture']);
+  assert.ok(projects[0].ownerReady);
+  assert.deepEqual((await list('missing')).seats, []);
+  assert.deepEqual((await list('  ')).seats, []);
+  assert.deepEqual((await list(null)).seats, []);
+  assert.deepEqual((await x.org({ action: 'project_list', project_id: 1 })).projects, []);
+  assert.ok(!x.state.loads.some(([name]) => name === 'runtime-one'));
+  assert.equal((await list()).seats.length, 3);
+});
+
 test('重扫：当前 agent 的预设、运行时、本机技能同一视图；无作用域 get 必定查不到', async t => {
   const x = host(t);
   await x.org({ ...bootstrap, skills: x.state.items.map(i => i.name) });

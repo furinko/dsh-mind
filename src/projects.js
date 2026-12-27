@@ -100,7 +100,7 @@ export function openProject(db, input = {}) {
 /**
  * 列项目。默认只给活跃的——已结束的项目是历史，不占日常视野。
  * @param {import('node:sqlite').DatabaseSync} db
- * @param {{state?:string}} [input] `state='all'` 表示不筛
+ * @param {{state?:string, projectId?:string}} [input] `state='all'` 表示不筛状态
  * @returns {{projectId:string, goal:string, owner:string, state:string,
  *   createdAt:number, closedAt:number|null, openTasks:number,
  *   handoffSummary:string|null, nextAction:string|null,
@@ -113,17 +113,15 @@ export function listProjects(db, input = {}) {
   }
   // `openTasks` = 这个项目下**还没有结论**的任务数。它让"能不能关"在列表里就看得见，
   // 而不是等人去点关闭才被告知。口径与 closeProject 的闸**必须同源**（见 openTaskCount）。
-  const where = state === 'all' ? '' : `WHERE p.state = ${state ? '?' : "'active'"}`;
-  const params = state && state !== 'all' ? [state] : [];
   return db.prepare(`
     SELECT p.project_id, p.goal, p.owner_seat_id, p.state, p.created_at, p.closed_at,
            p.handoff_summary, p.next_action, p.handoff_source_ref, p.handoff_updated_at,
            p.handoff_contract,
            ${OPEN_TASK_COUNT('p.project_id')} AS open_tasks
       FROM b_projects p
-      ${where}
+     WHERE (:state IS NULL OR p.state = :state) AND (:project IS NULL OR p.project_id = :project)
      ORDER BY p.created_at DESC, p.project_id
-  `).all(...params).map((r) => ({
+  `).all({ state: state === 'all' ? null : state ?? 'active', project: input.projectId ?? null }).map((r) => ({
     projectId: r.project_id,
     goal: r.goal,
     owner: r.owner_seat_id,

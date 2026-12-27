@@ -278,7 +278,10 @@ export function ownerReady(project, seats) {
 /** 指定动作只查负责人和目标席位；不加载其他项目的技能正文。无 Agent 的网页和成员不发布到根视图。 */
 export async function liveReadiness(db, env, exec, target) {
   let seatIds;
-  if (target) {
+  if (target?.membersOf != null) {
+    seatIds = db.prepare("SELECT seat_id FROM b_seats WHERE state = 'active' AND project_id = ?")
+      .all(target.membersOf).map(s => s.seat_id);
+  } else if (target) {
     const ids = new Set((target.seatIds ?? []).map(id => String(id ?? '').trim()).filter(Boolean));
     const project = String(target.projectId ?? '').trim()
       || (target.intentId && db.prepare('SELECT project_id FROM b_intents WHERE id = ?').get(String(target.intentId).trim())?.project_id)

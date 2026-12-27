@@ -304,7 +304,7 @@ export function authorizeIntentRead(db, id, input = {}) {
  * 列任务摘要。**不含 `result` 正文**——列表是给人挑任务看的，交卷正文按 id 单独取。
  * 非 Lead 只返回同一读域里的任务；未绑定子会话与缺会话身份调用得到空列表。
  * @param {import('node:sqlite').DatabaseSync} db
- * @param {{state?:string, callerIsLead?:boolean, callerSessionId?:string|null}} [input]
+ * @param {{state?:string, projectId?:string, callerIsLead?:boolean, callerSessionId?:string|null}} [input]
  * @returns {{id:string, title:string, seat:string|null, state:string, project:string|null,
  *   delegatedAt:number|null, lastActivityAt:number|null, blocked:boolean,
  *   blockedReason:string|null, blockedAt:number|null}[]}
@@ -314,15 +314,14 @@ export function listIntents(db, input = {}) {
   if (state !== undefined && !INTENT_STATES.includes(state)) {
     throw new Error(`未知任务状态：${state}（只有 ${INTENT_STATES.join(' / ')}）`);
   }
-  const cols = `
+  const scope = intentReadScope(db, input);
+  const rows = db.prepare(`
     SELECT id, title, seat_id, state, project_id, delegated_at, last_activity_at,
            blocked_reason, blocked_at
     FROM b_intents
-  `;
-  const scope = intentReadScope(db, input);
-  const rows = (state
-    ? db.prepare(`${cols} WHERE state = ? ORDER BY created_at, id`).all(state)
-    : db.prepare(`${cols} ORDER BY created_at, id`).all())
+    WHERE (:state IS NULL OR state = :state) AND (:project IS NULL OR project_id = :project)
+    ORDER BY created_at, id
+  `).all({ state: state ?? null, project: input.projectId ?? null })
     .filter((row) => scope.role(row));
   return rows.map((r) => ({
     id: r.id,
@@ -503,7 +502,7 @@ export function firstContactMessage(v) {
     `1. 调 intent submit，参数：\`id\` = ${v.id}，\`result\` = 产物引用或结论，\`token\` = ${v.token}，` +
       '`artifacts` = [{ ref, kind, note }]（一条交付物一行，ref 要能直接打开）',
     '2. 回复末尾写一行：交付：<逐条说明判据是否满足>',
-    '做不完、做不了、或需要澄清，也调 intent submit，在 result 里写明卡在哪。不要静默结束。',
+    '验证要给可复跑的命令或步骤、预期和实测结果，标明未覆盖项。遇阻也调 intent submit 写明障碍，无产物时省略 artifacts。不要静默结束。',
   ].join('\n');
   return { role: 'user', content: [{ type: 'text', text }] };
 }
