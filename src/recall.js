@@ -10,7 +10,7 @@
  *
  * @module mind/recall
  */
-import { maturity } from './maturity.js';
+import { maturity, readSteps } from './maturity.js';
 import { scopeKey, viewerScopes, selectQueryTerms } from './db.js';
 import { cosine, deserialize } from './embed.js';
 
@@ -77,6 +77,7 @@ export function recall(db, q) {
   const entries = access.rows.map((r) => {
     const m = maturity(r, lookup);
     const stale = isStale(r);
+    const steps = readSteps(r.steps);
     return {
       row: r,
       item: {
@@ -89,6 +90,12 @@ export function recall(db, q) {
         sourceType: r.source_type,
         evidence: r.evidence,
         sourceRef: r.source_ref,
+        recordedAt: new Date(r.created_at).toJSON(),
+        ...(r.updated_at !== r.created_at && { updatedAt: new Date(r.updated_at).toJSON() }),
+        ...(r.outcome && { outcome: r.outcome }),
+        ...(r.precondition && { precondition: r.precondition }),
+        ...(r.exception && { exception: r.exception }),
+        ...(steps.length && { steps }),
         ifWrong: r.if_wrong ?? null,        // v4 前的老条目是 NULL，正常返回
         state: r.state,
         stage: m.stage,                 // 对外契约不变：仍是字符串

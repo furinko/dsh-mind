@@ -171,11 +171,11 @@ function validate(input) {
   if (!input.evidence || !input.evidence.trim()) return '缺 evidence（无出处不成记忆）';
   if (input.evidence.length > EVIDENCE_MAX) return `evidence 超过 ${EVIDENCE_MAX} 字（长内容请放 sourceRef）`;
   if (!Array.isArray(input.supports)) return 'supports 必须显式给（可为空数组）';
-  // `lesson` 必须显式给 scope（post:<id> 或 seat:<id>）。
+  // `lesson` 必须显式给 scope。
   // 不从 owner 推（owner 是"谁创建的"，不是岗位），也不从席位反查（要挑一个席位）——
   // 那两条自动路都是"第二处真相来源"，和 ifWrong 同姿态：默认要求，不猜，不假默认。
   if (input.kind === 'lesson' && (input.scope === undefined || input.scope === null || input.scope === '')) {
-    return 'lesson 必须显式指定 scope（post:<id> 或 seat:<id>）';
+    return 'lesson 必须显式指定 scope（org、project:<id>、post:<id> 或 seat:<id>）';
   }
   // `ifWrong` 的闸**由来源推出，不由调用方声明要不要校验**（和 trust 同构）。
   //   调用方只声明事实"我从哪条路径来"（origin），规则在这里：

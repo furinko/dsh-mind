@@ -655,6 +655,8 @@ window.__ModuleLoader__.load({
           h(StatCard, { label: '全部条目', value: mem.totals.all, icon: 'folder', tone: 'neutral', hint: '含已退役 / 已取代' }),
           h(StatCard, { label: '证据边', value: mem.totals.edges, icon: 'shield', tone: 'neutral', hint: '结论级条目的依据' })),
 
+        mem.embedding?.failed ? h(Banner, { tone: 'warn', role: 'status' },
+          '最近一次向量请求失败，仍可用关键词检索。' + (mem.embedding.pending ? `${mem.embedding.pending} 条记忆待补向量。` : '')) : null,
         h(Panel, { title: '最近更新', icon: 'clock', subtitle: query ? `按标题搜索「${query}」` : '看板只给标题；完整正文请在对话里按 id 召回' },
           h('div', {
             style: { display: 'flex', alignItems: 'center', gap: 8, padding: '6px 10px', borderRadius: T.radiusSm, background: T.layer1, border: `1px solid ${T.border2}` },
@@ -1118,8 +1120,8 @@ window.__ModuleLoader__.load({
             h('span', { style: { fontSize: 11, color: T.text3, marginLeft: 'auto' } }, `after=${after.current} · ${entries.length} ${t('discussion.entries')}`)))));
     }
 
-    /** 档案（文档层）：列表来自只读快照元数据；正文读取与修改走认证 mind-board 命令。 */
-    function DocsTab({ data, sessionId, runBoardAction, ui, setUi, onRefresh }) {
+    /** 档案列表来自快照。打开档案后才通过认证接口读取候选预览。 */
+    function DocsTab({ data, sessionId, runBoardAction, ui, setUi, onRefresh, refreshId }) {
       const docs = (data && data.docs) || { total: 0, recent: [] };
       const patch = (p) => setUi((cur) => ({ ...cur, ...p }));
       const run = async (input, okMessage) => {
@@ -1197,10 +1199,25 @@ window.__ModuleLoader__.load({
       };
       const q = String(ui.query ?? '').trim().toLowerCase();
       const recent = docs.recent.filter((d) => !q || String(d.title).toLowerCase().includes(q) || String(d.scope).toLowerCase().includes(q));
-      const candidates = Array.isArray(docs.candidates) ? docs.candidates : [];
+      const [preview, setPreview] = React.useState(null);
+      const cards = docs.candidates ?? [];
+      const ids = cards.map((c) => c.id).join(',');
+      React.useEffect(() => {
+        if (!ids || !sessionId || !runBoardAction) return;
+        let active = true;
+        runBoardAction(sessionId, { action: 'doc_candidate_list' }).then((r) => {
+          if (!active) return;
+          if (r.ok) setPreview({ sessionId, ids, candidates: r.candidates });
+          else setPreview({ sessionId, ids, error: r.reason || '候选预览读取失败' });
+        });
+        return () => { active = false; };
+      }, [ids, sessionId, runBoardAction, refreshId]);
+      const current = preview?.sessionId === sessionId && preview?.ids === ids ? preview : null;
+      const candidates = current?.candidates ?? cards;
       return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 14 } },
         ui.error ? h(Banner, { tone: 'danger', role: 'alert' }, ui.error) : null,
         ui.notice ? h(Banner, { tone: 'success', role: 'status' }, ui.notice) : null,
+        current?.error ? h(Banner, { tone: 'danger', role: 'alert' }, current.error) : null,
         candidates.length > 0 ? h(Panel, {
           title: '待归档候选', icon: 'spark',
           subtitle: `${candidates.length} 条来自会话的归档提醒 · 「据此新建」会从会话记录提取可编辑草稿，不会自动保存`,
@@ -1213,7 +1230,7 @@ window.__ModuleLoader__.load({
           h('span', { style: { fontSize: 12.5, color: T.text, lineHeight: 1.55, fontWeight: c.title ? 600 : 400 } }, c.title || c.reason || '会话可能值得归档'),
           c.excerpt ? h('span', { style: { fontSize: 11.5, color: T.text2, lineHeight: 1.5 } }, `${String(c.excerpt).replace(/\s+/g, ' ').trim().slice(0, 150)}${String(c.excerpt).length > 150 ? '…' : ''}`) : null,
           c.title && c.reason ? h('span', { style: { fontSize: 11, color: T.text3 } }, c.reason) : null,
-          h('span', { style: { fontSize: 11, color: T.text3 } }, `${ago(c.createdAt)} · 会话 ${String(c.sessionId ?? '').slice(0, 12)}${String(c.sessionId ?? '').length > 12 ? '…' : ''}`)),
+          h('span', { style: { fontSize: 11, color: T.text3 } }, c.sessionId ? `${ago(c.createdAt)} · 会话 ${c.sessionId.slice(0, 12)}${c.sessionId.length > 12 ? '…' : ''}` : ago(c.createdAt))),
         h(Button, {
           variant: 'primary', size: 'sm', icon: 'folder', 'data-mind-doc-candidate-new': c.id, disabled: Boolean(ui.busy),
           onClick: () => prepareCandidateNew(c.id),
@@ -1579,7 +1596,7 @@ window.__ModuleLoader__.load({
       const [state, setState] = React.useState({ status: 'idle', data: null, error: null });
       const [loading, setLoading] = React.useState(false);
       const [refreshId, setRefreshId] = React.useState(0);
-      const [tab, setTab] = React.useState('now');
+      const [selected, setTab] = React.useState('now');
       const [query, setQuery] = React.useState('');
       const [busy, setBusy] = React.useState(null);
       const [actionError, setActionError] = React.useState(null);
@@ -1634,6 +1651,8 @@ window.__ModuleLoader__.load({
       }, [load]);
 
       const data = state.data;
+      const tab = data?.mode === 'memory' ? 'memory' : selected;
+      const tabs = data?.mode === 'memory' ? TABS.filter(([key]) => key === 'memory') : TABS;
       const close = typeof props?.close === 'function' ? props.close : null;
       // main 是 root-scoped 插槽；当前根会话由 Host/Client 的 mainView 保留标记确定。
       const useSessions = props.useSessions ?? ((selector) => selector({ byId: {} }));
@@ -1684,13 +1703,13 @@ window.__ModuleLoader__.load({
             h(Button, { variant: 'secondary', size: 'sm', icon: 'refresh', onClick: () => load(true), disabled: loading }, loading ? '刷新中…' : '刷新'),
             close ? h(Button, { variant: 'ghost', size: 'sm', onClick: close }, '回到对话') : null)),
 
-        h('nav', {
+        data && h('nav', {
           'aria-label': '心智看板',
           style: {
             display: 'inline-flex', alignSelf: 'flex-start', gap: 3, padding: 4, borderRadius: 11, flexWrap: 'wrap',
             background: T.layer1, border: `1px solid ${T.border}`,
           },
-        }, TABS.map(([key, label, icon]) => {
+        }, tabs.map(([key, label, icon]) => {
           const on = tab === key;
           const n = countOf(key);
           return h('button', {
@@ -1733,7 +1752,7 @@ window.__ModuleLoader__.load({
               })
                 : tab === 'people' ? h(PeopleTab, { data })
                   : tab === 'docs' ? h(DocsTab, {
-                    data, sessionId, runBoardAction: props.runBoardAction, ui: docsUi, setUi: setDocsUi, onRefresh: load,
+                    data, sessionId, runBoardAction: props.runBoardAction, ui: docsUi, setUi: setDocsUi, onRefresh: load, refreshId,
                   })
                     : h(SkillsTab, {
                       data, sessionId, runBoardAction: props.runBoardAction, ui: skillsUi, setUi: setSkillsUi, onRefresh: load,

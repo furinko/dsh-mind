@@ -77,6 +77,8 @@ function makeReact() {
     const runNow = () => {
       cursor = 0;
       const tree = render();
+      // 提交时才展开子组件，须等它们也注册完 effect 再统一运行。
+      onCommit(tree);
       while (effects.length > 0) {
         const i = effects.shift();
         const slot = hooks[i];
@@ -84,7 +86,6 @@ function makeReact() {
         const cleanup = slot.fn();
         slot.cleanup = typeof cleanup === 'function' ? cleanup : null;
       }
-      onCommit(tree);
       return tree;
     };
     rerender = () => {
@@ -291,6 +292,7 @@ async function refreshProject(board, patch) {
 /** 打开讨论页并等首次 list 回执落地。 */
 async function openDiscussion(opts = {}) {
   const board = mountBoard(opts);
+  await tick();
   const tab = qa(board.host, 'nav button').find((b) => b.textContent?.includes('讨论') || b.textContent?.includes('discussion.tab'));
   assert.ok(tab, '必须有讨论页签');
   tab.click();
@@ -448,7 +450,9 @@ test('守卫：单席位只传 seat_ids、单在途不重复发、结果回来�
 });
 
 test('守卫：只读项目禁用勾选、禁止发讨论与请求回复', async () => {
-  const handler = (input) => (input.action === 'list' ? listOk([discussion(1)]) : { ok: true });
+  const handler = (input) => input.action === 'list'
+    ? listOk([{ ...discussion(1, input.project_id + ' 的讨论'), projectId: input.project_id }])
+    : { ok: true };
   const board = await openDiscussion({ handler });
   const select = q(board.host, '[data-mind-discussion-project]');
   assert.ok(select, '项目下拉必须存在');
@@ -461,6 +465,8 @@ test('守卫：只读项目禁用勾选、禁止发讨论与请求回复', async
 
   assert.match(board.host.textContent, /项目已关闭|discussion\.readOnly/, '只读项目必须提示');
   assert.equal(q(board.host, '[data-mind-discussion-input]').disabled, true, '只读项目禁止发讨论');
+  assert.match(board.host.textContent, /closed 的讨论/);
+  assert.doesNotMatch(board.host.textContent, /repos 的讨论/);
   assert.equal(replyButtons(board.host)[0]?.disabled, true, '只读项目禁止请求回复');
   assert.ok(seatBoxes(board.host).every((b) => b.disabled === true), '只读项目禁止勾选席位');
 });
@@ -1004,22 +1010,27 @@ test('看板重做·档案候选：据此新建先调用 prepare 提取会话草
   const calls = [];
   const boardAction = async (sessionId, input) => {
     calls.push(input);
+    if (input.action === 'doc_candidate_list') {
+      return { ok: true, candidates: [{ id: 'dc_ui_1', sessionId: 'sess-ui-1', title: '验证标题', excerpt: '候选预览内容', createdAt: clock }] };
+    }
     if (input.action === 'doc_candidate_prepare') {
       return { ok: true, action: 'doc_candidate_prepare', id: 'dc_ui_1', title: '会话标题', body: '## 相关请求\n\n请整理方案\n\n## 会话中的主要答复\n\n正文', sourceRef: 'session:sess-ui-1' };
     }
     if (input.action === 'doc_save') return { ok: true, action: 'updated', id: 'd_from_candidate' };
     return { ok: false, reason: '未预期动作' };
   };
-  const base = snapshot();
   const board = mountBoard({
     boardAction,
-    snapshotData: { docs: { total: 0, recent: [], candidates: [{ id: 'dc_ui_1', sessionId: 'sess-ui-1', reason: '像定稿', title: null, excerpt: null, createdAt: clock }] } },
+    snapshotData: { docs: { total: 0, recent: [], candidates: [{ id: 'dc_ui_1', createdAt: clock }] } },
   });
   await tick();
+  assert.equal(calls.length, 0);
   const root = board.host;
   qa(root, 'nav button').find((b) => b.textContent?.includes('档案')).click();
   await tick();
   assert.match(root.textContent, /待归档候选/);
+  assert.match(root.textContent, /候选预览内容/);
+  assert.deepEqual(calls.map((c) => c.action), ['doc_candidate_list']);
   q(root, '[data-mind-doc-candidate-new="dc_ui_1"]').click();
   await tick();
   assert.ok(calls.some((c) => c.action === 'doc_candidate_prepare' && c.id === 'dc_ui_1'));
@@ -1033,4 +1044,28 @@ test('看板重做·档案候选：据此新建先调用 prepare 提取会话草
   assert.equal(save.candidate_id, 'dc_ui_1');
   assert.equal(save.title, '会话标题');
   assert.match(save.body, /主要答复/);
+});
+
+test('向量请求失败时记忆页说明可用的检索方式，恢复后提示消失', async () => {
+  const { host, snap } = mountBoard({ snapshotData: { mode: 'memory' } });
+  snap.memory.embedding = { failed: true, pending: 4 };
+  await tick();
+  assert.match(host.textContent, /向量请求失败.*关键词.*4 条/);
+  snap.memory.embedding.failed = false;
+  q(host, 'header button').click();
+  await tick();
+  assert.doesNotMatch(host.textContent, /向量请求失败/);
+});
+
+test('模式未定不预告组织入口，纯记忆面板只能浏览记忆，读取失败仍不暴露组织入口', async () => {
+  const { host, snap } = mountBoard({ snapshotData: { mode: 'memory' } });
+  const tabs = () => qa(host, 'nav button').map((b) => b.textContent);
+  assert.deepEqual(tabs(), []);
+  await tick();
+  assert.equal(tabs().length, 1);
+  assert.match(tabs()[0], /记忆/);
+  snap.ok = false;
+  q(host, 'header button').click();
+  await tick();
+  assert.deepEqual(tabs(), []);
 });

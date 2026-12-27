@@ -113,6 +113,8 @@ function seedLegacyEvent(host, { id, title, sessionId }) {
   assert.equal(host.logs.some((m) => String(m).includes('replay failed')), false, '历史事件重放不得失败');
 }
 
+const caller = { agent: { session: { id: 'editor', header: {} } } };
+
 test('M1-a【生产入口】remember 单条自报 origin（event 或其它）不豁免 ifWrong', async () => {
   const dir = createTempDir('mind-m1-single-');
   const dbFile = join(dir, 'idx.db');
@@ -122,7 +124,7 @@ test('M1-a【生产入口】remember 单条自报 origin（event 或其它）不
   for (const [i, origin] of ['event', 'extract', 'manual', 'whatever'].entries()) {
     const r = await remember.execute({
       ...withoutIfWrong({ title: `单条缺反事实自报来源${i}` }), origin,
-    }, {});
+    }, caller);
     assert.equal(r.ok, false, `origin=${origin} 不得豁免 ifWrong`);
     assert.equal(r.action, 'rejected', `origin=${origin}`);
     assert.match(r.reason, /缺 ifWrong/, `origin=${origin} 的理由必须与未传 origin 一致`);
@@ -131,7 +133,7 @@ test('M1-a【生产入口】remember 单条自报 origin（event 或其它）不
 
   const blank = await remember.execute({
     ...base({ title: '单条空白反事实自报来源', ifWrong: '   ' }), origin: 'event',
-  }, {});
+  }, caller);
   assert.equal(blank.ok, false);
   assert.equal(blank.action, 'rejected');
   assert.match(blank.reason, /缺 ifWrong/);
@@ -159,8 +161,8 @@ test('M1-b【生产入口】remember 单条带合法 ifWrong 时 origin 被剥�
     toolVerifyAt: 1234567890,
   });
 
-  const withOrigin = await hWith.tools.get('remember').execute({ ...input, origin: 'event' }, {});
-  const control = await hControl.tools.get('remember').execute(input, {});
+  const withOrigin = await hWith.tools.get('remember').execute({ ...input, origin: 'event' }, caller);
+  const control = await hControl.tools.get('remember').execute(input, caller);
   assert.equal(withOrigin.ok, true, withOrigin.reason);
   assert.equal(control.ok, true, control.reason);
   assert.deepEqual(
@@ -182,7 +184,7 @@ test('M1-b【生产入口】remember 单条带合法 ifWrong 时 origin 被剥�
   // 额外内部字段（id/skipDedup/now）同样被白名单剥离：行为等同未传。
   const again = await hControl.tools.get('remember').execute({
     ...input, origin: 'event', id: 'i_forced', skipDedup: true, now: 1,
-  }, {});
+  }, caller);
   assert.equal(again.ok, true, again.reason);
   assert.equal(again.action, 'merged', 'skipDedup 被剥离后仍走正常查重合并');
   assert.equal(again.id, control.id, 'id 被剥离后不得强制造 id');
@@ -218,7 +220,7 @@ test('M1-c【生产入口】remember 批量逐项：自报 origin 无 ifWrong �
       { ...withoutIfWrong({ title: '批量自报手写缺反事实' }), origin: 'manual' },
       { ...withoutIfWrong({ title: '批量空白反事实自报事件' }), ifWrong: '   ', origin: 'event' },
     ],
-  }, {});
+  }, caller);
 
   assert.equal(out.results.length, 4);
   assert.deepEqual(out.results.map((r) => [r.ok, r.action]), [
@@ -262,7 +264,7 @@ test('M1-c【生产入口】remember 批量逐项：自报 origin 无 ifWrong �
     { scope_kind: 'project', scope_id: 'alpha', dim: 'type', value: 'fact', cnt: 1 },
   ], '批量写入的 owner=project:alpha 必须让 post 与 project 两条 vocab 投影都出现');
 
-  const control = await hControl.tools.get('remember').execute({ items: [valid] }, {});
+  const control = await hControl.tools.get('remember').execute({ items: [valid] }, caller);
   assert.equal(control.results[0].ok, true, control.results[0].reason);
   const rowControl = rowsOf(dbControl, 'SELECT * FROM b_items WHERE id = ?', control.results[0].id)[0];
   assert.equal(rowControl.owner, 'project:alpha', '对照组同样保留 owner');
@@ -291,12 +293,12 @@ test('M1-d【生产入口】correct 自报 origin 不豁免 ifWrong；旧条不�
     id: oldId, kind: 'fact', title: '更正缺反事实', sourceType: 'verified', evidence: '更正的证据', body: '更正正文',
   };
   for (const origin of ['event', 'extract', 'manual', 'whatever']) {
-    const r = await correct.execute({ ...info, origin }, {});
+    const r = await correct.execute({ ...info, origin }, caller);
     assert.equal(r.ok, false, `origin=${origin} 不得豁免 ifWrong`);
     assert.equal(r.action, 'rejected', `origin=${origin}`);
     assert.match(r.reason, /缺 ifWrong/, `origin=${origin} 的理由必须与未传 origin 一致`);
   }
-  const blank = await correct.execute({ ...info, ifWrong: '   ', origin: 'event' }, {});
+  const blank = await correct.execute({ ...info, ifWrong: '   ', origin: 'event' }, caller);
   assert.equal(blank.ok, false);
   assert.equal(blank.action, 'rejected');
   assert.match(blank.reason, /缺 ifWrong/);
@@ -317,7 +319,7 @@ test('M1-d【生产入口】correct 自报 origin 不豁免 ifWrong；旧条不�
   );
 
   const patch = { ...info, ifWrong: '新条若是错的，行为会不同', toolVerifyAt: 1234567890 };
-  const withOrigin = await correct.execute({ ...patch, origin: 'event' }, {});
+  const withOrigin = await correct.execute({ ...patch, origin: 'event' }, caller);
   assert.equal(withOrigin.ok, true, withOrigin.reason);
   assert.equal(withOrigin.superseded, oldId);
   assert.notEqual(withOrigin.id, oldId);
@@ -326,7 +328,7 @@ test('M1-d【生产入口】correct 自报 origin 不豁免 ifWrong；旧条不�
   assert.equal(newRow.if_wrong, patch.ifWrong);
   assert.equal(newRow.tool_verify_at, 1234567890, 'correct 的 toolVerifyAt 必须落 tool_verify_at，不得被白名单静默丢弃');
 
-  const control = await hControl.tools.get('correct').execute(patch, {});
+  const control = await hControl.tools.get('correct').execute(patch, caller);
   assert.equal(control.ok, true, control.reason);
   assert.equal(control.superseded, oldId);
   assert.deepEqual(Object.keys(withOrigin), Object.keys(control), '回执字段集合一致');
@@ -383,7 +385,8 @@ test('M1-f 静态不变式：remember/correct 经唯一白名单 helper 收敛�
   const rememberBlock = code.slice(code.indexOf("name: 'remember'"), code.indexOf("name: 'forget'"));
   assert.ok(rememberBlock.length > 0);
   assert.doesNotMatch(rememberBlock, /\bwrite\s*\(\s*db\s*,\s*args\b/, 'remember 单条不得把 args 直接传给 write');
-  assert.match(rememberBlock, /\bwrite\s*\(\s*db\s*,\s*rememberInputOf\(args\)\s*\)/);
+  assert.match(rememberBlock, /\bsave\s*\(\s*rememberInputOf\(args\)\s*\)/);
+  assert.match(rememberBlock, /\bmayWriteMemory\(db, exec, input\)\s*\?\s*write\(db, input\)/);
 
   const correctBlock = code.slice(code.indexOf("name: 'correct'"), code.indexOf("name: 'status'"));
   assert.ok(correctBlock.length > 0);
@@ -393,11 +396,11 @@ test('M1-f 静态不变式：remember/correct 经唯一白名单 helper 收敛�
   const batchBlock = code.slice(code.indexOf('function writeBatch'));
   assert.ok(batchBlock.length > 0);
   assert.doesNotMatch(batchBlock, /\bwrite\s*\(\s*db\s*,\s*\{/, 'writeBatch 不得手写第二份字段白名单');
-  assert.match(batchBlock, /\bwrite\s*\(\s*db\s*,\s*rememberInputOf\(x,\s*\{\s*batch:\s*true\s*\}\s*\)\s*\)/);
+  assert.match(batchBlock, /\bsave\s*\(\s*rememberInputOf\(x,\s*\{\s*batch:\s*true\s*\}\s*\)\s*\)/);
   assert.match(code, /const BATCH_TOOL_FIELDS = MEMORY_TOOL_FIELDS\.filter\(/,
     '批量字段集必须从唯一白名单派生，不得另写一份数组');
 
-  const promoteBlock = code.slice(code.indexOf('function promoteTool'), code.indexOf('function buildTools'));
+  const promoteBlock = code.slice(code.indexOf('function promoteTool'), code.indexOf('function memoryTools'));
   assert.ok(promoteBlock.length > 0);
   assert.doesNotMatch(promoteBlock, /\.\.\.\s*args\b|\borigin\b/, 'promote 只从固定字段构造 patch，不接受 args 透传或 origin');
 

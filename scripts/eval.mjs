@@ -77,8 +77,7 @@ try {
 
   for (const item of queries) {
     const goldIds = new Set((item.gold ?? []).map((k) => idOf.get(k)));
-    // 观察者按查询所属项目构造：生产里 Lead 的可见范围就是席位项目 ∪ cwd 项目，
-    // 不是「全部项目」——用全见的 viewer 量出来的串项目率是假数。
+    // 这里只评测指定项目的查询。根会话未限定项目时的跨项目查证另测。
     const viewer = { member: 'lead', projects: item.project ? [item.project] : [], lead: false };
     const queryVector = embedder ? await embedder.embedOne(item.q) : null;
     const r = recall(db, { query: item.q, limit: 10, viewer, ...(queryVector ? { queryVector } : {}), ...(vectorMin ? { vectorMin } : {}) });
@@ -126,7 +125,10 @@ try {
     console.log('— 评测基线 —');
     console.log(JSON.stringify(summary, null, 2));
     console.log('\n逐条：');
-    for (const d of detail) console.log(`  ${d.id.padEnd(4)} ${d.bucket.padEnd(10)} rank=${d.rank < 0 ? 'miss' : d.rank + 1} 返回=${d.returned}`);
+    for (const d of detail) {
+      const rank = d.hit === null ? 'n/a' : d.rank < 0 ? 'miss' : d.rank + 1;
+      console.log(`  ${d.id.padEnd(4)} ${d.bucket.padEnd(10)} rank=${rank} 返回=${d.returned}`);
+    }
   }
 
   // CI 闸：低于基线就红，避免"改了召回，没人发现它变差了"。

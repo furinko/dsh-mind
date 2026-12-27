@@ -13,7 +13,7 @@
  * @module mind/doc-candidates
  */
 import { randomUUID } from 'node:crypto';
-import { candidateView, composeCandidateDraft, readSessionDigest, stripReminders, textOfEvent } from './session-digest.js';
+import { addToDigest, candidateView, composeCandidateDraft, readSessionDigest, textOfEvent } from './session-digest.js';
 export { textOfEvent };
 
 const KEYWORDS = ['定稿', '方案', '纪要', '设计文档', 'PRD', '验收标准', '复盘', '决议'];
@@ -30,7 +30,7 @@ export function createDocTracker() {
     if (!bySession.has(id)) {
       bySession.set(id, {
         chars: 0, msgs: 0, hits: 0,
-        bestUser: '', bestAssistant: '', sessionTitle: '',
+        userText: '', assistantText: '', sessionTitle: '',
       });
     }
     return bySession.get(id);
@@ -40,16 +40,11 @@ export function createDocTracker() {
     /** 吃一条会话事件；会话 id 缺失时忽略（不猜）。 */
     note(sessionId, event, text = textOfEvent(event)) {
       if (!sessionId) return;
-      if (event?.type === 'session/title' && typeof event?.data?.title === 'string' && event.data.title.trim()) {
-        get(sessionId).sessionTitle = stripReminders(event.data.title);
-        return;
-      }
+      if (!text && event?.type !== 'session/title') return;
       // 至少有一条真实请求，才累计后续答复。转发唤醒的代理不因长交卷反复触发归档。
-      if (event?.type === 'assistant/message' && !bySession.get(sessionId)?.bestUser) return;
-      if (!text) return;
+      if (event?.type === 'assistant/message' && !bySession.get(sessionId)?.userText) return;
       const s = get(sessionId);
-      if (event.type === 'user/message' && text.length > s.bestUser.length) s.bestUser = text;
-      if (event.type === 'assistant/message' && text.length > s.bestAssistant.length) s.bestAssistant = text;
+      if (!addToDigest(s, event, text)) return;
       s.msgs += 1;
       s.chars += text.length;
       for (const k of KEYWORDS) if (text.includes(k)) s.hits += 1;
@@ -58,7 +53,7 @@ export function createDocTracker() {
     /** 这一轮结束，值不值得留一条候选。 */
     shouldPropose(sessionId) {
       const s = bySession.get(sessionId);
-      if (!s) return false;
+      if (!s || s.skipDraft) return false;
       return s.hits >= HIT_THRESHOLD || (s.chars >= CHAR_THRESHOLD && s.msgs >= MSG_THRESHOLD);
     },
 

@@ -1881,6 +1881,33 @@ export function truncate(db) {
   db.exec("INSERT INTO b_docs_fts(b_docs_fts) VALUES('rebuild')");
 }
 
+let savepointSeq = 0;
+
+/**
+ * 同步写入共享事务：调用方未开事务时 BEGIN IMMEDIATE；已在事务内时用 SAVEPOINT 嵌套，
+ * 不提交也不回滚外层事务。抛错时只撤销本次包装内的改动。
+ */
+export function withTransaction(db, work) {
+  const nested = Boolean(db.isTransaction);
+  const savepoint = `mind_tx_${++savepointSeq}`;
+  db.exec(nested ? `SAVEPOINT ${savepoint}` : 'BEGIN IMMEDIATE');
+  try {
+    const result = work();
+    db.exec(nested ? `RELEASE SAVEPOINT ${savepoint}` : 'COMMIT');
+    return result;
+  } catch (e) {
+    try {
+      if (nested) {
+        db.exec(`ROLLBACK TO SAVEPOINT ${savepoint}`);
+        db.exec(`RELEASE SAVEPOINT ${savepoint}`);
+      } else {
+        db.exec('ROLLBACK');
+      }
+    } catch { /* 保留原始异常 */ }
+    throw e;
+  }
+}
+
 /**
  * @param {DatabaseSync} db
  * @param {string} sessionId
@@ -2013,6 +2040,10 @@ export function stats(db) {
     edges: one('SELECT COUNT(*) AS n FROM b_edges'),
     vocab: one('SELECT COUNT(*) AS n FROM b_vocab'),
     intents: one('SELECT COUNT(*) AS n FROM b_intents'),
-    sessions: one('SELECT COUNT(*) AS n FROM b_watermark'),
+    // 切模式时部分进度和待补位置仍属于同一个宿主会话。
+    sessions: one(`SELECT COUNT(DISTINCT CASE
+      WHEN session_id GLOB 'items:*' OR session_id GLOB 'deferred:*'
+        THEN substr(session_id, instr(session_id, ':') + 1)
+      ELSE session_id END) AS n FROM b_watermark`),
   };
 }

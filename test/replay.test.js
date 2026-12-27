@@ -178,3 +178,111 @@ test('指纹：行数变化必然改变指纹', () => {
   assert.notEqual(fingerprint(db), one);
   db.close();
 });
+
+test('交接和水位一起回滚，修复后重试只记一次交接', (t) => {
+  const db = fresh();
+  t.after(() => db.close());
+  const s = session('repair', [
+    { seq: 1, type: 'mind/handoff', data: { from: 'a', to: 'b' } },
+    asserted(2, 'item'),
+  ]);
+  replaySession(db, s, { memoryOnly: true });
+  assert.equal(stats(db).sessions, 1, '同一会话的部分与待补进度只算一次');
+  s.events.push({ seq: 3, type: 'mind/item-asserted', data: {} });
+  assert.throws(() => replaySession(db, s), /payload/);
+  assert.equal(db.prepare("SELECT weight FROM b_edges WHERE kind='handoff'").get(), undefined);
+  s.events.pop();
+  replaySession(db, s);
+  assert.equal(db.prepare("SELECT weight FROM b_edges WHERE kind='handoff'").get().weight, 1);
+  assert.equal(stats(db).sessions, 1);
+});
+
+test('只送增量时恢复完整模式，先从宿主补齐交接，不重放已消费的记忆', (t) => {
+  const db = fresh();
+  t.after(() => db.close());
+  const events = [
+    { seq: 0, type: 'user/message' },
+    { seq: 1, type: 'mind/handoff', data: { from: 'a', to: 'b' } },
+    asserted(2, 'item'),
+    { seq: 3, type: 'user/message' },
+  ];
+  const id = 'resumed';
+  const deliver = (i, opts) => replaySession(db, session(id, [events[i]]), opts);
+  deliver(1, { memoryOnly: true });
+  deliver(2, { memoryOnly: true });
+  const weight = () => db.prepare("SELECT weight FROM b_edges WHERE kind='handoff'").get()?.weight;
+  assert.equal(weight(), undefined);
+  deliver(3);
+  assert.equal(watermark(db, id), -1, '缺少历史时不能直接越过交接');
+  const read = (from, to) => events.slice(from, to);
+  assert.equal(deliver(3, { read }).consumed, 1);
+  assert.equal(weight(), 1);
+  assert.equal(replaySession(db, session(id, events)).consumed, 0);
+  assert.equal(weight(), 1);
+});
+
+test('逐条推送时写入失败，下一次增量先补缺口，交接只累计一次', (t) => {
+  for (const memoryOnly of [false, true]) {
+    const db = fresh();
+    t.after(() => db.close());
+    const id = 'retry';
+    const events = [
+      { seq: 0, type: 'user/message' },
+      memoryOnly ? asserted(1, 'lost') : { seq: 1, type: 'mind/handoff', data: { from: 'a', to: 'b' } },
+      memoryOnly ? asserted(2, 'next') : { seq: 2, type: 'turn/end' },
+    ];
+    const read = (from, to) => events.slice(from, to);
+    const send = (i) => replaySession(db, session(id, [events[i]]), { memoryOnly, read });
+    send(0);
+    db.exec(`CREATE TEMP TRIGGER fail_once BEFORE INSERT ON ${memoryOnly ? 'b_items' : 'b_edges'}
+      BEGIN SELECT RAISE(ABORT, 'write interrupted'); END`);
+    assert.throws(() => send(1), /write interrupted/);
+    db.exec('DROP TRIGGER fail_once');
+    assert.equal(send(2).consumed, memoryOnly ? 2 : 1);
+    assert.equal(send(2).consumed, 0);
+    assert.equal(replaySession(db, session(id, events)).consumed, 0);
+    if (memoryOnly) assert.equal(stats(db).items, 2);
+    else assert.equal(db.prepare("SELECT weight FROM b_edges WHERE kind='handoff'").get().weight, 1);
+  }
+});
+
+test('暂时拿不到已搁置的交接时，继续接收连续的记忆，恢复后只补组织事件', (t) => {
+  const db = fresh();
+  t.after(() => db.close());
+  const events = [
+    { seq: 0, type: 'mind/handoff', data: { from: 'a', to: 'b' } },
+    asserted(1, 'first'), asserted(2, 'second'), { seq: 3, type: 'turn/end' },
+  ];
+  const id = 'later';
+  const send = (i, options) => replaySession(db, session(id, [events[i]]), options);
+  send(0, { memoryOnly: true });
+  assert.equal(send(1).pendingFrom, 0);
+  assert.equal(send(2, { read: () => [events[0], events[0]] }).pendingFrom, 0);
+  assert.equal(stats(db).items, 2);
+  assert.equal(watermark(db, id), -1);
+  const read = (from, to) => events.slice(from, to);
+  assert.equal(send(3, { read }).consumed, 1);
+  assert.equal(watermark(db, id), 3);
+  assert.equal(replaySession(db, session(id, events)).consumed, 0);
+  assert.equal(db.prepare("SELECT weight FROM b_edges WHERE kind='handoff'").get().weight, 1);
+});
+
+test('只重放记忆不越过未消费的组织事件，恢复完整重放保持幂等', (t) => {
+  const db = fresh();
+  t.after(() => db.close());
+  const s = session('switched', [
+    { seq: 1, time: at(1), type: 'mind/handoff', data: { from: 'a', to: 'b' } },
+    asserted(2, 'item'),
+    { seq: 3, time: at(3), type: 'mind/item-state', data: { id: 'item', state: 'retired' } },
+  ]);
+  const run = () => replaySession(db, s, { memoryOnly: true });
+  assert.equal(run().consumed, 2);
+  assert.equal(run().consumed, 0);
+  assert.equal(db.prepare('SELECT state FROM b_items').get().state, 'retired');
+  assert.equal(db.prepare("SELECT weight FROM b_edges WHERE kind='handoff'").get(), undefined);
+  assert.equal(watermark(db, s.id), -1);
+  assert.equal(replaySession(db, s).consumed, 1);
+  assert.equal(replaySession(db, s).consumed, 0);
+  assert.equal(run().consumed, 0);
+  assert.equal(db.prepare("SELECT weight FROM b_edges WHERE kind='handoff'").get().weight, 1);
+});

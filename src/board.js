@@ -9,8 +9,8 @@
  * 不碰 `/api`**。`/api` 是 `dsh-api-*` 那一批官方插件共用的拦截器通道，一个通道一个拦截器，
  * 新插件挤不进去——这是 2026-12-01 真机撞过的墙。
  *
- * ⚠ **本路由不做鉴权**（用户 2026-12-01 明确选择）：只绑定 127.0.0.1，同机程序可读。
- * 所以这里**只输出看板需要的聚合与标题**，不整段回吐记忆正文。
+ * 保留本机只读快照入口（2026-12-01 的选择），宿主仍可要求认证。
+ * 快照不回传记忆正文、归档候选预览和向量服务的错误原文。
  *
  * @module mind/board
  */
@@ -18,11 +18,11 @@ import { catalog, stats, orphans } from './db.js';
 import { ownerReady, seatStatus } from './org.js';
 import { listProjects } from './projects.js';
 import { memoryHealth } from './health.js';
+import { embeddingStatus } from './embed.js';
 import { listDocs, docCount } from './docs.js';
 import { SKILLS } from './skills.js';
 import { effectiveSeatSkills } from './skill-mounts.js';
 import { executeBoardAction } from './board-actions.js';
-import { listCandidates } from './doc-candidates.js';
 import { listExternalSkillFiles } from './skill-mine.js';
 import { listPlans } from './workflow.js';
 
@@ -40,7 +40,7 @@ const TITLE_LIMIT = 40;
 /**
  * 24 位、只读：给看板看的库视图（不暴露可变句柄）。
  * @param {import('node:sqlite').DatabaseSync} db
- * @param {{query?:string, hasSkills?:boolean, isSessionLive?:(sessionId:string)=>boolean|undefined}} [opts]
+ * @param {{memoryOnly?:boolean, query?:string, hasSkills?:boolean, isSessionLive?:(sessionId:string)=>boolean|undefined}} [opts]
  */
 export function boardSnapshot(db, opts = {}) {
   const now = Date.now();
@@ -49,7 +49,60 @@ export function boardSnapshot(db, opts = {}) {
 
   const counts = stats(db);
   const health = memoryHealth(db);
+  const { enabled, pending, lastError } = embeddingStatus(db);
   const scopes = catalog(db);
+
+  // ② 记得：按作用域的可读存量 + 最近条目（只给标题，不给正文）
+  const recent = db.prepare(`
+    SELECT id, kind, title, scope_kind, scope_id, state, updated_at, if_wrong
+    FROM b_items
+    ${query ? 'WHERE title LIKE ?' : ''}
+    ORDER BY updated_at DESC LIMIT ?
+  `).all(...(query ? [`%${query}%`, TITLE_LIMIT] : [TITLE_LIMIT]));
+  const activeTotal = counts.active;
+
+  // 频次 / 最近条目上的 kind 分布：坐标系的粗版（不扫全表，只数可读存量）
+  const kindRows = db.prepare(`
+    SELECT kind, COUNT(*) AS n FROM b_items
+    WHERE state IN ('active','disputed') GROUP BY kind ORDER BY n DESC
+  `).all();
+  // 成熟度证据存在 b_items.derived_from，不是 b_edges。后者当前是席位/handoff 等图关系，
+  // 两种边必须分别报，否则三个活跃席位就会被看板误报成“三条结论证据”。
+  let evidenceEdges = 0;
+  for (const row of db.prepare(
+    "SELECT derived_from FROM b_items WHERE state IN ('active','disputed')",
+  ).all()) {
+    try {
+      const edges = JSON.parse(row.derived_from ?? '[]');
+      if (Array.isArray(edges)) evidenceEdges += edges.filter((e) =>
+        typeof e === 'string' || (e && typeof e.id === 'string')).length;
+    } catch { /* 坏 JSON 没有可证明的证据边，不能拿图边顶替 */ }
+  }
+  const graphEdges = counts.edges;
+
+  const base = {
+    ok: true,
+    at: now,
+    schemaVersion: Number(db.prepare('PRAGMA user_version').get()?.user_version ?? 0),
+    notices,
+    memory: {
+      totals: { all: counts.items, live: activeTotal, edges: evidenceEdges, graphEdges },
+      health,
+      // 只取运行时已有状态，不公开服务地址、模型名和错误原文。
+      ...(enabled && { embedding: { failed: Boolean(lastError), pending } }),
+      // 存量口径就是 `catalog()`：它只数可读存量（active / disputed），与目录层同一个来源
+      scopes: scopes.map((s) => ({ scope: s.scope, n: s.n })),
+      kinds: kindRows.map((r) => ({ kind: r.kind, n: Number(r.n) })),
+      recent: recent.map((r) => ({
+        id: r.id, kind: r.kind, title: r.title,
+        scope: r.scope_kind === 'org' ? 'org' : `${r.scope_kind}:${r.scope_id}`,
+        state: r.state, updatedAt: Number(r.updated_at),
+        hasIfWrong: Boolean(r.if_wrong),
+      })),
+      query,
+    },
+  };
+  if (opts.memoryOnly) return { ...base, mode: 'memory' };
 
   // ① 现在：席位在做什么、哪些等验收、哪些派出去没回
   let seats = [];
@@ -85,34 +138,6 @@ export function boardSnapshot(db, opts = {}) {
   const stale = delegated.filter((t) => now - activityOf(t) > STALE_DELEGATED_MS);
   const liveTasks = tasks.filter((t) => !['done', 'cancelled', 'abandoned'].includes(t.state));
 
-  // ② 记得：按作用域的可读存量 + 最近条目（只给标题，不给正文）
-  const recent = db.prepare(`
-    SELECT id, kind, title, scope_kind, scope_id, state, updated_at, if_wrong
-    FROM b_items
-    ${query ? 'WHERE title LIKE ?' : ''}
-    ORDER BY updated_at DESC LIMIT ?
-  `).all(...(query ? [`%${query}%`, TITLE_LIMIT] : [TITLE_LIMIT]));
-  const activeTotal = counts.active;
-
-  // 频次 / 最近条目上的 kind 分布：坐标系的粗版（不扫全表，只数可读存量）
-  const kindRows = db.prepare(`
-    SELECT kind, COUNT(*) AS n FROM b_items
-    WHERE state IN ('active','disputed') GROUP BY kind ORDER BY n DESC
-  `).all();
-  // 成熟度证据存在 b_items.derived_from，不是 b_edges。后者当前是席位/handoff 等图关系，
-  // 两种边必须分别报，否则三个活跃席位就会被看板误报成“三条结论证据”。
-  let evidenceEdges = 0;
-  for (const row of db.prepare(
-    "SELECT derived_from FROM b_items WHERE state IN ('active','disputed')",
-  ).all()) {
-    try {
-      const edges = JSON.parse(row.derived_from ?? '[]');
-      if (Array.isArray(edges)) evidenceEdges += edges.filter((e) =>
-        typeof e === 'string' || (e && typeof e.id === 'string')).length;
-    } catch { /* 坏 JSON 没有可证明的证据边，不能拿图边顶替 */ }
-  }
-  const graphEdges = counts.edges;
-
   // ③ 谁：席位 × 岗位；岗位卡是否就绪由 seatStatus 给（与目录层同一处来源）
   const posts = db.prepare('SELECT post_id, status, reason, skills FROM b_posts').all();
   // 无主 scope：写了、数得出、谁也取不回
@@ -135,11 +160,11 @@ export function boardSnapshot(db, opts = {}) {
   }));
   let docCandidates = [];
   try {
-    docCandidates = listCandidates(db, { limit: 20 }).map((c) => ({
-      ...c,
-      title: c.title ? String(c.title).slice(0, 120) : null,
-      excerpt: c.excerpt ? (String(c.excerpt).length > 600 ? `${String(c.excerpt).slice(0, 600)}…` : String(c.excerpt)) : null,
-    }));
+    // 草稿标题也可能来自用户原话。公开快照只给变化标识，预览由认证动作读取。
+    docCandidates = db.prepare(`
+      SELECT id, created_at AS createdAt FROM b_doc_candidates
+      WHERE status = 'open' ORDER BY created_at DESC LIMIT 20
+    `).all();
   } catch { /* 老库没有候选表 */ }
   let externalSkillFiles = [];
   try { externalSkillFiles = listExternalSkillFiles(); } catch { /* 技能目录不存在 */ }
@@ -232,10 +257,7 @@ export function boardSnapshot(db, opts = {}) {
   } catch { /* 老库没有文档层：计数为 0，不报错 */ }
 
   return {
-    ok: true,
-    at: now,
-    schemaVersion: Number(db.prepare('PRAGMA user_version').get()?.user_version ?? 0),
-    notices,
+    ...base,
     now: {
       totals: {
         activeSeats: seats.length,
@@ -298,20 +320,6 @@ export function boardSnapshot(db, opts = {}) {
         lastError: t.last_error ?? null,
       })),
     },
-    memory: {
-      totals: { all: counts.items, live: activeTotal, edges: evidenceEdges, graphEdges },
-      health,
-      // 存量口径就是 `catalog()`：它只数可读存量（active / disputed），与目录层同一个来源
-      scopes: scopes.map((s) => ({ scope: s.scope, n: s.n })),
-      kinds: kindRows.map((r) => ({ kind: r.kind, n: Number(r.n) })),
-      recent: recent.map((r) => ({
-        id: r.id, kind: r.kind, title: r.title,
-        scope: r.scope_kind === 'org' ? 'org' : `${r.scope_kind}:${r.scope_id}`,
-        state: r.state, updatedAt: Number(r.updated_at),
-        hasIfWrong: Boolean(r.if_wrong),
-      })),
-      query,
-    },
     people: {
       seats: seats.map((s) => ({
         seatId: s.seatId, project: s.project, post: s.post, state: s.state,
@@ -350,6 +358,7 @@ export function boardSnapshot(db, opts = {}) {
  *
  * @param {any} db
  * @param {{
+ *   memoryOnly?:boolean,
  *   registerRoutes?: (routes:any[], label?:string)=>{registered:boolean, reason?:string},
  *   getService?: (name:string)=>any,
  *   isSessionLive?: (sessionId:string)=>boolean|undefined,
@@ -379,7 +388,7 @@ export function registerBoardRoute(db, opts = {}) {
       try {
         const url = new URL(req.url ?? BOARD_PATH, 'http://local');
         body = JSON.stringify(boardSnapshot(db, {
-          query: url.searchParams.get('q') ?? '', isSessionLive: opts.isSessionLive,
+          memoryOnly: opts.memoryOnly, query: url.searchParams.get('q') ?? '', isSessionLive: opts.isSessionLive,
           hasSkills: Boolean(getService?.('skills')),
         }));
       } catch (e) {
@@ -389,6 +398,7 @@ export function registerBoardRoute(db, opts = {}) {
       res.end(req.method === 'HEAD' ? undefined : body);
     },
   };
+  if (opts.memoryOnly) return registerRoutes([route], 'mind-board-route');
   const actionRoute = {
     kind: 'exact',
     path: BOARD_ACTION_PATH,

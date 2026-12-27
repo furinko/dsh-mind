@@ -1347,6 +1347,16 @@ export function closePlan(db, input = {}) {
   }
 }
 
+// 两类单据可关联，但一次列表查询只覆盖其中一类。
+export function ledgerList(field, rows) {
+  return {
+    ok: true, action: 'list', [field]: rows,
+    ...(!rows.length && {
+      note: '当前权限和筛选范围内没有匹配项。计划账本与项目工作单分开查询，不能据此补建。先核对原操作和回执。',
+    }),
+  };
+}
+
 // 写操作只向模型回传当前状态。mapPlan / mapSlice 的蛇形兼容别名、重复切片
 // 和事件历史仍保留在原始结果里，需追溯时用 show 读取完整账本。
 function planReceipt(_exec, { value }) {
@@ -1381,7 +1391,7 @@ export function workflowTool(db) {
   };
   return {
     name: 'work_plan',
-    description: '工作路由账本，仅根 Lead 可用。plan 用 goal 和非空 slices 建计划，add_slice 传 slice 或平铺字段。'
+    description: '工作路由的计划账本，管理计划与切片，仅根 Lead 可用。list/show 不查 intent 项目工作单。plan 用 goal 和非空 slices 建计划，add_slice 传 slice 或平铺字段。'
       + '每片必填 title，默认 self 须 m0_reason，delegate 须 deliverable、互斥 write_scope、acceptance、required_role。'
       + 'assign 须 assignee_kind 和 assignee_ref，escalate 须 to_route，progress 记进度，complete 交证据。'
       + '委派或 fallback 完成时另交 result_ref 和非 Lead 的独立 reviewer。promote 立项，active 计划 close 须无未完成切片或缺口。show 查完整账本，list 列计划。',
@@ -1450,7 +1460,7 @@ export function workflowTool(db) {
             return { ok: false, action, reason: `未知 status：${st}（只有 ${WORK_PLAN_STATUSES.join(' / ')} 或 all）` };
           }
           const plans = listPlans(db, { limit: a.limit, status: st || undefined });
-          return { ok: true, action, plans };
+          return ledgerList('plans', plans);
         }
         if (action === 'assign') return assignSlice(db, { ...a, actor });
         if (action === 'add_slice') return addSlice(db, { ...a, actor });

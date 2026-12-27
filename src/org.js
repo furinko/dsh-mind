@@ -14,6 +14,7 @@
 import { catalog, orphans, postsUsable, scopeKey, viewerScopes } from './db.js';
 import { duplicateMemoryGroups } from './health.js';
 import { intentReadScope } from './intent-scope.js';
+import { promptLines } from './headlines.js';
 import { turnHeadlines } from './turn-context.js';
 import { allSeatSkillOverrides, applySeatSkillOverrides, effectiveSeatSkills } from './skill-mounts.js';
 import { hasSkillResolver, resolveSkills, skillView } from './host/skill-view.js';
@@ -460,7 +461,7 @@ export function stateOf(codes) {
  * 绑定活性与席位可用性是两条正交事实：回调 false 只隐藏失效的 bound，不改 ready/blocked/pending；
  * undefined（含没有回调、回调抛错或返回其他值）是"无法校验"，保留历史 bound，绝不冒充在线或失效。
  *
- * @param {{knownPosts?:Set<string>, hasSkills?:boolean, posts?:ReturnType<typeof loadPosts>,
+ * @param {{knownPosts?:Set<string>, hasSkills?:boolean, project?:string, posts?:ReturnType<typeof loadPosts>,
  *   isSessionLive?:(sessionId:string)=>boolean|undefined}} [opts]
  * @returns {{seatId:string, project:string, post:string, state:string, ready:boolean,
  *   bound:{sessionTail:string, at:number|null}|null, bindingStale:boolean, bindingLive:boolean|null,
@@ -468,13 +469,14 @@ export function stateOf(codes) {
  */
 export function seatStatus(db, opts = {}) {
   const knownPosts = opts.knownPosts;
-  const postsInfo = opts.posts ?? loadPosts(db);
   const isSessionLive = typeof opts.isSessionLive === 'function' ? opts.isSessionLive : null;
   const seats = db.prepare(`
-    SELECT seat_id, post_id, project_id, session_id, bound_at FROM b_seats WHERE state = 'active'
+    SELECT seat_id, post_id, project_id, session_id, bound_at FROM b_seats
+    WHERE state = 'active' AND (? IS NULL OR project_id = ?)
     ORDER BY project_id, seat_id
-  `).all();
+  `).all(opts.project ?? null, opts.project ?? null);
   if (!seats.length) return [];
+  const postsInfo = opts.posts ?? loadPosts(db);
   const refs = Map.groupBy(db.prepare(`
     SELECT r.seat_id, r.name, r.resolved, r.checked_at FROM b_skill_refs r
     JOIN b_seats s ON s.seat_id = r.seat_id WHERE s.state = 'active'
@@ -585,35 +587,34 @@ function seatLine(s) {
 }
 
 /**
- * 「## 组织席位（全部活跃席位）」——**这是"我看见的"，不是"我的"**。
- * 标题不许写"我的"：调用方没绑定席位时，这一整段是组织内全部活跃席位。
- * 括号里只说这个视图的范围（全部活跃席位），不说会话状态——会话状态由调用方在上面一行说。
+ * 明确标出视图范围，未绑定时不把项目成员误当成自己的席位。
  * @param {ReturnType<typeof seatStatus>} items
+ * @param {boolean} [projectOnly]
  * @returns {string}
  */
-export function renderSeats(items) {
+export function renderSeats(items, projectOnly = false) {
   if (!items.length) return '';
-  const lines = ['## 组织席位（全部活跃席位）', ...items.map(seatLine)];
+  const lines = [projectOnly ? '## 当前项目席位' : '## 组织席位（全部活跃席位）', ...items.map(seatLine)];
   // 岗位（post_id）校验依赖身份层，本阶段还没接上。
   // **不能静默跳过**：规则「岗位查不到 → 拒绝装配」现在是"已拍板但未生效"，
   // 必须在目录层自己说出来，否则下一个人会以为它已经在跑了。
   if (items.some((s) => s.postChecked === false)) {
     lines.push('（岗位校验未接入：本轮只校验技能引用）');
   }
-  return lines.join('\n');
+  return promptLines(lines);
 }
 
 /**
  * 「## 我的席位」——**只在按会话过滤到"确实绑了一个席位"时才这么叫**。
  * @param {ReturnType<typeof seatStatus>[number]} seat 本会话绑定的那个席位
- * @param {number} total 组织内活跃席位总数（用来交代"还有几个没展开"）
+ * @param {number} total 当前项目活跃席位总数（用来交代"还有几个没展开"）
  * @returns {string}
  */
 function renderMySeat(seat, total) {
   const lines = ['## 我的席位', seatLine(seat)];
   const others = Math.max(0, Number(total) - 1);
   if (others > 0) lines.push(`（另有 ${others} 个席位未展开）`);
-  return lines.join('\n');
+  return promptLines(lines);
 }
 
 /** 任务段最多列几条。多了就给"还有 N 条"——不把目录层变成任务列表。 */
@@ -652,27 +653,17 @@ function renderMyTasks(db, seatIds) {
   })];
   const more = rows[0].total - rows.length;
   if (more) lines.push(`还有 ${more} 条`);
-  return { text: lines.join('\n'), ids: rows.map((r) => r.id) };
+  return { text: promptLines(lines), ids: rows.map((r) => r.id) };
 }
 
 /**
- * 「## 待处理」——只在非空时渲染（空时连标题都不出现）。
- *
- * 两行**各自独立**，处置动作不同，**合并成一个数就是错**：
- * - `⏳ N 条已交卷待验收（…）`：闭环的最后一环——没有它，"有人交了卷"这件事没有任何入口能看见。
- *   **一一对应 `state = 'submitted'`**（这是一句提醒，不是状态枚举；状态词表只有 `b_intents.state` 一处）。
- *   **全组织口径**（不按会话过滤）：验收是 Lead 的事，而 Lead 会话通常不绑席位。
- *   与 `## 我的任务` 里同样出现的 submitted **不冲突**：那是"我手上的"，这是"需要有人处理的"。
- * - `⚠️ N 条经验挂在未登记的岗位上（…）`：`post:` 作用域指向不存在的岗位卡——写了、catalog 数得出、所有人取不回。
- * - `⚠️ N 条记忆挂在未开的席位上（…）`：`seat:` 作用域指向不存在的席位——同样永久不可见，
- *   而且比岗位那种更隐蔽（`viewerScopes` 按席位编号查，查不到就永远看不到）。
- *
- * 两行都**最多列 2 个 id + 总数，不列清单、不排序**（变化视图那条红线）。
+ * 根会话主动查看全组织待处理项。验收、无主记录和记忆健康分别列出。
+ * 只显示前两个编号和总数，空结果不显示标题。
  *
  * @param {import('node:sqlite').DatabaseSync} db
  * @returns {string}
  */
-function renderPending(db) {
+export function renderPending(db) {
   const lines = [];
 
   // ① 已交卷待验收（不依赖 b_posts 是否扫过——它跟岗位卡没关系）
@@ -718,7 +709,7 @@ function renderPending(db) {
     lines.push(`⚠️ ${total} ${text}（${names.join('、')}${more}）`);
   }
 
-  // ③ 重复与争议：目录只跑轻量重复检测，不在这里做全量成熟度扫描。
+  // ③ 重复与争议沿用体检口径。
   try {
     const duplicates = duplicateMemoryGroups(db);
     if (duplicates.length) lines.push(`⚠️ ${duplicates.length} 组重复记忆（status 的 health.duplicates 可定位）`);
@@ -767,30 +758,19 @@ function currentContextBlock(db, { projectHint, visible, scope, shownIds }) {
     `).all().filter((row) => visible.has(scopeKey(row.scope_kind, row.scope_id)));
     for (const item of pinned.slice(0, 3)) lines.push(`钉住：[${item.id}] ${item.title}`);
   }
-  return lines.length ? `## 当前上下文\n${lines.join('\n')}` : '';
+  return lines.length ? `## 当前上下文\n${promptLines(lines)}` : '';
 }
 
 /**
- * 目录层整段：记忆存量 + 席位（按会话过滤）+ 任务 + 待处理。一轮不变，吃满前缀缓存。
- *
- * **装配期可以知道"我是谁"**：真机实测 `systemPrompt.section({text})` 的 thunk 收一个
- * `context`，`context.agent.session.id` 就是当前会话（`sectionArgs.argc = 1`、
- * `firstKeys = [agent, scope, signal, modelSelection, toolSet]`）。所以这一层能说"我的"。
- *
- * 但**只在真的绑上了席位时**才叫「我的」：
- * - 绑定了 → `## 我的席位`（一行）+「另有 N 个未展开」+ `## 我的任务`
- * - 没绑定 → `## 我的席位`（一句"未绑定"）+ `## 组织席位（全部活跃席位）`
- * 两种分支下"我的"都名副其实，不会出现"把别人的算成我的"。
- *
- * 同步、零 await、零文件 IO：按绑定席位做有限次索引/主键点查，不扫描记忆正文。
+ * 自动提示只展示当前范围。组织全景由 org 与 status 主动查询。
+ * 记忆模式仍遵循已有绑定，但不装配工单、组织名册或技能状态。
  *
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {{knownPosts?:Set<string>, hasSkills?:boolean, sessionId?:string|null, isRoot?:boolean,
- *   projectHint?:string|null, query?:string, isSessionLive?:(sessionId:string)=>boolean|undefined}} [opts]
+ *   memoryOnly?:boolean, projectHint?:string|null, query?:string, isSessionLive?:(sessionId:string)=>boolean|undefined}} [opts]
  * @returns {string}
  */
 export function sessionBlock(db, opts = {}) {
-  const rows = catalog(db);
   const sessionId = typeof opts.sessionId === 'string' && opts.sessionId ? opts.sessionId : null;
   // 本会话绑定的**全部**活跃席位（不是只取一个）：席位展示可折叠，任务不能折叠。
   // 取不到会话 id / 没绑 / 绑了但席位已归档 → 都走"未绑定"分支，**不许抛**
@@ -803,47 +783,35 @@ export function sessionBlock(db, opts = {}) {
   }
   const { seatIds: mySeatIds, currentProject: projectHint } = scope;
 
-  // 存量和钉住项与普通 recall 共用当前席位视角，工单仍取全部绑定席位。
-  // 未绑定的根会话 Lead 用组织级全视角；
-  // 未绑定的子会话仍退回全量目录并明写默认不可取，不继承 Lead 权限。
-  // 可见集统一复用 viewerScopes，项目、规范/旧席位 scope 与岗位不再各拼一份。
-  const visible = mySeatIds.length
-    ? new Set(viewerScopes(db, { member: mySeatIds[0], projects: [projectHint] })
-      .map((s) => scopeKey(s.kind, s.id)))
-    : opts.isRoot === true
-      ? new Set(viewerScopes(db, { member: 'lead', lead: true }).map((s) => scopeKey(s.kind, s.id)))
-      : null;
-  const shown = visible ? rows.filter((r) => visible.has(r.scope)) : rows;
-  const memory = shown.length
-    ? (mySeatIds.length
-      ? `## 记忆存量（我能取回的）\n${shown.map((r) => `${r.scope}(${r.n})`).join(' · ')}`
-      : opts.isRoot === true
-        ? `## 记忆存量（Lead 全组织视角）\n${shown.map((r) => `${r.scope}(${r.n})`).join(' · ')}`
-        : `## 记忆存量（全部 scope）\n${shown.map((r) => `${r.scope}(${r.n})`).join(' · ')}\n（本会话未绑席位：这些默认不可见，要取先 \`org bind\`）`)
-    : '';
-
-  const seatsAll = seatStatus(db, opts);
-
-  const mine = mySeatIds.length ? seatsAll.find((s) => s.seatId === mySeatIds[0]) : undefined;
-  let seatText;
-  let tasks;
-  if (mine) {
-    seatText = renderMySeat(mine, seatsAll.length);
-    try { tasks = renderMyTasks(db, mySeatIds); } catch { /* 任务不可用时保留目录其余部分 */ }
-  } else {
-    seatText = [
-      '## 我的席位',
-      '本会话未绑定席位（执行 org bind 认领）',
-      renderSeats(seatsAll),
-    ].filter(Boolean).join('\n\n');
-  }
-
-  const current = currentContextBlock(db, { projectHint, visible, scope, shownIds: tasks?.ids ?? [] });
-  const pending = renderPending(db);
+  // 主动读取的权限可以更宽，自动提示不借用 Lead 的全组织视角。
+  const scopes = viewerScopes(db, { member: mySeatIds[0], projects: projectHint ? [projectHint] : [] });
+  const visible = new Set(scopes.map(({ kind, id }) => scopeKey(kind, id)));
   const prefs = renderPreferences(db, projectHint);
   const docPending = sessionId ? renderDocCandidates(db, sessionId) : '';
   const titles = turnHeadlines(db, { query: opts.query, projectHint, isRoot: opts.isRoot && !mySeatIds.length });
-  return [current, prefs, memory, seatText, tasks?.text, pending, docPending, titles].filter(Boolean).join('\n\n');
+  // 记忆模式保留钉住、偏好、相关标题及档案提醒。无关席位和工单不参与提示装配。
+  if (opts.memoryOnly) {
+    const pins = currentContextBlock(db, { visible });
+    return [pins, prefs, docPending, titles].filter(Boolean).join('\n\n');
+  }
+  const shown = catalog(db).filter((row) => visible.has(row.scope));
+  const memory = shown.length
+    ? promptLines(['## 记忆存量（当前范围）', shown.map((r) => `${r.scope}(${r.n})`).join(' · ')])
+    : '';
+
+  const seats = projectHint ? seatStatus(db, { ...opts, project: projectHint }) : [];
+  const mine = seats.find((s) => s.seatId === mySeatIds[0]);
+  const seatText = mine ? renderMySeat(mine, seats.length) : [
+    '## 我的席位',
+    '本会话未绑定席位，需要协作时用 org list 查看、org bind 认领。',
+    renderSeats(seats, true),
+  ].filter(Boolean).join('\n');
+  let tasks;
+  if (mySeatIds.length) {
+    try { tasks = renderMyTasks(db, mySeatIds); } catch { /* 任务不可用时保留目录其余部分 */ }
+  }
+  const current = currentContextBlock(db, { projectHint, visible, scope, shownIds: tasks?.ids ?? [] });
+  return [current, prefs, memory, seatText, tasks?.text, docPending, titles].filter(Boolean).join('\n\n');
 }
 
 /**
@@ -881,7 +849,7 @@ function renderPreferences(db, projectHint) {
       ORDER BY pinned DESC, updated_at DESC LIMIT 8
     `).all(projectHint ?? '');
     if (!rows.length) return '';
-    return ['## 你的偏好', ...rows.map((r) => `- ${r.title}`)].join('\n');
+    return promptLines(['## 你的偏好', ...rows.map((r) => `- ${r.title}`)]);
   } catch {
     return '';
   }

@@ -607,3 +607,25 @@ test('R2：按 ids 显式读取未传 limit 时取全；截断不把真实 id �
       'missing 只看截断前真实存在且可见的候选：截断的可见 id 与 denied 都不混入');
   } finally { db.close(); }
 });
+
+test('跨会话取回保留记录时刻、适用条件、反例和步骤，命中时间不冒充写入时间', (t) => {
+  const db = fresh();
+  t.after(() => db.close());
+  const now = Date.UTC(2024, 5, 3, 17, 38);
+  const { id } = add(db, {
+    kind: 'method', title: '交接时检查灯箱', now, outcome: 'failure',
+    precondition: '仅旧式面板', exception: '跳过校准中的灯箱', steps: ['比对铭牌', '  ', '复核读数'],
+  });
+  for (const params of [{ query: '灯箱' }, { ids: [id] }]) {
+    const [item] = recall(db, { ...params, viewer: { lead: true } }).items;
+    assert.equal(item.recordedAt, new Date(now).toISOString());
+    assert.equal(item.precondition, '仅旧式面板');
+    assert.equal(item.exception, '跳过校准中的灯箱');
+    assert.equal(item.outcome, 'failure');
+    assert.deepEqual(item.steps, ['比对铭牌', '复核读数']);
+  }
+  db.prepare('UPDATE b_items SET steps = ?, updated_at = ? WHERE id = ?').run('[', now + 1, id);
+  const [legacy] = recall(db, { ids: [id] }).items;
+  assert.equal(legacy.updatedAt, new Date(now + 1).toISOString());
+  assert.equal('steps' in legacy, false, '损坏的历史字段不产生操作步骤');
+});

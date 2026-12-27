@@ -77,7 +77,7 @@ function boot(opts = {}) {
   else delete process.env.MIND_POSTS_DIR;
   const host = fakeHost(opts.services ?? {});
   if (opts.include) host.ctx.tools.include = opts.include;
-  apply(host.ctx);
+  apply(host.ctx, { mode: opts.mode });
   bootedHosts.push(host);
   // 壳：`dbFile` 是这次装配实际用的库文件（`:memory:` 时不可另开连接，用例按需换成文件库）
   return { ...host, dbFile: opts.db ?? ':memory:' };
@@ -96,7 +96,7 @@ afterAllTests(async () => {
 const settle = () => new Promise((r) => setTimeout(r, 15));
 
 /** 只用于需要真实根 Lead 的生产入口夹具；submit/bind 的缺会话反例仍显式传 {}。 */
-const rootCaller = (id) => ({ agent: { session: { id, header: {} } } });
+const rootCaller = (id, cwd) => ({ agent: { session: { id, header: { cwd } } } });
 const ROOT_LEAD = rootCaller('session-fixture-root-lead');
 
 /** 造一张合法的岗位卡（格式与 members/_template.md 同构）。 */
@@ -439,7 +439,7 @@ test('生产入口：讨论子代理首条任务入队即装只读 guard，普�
 
 test('生产入口：recall 工具把 MATURITY_WEIGHT 传下去了（以前它只在优先级测试里被读，从未作用于任何真实路径）', async () => {
   const h = boot();
-  const mk = (title, extra = {}) => h.tools.get('remember').execute(single(title, { scope: 'seat:lead', ...extra }), {});
+  const mk = (title, extra = {}) => h.tools.get('remember').execute(single(title, { scope: 'seat:lead', ...extra }), ROOT_LEAD);
   const e1 = (await mk('观察一：降低回滚率的做法', { outcome: 'success' })).id;
   const e2 = (await mk('观察二：告警提前的信号', { outcome: 'success' })).id;
   // 一条结论级（两条 supports 边）+ 6 条观察级填充，全部落在本会话可见的 seat:lead
@@ -598,6 +598,7 @@ test('【生产入口】常驻工作流闸 mind:workflow：根会话可见、子
   assert.match(t, /默认派活/, '派活是默认线');
   assert.match(t, /M0 闸/, '自己做必须走 M0 闸');
   assert.match(t, /缺人 \/ 缺技能 \/ 席位没 ready 不是自己上的理由/, '缺人不是单干的理由');
+  assert.match(t, /work_plan.{0,10}计划账本.*intent.{0,10}项目工作单/);
   assert.match(t, /先记账再动手/);
   assert.match(t, /禁止/, '必须把「跳过路由直接自己下场」列为反模式');
   assert.match(t, /我可以接着做/, '要点名边界滑移：给了方案后顺势提出自己执行');
@@ -623,7 +624,7 @@ test('记住 → 召回 走工具面能跑通', async () => {
     evidence: '用 pnpm，不用 npm',
     ifWrong: '我就会去跑 npm install，装错依赖',
     supports: [],
-  }, {});
+  }, ROOT_LEAD);
   assert.equal(rem.ok, true);
   assert.equal(rem.trust, 'A');
 
@@ -925,15 +926,16 @@ test('session/event 能把 mind/* 事件折进索引（按 id 可回读）', asy
   assert.equal(r.items[0].trust, 'A');
 });
 
-test('【生产入口·二级可达性】seat-opened 事件真的建出席位，并进目录层', () => {
+test('【生产入口·二级可达性】seat-opened 事件可主动查询，未绑定时不自动展开', async () => {
   const h = boot();
   h.handlers.get('session/event')(
     { header: { id: 'sess-seat' } },
     { seq: 1, time: Date.now(), type: 'mind/seat-opened', data: { id: 'seat-x', postId: 'post-art', projectId: 'gameX' } },
   );
   const text = h.sections.find((s) => s.name === 'mind:catalog').text();
-  assert.match(text, /## 组织席位/, '席位段必须出现');
-  assert.match(text, /gameX\/seat-x/, '席位要在目录层里——一级可达性（code→state）管不到这一段');
+  assert.doesNotMatch(text, /组织席位|seat-x/);
+  const { seats } = await h.tools.get('org').execute({ action: 'list' }, ROOT_LEAD);
+  assert.ok(seats.some((s) => s.seatId === 'seat-x' && s.project === 'gameX'));
 });
 
 test('【生产入口·席位原语】open/archive 走工具面：落库、幂等、归档不删行', async () => {
@@ -952,10 +954,10 @@ test('【生产入口·席位原语】open/archive 走工具面：落库、幂�
   assert.equal((await org.execute({ action: 'open', seat_id: 's1', post_id: 'post-art', project_id: 'gameX' }, ROOT_LEAD)).ok, true);
   await org.execute({ action: 'open', seat_id: 's1', post_id: 'post-art', project_id: 'gameX' }, ROOT_LEAD);   // 幂等
   assert.equal(seatCount(), 1, '同一席位开两次 → 仍 1 行');
-  assert.match(h.sections.find((s) => s.name === 'mind:catalog').text(), /gameX\/s1/, '席位要进目录层');
+  assert.match(h.sections.find((s) => s.name === 'mind:catalog').text(rootCaller('lead', 'gameX')), /gameX\/s1/, '席位要进目录层');
 
   assert.equal((await org.execute({ action: 'archive', seat_id: 's1' }, ROOT_LEAD)).ok, true);
-  assert.ok(!/gameX\/s1/.test(h.sections.find((s) => s.name === 'mind:catalog').text()), '归档后目录层不再显示');
+  assert.ok(!/gameX\/s1/.test(h.sections.find((s) => s.name === 'mind:catalog').text(rootCaller('lead', 'gameX'))), '归档后目录层不再显示');
   const side = new DatabaseSync(dbFile);
   try { assert.equal(side.prepare("SELECT state FROM b_seats WHERE seat_id = 's1'").get().state, 'archived', '归档是改状态，不是删行'); } finally { side.close(); }
 });
@@ -1028,11 +1030,11 @@ test('【生产入口】remember 单条与批量 derivedFrom schema 都接受字
   const mixed = ['i_old', { id: 'i_new', polarity: 'supports' }];
   const one = await remember.execute(single('单条混合证据边', {
     kind: 'lesson', scope: 'seat:lead', derivedFrom: mixed,
-  }), {});
+  }), ROOT_LEAD);
   assert.equal(one.ok, true, `单条混合边被拒：${one.reason ?? ''}`);
   const batch = await remember.execute({
     items: [single('批量混合证据边', { kind: 'lesson', scope: 'seat:lead', derivedFrom: mixed })],
-  }, {});
+  }, ROOT_LEAD);
   assert.equal(batch.summary.added, 1, `批量混合边被拒：${JSON.stringify(batch.summary)}`);
 });
 
@@ -1056,13 +1058,13 @@ test('【生产入口】提示词教了"把两条观察收成一条结论"，且
 
   // ③ 提示词说的形状，maturity 必须认：照它写一遍，stage 得是 concluded。
   //    这条把"提示词"和"算成熟度的那段代码"绑在一起——任何一边改口径，这里都会红。
-  const e1 = (await h.tools.get('remember').execute(single('观察一：部署流程走灰度', { outcome: 'success' }), {})).id;
-  const e2 = (await h.tools.get('remember').execute(single('观察二：灰度期间告警提前', { outcome: 'success' }), {})).id;
+  const e1 = (await h.tools.get('remember').execute(single('观察一：部署流程走灰度', { outcome: 'success' }), ROOT_LEAD)).id;
+  const e2 = (await h.tools.get('remember').execute(single('观察二：灰度期间告警提前', { outcome: 'success' }), ROOT_LEAD)).id;
   const c = await h.tools.get('remember').execute(single('灰度是回滚风险的正解', {
     kind: 'lesson',
     scope: 'seat:lead',
     derivedFrom: [{ id: e1, polarity: 'supports' }, { id: e2, polarity: 'supports' }],
-  }), {});
+  }), ROOT_LEAD);
   assert.equal(c.ok, true, `结论条目没写进去：${c.reason ?? JSON.stringify(c)}`);
   const r = await h.tools.get('recall').execute({ ids: [c.id] }, { agent: { session: { id: 'lead', header: {} } } });
   assert.equal(r.items[0].stage, 'concluded', `照提示词写出来的条目必须升到结论级，实际 ${r.items[0].stage}`);
@@ -1074,7 +1076,7 @@ test('【生产入口】两段并存、互不覆盖：目录层一字不变', as
   await h.tools.get('remember').execute({
     kind: 'fact', title: '部署走灰度发布', sourceType: 'verified',
     evidence: '核对过', ifWrong: '行为会不同', supports: [],
-  });
+  }, ROOT_LEAD);
   const cat = h.sections.find((s) => s.name === 'mind:catalog');
   const ext = h.sections.find((s) => s.name === 'mind:extract');
   assert.ok(cat && ext, '两段都要在');
@@ -1115,7 +1117,7 @@ test('【生产入口】目录层现场探 skills 服务：后到的服务立刻
   let probes = 0;
   const orig = h.ctx.get;
   h.ctx.get = (k) => { if (k === 'skills') probes++; return orig.call(h.ctx, k); };
-  const cat = () => h.sections.find((s) => s.name === 'mind:catalog').text();
+  const cat = () => h.sections.find((s) => s.name === 'mind:catalog').text(rootCaller('lead', 'repos'));
 
   // 启动时没有 skills 服务 → 无从校验
   assert.match(cat(), /技能未校验（宿主无 skills 服务）/, '缺能力时要说"未校验"');
@@ -1270,7 +1272,7 @@ test('【生产入口】目录层必须自己声明「岗位校验未接入」�
     side.close();
 
     // 走**生产入口**：调用点只传 db，不传 knownPosts
-    const text = def.text();
+    const text = def.text(rootCaller('lead', 'gameX'));
     assert.equal(typeof text, 'string', '装配期必须同步返回字符串');
     assert.match(text, /gameX\/art/, '席位要出现');
     assert.match(text, /（岗位校验未接入：本轮只校验技能引用）/,
@@ -1312,7 +1314,7 @@ test('【生产入口】宿主没有 skills 服务时，目录层显示「—」
     const h = boot({ db: dbFile, postsDir });             // 假宿主没有 skills 服务
     await settle();
 
-    const text = h.sections.find((s) => s.name === 'mind:catalog').text();
+    const text = h.sections.find((s) => s.name === 'mind:catalog').text(rootCaller('lead', 'gameX'));
     assert.match(text, /—  技能未校验（宿主无 skills 服务）/, '无从校验必须显式区分');
     assert.ok(!text.includes('✅'), '不能假装就绪');
   } finally {
@@ -1366,7 +1368,7 @@ test('【生产入口·四态】有岗位卡与 skills 服务时：✅ / ? / ⚠
     side.prepare("UPDATE b_skill_refs SET checked_at = 0 WHERE seat_id = 'stale'").run();
     side.close();
 
-    const text = h.sections.find((s) => s.name === 'mind:catalog').text();
+    const text = h.sections.find((s) => s.name === 'mind:catalog').text(rootCaller('lead', 'gameX'));
     assert.match(text, /gameX\/ok\s+✅ 就绪/, '① 卡在、技能齐、已校验');
     assert.match(text, /gameX\/stale\s+\?\s+技能待复验（1 条）/, '② 校验过但过期，不许冒充就绪');
     assert.match(text, /gameX\/bad\s+⚠️ 不可用：缺少技能 `build-pipeline`/, '③ 卡里引用的技能不存在');
@@ -1383,7 +1385,7 @@ test('记忆工具的批量：逐条报，部分失败不回滚整批', async ()
   const remember = h.tools.get('remember');
 
   // 先放一条，让批量里的重复项走 merged
-  const first = await remember.execute(single('项目 gameX 用 pnpm 管理依赖'), {});
+  const first = await remember.execute(single('项目 gameX 用 pnpm 管理依赖'), ROOT_LEAD);
   assert.equal(first.ok, true);
 
   const out = await remember.execute({
@@ -1392,7 +1394,7 @@ test('记忆工具的批量：逐条报，部分失败不回滚整批', async ()
       { kind: 'fact', title: '项目 gameX 用 pnpm 管理依赖', sourceType: 'verified', evidence: '核对过', ifWrong: '这条若是错的，行为会不同', supports: [] },
       { kind: 'fact', title: '缺反事实的条目', sourceType: 'verified', evidence: '核对过', supports: [] },  // ← 缺 ifWrong
     ],
-  }, {});
+  }, ROOT_LEAD);
 
   assert.equal(out.results.length, 3, '每条都要有回执');
   assert.deepEqual(out.results.map((r) => r.ok), [true, true, false]);
@@ -1417,7 +1419,7 @@ test('【生产入口】批量全成功回执递归都是 lossless JSON', async 
         derivedFrom: [{ id: 'i_evidence', polarity: 'supports' }],
       }),
     ],
-  }, {});
+  }, ROOT_LEAD);
 
   assert.equal(out.summary.added, 2);
   assert.equal(out.results.length, 2);
@@ -1434,7 +1436,7 @@ test('【生产入口】批量部分失败与 conflict 回执仍是 lossless JSO
   const remember = h.tools.get('remember');
   const existing = await remember.execute(single('批量冲突回执目标', {
     scope: 'project:alpha', evidence: '原始证据', sourceRef: 'docs/original.md',
-  }), {});
+  }), ROOT_LEAD);
   const good = single('批量部分失败仍落库', { scope: 'project:alpha' });
   const bad = single('批量缺反事实候选', { scope: 'project:alpha' });
   delete bad.ifWrong;
@@ -1442,7 +1444,7 @@ test('【生产入口】批量部分失败与 conflict 回执仍是 lossless JSO
     scope: 'project:alpha', evidence: '不同证据', sourceRef: 'docs/conflict.md',
   });
 
-  const out = await remember.execute({ items: [good, bad, conflict] }, {});
+  const out = await remember.execute({ items: [good, bad, conflict] }, ROOT_LEAD);
   assertLosslessJson(out);
   assert.deepEqual(out.results.map((r) => [r.ok, r.action]), [
     [true, 'added'], [false, 'rejected'], [false, 'conflict'],
@@ -1476,7 +1478,7 @@ test('【生产入口】同标题按 project 与 kind 隔离，第二次写入�
       single(title, { scope: 'project:beta', evidence: '乙项目证据', sourceRef: 'beta.md', pinned: false }),
       single(title, { scope: 'project:alpha', kind: 'decision' }),
     ],
-  }, {});
+  }, ROOT_LEAD);
   assertLosslessJson(out);
   assert.deepEqual(out.results.map((r) => r.action), ['added', 'added', 'added']);
   assert.equal(new Set(out.results.map((r) => r.id)).size, 3);
@@ -1502,13 +1504,13 @@ test('【生产入口】同标题结论合并新证据边且重复提交幂等',
     supports: ['task-alpha'], derivedFrom: [{ id: 'i_a', polarity: 'supports' }],
   });
   try {
-    const first = await remember.execute(input, {});
+    const first = await remember.execute(input, ROOT_LEAD);
     const enriched = {
       ...input, pinned: true, supports: ['task-alpha', 'task-beta'],
       derivedFrom: [...input.derivedFrom, { id: 'i_b', polarity: 'supports' }],
     };
-    const second = await remember.execute(enriched, {});
-    const replay = await remember.execute(enriched, {});
+    const second = await remember.execute(enriched, ROOT_LEAD);
+    const replay = await remember.execute(enriched, ROOT_LEAD);
     assert.equal(first.action, 'added');
     assert.equal(second.action, 'merged', '带 derivedFrom 不能跳过查重');
     assert.equal(replay.action, 'merged');
@@ -1538,7 +1540,7 @@ test('批量里单条抛错也不炸整批（局部失败不连坐）', async ()
       null,
       { kind: 'fact', title: '正常条目', sourceType: 'verified', evidence: '核对过', ifWrong: '行为会不同', supports: [] },
     ],
-  }, {});
+  }, ROOT_LEAD);
   assert.equal(out.summary.total, 2);
   assert.equal(out.summary.rejected, 1);
   assert.equal(out.summary.added, 1, '后面那条照样写进去');
@@ -1546,7 +1548,7 @@ test('批量里单条抛错也不炸整批（局部失败不连坐）', async ()
 
 test('单条模式仍然兼容（返回形状没变）', async () => {
   const h = boot();
-  const r = await h.tools.get('remember').execute(single('单条写入的形状不变'), {});
+  const r = await h.tools.get('remember').execute(single('单条写入的形状不变'), ROOT_LEAD);
   assert.equal(r.ok, true);
   assert.equal(r.action, 'added');
   assert.ok(r.id);
@@ -1579,7 +1581,7 @@ test('【生产入口】事件流能写进一条没有 ifWrong 的条目（ifWro
   assert.equal(r.items[0].ifWrong, null, '落库后 if_wrong 是 NULL，不是空串');
 
   // 反过来：工具路径没传 ifWrong 必须被拒——两层的口径不同，这条断言把它钉住
-  const refused = await h.tools.get('remember').execute(single('工具路径缺反事实', { ifWrong: undefined }), {});
+  const refused = await h.tools.get('remember').execute(single('工具路径缺反事实', { ifWrong: undefined }), ROOT_LEAD);
   assert.equal(refused.ok, false);
   assert.match(refused.reason, /ifWrong/);
 });
@@ -1592,7 +1594,7 @@ test('批量 summary 里的 dropped 带 claim 前 40 字与原因（不只记数
       { kind: 'fact', title: longTitle, sourceType: 'verified', evidence: '核对过', supports: [] },
       { kind: 'fact', title: '正常的一条', sourceType: 'verified', evidence: '核对过', ifWrong: '行为会不同', supports: [] },
     ],
-  }, {});
+  }, ROOT_LEAD);
 
   assert.deepEqual(out.summary, {
     total: 2, added: 1, merged: 0, rejected: 1,
@@ -1604,7 +1606,7 @@ test('批量 summary 里的 dropped 带 claim 前 40 字与原因（不只记数
 test('同一 claim 提交三次都被拒：total 记 3 次提交，dropped 带 attempt 可去重', async () => {
   const h = boot();
   const bad = { kind: 'fact', title: '重复提交的同一条候选', sourceType: 'verified', evidence: '核对过', supports: [] };
-  const out = await h.tools.get('remember').execute({ items: [bad, bad, bad] }, {});
+  const out = await h.tools.get('remember').execute({ items: [bad, bad, bad] }, ROOT_LEAD);
 
   assert.equal(out.summary.total, 3, 'total 是**提交次数**，不是唯一候选数');
   assert.equal(out.summary.rejected, 3);
@@ -1620,10 +1622,10 @@ test('attempt 跨批次累计（不是批次内序号）：同一条连拒两次
   const remember = h.tools.get('remember');
   const bad = { kind: 'fact', title: '同一条被拒两次的候选', sourceType: 'verified', evidence: '核对过', supports: [] };
 
-  const first = await remember.execute({ items: [bad] }, {});
+  const first = await remember.execute({ items: [bad] }, ROOT_LEAD);
   assert.equal(first.summary.dropped[0].attempt, 1);
 
-  const second = await remember.execute({ items: [bad] }, {});
+  const second = await remember.execute({ items: [bad] }, ROOT_LEAD);
   assert.equal(second.summary.dropped[0].attempt, 2, '第二次调用要能认出这是同一个候选');
   assert.equal(second.summary.total, 1, 'total 仍是本次提交数');
 });
@@ -1634,8 +1636,8 @@ test('attempt 的键过归一化：多空格/大小写不同算同一条', async
   const a = { kind: 'fact', title: '项目 use PNPM 管理依赖', sourceType: 'verified', evidence: '核对过', supports: [] };
   const b = { kind: 'fact', title: '  项目  use  pnpm  管理依赖 ', sourceType: 'verified', evidence: '核对过', supports: [] };
 
-  assert.equal((await remember.execute({ items: [a] }, {})).summary.dropped[0].attempt, 1);
-  assert.equal((await remember.execute({ items: [b] }, {})).summary.dropped[0].attempt, 2,
+  assert.equal((await remember.execute({ items: [a] }, ROOT_LEAD)).summary.dropped[0].attempt, 1);
+  assert.equal((await remember.execute({ items: [b] }, ROOT_LEAD)).summary.dropped[0].attempt, 2,
     '归一化后是同一个候选，否则会低估重试次数');
 });
 
@@ -1643,22 +1645,22 @@ test('写成功会清掉该候选的拒绝计数（再失败从 1 开始）', as
   const h = boot();
   const remember = h.tools.get('remember');
   const bad = { kind: 'fact', title: '先被拒后写成的候选', sourceType: 'verified', evidence: '核对过', supports: [] };
-  assert.equal((await remember.execute({ items: [bad] }, {})).summary.dropped[0].attempt, 1);
+  assert.equal((await remember.execute({ items: [bad] }, ROOT_LEAD)).summary.dropped[0].attempt, 1);
 
   const good = { ...bad, ifWrong: '行为会不同' };
-  assert.equal((await remember.execute({ items: [good] }, {})).summary.added, 1);
+  assert.equal((await remember.execute({ items: [good] }, ROOT_LEAD)).summary.added, 1);
 
-  const again = await remember.execute({ items: [bad] }, {});
+  const again = await remember.execute({ items: [bad] }, ROOT_LEAD);
   assert.equal(again.summary.dropped[0].attempt, 1, '写成之后重新计数');
 });
 
 test('拒绝计数是会话内状态：新实例重新开始（重启归零是设计）', async () => {
   const bad = { kind: 'fact', title: '跨实例的候选', sourceType: 'verified', evidence: '核对过', supports: [] };
   const h1 = boot();
-  assert.equal((await h1.tools.get('remember').execute({ items: [bad] }, {})).summary.dropped[0].attempt, 1);
+  assert.equal((await h1.tools.get('remember').execute({ items: [bad] }, ROOT_LEAD)).summary.dropped[0].attempt, 1);
 
   const h2 = boot();                       // 新实例 = 新会话
-  assert.equal((await h2.tools.get('remember').execute({ items: [bad] }, {})).summary.dropped[0].attempt, 1,
+  assert.equal((await h2.tools.get('remember').execute({ items: [bad] }, ROOT_LEAD)).summary.dropped[0].attempt, 1,
     '会话内状态，重启归零——那是设计不是缺陷');
 });
 
@@ -1688,7 +1690,7 @@ test('【生产入口·判据4】posts 目录不存在 → 全部席位「未校
 
     const def = h.sections.find((s) => s.name === 'mind:catalog');
     assert.doesNotThrow(() => def.text(), '目录不存在不许崩');
-    const text = def.text();
+    const text = def.text(rootCaller('lead', 'gameX'));
     assert.match(text, /—  未接入岗位卡（posts 目录不存在）/);
     assert.ok(!text.includes('✅'), '不能假装就绪');
     assert.ok(!text.includes('⚠️'), '也不许判死');
@@ -1752,6 +1754,33 @@ test('【生产入口·v7】同 post 跨项目可见；不同 post 不可见', a
   }
 });
 
+
+test('账本与工作单分别查询，空列表不证明另一类记录不存在', async () => {
+  const { tools } = boot();
+  const plans = tools.get('work_plan');
+  const tasks = tools.get('intent');
+  const list = (tool) => tool.execute({ action: 'list' }, ROOT_LEAD);
+  const task = await tasks.execute({ action: 'open', title: '校对', criteria: '通过校验' }, ROOT_LEAD);
+  assert.ok(task.ok);
+  const empty = await list(plans);
+  assert.deepEqual(empty.plans, []);
+  assert.match(empty.note, /不能据此补建/);
+  const plan = await plans.execute({
+    action: 'plan', goal: '校对',
+    slices: [{ title: '核对标题', route: 'self', m0Reason: '单行修订可独立核实' }],
+  }, ROOT_LEAD);
+  assert.ok(plan.ok, plan.reason);
+  const filtered = await tasks.execute({ action: 'list', state: 'done' }, ROOT_LEAD);
+  assert.deepEqual(filtered.intents, []);
+  assert.equal(filtered.note, empty.note);
+  for (const [tool, field] of [[plans, 'plans'], [tasks, 'intents']]) {
+    const result = await list(tool);
+    assert.equal(result[field].length, 1);
+    assert.equal(result.note, undefined);
+    assert.match(tool.description, /计划账本/);
+    assert.match(tool.description, /项目工作单/);
+  }
+});
 
 test('【生产入口】intent open：缺 criteria 拒（写不出"怎样算完成"就不许开）', async () => {
   const h = boot();
@@ -2019,9 +2048,9 @@ test('【生产入口】remember 能钉住：用户说"别忘"的条目会出现
   const h = boot({ db: join(createTempDir('mind-pin-'), 'idx.db') });
   const hit = await h.tools.get('remember').execute(single('这条是用户要求永远记住的', {
     scope: 'seat:lead', pinned: true,
-  }), {});
+  }), ROOT_LEAD);
   assert.equal(hit.ok, true);
-  const plain = await h.tools.get('remember').execute(single('这条是普通记录', { scope: 'seat:lead' }), {});
+  const plain = await h.tools.get('remember').execute(single('这条是普通记录', { scope: 'seat:lead' }), ROOT_LEAD);
 
   const side = new DatabaseSync(h.dbFile);
   try {
@@ -2041,7 +2070,7 @@ test('【生产入口】pinned 只认严格 true：字符串 "false" / "true" / 
   for (const v of cases) {
     const r = await h.tools.get('remember').execute(single(`钉住取值测试-${String(v)}`, {
       scope: 'seat:lead', ...(v === undefined ? {} : { pinned: v }),
-    }), {});
+    }), ROOT_LEAD);
     assert.equal(r.ok, true, `写不进去：${String(v)}`);
   }
   const side = new DatabaseSync(h.dbFile);
@@ -2058,7 +2087,7 @@ test('【生产入口】批量写入也认 pinned：一条批量里钉住的那�
       { kind: 'fact', title: '批量里的普通条', sourceType: 'verified', evidence: '核对过', ifWrong: '行为会不同', supports: [], scope: 'seat:lead' },
       { kind: 'fact', title: '批量里的钉住条', sourceType: 'verified', evidence: '核对过', ifWrong: '行为会不同', supports: [], scope: 'seat:lead', pinned: true },
     ],
-  }, {});
+  }, ROOT_LEAD);
   assert.equal(r.summary.added, 2);
   const side = new DatabaseSync(h.dbFile);
   try {
@@ -2087,19 +2116,19 @@ test('绑了席位的会话：记忆存量只列"我能取回的"（与本会话
   await mk('本席位的一条', 'seat:art-p1');
 
   const block = h.sections.find((s) => s.name === 'mind:catalog').text({ agent: { session: { id: session } } });
-  assert.match(block, /记忆存量（我能取回的）/, '绑了席位就该给自己的视图');
+  assert.match(block, /记忆存量（当前范围）/, '绑了席位就该给自己的视图');
   assert.match(block, /project:repos\(1\)/);
   assert.match(block, /seat:art-p1\(1\)/);
   assert.doesNotMatch(block, /project:gameX/, '取不回的东西不许摆在"存量"里');
 });
 
-test('没绑席位的会话：退回全量，但必须明写"默认看不见"（不许让模型误以为能取回）', async () => {
+test('未绑定时不广播全量目录，根会话仍能主动检索', async () => {
   const h = boot();
-  await h.tools.get('remember').execute(single('没绑席位也能看见存量', { scope: 'project:gameX' }), {});
+  await h.tools.get('remember').execute(single('没绑席位也能看见存量', { scope: 'project:gameX' }), ROOT_LEAD);
   const block = h.sections.find((s) => s.name === 'mind:catalog').text({ agent: { session: { id: 'session-cat-2' } } });
-  assert.match(block, /记忆存量（全部 scope）/);
-  assert.match(block, /project:gameX/, '没绑席位时仍然给全量目录（让人知道有什么）');
-  assert.match(block, /默认不可见/, '但要说清楚这些取不回，别让它以为能调');
+  assert.doesNotMatch(block, /全部 scope|project:gameX/);
+  const result = await h.tools.get('recall').execute({ query: '看见存量' }, ROOT_LEAD);
+  assert.equal(result.items[0].title, '没绑席位也能看见存量');
   assert.match(block, /org bind/);
 });
 // ── 派活时把岗位卡的「身份核心 + 规则」带进首条消息 ──
@@ -2963,7 +2992,7 @@ test('【生产入口·判据3/5】岗位身份层：没有卡 → 不存在；�
 
     const h = boot({ db: dbFile, postsDir, services: { skills: { get: async () => undefined } } });
     await settle();
-    const text = h.sections.find((s) => s.name === 'mind:catalog').text();
+    const text = h.sections.find((s) => s.name === 'mind:catalog').text(rootCaller('lead', 'gameX'));
 
     await t.test('判据3：库里没有这张卡 → ⚠️ 岗位 `x` 不存在（规则①第一次真生效）', () => {
       assert.match(text, /⚠️ 不可用：岗位 `post-ghost` 不存在/, '没有卡 = 岗位不存在，不能再"未校验"');
@@ -3116,13 +3145,11 @@ test('【生产入口】目录层按会话过滤：绑定了才叫「我的」�
     assert.ok(!text.includes('productRef'), '任务段不给 result 正文');
   });
 
-  await t.test('未绑定：说清未绑定 + 列组织席位 + 不出现我的任务', () => {
+  await t.test('未绑定：提供主动查询入口，不自动列出岗位和任务', () => {
     const text = cat({ agent: { session: { id: 'session-nobody-9999' } } });
     assert.match(text, /## 我的席位/);
-    assert.match(text, /本会话未绑定席位（执行 org bind 认领）/);
-    assert.match(text, /## 组织席位（全部活跃席位）/);
-    assert.match(text, /gameX\/me-1/, '组织席位里能看到它');
-    assert.match(text, /gameX\/other-1/);
+    assert.match(text, /本会话未绑定席位.*org list.*org bind/);
+    assert.doesNotMatch(text, /组织席位|gameX\/me-1|gameX\/other-1/);
     assert.ok(!text.includes('## 我的任务'), '没绑定就没有"我的"任务可言');
   });
 
@@ -3146,6 +3173,7 @@ test('【生产入口】多席位绑定：第二个席位的任务不许静默�
   const org = h.tools.get('org');
   const intent = h.tools.get('intent');
   const cat = (sessionId) => h.sections.find((s) => s.name === 'mind:catalog').text({ agent: { session: { id: sessionId } } });
+  const pending = async () => (await h.tools.get('status').execute({}, ROOT_LEAD)).pending;
   // 旁路连接**只开一次**：这个测试有十几次读改，每次开关 SQLite 在 Windows 上要 ~5ms，
   // 累计能吃掉 100ms+（测试时长预算那条规矩）。用一条连接、结束时统一关。
   let side = null;
@@ -3224,7 +3252,7 @@ test('【生产入口】多席位绑定：第二个席位的任务不许静默�
       assert.equal((await org.execute({ action: 'archive', seat_id: 'sd' }, ROOT_LEAD)).ok, true, '验收完就能归档');
     });
 
-    await t.test('## 待处理：已交卷待验收自己露出来（全组织口径，最多列 2 个 id）', async () => {
+    await t.test('## 待处理：根会话主动查看待验收（全组织口径，最多列 2 个 id）', async () => {
       // 先把别的 submitted 收干净：这条只验"3 条时怎么显示"，不验别的用例留下的余数
       sql("UPDATE b_intents SET state='done' WHERE state='submitted'");
       const ids = [];
@@ -3234,7 +3262,8 @@ test('【生产入口】多席位绑定：第二个席位的任务不许静默�
         ids.push(r.id);
       }
       // 用一个**没绑席位**的会话看：验收是 Lead 的事，Lead 会话通常不绑席位
-      const text = cat('session-lead-0000');
+      assert.doesNotMatch(cat('session-lead-0000'), /已交卷待验收/);
+      const text = await pending();
       assert.match(text, /## 待处理/, '有东西待处理就要出现这一段');
       assert.match(text, /⏳ 3 条已交卷待验收（/);
       assert.match(text, new RegExp(`（${ids[0]}、${ids[1]} 等 3 条）`), '最多列 2 个 id + 总数');
@@ -3242,7 +3271,7 @@ test('【生产入口】多席位绑定：第二个席位的任务不许静默�
       assert.ok(!text.includes('⚠️'), '没有 orphan 时不许出现 ⚠️ 那行');
 
       sql("UPDATE b_intents SET state='done' WHERE state='submitted'");
-      assert.ok(!cat('session-lead-0000').includes('⏳'), '没有待验收的就不出现这一行（连 ⏳ 都不出现）');
+      assert.ok(!(await pending()).includes('⏳'), '没有待验收的就不出现这一行（连 ⏳ 都不出现）');
     });
 
     await t.test('主判据：可见 → intent close → 那行消失 → 席位可归档（三件串起来）', async () => {
@@ -3255,8 +3284,7 @@ test('【生产入口】多席位绑定：第二个席位的任务不许静默�
       assert.equal(submitted.ok, true, submitted.reason);
 
       // ① 可见
-      const lead = 'session-lead-0000';
-      assert.match(cat(lead), new RegExp(`⏳ 1 条已交卷待验收（${r.id}）`), 'submitted 必须自己露出来');
+      assert.match(await pending(), new RegExp(`⏳ 1 条已交卷待验收（${r.id}）`), '主动检查应列出待验收任务');
       // ② 归档闸此刻拦着
       assert.equal((await org.execute({ action: 'archive', seat_id: 'se' }, ROOT_LEAD)).ok, false, '有 submitted 就不许归档');
       // ③ 验收：submitted 唯一出口
@@ -3267,7 +3295,7 @@ test('【生产入口】多席位绑定：第二个席位的任务不许静默�
       assert.equal(rowC.state, 'done');
       assert.ok(Number(rowC.closed_at) > 0, 'closed_at 要落时刻');
       // ④ 那行消失
-      assert.ok(!cat(lead).includes('⏳'), '验收之后「待处理」那一行必须消失（灯要能关）');
+      assert.ok(!(await pending()).includes('⏳'), '验收之后「待处理」那一行必须消失（灯要能关）');
       // ⑤ 席位放行
       assert.equal((await org.execute({ action: 'archive', seat_id: 'se' }, ROOT_LEAD)).ok, true, '验收完就能归档');
     });
@@ -3563,4 +3591,237 @@ test('生产入口：org project_bootstrap 一步创建岗位卡+负责人席位
   }, ROOT_LEAD);
   assert.equal(bad.ok, false);
   assert.match(bad.reason, /尚未登记/);
+});
+
+test('两种模式共享同一份查证与引用规则，协作指令单独追加', () => {
+  const rules = (mode) => boot({ mode }).sections.find((s) => s.name === 'mind:extract').text();
+  const memory = rules('memory');
+  assert.match(memory, /材料足够.*直接答/);
+  assert.match(memory, /只读 recall/);
+  assert.match(memory, /当前接口.*历史行为/);
+  assert.match(memory, /本轮所需.*旧案例/);
+  assert.ok(rules('full').startsWith(memory + '\n'));
+});
+
+test('纯记忆只装配记忆与档案，工作流、岗位及组织操作保持关闭', async () => {
+  const routes = [], commands = [], skills = [];
+  const service = (list) => ({ register(def) { list.push(def); return () => {}; } });
+  const h = boot({ mode: 'memory', services: {
+    commands: service(commands), webServer: service(routes), skills: service(skills),
+  } });
+  assert.deepEqual([...h.tools.keys()].sort(), ['correct', 'document', 'forget', 'recall', 'remember']);
+  assert.deepEqual(h.sections.map((s) => s.name), ['mind:catalog', 'mind:extract']);
+  assert.deepEqual(skills.map((s) => s.name), ['mind-memory']);
+  for (const hint of [skills[0].content, h.sections[1].text()]) assert.match(hint, /scope.*\borg\b/);
+  assert.equal(commands.length, 0);
+  assert.equal(h.handlers.has('skills/change'), false);
+  assert.equal(h.handlers.has('agent/inbox/inserted'), true, '保留已有只读讨论的权限保护');
+  assert.doesNotMatch(h.sections[1].text() + skills[0].content, /work_plan|mind-org|mode: "continue"|report op=|路由闸/);
+  assert.deepEqual(routes.map((r) => r.path), ['/mind-board/snapshot']);
+  let data;
+  await routes[0].handler({ method: 'GET' }, { writeHead() {}, end(body) { data = JSON.parse(body); } });
+  assert.equal(data.mode, 'memory');
+  assert.equal(data.memory.totals.live, 0);
+  for (const key of ['now', 'discussion', 'people', 'skills', 'workflow']) assert.equal(key in data, false);
+});
+
+test('纯记忆可跨会话核实历史，提示含偏好和固定项，无工单或跨范围捷径', async () => {
+  const h = boot({ mode: 'memory' });
+  const author = rootCaller('author'), reader = rootCaller('reader');
+  const write = (title, opts) => h.tools.get('remember').execute(single(title, opts), author);
+  const one = await write('仪表校准先预热五分钟', { scope: 'org', body: '上次冷机基线偏移，须记录温度。' });
+  await write('优先列出误差范围', { kind: 'preference', sourceType: 'user-stated', scope: 'org' });
+  await write('记录调试条件', { pinned: true, scope: 'org' });
+  const text = () => h.sections[0].text(reader);
+  assert.doesNotMatch(text(), /席位|项目目标|待处理|未结任务|交接|可能相关/);
+  assert.match(text(), /优先列出误差范围/);
+  assert.match(text(), /记录调试条件/);
+  h.handlers.get('agent/inbox/claimed')({ ...reader, message: {
+    source: { kind: 'user' }, content: [{ type: 'text', text: '仪表校准' }],
+  } });
+  assert.match(text(), /仪表校准先预热五分钟/);
+  const recall = h.tools.get('recall');
+  assert.match((await recall.execute({ ids: [one.id] }, reader)).items[0].body, /冷机基线偏移/);
+  for (const arg of [{ mode: 'continue' }, { member: 'other' }, { cross_seat: true, reason: '测试' }]) {
+    assert.equal((await recall.execute(arg, reader)).ok, false);
+  }
+  assert.equal(recall.parameters.properties.member, undefined);
+  assert.equal(recall.parameters.properties.projectId, undefined);
+  assert.equal(recall.parameters.properties.cross_seat, undefined);
+  assert.doesNotMatch(JSON.stringify(recall.parameters), /continue/);
+  h.handlers.get('session/event')(reader.agent.session, { type: 'turn/end', seq: 2 });
+  assert.doesNotMatch(text(), /仪表校准先预热五分钟/);
+  const doc = h.tools.get('document');
+  const saved = await doc.execute({ op: 'write', title: '仪表规程', body: '先查上一班基线' }, author);
+  assert.equal((await doc.execute({ op: 'read', id: saved.id }, reader)).doc.body, '先查上一班基线');
+});
+
+test('读取历史档案时原文和引用提示分开，搜索及无权读取不附带提示', async () => {
+  for (const mode of ['full', 'memory']) {
+    const doc = boot({ mode }).tools.get('document');
+    const root = rootCaller('reviewer', 'alpha');
+    const body = '## 判据\n核实压力读数。\n\n## 原案\n由旧值班人照表复测。';
+    const saved = await doc.execute({ op: 'write', title: '仪表核验', scope: 'project:alpha', body }, root);
+    const input = { op: 'read', id: saved.id };
+    const read = await doc.execute(input, root);
+    assert.equal(read.doc.body, body);
+    assert.match(read.note, /历史证据.*本轮/);
+    assert.equal((await doc.execute({ op: 'search', query: '仪表' }, root)).note, undefined);
+    const child = { agent: { session: { id: 'reader', header: { cwd: 'beta', origin: 'subagent' } } } };
+    const denied = await doc.execute(input, child);
+    assert.equal(denied.ok, false);
+    assert.equal(denied.note, undefined);
+    assert.equal(denied.doc, undefined);
+  }
+});
+
+test('只有文档的项目：根会话可读回并检索，其他项目的子会话不可见', async () => {
+  for (const mode of ['full', 'memory']) {
+    const doc = boot({ mode }).tools.get('document');
+    const root = rootCaller('author', 'alpha');
+    const child = { agent: { session: { id: 'other', header: { cwd: 'alpha', origin: 'subagent' } } } };
+    const saved = await doc.execute({ op: 'write', title: '型材标准', scope: 'project:beta', body: '截面公差' }, root);
+    assert.ok(saved.ok);
+    const read = { op: 'read', id: saved.id };
+    assert.equal((await doc.execute(read, root)).doc.body, '截面公差');
+    assert.equal((await doc.execute(read, child)).ok, false);
+    for (const query of ['', '型材标准']) {
+      const request = { op: 'search', query };
+      assert.deepEqual((await doc.execute(request, root)).docs.map(d => d.id), [saved.id]);
+      assert.deepEqual((await doc.execute(request, child)).docs, []);
+    }
+  }
+});
+
+test('恢复完整模式时通过宿主会话的序号区间补齐交接', () => {
+  const db = join(createTempDir('mind-replay-'), 'idx.db');
+  const log = [
+    { seq: 0, type: 'user/message', data: { text: '说明' } },
+    { seq: 1, type: 'mind/handoff', data: { from: 'editor', to: 'author' } },
+    { seq: 2, type: 'turn/end' },
+  ];
+  const ranges = [];
+  const session = { id: 'live', snapshotEvents(from, to) {
+    ranges.push([from, to]);
+    return log.slice(from, to);
+  } };
+  const memory = boot({ db, mode: 'memory' });
+  memory.handlers.get('session/event')(session, log[1]);
+  const full = boot({ db });
+  const deliver = full.handlers.get('session/event');
+  deliver(session, log[2]);
+  deliver(session, log[2]);
+  assert.deepEqual(ranges, [[0, 1], [1, 2]]);
+  const check = new DatabaseSync(db, { readOnly: true });
+  try {
+    assert.equal(check.prepare("SELECT weight FROM b_edges WHERE kind='handoff'").get().weight, 1);
+    assert.equal(check.prepare('SELECT count(*) AS n FROM b_watermark').get().n, 1);
+  } finally { check.close(); }
+});
+
+test('显式禁止记录时两种模式都不留草稿，下一轮允许正常归档', async () => {
+  for (const mode of ['full', 'memory']) {
+    const h = boot({ mode });
+    const user = rootCaller('reader');
+    const emit = h.handlers.get('session/event');
+    let seq = 0;
+    const send = (type, data) => emit(user.agent.session, { type, seq: ++seq, data });
+    const list = async () => (await h.tools.get('document').execute({ op: 'candidates' }, user)).candidates;
+    send('user/message', { text: '请只读复盘这份内部方案，禁止记录。' });
+    send('session/title', { title: '内部草稿' });
+    send('assistant/message', { text: '内部验收标准和方案定稿' });
+    send('turn/end');
+    assert.deepEqual(await list(), []);
+    send('user/message', { text: '公开方案定稿' });
+    send('turn/end');
+    const [draft] = await list();
+    assert.match(draft.excerpt, /公开方案/);
+    assert.doesNotMatch(draft.title + draft.excerpt, /内部/);
+  }
+});
+
+test('完整模式已绑定席位切回记忆模式，指定项目只能在可见范围内筛选', async () => {
+  const db = join(createTempDir('mind-view-'), 'idx.db');
+  const full = boot({ db });
+  const reader = rootCaller('bound');
+  const org = (args) => full.tools.get('org').execute(args, reader);
+  const { id } = await full.tools.get('remember').execute(single('另一项目的基线', { scope: 'project:beta' }), ROOT_LEAD);
+  assert.ok((await org({ action: 'open', seat_id: 'qa', post_id: 'tester', project_id: 'alpha' })).ok);
+  assert.ok((await org({ action: 'bind', seat_id: 'qa' })).ok);
+  const memory = boot({ db, mode: 'memory' });
+  const recall = (args, who = reader) => memory.tools.get('recall').execute({ ids: [id], ...args }, who);
+  assert.deepEqual((await recall({})).items, []);
+  assert.equal((await recall({ projects: ['beta'] })).ok, false);
+  assert.equal((await recall({ projects: ['beta'] }, ROOT_LEAD)).items[0].id, id);
+});
+
+test('纯记忆和完整模式按插件实例隔离，误拼模式在分配资源前拒绝', () => {
+  const host = fakeHost();
+  assert.throws(() => apply(host.ctx, { mode: 'memo' }), /mode/);
+  assert.equal(host.effects.length, 0);
+  const small = boot({ mode: 'memory' });
+  const full = boot({ mode: 'full' });
+  assert.equal(full.tools.size, 15);
+  assert.ok(full.tools.get('work_plan'));
+  assert.equal(small.tools.has('work_plan'), false);
+  assert.ok(full.tools.get('recall').parameters.properties.mode.enum.includes('continue'));
+  assert.match(full.sections.at(-1).text(), /report op=node/);
+  assert.doesNotMatch(small.sections.at(-1).text(), /report op=node/);
+});
+
+test('同一个跨会话条目不能借更正、退役绕过可读范围', async () => {
+  for (const mode of ['full', 'memory']) {
+    const h = boot({ mode });
+    const child = { agent: { session: { id: 'worker', header: { origin: 'subagent', cwd: '/alpha' } } } };
+    const { id } = await h.tools.get('remember').execute(single('档案标注约束', { scope: 'project:beta' }), ROOT_LEAD);
+    assert.ok(id);
+    assert.equal((await h.tools.get('correct').execute({ ...single('错误覆盖'), id }, child)).ok, false);
+    assert.equal((await h.tools.get('forget').execute({ id }, child)).ok, false);
+    assert.equal((await h.tools.get('forget').execute({ id }, {})).ok, false);
+    assert.equal((await h.tools.get('forget').execute({ id }, ROOT_LEAD)).ok, true);
+  }
+});
+
+test('单写、批量及更正同样按宿主身份核准目标，拒绝时不合并、不取代', async () => {
+  for (const mode of ['full', 'memory']) {
+    const path = join(createTempDir('mind-editor-'), 'items.db');
+    const h = boot({ db: path, mode });
+    const caller = { agent: { session: { id: 'worker', header: { origin: 'subagent', cwd: '/alpha' } } } };
+    const remember = h.tools.get('remember');
+    const secret = single('另一项目批次规则', { scope: 'project:beta' });
+    const other = await remember.execute(secret, ROOT_LEAD);
+    const own = await remember.execute(single('本批次工序', { scope: 'project:alpha' }), caller);
+    assert.ok(other.id && own.id);
+    assert.equal((await remember.execute({ ...secret, pinned: true }, caller)).ok, false);
+    assert.equal((await remember.execute(secret, {})).ok, false);
+    const batch = await remember.execute({ items: [
+      single(secret.title, { scopeKind: 'project', scopeId: 'beta', pinned: true }),
+      single('抛光工位定期换水', { scope: 'project:alpha' }),
+    ] }, caller);
+    assert.deepEqual(batch.results.map((r) => r.ok), [false, true]);
+    assert.equal((await h.tools.get('correct').execute({ id: own.id, ...secret }, caller)).ok, false);
+    const db = new DatabaseSync(path, { readOnly: true });
+    try {
+      assert.equal(db.prepare('SELECT pinned FROM b_items WHERE id=?').get(other.id).pinned, 0);
+      assert.equal(db.prepare('SELECT state FROM b_items WHERE id=?').get(own.id).state, 'active');
+      assert.equal(db.prepare('SELECT count(*) AS n FROM b_items').get().n, 3);
+    } finally { db.close(); }
+  }
+});
+
+test('切为纯记忆后销毁会话，回收旧的活跃席位权限，其他绑定不动', () => {
+  const path = join(createTempDir('mind-release-'), 'seats.db');
+  const db = openIndex(path);
+  try {
+    const put = db.prepare("INSERT INTO b_seats(seat_id, post_id, project_id, roles, state, session_id, bound_at, created_at, updated_at) VALUES (?, 'tech', 'demo', '[]', ?, ?, 1, 1, 1)");
+    put.run('old', 'active', 'former');
+    put.run('current', 'active', 'live');
+    put.run('past', 'archived', 'former');
+    const h = boot({ db: path, mode: 'memory' });
+    h.handlers.get('agent/disposed')(rootCaller('former'));
+    const owner = (s) => db.prepare('SELECT session_id FROM b_seats WHERE seat_id=?').get(s).session_id;
+    assert.equal(owner('old'), null);
+    assert.equal(owner('current'), 'live');
+    assert.equal(owner('past'), 'former');
+  } finally { db.close(); }
 });

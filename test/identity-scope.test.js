@@ -29,7 +29,7 @@ test('席位视角同时使用规范 seat:<project>/<seat> 与旧短形式', () 
   } finally { db.close(); }
 });
 
-test('未绑根会话 Lead 与绑定席位使用各自一致的目录视角', () => {
+test('自动存量不继承根会话的跨项目主动查询权限', () => {
   const db = openIndex(':memory:');
   try {
     openSeat(db, { seat_id: 'art-p1', post_id: 'plugin-eng', project_id: 'repos' });
@@ -38,14 +38,12 @@ test('未绑根会话 Lead 与绑定席位使用各自一致的目录视角', ()
     remember(db, '岗位通用经验', 'post:plugin-eng');
 
     const lead = sessionBlock(db, { hasSkills: false, sessionId: 'root-lead', isRoot: true });
-    assert.match(lead, /Lead 全组织视角/);
-    assert.match(lead, /project:other\(1\)/);
-    assert.match(lead, /post:plugin-eng\(1\)/);
-    assert.doesNotMatch(lead, /这些默认不可见/);
+    assert.doesNotMatch(lead, /project:other|post:plugin-eng|project:repos/);
+    assert.match(lead, /org list/);
 
     bindSeat(db, { seat_id: 'art-p1', sessionId: 'root-lead' });
     const bound = sessionBlock(db, { hasSkills: false, sessionId: 'root-lead', isRoot: true });
-    assert.match(bound, /记忆存量（我能取回的）/);
+    assert.match(bound, /记忆存量（当前范围）/);
     assert.doesNotMatch(bound, /project:other/);
   } finally { db.close(); }
 });
@@ -62,7 +60,7 @@ test('目录层的“我能取回”与 recall 使用相同的项目、岗位和
     remember(db, '别的项目私有记忆', 'project:other');
 
     const text = sessionBlock(db, { hasSkills: false, sessionId: 'session-art' });
-    assert.match(text, /记忆存量（我能取回的）/);
+    assert.match(text, /记忆存量（当前范围）/);
     assert.match(text, /project:repos\(1\)/);
     assert.match(text, /post:plugin-eng\(1\)/);
     assert.match(text, /seat:repos\/art-p1\(1\)/);

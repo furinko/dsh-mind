@@ -9,9 +9,14 @@
  * @module mind/docs
  */
 import { randomUUID } from 'node:crypto';
-import { indexTerms, parseScope, scopeKey, selectQueryTerms, viewerScopes } from './db.js';
+import { indexTerms, parseScope, scopeKey, selectQueryTerms, viewerScopes, withTransaction } from './db.js';
 
 const TITLE_MAX = 200;
+
+// 根会话也能访问仅有文档、尚无记忆或席位的范围。指定项目或绑定席位后按实际视角过滤。
+function canAccessDoc(db, viewer, kind, id) {
+  return viewer?.lead === true || viewerScopes(db, viewer).some((s) => s.kind === kind && s.id === id);
+}
 
 /** 派生列的唯一一处实现（与 b_items 同口径：中文 bigram + 拉丁整词的检索串给 FTS5）。 */
 export function docSearchText(title, body) {
@@ -57,10 +62,10 @@ export function writeDoc(db, input = {}) {
   const sourceRef = normalizedSourceRef(input.sourceRef);
   const createOnly = input.createOnly === true;
 
-  return withDocTransaction(db, () => {
+  return withTransaction(db, () => {
     // 工具调用在查重前就要校验读域，避免同名覆盖不可见文档或泄露冲突信息。
     const { viewer } = input;
-    if (viewer && !viewer.lead && !viewerScopes(db, viewer).some(s => s.kind === scope.kind && s.id === scope.id)) {
+    if (viewer && !canAccessDoc(db, viewer, scope.kind, scope.id)) {
       throw new Error('当前会话不能写入该文档范围');
     }
     const now = input.now ?? Date.now();
@@ -127,36 +132,9 @@ function conflictResult(reason, ids) {
   return { ok: false, action: 'conflict', id: ids[0], existingIds: ids, reason };
 }
 
-let docSavepointSeq = 0;
-
-/**
- * 文档写入统一事务包装：调用方未开事务时 BEGIN IMMEDIATE；已在事务内时用 SAVEPOINT 嵌套，
- * 不提交也不回滚外层事务。抛错时只撤销本次包装内的改动。
- */
-function withDocTransaction(db, work) {
-  const nested = Boolean(db.isTransaction);
-  const savepoint = `mind_doc_tx_${++docSavepointSeq}`;
-  db.exec(nested ? `SAVEPOINT ${savepoint}` : 'BEGIN IMMEDIATE');
-  try {
-    const result = work();
-    db.exec(nested ? `RELEASE SAVEPOINT ${savepoint}` : 'COMMIT');
-    return result;
-  } catch (e) {
-    try {
-      if (nested) {
-        db.exec(`ROLLBACK TO SAVEPOINT ${savepoint}`);
-        db.exec(`RELEASE SAVEPOINT ${savepoint}`);
-      } else {
-        db.exec('ROLLBACK');
-      }
-    } catch { /* 保留原始异常 */ }
-    throw e;
-  }
-}
-
 /**
  * 覆盖旧版的唯一写入路径：旧版快照进修订表，再更新当前行（FTS 由触发器同步）。
- * 调用方必须在 withDocTransaction 内，且传入同一事务内读到的旧行。
+ * 调用方必须在 withTransaction 内，且传入同一事务内读到的旧行。
  */
 function applyDocRevision(db, old, next, editor, now) {
   const rev = db.prepare(`
@@ -183,7 +161,7 @@ export function updateDoc(db, input = {}) {
   const id = String(input.id ?? '').trim();
   if (!id) return { ok: false, reason: 'updateDoc 需要文档 id' };
   const sourceRef = normalizedSourceRef(input.sourceRef);
-  return withDocTransaction(db, () => {
+  return withTransaction(db, () => {
     const current = db.prepare('SELECT * FROM b_docs WHERE id = ?').get(id);
     if (!current) return { ok: false, reason: `文档不存在：${id}` };
     const title = input.title === undefined ? current.title : String(input.title ?? '').trim();
@@ -237,7 +215,7 @@ export function getDocRevision(db, { docId, revisionId } = {}) {
 
 /** 把某条历史版本恢复为当前版本（当前内容先入修订表，id/owner/scope 不变）。 */
 export function restoreDocRevision(db, { docId, revisionId, editor = 'lead', now } = {}) {
-  return withDocTransaction(db, () => {
+  return withTransaction(db, () => {
     const rev = getDocRevision(db, { docId, revisionId });
     if (!rev) return { ok: false, reason: `历史版本不存在：${revisionId}` };
     const r = updateDoc(db, { id: docId, title: rev.title, body: rev.body, sourceRef: rev.sourceRef, editor, now });
@@ -253,7 +231,7 @@ export function restoreDocRevision(db, { docId, revisionId, editor = 'lead', now
 export function deleteDoc(db, { id, editor = 'lead', now } = {}) {
   const docId = String(id ?? '').trim();
   if (!docId) return { ok: false, reason: 'deleteDoc 需要文档 id' };
-  return withDocTransaction(db, () => {
+  return withTransaction(db, () => {
     const row = db.prepare('SELECT * FROM b_docs WHERE id = ?').get(docId);
     if (!row) return { ok: false, reason: `文档不存在：${docId}` };
     const at = now ?? Date.now();
@@ -289,8 +267,8 @@ export function listDocs(db, { limit = 50 } = {}) {
  * @returns {{docs:Array<{id:string,title:string,scope:string,updatedAt:number,excerpt:string}>}}
  */
 export function searchDocs(db, { query = '', viewer = null, limit = 5 } = {}) {
-  const scopes = viewerScopes(db, viewer);
-  const cond = scopes.map(() => '(d.scope_kind = ? AND d.scope_id = ?)').join(' OR ');
+  const scopes = viewer?.lead === true ? [] : viewerScopes(db, viewer);
+  const cond = viewer?.lead === true ? '1' : scopes.map(() => '(d.scope_kind = ? AND d.scope_id = ?)').join(' OR ');
   const params = scopes.flatMap((s) => [s.kind, s.id]);
   const take = Math.max(1, Math.min(Number(limit) || 5, 20));
   const text = String(query ?? '').trim();
@@ -333,8 +311,7 @@ function toDoc(row) {
 export function getDoc(db, { id, viewer = null } = {}) {
   const row = db.prepare('SELECT * FROM b_docs WHERE id = ?').get(id);
   if (!row) return null;
-  const allowed = new Set(viewerScopes(db, viewer).map((s) => scopeKey(s.kind, s.id)));
-  if (!allowed.has(scopeKey(row.scope_kind, row.scope_id))) return null;
+  if (!canAccessDoc(db, viewer, row.scope_kind, row.scope_id)) return null;
   return {
     id: row.id,
     title: row.title,

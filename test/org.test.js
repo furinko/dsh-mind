@@ -9,7 +9,7 @@ import { openIndex, parseScope, rebuildOrphans, scopeKey, SCHEMA_VERSION, orphan
 import { memoryHealth } from '../src/health.js';
 import { write, setState } from '../src/memory.js';
 import { createTempDir } from './helpers/temp-dir.js';
-import { openSeat, archiveSeat, setSkillRefs, seatStatus, renderSeats, sessionBlock,
+import { openSeat, archiveSeat, setSkillRefs, seatStatus, renderSeats, renderPending, sessionBlock,
   markAllSkillRefsStale, refreshSkillRefs, noteSkillsSeen, SEAT_STATE_RANK, stateOf } from '../src/org.js';
 
 const fresh = () => openIndex(':memory:');
@@ -163,7 +163,7 @@ test('b_seats：按 project 查、按 post 查都走索引', () => {
   db.close();
 });
 
-test('席位拒绝装配时，目录层必须出现「不可用」行', () => {
+test('主动查看席位时必须列出不可用的原因', () => {
   const db = fresh();
   add(db, { title: '全局约定：提交前跑测试' });
   openSeat(db, { seat_id: 'art', post_id: 'post-art', project_id: 'gameX' });
@@ -171,12 +171,12 @@ test('席位拒绝装配时，目录层必须出现「不可用」行', () => {
   setSkillRefs(db, 'art', [{ name: 'draw', resolved: true }]);
   setSkillRefs(db, 'prog', [{ name: 'build-pipeline', resolved: false }]);
 
-  const block = sessionBlock(db, new Set(['post-art', 'post-prog']));
+  const block = renderSeats(seatStatus(db, { knownPosts: new Set(['post-art', 'post-prog']) }));
   assert.match(block, /## 组织席位/);
   assert.match(block, /gameX\/art\s+✅ 就绪/);
   assert.match(block, /gameX\/prog\s+⚠️ 不可用：缺少技能 `build-pipeline`/,
     '缺技能必须留痕，否则只是把静默降级换成了静默消失');
-  assert.match(block, /## 记忆存量/, '记忆存量段仍在');
+  assert.doesNotMatch(sessionBlock(db), /gameX|build-pipeline/);
 
   const status = seatStatus(db, new Set(['post-art', 'post-prog']));
   assert.deepEqual(status.map((s) => ({ id: s.seatId, ready: s.ready })), [
@@ -616,7 +616,7 @@ test('v6 → v7：b_vocab 拆两列并从 b_items 重算，逐 scope 计数不�
   }
 });
 
-test('无主 scope：写进去照样成功，但目录层「## 待处理」必须自己露出来', async () => {
+test('无主 scope：写入成功，体检时列入待处理项', async () => {
   const db = fresh();
   // 前提：必须先"扫过一次" —— 未扫过时 b_posts 不可信，不该报 orphan（见下一条）
   const empty = createTempDir('mind-empty-');
@@ -630,7 +630,7 @@ test('无主 scope：写进去照样成功，但目录层「## 待处理」必�
     });
     assert.equal(w.ok, true, '不拒写：b_posts 是扫目录出来的派生数据');
 
-    const block = sessionBlock(db, { knownPosts: new Set() });
+    const block = renderPending(db);
     assert.match(block, /## 待处理/, '非空时必须有这一段');
     assert.match(block, /⚠️ 1 条经验挂在未登记的岗位上（岗位卡 art-laed）/);
     assert.deepEqual(orphans(db), [{ kind: 'post', id: 'art-laed', n: 1 }]);
@@ -651,7 +651,7 @@ test('## 待处理：待验收与无主岗位**各自独立成行**（处置动�
     // 一条已交卷待验收（直接插行：`intent submit` 走的是工具面，这里只验渲染）
     db.prepare(`INSERT INTO b_intents(id, title, criteria, state, created_at) VALUES ('t-9','待验收的活','判据','submitted',1)`).run();
 
-    const block = sessionBlock(db, { knownPosts: new Set() });
+    const block = renderPending(db);
     assert.match(block, /⏳ 1 条已交卷待验收（t-9）/, '待验收要自己一行');
     assert.match(block, /⚠️ 1 条经验挂在未登记的岗位上（岗位卡 art-laed）/, 'orphan 要自己一行');
     const lines = block.split('\n').filter((l) => l.startsWith('⏳') || l.startsWith('⚠️'));
@@ -673,7 +673,7 @@ test('无主 scope：同一岗位写 3 条显示 3（不是 3 行）；扫到卡
         evidence: '核对过', supports: [], ifWrong: '行为会不同', scope: 'post:ghost',
       });
     }
-    const block = sessionBlock(db);
+    const block = renderPending(db);
     assert.equal((block.match(/## 待处理/g) ?? []).length, 1, '只渲染一段，不是三条');
     assert.match(block, /⚠️ 3 条经验挂在未登记的岗位上（岗位卡 ghost）/);
 
@@ -701,7 +701,7 @@ test('无主 scope：同一岗位写 3 条显示 3（不是 3 行）；扫到卡
     assert.equal(orphans(db).find((o) => o.id === 'ghost'), undefined, '假 orphan 必须消失');
     assert.deepEqual(orphans(db).find((o) => o.id === 'still-unknown'), { kind: 'post', id: 'still-unknown', n: 1 },
       '真 orphan 保留，且条数按真实重算（1），不是累加值（2）');
-    assert.ok(sessionBlock(db).includes('## 待处理'), '还有真 orphan → 这一段仍在');
+    assert.ok(renderPending(db).includes('## 待处理'), '还有真 orphan → 这一段仍在');
   } finally {
     db.close();
   }
@@ -717,7 +717,7 @@ test('扫描状态不可信时不发 orphan 告警：truncate 之后 / dir_missi
       kind: 'lesson', title: 'truncate 之前的岗位经验', sourceType: 'verified',
       evidence: '核对过', supports: [], ifWrong: '行为会不同', scope: 'post:gone',
     });
-    assert.match(sessionBlock(db), /## 待处理/);
+    assert.match(renderPending(db), /## 待处理/);
 
     truncate(db);
     write(db, {
@@ -725,7 +725,7 @@ test('扫描状态不可信时不发 orphan 告警：truncate 之后 / dir_missi
       evidence: '核对过', supports: [], ifWrong: '行为会不同', scope: 'post:gone',
     });
     assert.equal(db.prepare('SELECT COUNT(*) AS n FROM b_items').get().n, 1, 'b_items 仍有那条 lesson');
-    assert.ok(!sessionBlock(db).includes('## 待处理'),
+    assert.ok(!renderPending(db).includes('## 待处理'),
       'truncate 清掉了扫描标记 → b_posts 不可信 → 不许报 orphan');
     // 仅在目录层和体检里隐藏告警还不够：写侧也不能把不可信的计数写到 b_orphan_scope。
     assert.deepEqual(orphans(db), [], '扫描标记不在 → 内部接口也不许编出无主岗位');
@@ -746,7 +746,7 @@ test('扫描状态不可信时不发 orphan 告警：truncate 之后 / dir_missi
       evidence: '核对过', supports: [], ifWrong: '行为会不同', scope: 'post:ghost2',
     });
     assert.deepEqual(orphans(db2), [], '目录不存在 → 岗位是否存在判不出，不许记账');
-    assert.ok(!sessionBlock(db2).includes('## 待处理'), '目录层同样不显示（等真扫到再决定）');
+    assert.ok(!renderPending(db2).includes('## 待处理'), '目录层同样不显示（等真扫到再决定）');
   } finally {
     db2.close();
   }
@@ -771,7 +771,7 @@ test('扫描状态不可信时：重建也不许把 post: 经验判成无主；�
   const row = orphans(db).find((o) => o.id === 'art-p1');
   assert.ok(row, '扫过之后仍然是真无主 → 必须判出来');
   assert.equal(row.n, 1);
-  assert.match(sessionBlock(db), /⚠️ 1 条经验挂在未登记的岗位上（岗位卡 art-p1）/);
+  assert.match(renderPending(db), /⚠️ 1 条经验挂在未登记的岗位上（岗位卡 art-p1）/);
   db.close();
 });
 
@@ -785,7 +785,7 @@ test('## 待处理：无主岗位那一行写明补的是**岗位卡**，不是�
       kind: 'lesson', title: '挂在 art-p1 岗位上的经验', sourceType: 'verified',
       evidence: '核对过', supports: [], ifWrong: '行为会不同', scope: 'post:art-p1',
     });
-    assert.match(sessionBlock(db), /⚠️ 1 条经验挂在未登记的岗位上（岗位卡 art-p1）/,
+    assert.match(renderPending(db), /⚠️ 1 条经验挂在未登记的岗位上（岗位卡 art-p1）/,
       '要让人一眼知道该补哪张卡');
   } finally {
     db.close();
@@ -803,7 +803,7 @@ test('无主岗位只数 live：活动条目全部改挂后，已被取代的历
         evidence: '核对过', supports: [], ifWrong: '行为会不同', scope: 'post:art-p1',
       });
     }
-    assert.match(sessionBlock(db), /⚠️ 3 条经验挂在未登记的岗位上（岗位卡 art-p1）/, '三条 live 时照报');
+    assert.match(renderPending(db), /⚠️ 3 条经验挂在未登记的岗位上（岗位卡 art-p1）/, '三条 live 时照报');
 
     // 把三条都"改挂别处"：旧行 superseded、新行进席位 scope（模拟 rescope）
     const ids = db.prepare("SELECT id FROM b_items WHERE scope_id = 'art-p1' AND state = 'active' ORDER BY id").all().map((r) => r.id);
@@ -817,7 +817,7 @@ test('无主岗位只数 live：活动条目全部改挂后，已被取代的历
 
     rebuildOrphans(db);
     assert.deepEqual(orphans(db), [], '死行不算无主——没有人需要去补一张卡给它们');
-    assert.ok(!sessionBlock(db).includes('挂在未登记的岗位上'), '目录层也不再报');
+    assert.ok(!renderPending(db).includes('挂在未登记的岗位上'), '目录层也不再报');
     assert.equal(memoryHealth(db).summary.orphans, 0, '体检同理');
   } finally {
     db.close();

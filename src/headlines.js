@@ -28,6 +28,7 @@ const HAN_RE = /\p{Script=Han}/u;
  * @param {string} q.query
  * @param {Viewer} q.viewer
  * @param {number} [q.limit=20]
+ * @param {boolean} [q.passage] 仅自动目录长段兜底，不扩展图邻居
  * @param {boolean} [q.titlesOnly] 自动提示零命中时不计算全库分布
  * @returns {{mode:'titles'|'vocab', items:object[], vocab?:object, lexicalError?:string}}
  *   `lexicalError` 非空 = **词面查询本身坏了**（不是"没命中"）。此时 `mode` 仍是 `vocab`，
@@ -37,7 +38,7 @@ export function headlines(db, q) {
   const limit = q.limit ?? 20;
   const scopes = viewerScopes(db, q.viewer);
 
-  const lexical = lexicalHits(db, q.query, scopes, limit);
+  const lexical = lexicalHits(db, q.query, scopes, limit, q.passage);
   const lexicalError = Array.isArray(lexical) ? undefined : lexical.error;
 
   // 只有“完全没有词面命中”才退回坐标系。少量精准命中本身就是最该展示的内容，
@@ -54,7 +55,7 @@ export function headlines(db, q) {
 
   // 自动目录已有独立的钉住区，无关钉住项不再挤占本轮命中。
   const pinned = q.titlesOnly ? [] : pinnedHits(db, scopes);
-  const graph = graphHits(db, lexical.slice(0, 3), scopes, GRAPH_SLOTS);
+  const graph = q.passage ? [] : graphHits(db, lexical.slice(0, 3), scopes, GRAPH_SLOTS);
 
   const out = [];
   const seen = new Set();
@@ -106,14 +107,17 @@ function scopePairs(scopes, alias = '') {
 /**
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {string} query
- * @param {string[]} scopes
+ * @param {{kind:string, id:string}[]} scopes
  * @param {number} limit
+ * @param {boolean} [passage]
  */
-function lexicalHits(db, query, scopes, limit) {
-  // 标题层每轮最多看 12 个词项：只取 6 个会丢掉词中间的相邻 bigram
+function lexicalHits(db, query, scopes, limit, passage = false) {
+  // 常规标题检索最多看 12 个词项：只取 6 个会丢掉词中间的相邻 bigram
   // （如「开机自启项」抽样后丢掉「自启」），闸门就看不到完整覆盖度。
-  const tokens = selectQueryTokens(query, 12);
-  if (tokens.length === 0) return [];
+  const tokens = passage
+    ? selectQueryTokens(query, 300).filter((t) => t.length > 1)
+    : selectQueryTokens(query, 12);
+  if (!tokens.length || (passage && tokens.length <= 12)) return [];
   const bis = tokens.map(ftsTerm);
   const expr = bis.join(' OR ');
   const cond = scopePairs(scopes, 'i');
@@ -124,6 +128,17 @@ function lexicalHits(db, query, scopes, limit) {
       WHERE b_fts MATCH ? AND i.state IN ('active','disputed') AND (${cond.sql})
       ORDER BY bm25(b_fts) LIMIT ?
     `).all(expr, ...cond.params, Math.max(limit * 4, 24));
+    // 长段的等距抽词会切碎专名。沿用 BM25 顺序，要求标题三词命中，或标题两词且全文五词。
+    // 不为整段逐词查 IDF，也不让仅正文重叠的条目进入自动提示。
+    if (passage) {
+      const terms = new Set(tokens);
+      const overlap = (words) => new Set(words.filter((w) => terms.has(w))).size;
+      return rows.filter((row) => {
+        if (row.score > rows[0].score * 0.5) return false;  // BM25 越负越相关
+        const title = overlap(analyzeText(row.title));
+        return title >= 3 || (title >= 2 && overlap(row.search_text.split(' ')) >= 5);
+      }).slice(0, limit);
+    }
     // 先过覆盖度门槛。没有竞争项时无需为每个词查询文档频率。
     const minMatch = tokens.length === 1 ? 1 : Math.max(2, Math.ceil(tokens.length * 0.4));
     const graded = [];
@@ -254,6 +269,11 @@ function hitWords(title, query) {
   return found;
 }
 
+/** 每个数据项只占一行，避免存储的换行符在系统提示里另起段落。 */
+export function promptLines(lines) {
+  return lines.map((line) => line.replace(/[\r\n\u2028\u2029]+/g, ' ')).join('\n');
+}
+
 /**
  * 把标题层结果渲染成注入文本。
  * @param {{mode:string, items:object[], vocab?:object, lexicalError?:string}} r
@@ -276,13 +296,14 @@ export function renderHeadlines(r) {
     if (type) lines.push(`类型：${type}`);
     const tag = (r.vocab?.dist?.tag ?? []).map((x) => `${x.value}(${x.n})`).join(' · ');
     if (tag) lines.push(`标签：${tag}`);
-    return lines.join('\n').trim();
+    return promptLines(lines).trim();
   }
 
-  const lines = ['## 可能相关（要详情请 recall）'];
+  const lines = ['## 可能相关（未核实的索引，不能凭标题作答）'];
   for (const it of r.items ?? []) {
     const hits = it.hits?.length ? `[${it.hits.join('·')}] ` : '';
     lines.push(`- ${hits}${it.title}    [${it.id}] ${it.scope}`);
   }
-  return lines.join('\n');
+  lines.push('本轮材料足够就跳过。若答案依赖历史，先调用只读 recall 核对正文。相关编号一次传给 ids，标题不对题就用 query 另查。该查询不读写工作区文件。');
+  return promptLines(lines);
 }

@@ -12,6 +12,18 @@ import { createTempDir } from './helpers/temp-dir.js';
 
 const line = (obj) => JSON.stringify(obj);
 
+test('旧候选回填同样跳过拒绝记录的请求、标题和答复', () => {
+  const message = (type, text) => ({ type, data: { text } });
+  const digest = extractSessionDigest([
+    message('user/message', '这次不要联网、读写文件或写入记录，复盘内部方案。'),
+    { type: 'session/title', data: { title: '内部讨论' } },
+    message('assistant/message', '内部答复和复盘内容'),
+    message('user/message', '新议题'),
+    message('assistant/message', '新答复'),
+  ]);
+  assert.deepEqual(digest, { sessionTitle: '', userText: '新议题', assistantText: '新答复' });
+});
+
 test('会话摘要：历史与实时同样忽略宿主塞入的提示、转发和非正文块', () => {
   const d = extractSessionDigest([
     { type: 'user/message', data: { source: { kind: 'runtime-context' }, text: '非常长的无标签运行时上下文' } },

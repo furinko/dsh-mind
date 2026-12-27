@@ -28,7 +28,7 @@ export const REMEMBER_FIELDS = [
   '- `evidence` 逐字摘录 ≤50 字，长定位放 `sourceRef`。',
   '- `ifWrong` 写明判断有误时会改变的具体行为。',
   '- `supports` 传关联任务 ID 数组，无关联也要传 []。',
-  '- `scope` 用 project:<项目>、post:<岗位> 或 seat:<项目>/<席位>。lesson 必须显式指定范围。',
+  '- `scope` 按适用面选 org（全局共享）、project:<项目>、post:<岗位> 或 seat:<项目>/<席位>。lesson 必须显式指定范围。',
 ].join('\n');
 
 /** 每张卡的正文。key = 技能名。 */
@@ -75,7 +75,7 @@ remember { kind: "lesson", title: "…", derivedFrom: [{ id: "i_a", polarity: "s
 
 ## 召回
 - **先理解用户意图，再决定是否检索**；普通闲聊或不需要历史时不调用，也可明确 \`recall { need: false }\`
-- 需要续接项目时用 \`recall { mode: "continue" }\`，取当前项目目标、交接摘要、下一步、未结任务和最近进度
+- 答案依赖历史时，核对当时记录和后续更正。区分历史、推断和当前状态。找不到时明确缺口，不编造依据。
 - 明确事实问题用 \`recall { query }\`；已知条目用 \`recall { ids: [...] }\` 取正文
 - 目录里的「可能相关」只列候选标题和命中词。需要精确值时核对原文、对象与版本，旧授权不能沿用
 - member/projects/ids 都受当前会话权限约束，不能靠显式参数越权

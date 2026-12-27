@@ -107,7 +107,9 @@ test('重扫：当前 agent 的预设、运行时、本机技能同一视图；�
 test('目录层按当前 Agent 取证：A/B 交替、未核验、子会话、失效及销毁都不借用共享结论', async t => {
   const x = host(t);
   assert.ok((await x.org(bootstrap)).ok);
-  const other = (id, header = {}) => ({ ...x.exec, agent: { id, session: { ...x.exec.agent.session, id, header } } });
+  x.exec.agent.session.header.cwd = project.project_id;
+  const other = (id, header = {}) => ({ ...x.exec, agent: { id, session: { ...x.exec.agent.session, id,
+    header: { cwd: project.project_id, ...header } } } });
   const b = other('other'), child = other('child', { origin: 'subagent' });
   assert.equal((await x.owner(b)).state, 'blocked');
   assert.match(x.catalog(), /fixture\/owner\s+✅ 就绪/);
@@ -115,7 +117,7 @@ test('目录层按当前 Agent 取证：A/B 交替、未核验、子会话、失
   assert.equal((await x.owner()).state, 'ready');
   assert.match(x.catalog(b), /缺少技能 `dsh-doc`/);
   assert.match(x.catalog(child), /技能待复验/);
-  assert.match(x.catalog({}), /技能待复验/);
+  assert.doesNotMatch(x.catalog({}), /fixture|就绪|技能待复验/, '无项目线索不自动展开席位');
   assert.equal((await x.owner(null)).state, 'pending', '无调用上下文不借上次根视图');
   assert.equal((await x.board()).now.projects[0].ownerReady, true);
   x.services.skills = { get: x.skills.get };

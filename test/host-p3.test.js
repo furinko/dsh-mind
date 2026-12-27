@@ -538,7 +538,7 @@ test('host-p3 静态不变式：raw ctx/agent.ctx/inbox 访问只在 src/host/**
   const indexSource = readSrc('index.js');
   const indexCode = stripComments(indexSource);
   assert.match(indexCode, /export const inject = \['tools', 'webServer'\];/);
-  assert.match(indexCode, /export function apply\(ctx\) \{\s*\n\s*const host = createHostAdapter\(ctx\);/);
+  assert.match(indexCode, /export function apply\(ctx, \{ mode = 'full' \} = \{\}\) \{\s*\n\s*const host = createHostAdapter\(ctx\);/);
   assert.equal((indexCode.match(/\bctx\b/g) ?? []).length, 2, 'index.js 代码里 ctx 只出现在 apply(ctx) 入参与 createHostAdapter(ctx)');
   const rawCtx = /\bctx\s*(?:\?\.|\.)\s*(?:get|on|inject|effect|tools|logger)\b/;
   const rawAgent = /\bagent\s*(?:\?\.|\.)\s*(?:ctx|inbox)\b/;
@@ -923,6 +923,9 @@ test('host-p3 生产入口：讨论只读 guard 安装/放行/拒绝/释放/失�
     effect(fn, label) { const entry = { label, cleanup: fn() }; firstAgentEffects.push(entry); return entry.cleanup; },
   };
   const child = { id: 'readonly-child', session: { id: 'readonly-child', header: { origin: 'subagent' } }, ctx: firstCtx };
+  const root = { session: { id: 'review', header: {} }, ctx: firstCtx };
+  inbox({ agent: root, message: dispatchMessage('review-copy', first.prompt) });
+  assert.equal(firstGuards.length, 0, '根会话引用旧派单不会变成只读讨论子代理');
   inbox({ agent: child, message: dispatchMessage('first-dispatch', first.prompt) });
   assert.equal(firstGuards.length, 1, '携带真实 discussion intent 的 child 安装一次 guard');
   assert.equal(firstGuards[0].tools, firstTools, 'guard 在目标 Agent 自己的 tools 上调用');

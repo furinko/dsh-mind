@@ -77,7 +77,7 @@ export function maturity(item, lookup) {
   if (losses * WIN_RATE_FLOOR > wins) return { stage: 'observed', because: 'insufficient' };
 
   return {
-    stage: hasSteps(item.steps) ? 'actionable' : 'concluded',
+    stage: readSteps(item.steps).length ? 'actionable' : 'concluded',
     because: 'ok',
   };
 }
@@ -173,16 +173,14 @@ function tallyEdges(edges, lookup) {
   return { wins, losses, neutrals, active: bySource.size };
 }
 
-/**
- * @param {string} [json]
- * @returns {boolean}
- */
-function hasSteps(json) {
+/** 旧数据可能缺少步骤或含损坏的 JSON。成熟度和返回正文用同一份定义。 */
+export function readSteps(json) {
+  if (!json) return [];
   try {
-    const steps = JSON.parse(json ?? '[]');
-    return Array.isArray(steps) && steps.length > 0;
+    const steps = JSON.parse(json);
+    return Array.isArray(steps) && steps.every((s) => typeof s === 'string') ? steps.filter((s) => s.trim()) : [];
   } catch {
-    return false;
+    return [];
   }
 }
 

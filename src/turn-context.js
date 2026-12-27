@@ -5,7 +5,7 @@
  * 于是它要么不查、要么乱查——标题层补的就是这一步。
  *
  * 为什么**不**全库取：Lead 会把别的项目的标题也拉进来，每轮 20 条纯噪声。
- * 有当前项目就只取「当前项目 + org」，没有才用 Lead 全视角。
+ * 自动检索只看当前项目与组织共用记录。其他项目由调用方按需主动查证。
  *
  * @module mind/turn-context
  */
@@ -15,6 +15,7 @@ import { stripQueryPayload } from './db.js';
 
 /** 标题层每轮最多几条。目录段本来就只有 ~100 字，标题再多就把预算吃掉了。 */
 export const TURN_TITLE_LIMIT = 8;
+const FALLBACK_LIMIT = 3;
 
 /**
  * 从一条 `user/message` 里取出**用户真正说的话**。
@@ -53,12 +54,8 @@ export function turnHeadlines(db, { query, projectHint = null, isRoot = false, l
   // 既没有项目线索、又不是根会话：没有可查的范围，不给（也不泄露别的项目的分布）
   if (!projectHint && !isRoot) return '';
 
-  // 有当前项目：收窄到「项目 + org」；没有：只有根会话才给全视角。
-  const viewer = projectHint
-    ? { projects: [projectHint] }
-    : { lead: true };
-
   try {
+    const viewer = { projects: projectHint ? [projectHint] : [] };
     // 整句优先，余量留给末段问题与开头主题。各段共用读域和相关性门槛。
     const lines = text.split('\n');
     const items = new Map();
@@ -68,6 +65,16 @@ export function turnHeadlines(db, { query, projectHint = null, isRoot = false, l
       if (result.lexicalError) return `⚠️ 标题检索暂不可用：${result.lexicalError}`;
       for (const item of result.items) items.set(item.id, item);
       if (items.size >= limit) break;
+    }
+    // 仅在常规检索未命中时补查末段问题。末段很短时，主题通常在开头。
+    if (!items.size) {
+      const last = lines.at(-1).trim();
+      const passage = last.length >= 24 ? last : lines[0].trim();
+      if (passage.length >= 24) {
+        const result = headlines(db, { query: passage, viewer, limit: Math.min(FALLBACK_LIMIT, limit), titlesOnly: true, passage: true });
+        if (result.lexicalError) return `⚠️ 标题检索暂不可用：${result.lexicalError}`;
+        if (result.items.length) return renderHeadlines(result);
+      }
     }
     return items.size ? renderHeadlines({ mode: 'titles', items: [...items.values()].slice(0, limit) }) : '';
   } catch (e) {

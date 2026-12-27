@@ -10,10 +10,13 @@ import { statSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { openIndex } from '../src/db.js';
 import { write } from '../src/memory.js';
+import { configureEmbedder, createEmbedder, resetEmbedRuntime } from '../src/embed.js';
 import { openSeat } from '../src/org.js';
 import { openProject } from '../src/projects.js';
 import { openIntent, setIntentBlocked } from '../src/intents.js';
 import { getDoc } from '../src/docs.js';
+import { proposeCandidate } from '../src/doc-candidates.js';
+import { executeBoardAction } from '../src/board-actions.js';
 import { boardSnapshot, registerBoardRoute, BOARD_PATH, BOARD_ACTION_PATH } from '../src/board.js';
 import { createHostAdapter } from '../src/host/index.js';
 import { createTempDir } from './helpers/temp-dir.js';
@@ -23,6 +26,51 @@ const boardOpts = (ctx, extra = {}) => {
   const host = createHostAdapter(ctx);
   return { registerRoutes: host.registerRoutes, getService: host.getService, ...extra };
 };
+
+test('向量故障只显示状态与待补计数，看板不探测服务、不回传故障原文', async (t) => {
+  const db = openIndex(':memory:');
+  t.after(() => { configureEmbedder(null); resetEmbedRuntime(); db.close(); });
+  const item = write(db, {
+    kind: 'fact', scope: 'org', sourceType: 'verified', supports: [],
+    title: '货架校验', evidence: '测过', ifWrong: '找不到零件',
+  });
+  assert.ok(item.ok, item.reason);
+  assert.equal(boardSnapshot(db).memory.embedding, undefined);
+  let calls = 0;
+  const provider = createEmbedder({
+    endpoint: 'https://private.invalid', model: 'internal-model',
+    fetchImpl: async () => {
+      if (++calls === 1) throw new Error('私有故障信息');
+      return { ok: true, json: async () => ({ data: [{ embedding: [1] }] }) };
+    },
+  });
+  configureEmbedder(provider);
+  await provider.embedOne('离线');
+  for (const memoryOnly of [true, false]) {
+    const snap = boardSnapshot(db, { memoryOnly });
+    assert.deepEqual(snap.memory.embedding, { failed: true, pending: 1 });
+    assert.doesNotMatch(JSON.stringify(snap), /私有故障信息|private\.invalid|internal-model/);
+  }
+  await provider.embedOne('恢复');
+  assert.equal(boardSnapshot(db).memory.embedding.failed, false);
+  assert.equal(calls, 2);
+});
+
+test('归档候选预览只从根会话认证动作读取，公开快照不带会话及原文', (t) => {
+  const db = openIndex(':memory:');
+  t.after(() => db.close());
+  const input = { sessionId: 'private-sid', title: '草稿私有标题', excerpt: '草稿私有原文', reason: '私有触发原因' };
+  const { id } = proposeCandidate(db, { ...input, now: 42 });
+  const snapshot = boardSnapshot(db);
+  assert.deepEqual(snapshot.docs.candidates.map((c) => ({ ...c })), [{ id, createdAt: 42 }]);
+  assert.doesNotMatch(JSON.stringify(snapshot), /private-sid|草稿私有|私有触发/);
+  const action = { action: 'doc_candidate_list' };
+  assert.equal(executeBoardAction(db, action).ok, false);
+  const agent = { session: { id: 'lead', header: {} } };
+  const result = executeBoardAction(db, action, { agent });
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.candidates, [{ ...input, id, createdAt: 42 }]);
+});
 
 test('快照：席位 / 任务 / 记忆三块都在，且不吐正文', () => {
   const db = openIndex(':memory:');

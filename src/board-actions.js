@@ -1,5 +1,5 @@
 /**
- * 心智看板的认证写操作（经宿主 commands Remote 调用，不开无鉴权 HTTP 路由）。
+ * 心智看板的认证读写操作（经宿主认证接口或命令调用）。
  *
  * 授权只读宿主注入的调用方身份（`args2.agent`），不接受输入自报。
  * 业务状态机全在各自模块：这里只收窄入口与错误形状，不复制第二套判定。
@@ -10,22 +10,13 @@ import { closeIntent, reopenIntent } from './intents.js';
 import { callerIsRoot, callerSessionId } from './host/caller.js';
 import { writeDoc, updateDoc, getDoc, searchDocs, listDocs, listDocRevisions, getDocRevision, restoreDocRevision, deleteDoc } from './docs.js';
 import { saveSkillDraft, getSkillDraft, deleteSkillDraft, exportDraft, listDrafts, importSkillFile } from './skill-mine.js';
-import { setCandidateStatus, prepareCandidate } from './doc-candidates.js';
+import { setCandidateStatus, prepareCandidate, listCandidates } from './doc-candidates.js';
 import { updatePostSkills } from './posts.js';
 import { setSeatSkillMounted } from './skill-mounts.js';
 import { liveReadiness, recomputeSeatSkillRefs } from './org.js';
 import { skillView } from './host/skill-view.js';
 
-function rootDocViewer(db) {
-  // 根 Lead 可以看到所有文档：把文档里出现过的 project scope 也并入 viewer，
-  // 避免“项目只存在于文档里、尚未登记 b_projects/b_seats”时读不到自己的文档。
-  let projects = [];
-  try {
-    projects = db.prepare("SELECT DISTINCT scope_id AS id FROM b_docs WHERE scope_kind = 'project'")
-      .all().map((r) => String(r.id));
-  } catch { /* 老库没有文档表 */ }
-  return { member: 'lead', lead: true, projects };
-}
+const rootDocViewer = { lead: true };
 
 /**
  * @param {import('node:sqlite').DatabaseSync} db
@@ -68,13 +59,13 @@ export function executeBoardAction(db, input = {}, args2 = {}, env = {}) {
     if (action === 'doc_list') {
       if (!caller.callerIsLead) return denied();
       const query = String(input.query ?? '').trim();
-      const docs = query ? searchDocs(db, { query, viewer: rootDocViewer(db), limit: input.limit ?? 20 }).docs : listDocs(db, { limit: input.limit ?? 50 });
+      const docs = query ? searchDocs(db, { query, viewer: rootDocViewer, limit: input.limit ?? 20 }).docs : listDocs(db, { limit: input.limit ?? 50 });
       return { ok: true, action, docs };
     }
     if (action === 'doc_get') {
       if (!caller.callerIsLead) return denied();
       if (!id) return { ok: false, action, reason: 'doc_get 需要 id' };
-      const doc = getDoc(db, { id, viewer: rootDocViewer(db) });
+      const doc = getDoc(db, { id, viewer: rootDocViewer });
       if (!doc) return { ok: false, action, id, reason: `文档不存在或不可见：${id}` };
       return { ok: true, action, doc, revisions: listDocRevisions(db, { docId: id, limit: 10 }) };
     }
@@ -122,6 +113,13 @@ export function executeBoardAction(db, input = {}, args2 = {}, env = {}) {
       } catch (e) {
         return { ok: false, action, id, reason: e?.message ?? String(e) };
       }
+    }
+    if (action === 'doc_candidate_list') {
+      if (!caller.callerIsLead) return denied();
+      const candidates = listCandidates(db, { limit: 20 }).map((c) => ({
+        ...c, title: c.title?.slice(0, 120), excerpt: c.excerpt?.slice(0, 151),
+      }));
+      return { ok: true, action, candidates };
     }
     if (action === 'doc_candidate_resolve') {
       if (!caller.callerIsLead) return denied();

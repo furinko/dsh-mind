@@ -79,21 +79,30 @@ export function textOfEvent(event) {
   return user ? stripReminders(raw) : raw.trim();
 }
 
+// 自动草稿是可选的。只认用户正文，跳过本轮请求、后续答复和自动标题，直到下一条真实请求。
+const SKIP_DRAFT = /只读|(?:不要|禁止|请勿|别|不得|无需)[^。！？；\n]{0,48}(?:记录|记住|归档|写入记忆)|\b(?:read[- ]only|(?:do not|don't) (?:save|record|remember|archive))\b/i;
+
+/** 实时计数与旧候选回填共用。返回此次参与计数的正文，忽略时返回空串。 */
+export function addToDigest(state, event, text = textOfEvent(event)) {
+  if (event?.type === 'user/message' && text) {
+    state.skipDraft = SKIP_DRAFT.test(text);
+    if (state.skipDraft) state.sessionTitle = '';
+  }
+  if (state.skipDraft) return '';
+  if (event?.type === 'session/title' && typeof event.data?.title === 'string' && event.data.title.trim()) {
+    state.sessionTitle = stripReminders(event.data.title);
+  }
+  if (!text) return '';
+  if (event.type === 'user/message' && text.length > state.userText.length) state.userText = text;
+  if (event.type === 'assistant/message' && text.length > state.assistantText.length) state.assistantText = text;
+  return text;
+}
+
 /** 从事件数组里取最新标题、最长用户请求、最长助手答复。 */
 export function extractSessionDigest(events = []) {
-  let sessionTitle = '';
-  let userText = '';
-  let assistantText = '';
-  for (const ev of events) {
-    if (!ev || typeof ev !== 'object') continue;
-    const data = ev.data ?? {};
-    if (ev.type === 'session/title' && typeof data.title === 'string' && data.title.trim()) {
-      sessionTitle = stripReminders(data.title);
-    }
-    const text = textOfEvent(ev);
-    if (ev.type === 'user/message' && text.length > userText.length) userText = text;
-    if (ev.type === 'assistant/message' && text.length > assistantText.length) assistantText = text;
-  }
+  const state = { sessionTitle: '', userText: '', assistantText: '' };
+  for (const event of events) addToDigest(state, event);
+  const { sessionTitle, userText, assistantText } = state;
   return { sessionTitle, userText, assistantText };
 }
 
