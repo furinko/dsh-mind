@@ -35,6 +35,8 @@ export const AUTHORITY_TABLES = Object.freeze([
   'b_work_plans',
   'b_work_slices',
   'b_work_route_events',
+  'b_commissions',
+  'b_commission_jobs',
 ]);
 
 const HELP = `用法：

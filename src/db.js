@@ -247,6 +247,27 @@ CREATE TABLE IF NOT EXISTS b_replay_pending (
 ) WITHOUT ROWID;
 `;
 
+// 总单记录 Lead 授权的席位范围。子单沿用 b_intents 和 b_attempts，复验单按轮独立留痕。
+const DDL_COMMISSIONS = `
+CREATE TABLE IF NOT EXISTS b_commissions (
+  intent_id TEXT PRIMARY KEY,
+  root_session_id TEXT NOT NULL,
+  owner_seat_id TEXT NOT NULL,
+  authors TEXT NOT NULL,
+  reviewer TEXT NOT NULL,
+  plan_id TEXT
+);
+CREATE TABLE IF NOT EXISTS b_commission_jobs (
+  intent_id TEXT PRIMARY KEY,
+  parent_id TEXT NOT NULL,
+  plan_id TEXT NOT NULL,
+  seat_id TEXT NOT NULL,
+  review_round INTEGER NOT NULL DEFAULT 0,
+  finding TEXT CHECK(finding IN ('done', 'rejected')),
+  UNIQUE(parent_id, plan_id, seat_id, review_round)
+);
+`;
+
 /**
  * 建"只靠 DDL、不走迁移梯子"的几张表。
  *
@@ -266,6 +287,7 @@ function ensureExtraTables(db) {
   db.exec(DDL_WORK_SLICES);
   db.exec(DDL_WORK_ROUTE_EVENTS);
   db.exec(DDL_REPLAY_PENDING);
+  db.exec(DDL_COMMISSIONS);
 }
 
 /** scope 的种类。`org` 全局；`project` 项目内；`seat` 席位私有；`post` 岗位级（跨项目）。 */
@@ -624,6 +646,7 @@ const ALL_TABLES = [
   'b_doc_revisions', 'b_seat_skill_overrides',
   // v26：Work Plan 路由账本（计划 / 切片 / 路由事件）
   'b_work_plans', 'b_work_slices', 'b_work_route_events',
+  'b_commissions', 'b_commission_jobs',
 ];
 
 /**
@@ -837,6 +860,7 @@ export const REQUIRED_SCHEMA_OBJECTS = [
   'table:b_items', 'table:b_vocab', 'table:b_edges', 'table:b_watermark', 'table:b_replay_pending', 'table:b_evolve',
   'table:b_fts',
   'table:b_intents', 'table:b_intent_team_links', 'table:b_attempts', 'table:b_projects',
+  'table:b_commissions', 'table:b_commission_jobs',
   'table:b_project_events', 'table:b_project_discussion',
   'table:b_seats', 'table:b_skill_refs', 'table:b_posts', 'table:b_orphan_scope',
   // v19–v23 的文档层与负信号（`b_docs_fts` 同样是虚拟表，shadow 表不列）

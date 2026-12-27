@@ -62,6 +62,8 @@ function makeCurrentDb(file) {
       VALUES('ws_fixture','wp_fixture','备份切片','self','本地可自验','planned',1,1);
       INSERT INTO b_work_route_events(plan_id,slice_id,kind,actor,created_at)
       VALUES('wp_fixture','ws_fixture','created','lead',1);
+      INSERT INTO b_commissions VALUES('intent-1','session-1','seat-1','["writer"]','qa','wp_fixture');
+      INSERT INTO b_commission_jobs VALUES('job-1','intent-1','wp_fixture','writer',0,NULL);
     `);
   } finally { db.close(); }
 }
@@ -126,9 +128,9 @@ test('权威表清单：v19–v23 的文档层、档案候选、负信号、访�
   assert.equal(AUTHORITY_TABLES.includes('b_docs_fts'), false);
 });
 
-test('权威表清单：v26 Work Plan 三张表在列且总数为 18，派生索引不在列', () => {
-  assert.equal(AUTHORITY_TABLES.length, 18);
-  for (const table of ['b_work_plans', 'b_work_slices', 'b_work_route_events']) {
+test('权威表清单：Work Plan、授权与复验共五张表在列且总数为 20，派生索引不在列', () => {
+  assert.equal(AUTHORITY_TABLES.length, 20);
+  for (const table of ['b_work_plans', 'b_work_slices', 'b_work_route_events', 'b_commissions', 'b_commission_jobs']) {
     assert.ok(AUTHORITY_TABLES.includes(table), `AUTHORITY_TABLES 缺少 ${table}`);
   }
   assert.equal(AUTHORITY_TABLES.includes('b_docs_fts'), false);
@@ -142,6 +144,7 @@ test('失败：新表在源库与备份间行数或存在性不一致时必须�
   for (const table of [
     'b_docs', 'b_doc_candidates', 'b_not_applicable', 'b_access_log', 'b_skill_drafts',
     'b_work_plans', 'b_work_slices', 'b_work_route_events',
+    'b_commissions', 'b_commission_jobs',
   ]) {
     // 源库有 1 行、备份 0 行
     assert.throws(

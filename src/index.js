@@ -26,7 +26,9 @@ import { replaySession } from './replay.js';
 import { sessionBlock, renderPending, skillEpoch, markAllSkillRefsStale, noteSkillsSeen, liveReadiness, prepareProject, ownerReady,
   openSeat, archiveSeat, bindSeat, unbindSeat, clearSeatBinding, seatStatus } from './org.js';
 import { boardSkillView, catalogSkillResults, forgetSkillScope, hasSkillSnapshot, requiresSkillScope, skillView } from './host/skill-view.js';
-import { openIntent, submitIntent, closeIntent, reopenIntent, setIntentBlocked,
+import { createCommissions } from './commissions.js';
+import { bindDelivery, bindOrder } from './commission-scope.js';
+import { openIntent, closeIntent, reopenIntent, setIntentBlocked,
   getIntent, listIntents, delegateIntent, authorizeIntentRead, rollbackDelegatedIntent, INTENT_STATES } from './intents.js';
 import { openProject, listProjects, closeProject, reopenProject, listProjectEvents, recordHandoff } from './projects.js';
 import { writeDoc, searchDocs, getDoc, docCount } from './docs.js';
@@ -42,7 +44,7 @@ import { indexPosts, createPostCard } from './posts.js';
 import { memoryHealth } from './health.js';
 import { continuationContext } from './continuation.js';
 import { intentReadScope } from './intent-scope.js';
-import { callerCwd, callerIsRoot, callerSessionId } from './host/caller.js';
+import { callerCwd, callerIsRoot, callerParent, callerSessionId } from './host/caller.js';
 import { executeDiscussion } from './discussions.js';
 import { toolOutput as out } from './host/tool-contract.js';
 import { checkSubagentContext, createHostAdapter } from './host/index.js';
@@ -148,6 +150,7 @@ const WORKFLOW_HINT = [
   '· 以下仅适用于获准执行的工作。按需用 org 查项目、work_plan 查计划账本、intent 查项目工作单。已知项目时带 project_id 查席位和工单，已有交接就续接。低信息续接、路由不明或需派活时查 mind-workflow，缺席位、交接或权限不明再查 mind-org。',
   '· 默认派活。多模块、可并行、需独立调研或评审时，先定判据、接口与互斥写域。按总工作量分工，集成较重时把可并行的测试或说明交给另一位实现者。Lead 负责契约、整合和验收，不代做专业取证或生产改动。',
   '· 按交付物建切片。集成后由独立 reviewer 实测，可一张复核单覆盖多片，证据归入原切片。仅在证据不足、有争议或明确要求时追加复核。',
+  '· 有独立负责人、作者和验收人的多席位项目，优先 intent commission 一次交代目标、契约与验收。负责人调度和返工，Mind 自动记计划、派发与复验。等负责人回执，Lead 核实关键证据并终审总单，不另建账或代派。',
   '· 自己做须过 M0 闸。仅限单一可验收产物、写域小且集中、强耦合、无需独立调研或评审、无并行必要、拆分成本高于收益、低风险可逆且无写冲突、信息足够自验。先向用户写一行理由，条件失效即停手改派。缺人 / 缺技能 / 席位没 ready 不是自己上的理由。',
   '· 先记账再动手。记录计划、承接与验收判据。M0 判据明确时直接用 work_plan 记账和收口，无需通读组织手册。验收看命令、路径和实测证据，作者不能自评。',
   '· 禁止先动手后补流程，或给完方案就说「我可以接着做」。',
@@ -705,7 +708,7 @@ function projectFilter(id) {
   return typeof id === 'string' ? id.trim() : '';
 }
 
-function collaborationTools(db, indexPath, env, host) {
+function collaborationTools(db, indexPath, env, host, commissions) {
   return [
     {
       name: 'status',
@@ -911,39 +914,15 @@ function collaborationTools(db, indexPath, env, host) {
             return { ok: false, action: 'bind', seat_id: a.seat_id, reason: '宿主未提供调用方会话 id' };
           }
           const lead = callerIsRoot(args2);
-          if (!lead) {
-            // 子代理不能凭 seat_id 冒领岗位：必须证明这就是自己收到的那份派活。
-            if (!a.id || !a.token) {
-              return {
-                ok: false, action: 'bind', seat_id: a.seat_id,
-                reason: '子代理绑定必须同时提供被派任务的 id 与 token；根会话可直接绑定',
-              };
-            }
-            const grant = db.prepare(
-              "SELECT submit_token FROM b_intents WHERE id = ? AND seat_id = ? AND state = 'delegated'",
-            ).get(a.id, a.seat_id);
-            if (!grant || !grant.submit_token || String(a.token) !== String(grant.submit_token)) {
-              return {
-                ok: false, action: 'bind', seat_id: a.seat_id,
-                reason: `绑定授权失败：任务 ${a.id}、席位 ${a.seat_id} 与 token 不匹配，或任务不在 delegated 状态`,
-              };
-            }
+          if (!lead && (!a.id || !a.token)) {
+            return { ok: false, action: 'bind', seat_id: a.seat_id,
+              reason: '子代理绑定必须同时提供被派任务的 id 与 token；根会话可直接绑定' };
           }
           try {
-            db.exec('BEGIN IMMEDIATE');
-            const bound = bindSeat(db, { seat_id: a.seat_id, sessionId });
-            if (!lead) {
-              // 官方 subagent 回执不含 child id；成功绑定时由宿主真实会话补齐历史关系。
-              // 讨论 guard 的重载/冷恢复也复用这条关系，不另建一张映射表。
-              db.prepare(`
-                UPDATE b_intents SET child_session_id = ?
-                WHERE id = ? AND seat_id = ? AND state = 'delegated'
-              `).run(sessionId, a.id, a.seat_id);
-            }
-            db.exec('COMMIT');
+            const bound = lead ? bindSeat(db, { seat_id: a.seat_id, sessionId })
+              : bindOrder(db, a, sessionId, callerParent(args2));
             return { ok: true, action: 'bind', bindAuth: lead ? 'lead' : 'token', ...bound };
           } catch (e) {
-            try { db.exec('ROLLBACK'); } catch { /* 保留绑定异常 */ }
             return { ok: false, action: 'bind', seat_id: a.seat_id, reason: e.message };
           }
         }
@@ -1089,19 +1068,29 @@ function collaborationTools(db, indexPath, env, host) {
       name: 'intent',
       description: '项目工作单（席位与交卷）。list/show 不查 work_plan 计划账本。来源不明先核实原操作，勿凭单边查询补建。open/delegate/submit；Lead 可 close 全部合法状态，项目 owner 可验收/拒收本项目成员提交；'
         + 'rejected 后由 Lead reopen；block/unblock 记控制面阻塞；team_link/team_links 只登记一对多 Team 引用；'
-        + 'show 返回判据、当前交卷与全部 attempts。提交授权为派生会话、责任席位、项目负责人或 token。',
+        + 'show 返回判据、当前交卷与全部 attempts。多席位用 commission 授权项目负责人，自动建计划和分工单。负责人 schedule 调度、rework 定向返工，独立实测通过后 submit 总单，Lead 终审。',
       parameters: {
         type: 'object',
         properties: {
           action: {
             type: 'string',
-            enum: ['open', 'delegate', 'submit', 'close', 'reopen', 'block', 'unblock',
+            enum: ['commission', 'schedule', 'rework', 'open', 'delegate', 'submit', 'close', 'reopen', 'block', 'unblock',
               'team_link', 'team_links', 'show', 'list'],
           },
           title: { type: 'string', description: 'open 用：一行说清要做什么' },
           criteria: { type: 'string', description: 'open 用，必填：怎样算完成（写不出就不许开）' },
           project_id: { type: 'string', description: 'list 按项目筛选；open 可指定 active 项目，delegate 校验或继承席位项目' },
           seat_id: { type: 'string', description: 'delegate 用：派给哪个席位（须已 open 且未归档）' },
+          seat_ids: { type: 'array', items: { type: 'string' }, description: 'commission 带 project_id、title、criteria、作者名单和 reviewer，负责人由项目确定' },
+          reviewer: { type: 'string', description: '独立验收席位' },
+          review_id: { type: 'string', description: 'rework 和负责人 submit 须带最新复验单号' },
+          jobs: {
+            type: 'array', description: 'schedule 逐人给 title、criteria、write_scope；rework 只给须返工者和 note。续接仅需 schedule 和总单 id',
+            items: { type: 'object', required: ['seat_id'], properties: {
+              seat_id: { type: 'string' }, title: { type: 'string' }, criteria: { type: 'string' },
+              write_scope: { type: 'string' }, note: { type: 'string' },
+            } },
+          },
           note: { type: 'string', description: 'close rejected 用：验收打回意见，必填并写入当前 attempt' },
           reason: { type: 'string', description: 'block 用：控制面阻塞原因；unblock 不需要' },
           team_root_id: { type: 'string', description: 'team_link 用：Team 所在根 Session id' },
@@ -1126,7 +1115,7 @@ function collaborationTools(db, indexPath, env, host) {
           token: { type: 'string', description: 'submit 备路：派发时注入的一次性凭据（仅 delegated 时有效）' },
           verdict: {
             type: 'string', enum: ['done', 'rejected', 'cancelled'],
-            description: 'close 用：done/rejected 仅 submitted；cancelled 仅 open/delegated/rejected',
+            description: 'close 用：done/rejected 仅 submitted；cancelled 仅 open/delegated/rejected。独立复验与总单 submit 须给结论',
           },
           state: { type: 'string', enum: INTENT_STATES, description: 'list 用：只看某一状态' },
         },
@@ -1138,6 +1127,14 @@ function collaborationTools(db, indexPath, env, host) {
         const caller = { callerIsLead: callerIsRoot(args2), callerSessionId: callerSessionId(args2) };
         // intent 错误回执：缺失的 id（undefined）不写入，避免宿主 render 前拒绝非 lossless JSON；提供过的 id 原样保留。
         const errorReceipt = (action, id, reason) => ({ ok: false, action, ...(id === undefined ? {} : { id }), reason });
+        if (['commission', 'schedule', 'rework'].includes(a.action)) {
+          try {
+            const run = a.action === 'commission' ? commissions.grant : commissions.advance;
+            return { action: a.action, ...await run(a, caller, args2) };
+          } catch (e) {
+            return errorReceipt(a.action, a.id, e.message);
+          }
+        }
         if (a.action === 'open') {
           try {
             return {
@@ -1162,17 +1159,7 @@ function collaborationTools(db, indexPath, env, host) {
                 callerSession: caller.callerSessionId,
                 callerIsLead: caller.callerIsLead,
                 readiness: caller.callerIsLead ? await liveReadiness(db, env, args2, { intentId: a.id, seatIds: [a.seat_id] }) : undefined,
-                // 技能服务可能晚于插件加载，派活这一刻现场探测；blocked 判定不使用启动时旧快照。
-                hasSkills: host.hasSkills(),
-                // **走官方 `subagent` 工具**（经宿主适配器收口到 src/host/delegate.js）；不再自己 `agents.create`。
-                // 发送形状、callId/agent/signal 由宿主适配函数负责；这里只注入业务端口。
-                checkDispatch: () => env.checkDispatch(args2),
-                delegate: (payload) => host.invokeSubagent(payload, {
-                  agent: args2?.agent,
-                  signal: args2?.signal,
-                  toolStep: args2?.toolStep,
-                }),
-                log: (m) => env.log?.(m),
+                ...env.delivery(args2),
               }),
             };
           } catch (e) {
@@ -1184,10 +1171,7 @@ function collaborationTools(db, indexPath, env, host) {
             // 主路的会话 id **只从第二参读**：args 里传 sessionId 也不采信——调用方碰不到它
             return {
               action: 'submit',
-              ...submitIntent(db, {
-                id: a.id, result: a.result, token: a.token, callerSessionId: caller.callerSessionId,
-                artifacts: a.artifacts,
-              }),
+              ...commissions.submit(a, caller),
             };
           } catch (e) {
             return errorReceipt('submit', a.id, e.message);
@@ -1208,10 +1192,10 @@ function collaborationTools(db, indexPath, env, host) {
           try {
             return {
               ok: true, action: a.action,
-              ...setIntentBlocked(db, {
+              ...commissions.notify(setIntentBlocked(db, {
                 id: a.id, blocked: a.action === 'block', reason: a.reason,
                 callerIsLead: caller.callerIsLead,
-              }),
+              })),
             };
           } catch (e) {
             return errorReceipt(a.action, a.id, e.message);
@@ -1250,13 +1234,10 @@ function collaborationTools(db, indexPath, env, host) {
         }
         if (a.action === 'close') {
           try {
-            return {
-              action: 'close',
-              ...closeIntent(db, {
-                id: a.id, verdict: a.verdict, note: a.note,
-                callerSessionId: caller.callerSessionId, callerIsLead: caller.callerIsLead,
-              }),
-            };
+            const result = String(a.verdict).trim() === 'cancelled'
+              ? commissions.cancel(a, caller)
+              : closeIntent(db, { id: a.id, verdict: a.verdict, note: a.note, ...caller });
+            return { action: 'close', ...result };
           } catch (e) {
             return errorReceipt('close', a.id, e.message);
           }
@@ -1330,11 +1311,13 @@ export function apply(ctx, { mode = 'full' } = {}) {
   let embeddingScheduler = null;
   let active = false;
   let closing;
+  const lifetime = new AbortController();
 
   // 必须先绑定生命周期再创建资源。停表、等待在途批次和关库不能依赖多个 effect 的卸载顺序。
   function dispose() {
     if (!active) return closing;
     active = false;
+    lifetime.abort();
     if (!embeddingScheduler) return db?.close();
     closing = embeddingScheduler.shutdown().finally(() => db.close());
     return closing;
@@ -1384,7 +1367,7 @@ export function apply(ctx, { mode = 'full' } = {}) {
     } else {
       log.info('[mind] 语义通道未配置（MIND_EMBED_ENDPOINT/MODEL 为空），召回走词面');
     }
-    registerMind(host, db, indexPath, embeddingScheduler, mode);
+    registerMind(host, db, indexPath, embeddingScheduler, mode, lifetime.signal);
   } catch (error) {
     // 装配同步失败也走同一条清理路径；宿主随后再卸载不会重复关库。
     const warn = (e) => log.warn(`[mind] 装配回滚失败：${e?.message ?? e}`);
@@ -1393,7 +1376,7 @@ export function apply(ctx, { mode = 'full' } = {}) {
   }
 }
 
-function registerMind(host, db, indexPath, embeddingScheduler, mode) {
+function registerMind(host, db, indexPath, embeddingScheduler, mode, signal) {
   const collaboration = mode === 'full';
   const { log } = host;
   // ── 巩固体检：装配时跑一次，**只报告不改库**（见 src/maintain.js）──
@@ -1415,6 +1398,7 @@ function registerMind(host, db, indexPath, embeddingScheduler, mode) {
     if (id && query) lastUserText.set(id, query);
   }
   const env = {
+    signal,
     // 可选宿主服务统一经适配层的单一软取端口：每次现场读取、不缓存，这里不另建闭包。
     get: host.getService,
     log: (m) => log.warn(m),
@@ -1423,11 +1407,22 @@ function registerMind(host, db, indexPath, embeddingScheduler, mode) {
     hasSkills: host.hasSkills,
     checkDispatch: (exec) => checkSubagentContext(env, exec),
     invokeSubagent: host.invokeSubagent,
+    delivery: args2 => ({
+      hasSkills: host.hasSkills(),
+      checkDispatch: () => env.checkDispatch(args2),
+      delegate: payload => host.invokeSubagent(payload, {
+        agent: args2?.agent,
+        signal: args2?.signal,
+        toolStep: args2?.toolStep,
+      }),
+      log: env.log,
+    }),
   };
+  const commissions = collaboration ? createCommissions(db, env) : null;
   host.registerTools([
     ...memoryTools(db, env, collaboration),
     documentTool(db, docTracker),
-    ...(collaboration ? collaborationTools(db, indexPath, env, host) : []),
+    ...(collaboration ? collaborationTools(db, indexPath, env, host, commissions) : []),
   ], { rootOnly: ['work_plan'] });
   const refreshPosts = collaboration ? registerCollaboration(host, db, env) : null;
 
@@ -1563,6 +1558,10 @@ function registerMind(host, db, indexPath, embeddingScheduler, mode) {
     noteQuery(callerSessionId(payload), textOfEvent({ type: 'user/message', data: payload.message }));
   });
   host.on('agent/inbox/inserted', (payload) => {
+    if (commissions) {
+      try { bindDelivery(db, payload?.message, callerSessionId(payload), callerParent(payload)); }
+      catch (e) { log.warn(`[mind] 总单自动绑定未完成：${e.message}`); }
+    }
     let intentId = null;
     try {
       intentId = discussionIntentFromMessage(payload?.message);
@@ -1605,6 +1604,7 @@ function registerMind(host, db, indexPath, embeddingScheduler, mode) {
       const dispose = readOnlyGuards.get(id);
       if (dispose) { readOnlyGuards.delete(id); dispose(); }
       const result = clearSeatBinding(db, id);
+      commissions?.ended(id);
       if (result.cleared) {
         log.info(`[mind] agent/disposed → 清理 ${result.cleared} 个席位绑定：${result.seatIds.join(', ')}`);
       }
@@ -1626,7 +1626,10 @@ function registerMind(host, db, indexPath, embeddingScheduler, mode) {
         const text = textOfEvent(event);
         docTracker.note(candidateSid, event, text);
         if (event?.type === 'user/message') noteQuery(candidateSid, text);
-        if (event?.type === 'turn/end') lastUserText.delete(candidateSid);
+        if (event?.type === 'turn/end') {
+          lastUserText.delete(candidateSid);
+          commissions?.ended(candidateSid);
+        }
         if (event?.type === 'turn/end' && docTracker.shouldPropose(candidateSid)) {
           const draft = composeCandidateDraft({ sessionId: candidateSid, ...docTracker.stats(candidateSid) });
           proposeCandidate(db, {

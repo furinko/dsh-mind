@@ -237,7 +237,7 @@ export function rebuild(db, sessions) {
   }
   db.exec('BEGIN');
   try {
-    for (const t of ['b_items', 'b_edges', 'b_vocab', 'b_intents', 'b_watermark', 'b_replay_pending']) {
+    for (const t of ['b_items', 'b_edges', 'b_vocab', 'b_intents', 'b_commissions', 'b_commission_jobs', 'b_watermark', 'b_replay_pending']) {
       db.exec(`DELETE FROM ${t}`);
     }
     db.exec("INSERT INTO b_fts(b_fts) VALUES('rebuild')");

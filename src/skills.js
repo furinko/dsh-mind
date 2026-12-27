@@ -156,7 +156,8 @@ remember { kind: "lesson", title: "…", derivedFrom: [{ id: "i_a", polarity: "s
 - 负责人未就绪，先在工作根会话修复岗位、技能、预设和权限，\`org reindex\` 后复验再原参重试。待复验不能当 ready。不能借其他席位或讨论绕过。已有任务仍能绑定、交卷、验收。
 
 ## 派发与交卷
-- 只有根 Lead 能建卡、开和归档席位、开立或重开项目、开单、派发、重开、标阻塞和关联 Team。\`intent open { project_id, title, criteria }\` 建单，\`intent delegate { id, seat_id }\` 派发。Team 只登记引用。
+- 只有根 Lead 能建卡、开和归档席位、开立或重开项目、直接开单、派发、重开、标阻塞和关联 Team。\`intent open { project_id, title, criteria }\` 建单，\`intent delegate { id, seat_id }\` 派发。Team 只登记引用。
+- 多席位总单用 intent commission。只有绑定本次总单的负责人能在名单内 schedule 调度和 rework 退回。分工单只接受本次已绑定成员交卷。验收人 submit 给 verdict 和实测引用。总单由负责人确认最新复验后提交，Lead 终审。
 - 派发回执不含会话 id。成员先 \`org bind\` 传本次 seat_id、id、token，绑定失败就报告。凭据只用于本次派发。\`org unbind\` 限当前绑定会话或 Lead。销毁清理活跃绑定，bindingLive 不代表席位就绪或任务已结束。
 - \`intent { action: "submit", id, result, artifacts: [{ ref, kind, note }] }\`。result 写结论与限制。每个 ref 给能直接打开的路径、命令或 URL，note 对应判据。卡住也提交具体障碍，没有产物时省略 artifacts。
 - \`intent list\` 可按 project_id 和 state 筛选。list、show、team_links 都受读域限制。责任席位只读和交自己的单，项目 owner 能看本项目的单。
@@ -188,6 +189,9 @@ G0 先判工作，不先探测有没有可接活的人。默认派活优先。�
 - G4 执行中变化。超时、失败、写域冲突、需求或风险变化时停下复判，保留已验证产物与未决问题。重试须有新条件，默认最多一次。
 
 ## 执行与验收
+有独立项目负责人、作者和评审且可二级派发时，优先授权分工。Lead 调 \`intent {action:"commission",project_id,title,criteria,seat_ids,reviewer}\`，seat_ids 只列作者。给出任务原文位置、硬约束、接口和验收标准。负责人负责拆分、调度、联调与返工，Mind 自动维护计划、派发和独立复验。commission 等待负责人裁决后返回实测回执，不重复建账、逐单轮询或代派。Lead 核对总单和实物，实测关键路径与反例，最后只 close 总单。驳回写明依据，reopen 后 commission 带原 id。遇阻再介入。
+
+手动调度时：
 1. 用 \`work_plan\` 记计划账本。\`{ action: "plan" }\` 只为独立交付物建切片，每片写明写域和验收标准。按风险选 light、standard、strict，降档留理由。
 2. 同项目用 \`org list\`、\`intent list\` 时带 project_id。复用已有工作单。新单用 \`intent open\` 写 title 和 criteria，\`work_plan assign\` 用 intent_id 关联工作单，并登记 assignee_kind、assignee_ref、reviewer。\`intent delegate\` 才会派发。互不依赖的单一起派。首条消息自动带岗位和绑定、交卷方式。
 3. 独立评审不能等于实现者，作者不能自评。集成后让独立 reviewer 只读复验最终版本，一张复核单可覆盖多个切片，逐项留证。复核是原切片的验收步骤，只有评审报告本身也是交付物时才另建报告切片。除非有争议、证据不足或明确要求，无需再派人评审这份复核。

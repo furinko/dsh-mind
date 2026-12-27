@@ -29,3 +29,9 @@ export function callerIsRoot(args2) {
 export function callerCwd(args2) {
   return args2?.agent?.session?.header?.cwd;
 }
+
+/** 只信子代理的宿主会话头。转发正文里的角色和父会话声明无效。 */
+export function callerParent(args2) {
+  const header = args2?.agent?.session?.header;
+  return header?.origin === 'subagent' ? header.parentSession ?? null : null;
+}

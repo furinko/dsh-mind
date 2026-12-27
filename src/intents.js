@@ -24,6 +24,8 @@ import { projectProblem, seatProblem, seatStatus } from './org.js';
 import { intentReadScope } from './intent-scope.js';
 import { effectiveSeatSkills } from './skill-mounts.js';
 import { projectDiscussionReceipt } from './discussion-store.js';
+import { withTransaction as transact } from './db.js';
+import { assignment, commission, guardJob, requireOwner } from './commission-scope.js';
 
 /**
  * 任务六态。`abandoned` 只存在于迁移前历史数据，不是新出口。
@@ -32,19 +34,6 @@ import { projectDiscussionReceipt } from './discussion-store.js';
  */
 export const INTENT_STATES = ['open', 'delegated', 'submitted', 'rejected', 'done', 'cancelled'];
 export const INTENT_TERMINAL_STATES = ['done', 'cancelled'];
-
-/** 事务失败时保留原始异常；回滚失败不能遮住真正导致失败的那一步。 */
-function transact(db, fn) {
-  db.exec('BEGIN IMMEDIATE');
-  try {
-    const value = fn();
-    db.exec('COMMIT');
-    return value;
-  } catch (e) {
-    try { db.exec('ROLLBACK'); } catch { /* 保留原异常 */ }
-    throw e;
-  }
-}
 
 /** 条件写未命中：调用方转成可见失败，同时事务负责撤销本阶段已写的 attempt。 */
 class IntentWriteConflict extends Error {}
@@ -103,7 +92,10 @@ function nextIntentId(db) {
  * @throws title / criteria 缺失或为空、项目不存在或不是 active 时抛
  */
 export function openIntent(db, input = {}) {
-  requireIntentLead(input, 'open');
+  if (input.parentId) {
+    const c = requireOwner(db, input.parentId, input.callerSessionId);
+    if (input.projectId !== c.project_id) throw new Error('授权失败：分工不能跨项目');
+  } else requireIntentLead(input, 'open');
   const title = String(input.title ?? '').trim();
   const criteria = String(input.criteria ?? '').trim();
   if (!title) throw new Error('intent open 需要 title');
@@ -199,6 +191,9 @@ export function submitIntent(db, input = {}) {
     return { ok: false, id: key, state: row.state, reason: `任务 ${key} 当前状态是 ${row.state}，只有 delegated 能交卷` };
   }
 
+  if ((assignment(db, key) || commission(db, key)) && !input.received) {
+    throw new Error('授权失败：请经总单交卷流程核验身份及证据');
+  }
   let auth = null;
   if (input.callerSessionId && row.child_session_id
       && String(input.callerSessionId) === String(row.child_session_id)) {
@@ -493,16 +488,22 @@ export function firstContactMessage(v) {
     ] : []),
     '',
     `你被派了一件事：任务 id ${v.id}；要做：${v.title}；判据：${v.criteria}`,
-    `交卷凭据：${v.token}（下面调用若被拒，把它原样带上）`,
-    '开工前必须先绑定席位，否则没有该席位的记忆视角，也不能使用 seat 授权交卷：',
-    `调 org bind，参数：\`seat_id\` = ${v.seatId}，\`id\` = ${v.id}，\`token\` = ${v.token}。绑定失败先向我报告，不要开始实质修改。`,
-    '完成后必须做两件事，缺一不算交付：',
-    // 字段名**各自用反引号包住**：测试按「反引号里的名字」逐个查 intent 的 schema
-    // （把 `token` 改名成 `secret` 必须红）——所以这里不许写成整段 JSON 再包一个大反引号。
-    `1. 调 intent submit，参数：\`id\` = ${v.id}，\`result\` = 产物引用或结论，\`token\` = ${v.token}，` +
-      '`artifacts` = [{ ref, kind, note }]（一条交付物一行，ref 要能直接打开）',
-    '2. 回复末尾写一行：交付：<逐条说明判据是否满足>',
-    '验证要给可复跑的命令或步骤、预期和实测结果，标明未覆盖项。遇阻也调 intent submit 写明障碍，无产物时省略 artifacts。不要静默结束。',
+    ...(v.brief ? [
+      v.brief,
+      'Mind 随本次派发自动绑定席位。若提示未绑定，才用下行 id、token 和本席位 seat_id 调 org bind。凭据勿转发。',
+      `Mind 派单 ${v.id} ${v.token}`,
+    ] : [
+      `交卷凭据：${v.token}（下面调用若被拒，把它原样带上）`,
+      '开工前必须先绑定席位，否则没有该席位的记忆视角，也不能使用 seat 授权交卷：',
+      `调 org bind，参数：\`seat_id\` = ${v.seatId}，\`id\` = ${v.id}，\`token\` = ${v.token}。绑定失败先向我报告，不要开始实质修改。`,
+      '完成后必须做两件事，缺一不算交付：',
+      // 字段名**各自用反引号包住**：测试按「反引号里的名字」逐个查 intent 的 schema
+      // （把 `token` 改名成 `secret` 必须红）——所以这里不许写成整段 JSON 再包一个大反引号。
+      `1. 调 intent submit，参数：\`id\` = ${v.id}，\`result\` = 产物引用或结论，\`token\` = ${v.token}，` +
+        '`artifacts` = [{ ref, kind, note }]（一条交付物一行，ref 要能直接打开）',
+      '2. 回复末尾写一行：交付：<逐条说明判据是否满足>',
+      '验证要给可复跑的命令或步骤、预期和实测结果，标明未覆盖项。遇阻也调 intent submit 写明障碍，无产物时省略 artifacts。不要静默结束。',
+    ]),
   ].join('\n');
   return { role: 'user', content: [{ type: 'text', text }] };
 }
@@ -515,8 +516,8 @@ export function rollbackDelegatedIntent(db, input = {}) {
   db.prepare(`
     UPDATE b_intents SET state = 'open', child_session_id = NULL, submit_token = NULL,
       delegated_at = NULL, last_error = ?, last_activity_at = ?, blocked_reason = ?, blocked_at = ?
-    WHERE id = ? AND state = 'delegated'
-  `).run(reason, now, input.blockedReason ?? null, input.blockedAt ?? null, id);
+    WHERE id = ? AND state = 'delegated' AND (? IS NULL OR submit_token = ?)
+  `).run(reason, now, input.blockedReason ?? null, input.blockedAt ?? null, id, input.token ?? null, input.token ?? null);
   return { ok: false, id, state: 'open', woken: false, reason };
 }
 
@@ -553,9 +554,13 @@ export function rollbackDelegatedIntent(db, input = {}) {
  *   stage?:string, reason?:string}>}
  */
 export async function delegateIntent(db, input = {}) {
-  requireIntentLead(input, 'delegate');
+  if (!guardJob(db, input)) requireIntentLead(input, 'delegate');
   const key = String(input.id ?? '').trim();
   if (!key) throw new Error('intent delegate 需要 id');
+  const grant = commission(db, key);
+  if (grant && (!input.commission || input.seatId !== grant.owner_seat_id || input.callerSessionId !== grant.root_session_id)) {
+    throw new Error('请由原 Lead 用 intent commission 和原 id 重派总单');
+  }
   const seatId = String(input.seatId ?? '').trim();
   if (!seatId) throw new Error('intent delegate 需要 seat_id');
   const now = input.now ?? Date.now();
@@ -635,7 +640,7 @@ export async function delegateIntent(db, input = {}) {
   const fail = (stage, message) => {
     try {
       rollbackDelegatedIntent(db, {
-        id: key, reason: message, now,
+        id: key, token, reason: message, now,
         blockedReason: task.blocked_reason ?? null, blockedAt: task.blocked_at ?? null,
       });
     } catch { /* 写不进去也照原样返回，不吞掉真实原因 */ }
@@ -657,6 +662,7 @@ export async function delegateIntent(db, input = {}) {
     rules: card?.rules ?? null,
     skills: cardSkills ?? [],
     duties: seatDuties(seat.roles),
+    brief: input.brief,
     isProjectOwner,
     rework: latestReworkContext(db, key),
   });
@@ -692,8 +698,9 @@ export async function delegateIntent(db, input = {}) {
     };
   }
 
-  db.prepare('UPDATE b_intents SET last_error = ?, last_activity_at = ? WHERE id = ?')
-    .run('已派发；宿主未回传会话 id（子代理先绑定席位，之后按 seat 或 token 交卷）', now, key);
+  db.prepare(`UPDATE b_intents SET last_error = ?, last_activity_at = ?
+    WHERE id = ? AND state = 'delegated' AND submit_token = ? AND child_session_id IS NULL`)
+    .run('已派发；宿主未回传会话 id（子代理先绑定席位，之后按 seat 或 token 交卷）', now, key, token);
 
   return {
     ok: true, id: key, state: 'delegated', woken: true,
@@ -723,6 +730,7 @@ export async function delegateIntent(db, input = {}) {
  * @returns {{ok:boolean, id:string, state?:string, closed_at?:number|null, attempt?:number, reason?:string}}
  */
 export function closeIntent(db, input = {}) {
+  guardJob(db, input);
   const key = String(input.id ?? '').trim();
   if (!key) throw new Error('intent close 需要 id');
   const verdict = String(input.verdict ?? '').trim();
@@ -827,13 +835,13 @@ export function closeIntent(db, input = {}) {
   }
 }
 
-/** Lead 将 rejected 重开为 open；历史 attempts 不动，重派由 delegate 生成新凭据。 */
+/** Lead 重开，或由已授权的负责人退回分工单。保留整个尝试历史。 */
 export function reopenIntent(db, input = {}) {
   const key = String(input.id ?? '').trim();
   if (!key) throw new Error('intent reopen 需要 id');
   const row = db.prepare('SELECT state, project_id FROM b_intents WHERE id = ?').get(key);
   if (!row) return { ok: false, id: key, reason: `无此任务：${key}` };
-  if (input.callerIsLead !== true) {
+  if (!guardJob(db, input) && input.callerIsLead !== true) {
     return { ok: false, id: key, state: row.state, reason: `授权失败：任务 ${key} 只能由 Lead 重开` };
   }
   if (row.state !== 'rejected') {
@@ -856,6 +864,7 @@ export function reopenIntent(db, input = {}) {
  * block 仅适用于 open/delegated/rejected；unblock 只清字段，不改变任务状态。
  */
 export function setIntentBlocked(db, input = {}) {
+  guardJob(db, input);
   const key = String(input.id ?? '').trim();
   if (!key) throw new Error('intent blocked 需要 id');
   if (typeof input.blocked !== 'boolean') throw new Error('blocked 必须是 boolean');

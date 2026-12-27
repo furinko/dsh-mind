@@ -346,7 +346,7 @@ test('host-p4 静态守卫自测：复核完整别名样本逐形态命中，Map
 // ════════════════════════════════════════════════════════════════════
 
 test('host-p4 导出契约：迁移后原导出名齐全且均为函数；真实入口 index.js 可加载', () => {
-  assert.deepEqual(Object.keys(callerHost).sort(), ['callerCwd', 'callerIsRoot', 'callerSessionId']);
+  assert.deepEqual(Object.keys(callerHost).sort(), ['callerCwd', 'callerIsRoot', 'callerParent', 'callerSessionId']);
   for (const [name, fn] of Object.entries(callerHost)) assert.equal(typeof fn, 'function', `caller 导出 ${name} 应为函数`);
   assert.deepEqual(Object.keys(skillViewHost).sort(), [
     'boardSkillView', 'catalogSkillResults', 'forgetSkillScope', 'hasSkillResolver', 'hasSkillSnapshot',
@@ -367,7 +367,7 @@ test('host-p4 残留收口接线：cwd / snapshot / resolver 三项读取只留�
   const callerCode = stripComments(readFileSync(join(HOST, 'caller.js'), 'utf8'));
   const skillCode = stripComments(readFileSync(join(HOST, 'skill-view.js'), 'utf8'));
 
-  assert.match(indexCode, /import \{ callerCwd, callerIsRoot, callerSessionId \} from '\.\/host\/caller\.js';/);
+  assert.match(indexCode, /import \{ callerCwd, callerIsRoot, callerParent, callerSessionId \} from '\.\/host\/caller\.js';/);
   assert.match(indexCode, /import \{ boardSkillView, catalogSkillResults, forgetSkillScope, hasSkillSnapshot, requiresSkillScope, skillView \} from '\.\/host\/skill-view\.js';/);
   assert.match(orgCode, /import \{ hasSkillResolver, resolveSkills, skillView \} from '\.\/host\/skill-view\.js';/);
   assert.match(indexCode, /const cwdProject = projectOfCwd\(callerCwd\(args2\)\);/);
@@ -399,6 +399,9 @@ test('host-p4 caller 行为保持：身份只取宿主第二参；缺会话/子�
 
   // callerCwd 与 index viewerOf 原先的 args2?.agent?.session?.header?.cwd 等价：原样返回、undefined 安全。
   assert.equal(callerHost.callerCwd(root), undefined);
+  assert.equal(callerHost.callerParent({ parentSession: 'spoof', agent: { session: { header: { parentSession: 'x' } } } }), null);
+  assert.equal(callerHost.callerParent({ agent: { session: { header: { origin: 'subagent', parentSession: 'root' } } } }), 'root');
+  assert.equal(callerHost.callerParent(undefined), null);
   assert.equal(callerHost.callerCwd({ agent: { session: { header: { cwd: '/p4/cwd' } } } }), '/p4/cwd');
   assert.equal(callerHost.callerCwd({ agent: { session: { header: { cwd: 42 } } } }), 42);
   for (const broken of [undefined, null, {}, { agent: null }, { agent: { session: null } }, { agent: { session: { header: null } } }]) {
