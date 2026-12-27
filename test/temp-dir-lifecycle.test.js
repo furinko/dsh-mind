@@ -10,7 +10,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import {
-  closeSync, cpSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync, writeFileSync, writeSync,
+  closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync, writeFileSync, writeSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
@@ -18,6 +18,7 @@ import { fileURLToPath } from 'node:url';
 import {
   createTempDir, withTempRoot, cleanupTempDirs, trackedTempDirs,
 } from './helpers/temp-dir.js';
+import { copyModuleFixture } from './helpers/module-fixture.js';
 import { scanSourceForTempDirCalls, scanTestDir } from './helpers/temp-dir-scan.js';
 
 const TEST_DIR = fileURLToPath(new URL('.', import.meta.url));
@@ -648,13 +649,9 @@ test('子进程：stderr 写失败 + Windows 句柄阻挡默认删除 → 不抛
   assert.equal(removed, true, 'stderr 写失败时仍必须调度并完成退出后清理，不遗留被句柄挡住的目录');
 });
 
-function makeEvalFixture(root, { patchDb = null, patchMemory = null, patchEval = null } = {}) {
+async function makeEvalFixture(root, { patchDb = null, patchMemory = null, patchEval = null } = {}) {
   const dir = join(root, 'eval-fixture');
-  mkdirSync(join(dir, 'scripts'), { recursive: true });
-  cpSync(join(REPO_DIR, 'src'), join(dir, 'src'), { recursive: true });
-  cpSync(join(REPO_DIR, 'eval'), join(dir, 'eval'), { recursive: true });
-  cpSync(join(REPO_DIR, 'scripts', 'eval.mjs'), join(dir, 'scripts', 'eval.mjs'));
-  writeFileSync(join(dir, 'package.json'), JSON.stringify({ type: 'module' }), 'utf8');
+  await copyModuleFixture(dir, ['src', 'eval', 'scripts/eval.mjs']);
   const patch = (rel, from, to) => {
     const path = join(dir, rel);
     const before = readFileSync(path, 'utf8');
@@ -670,7 +667,7 @@ function makeEvalFixture(root, { patchDb = null, patchMemory = null, patchEval =
   return dir;
 }
 
-test('eval.mjs：正常评测输出不变，隔离副本注入 openIndex/种子写入/db.close 抛错都非零退出且不留 mind-eval-*', () => {
+test('eval.mjs：正常评测输出不变，隔离副本注入 openIndex/种子写入/db.close 抛错都非零退出且不留 mind-eval-*', async () => {
   withTempRoot('mind-guard-eval-normal-', (root) => {
     const env = { ...process.env };
     delete env.NODE_TEST_CONTEXT;
@@ -706,8 +703,8 @@ test('eval.mjs：正常评测输出不变，隔离副本注入 openIndex/种子�
     ['种子写入失败', { patchMemory: true }],
     ['db.close 抛错', { patchEval: true }],
   ]) {
-    withTempRoot(`mind-guard-eval-fail-${randomBytes(3).toString('hex')}-`, (root) => {
-      const fixture = makeEvalFixture(root, options);
+    await withTempRoot(`mind-guard-eval-fail-${randomBytes(3).toString('hex')}-`, async (root) => {
+      const fixture = await makeEvalFixture(root, options);
       const env = { ...process.env };
       delete env.NODE_TEST_CONTEXT;
       const run = spawnSync(process.execPath, [join(fixture, 'scripts', 'eval.mjs'), '--json', '--min-recall=0.85'], {

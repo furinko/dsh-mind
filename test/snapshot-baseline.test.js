@@ -1,17 +1,16 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { pathToFileURL } from 'node:url';
 import { openIndex, SCHEMA_VERSION } from '../src/db.js';
 import { write } from '../src/memory.js';
 import { itemsMultisetHash, legacyMultisetHash } from '../scripts/verify-shared.mjs';
 import { compareBaselines } from '../scripts/compare-baselines.mjs';
 import { snapshot, sourceSig } from '../scripts/snapshot-baseline.mjs';
 import { createTempDir, withTempRoot } from './helpers/temp-dir.js';
-
-const REPO_DIR = fileURLToPath(new URL('..', import.meta.url));
+import { copyModuleFixture } from './helpers/module-fixture.js';
 
 /** 造一个当前版本的临时库：两条条目、两个 scope。 */
 function makeDb(dir) {
@@ -76,14 +75,11 @@ function snapshotDirs(root) {
  * 隔离副本：复制生产脚本与依赖，仅把 openSource 里第一次只读打开改成必然抛错，用来强制走 copy 回退。
  * 不改仓库里的生产代码，也不为了测试改生产行为。
  */
-function writeForcedCopyFixture(root) {
+async function writeForcedCopyFixture(root) {
   const fixture = join(root, 'fixture');
-  mkdirSync(join(fixture, 'scripts'), { recursive: true });
-  for (const file of ['snapshot-baseline.mjs', 'verify-shared.mjs', 'mind-paths.mjs']) {
-    cpSync(join(REPO_DIR, 'scripts', file), join(fixture, 'scripts', file));
-  }
-  cpSync(join(REPO_DIR, 'src'), join(fixture, 'src'), { recursive: true });
-  writeFileSync(join(fixture, 'package.json'), JSON.stringify({ type: 'module' }), 'utf8');
+  await copyModuleFixture(fixture, [
+    'src', 'scripts/snapshot-baseline.mjs', 'scripts/verify-shared.mjs', 'scripts/mind-paths.mjs',
+  ]);
   const script = join(fixture, 'scripts', 'snapshot-baseline.mjs');
   const source = readFileSync(script, 'utf8');
   const anchor = '    db = new DatabaseSync(dbPath, { readOnly: true });';
@@ -112,7 +108,7 @@ test('copy 回退成功：副本采集返回形态不变，关闭句柄后删除
     const srcDir = join(root, 'src');
     mkdirSync(srcDir);
     const file = makeDb(srcDir);
-    const script = writeForcedCopyFixture(root);
+    const script = await writeForcedCopyFixture(root);
     const { snapshot: snapshotViaCopy } = await import(pathToFileURL(script).href);
     const p = snapshotViaCopy(file);
     assert.equal(p.openMode, 'copy');
@@ -132,7 +128,7 @@ test('copy 回退失败：复制/打开/integrity/采集体抛错都不残留 mi
   await withTempRoot('mind-snap-wrap-copy-fail-', async (root) => {
     const srcDir = join(root, 'src');
     mkdirSync(srcDir);
-    const script = writeForcedCopyFixture(root);
+    const script = await writeForcedCopyFixture(root);
     const { snapshot: snapshotViaCopy } = await import(pathToFileURL(script).href);
 
     const cases = [];
