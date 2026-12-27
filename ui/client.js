@@ -1773,7 +1773,7 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ['slots', 'remote', 'remote.commands', 'locale'],
+      inject: ['slots', 'remote', 'remote:commands', 'locale'],
       apply(ctx) {
         const locale = typeof ctx.get === 'function' ? ctx.get('locale') : undefined;
         if (typeof locale?.register === 'function') {

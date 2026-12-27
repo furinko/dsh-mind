@@ -8,6 +8,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { statSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { runInNewContext } from 'node:vm';
 import { openIndex } from '../src/db.js';
 import { write } from '../src/memory.js';
 import { configureEmbedder, createEmbedder, resetEmbedRuntime } from '../src/embed.js';
@@ -271,6 +272,64 @@ test('浏览器半：文件是宿主认的 ModuleLoader 形状，id 与包名一
   assert.match(code, /BOARD_ACTION_PATH/, '看板动作走认证的 /mind-board/action 路由，不写会话日志');
   assert.match(code, /method:\s*'POST'/, '看板动作 POST 只发往认证路由');
   assert.doesNotMatch(code, /\/api\//, '不碰 /api');
+});
+
+test('浏览器半：inject 用冒号关联服务键（不依赖点号兼容层），且 remote.commands 执行契约不变', async () => {
+  const source = readFileSync(new URL('../ui/client.js', import.meta.url), 'utf8');
+  let definition;
+  runInNewContext(source, {
+    window: { __ModuleLoader__: { load(value) { definition = value; } } },
+  });
+  const plugin = definition.factory((name) => {
+    assert.equal(name, 'react', 'React 仍由宿主模块表提供');
+    return { createElement: () => null };
+  });
+  const clientInject = Array.from(plugin.inject);
+  assert.deepEqual(clientInject, ['slots', 'remote', 'remote:commands', 'locale'],
+    'remote.commands 关联键必须写 remote:commands（v0.4.0-alpha.1 cordis-associate-colon）');
+  for (const key of clientInject) {
+    assert.doesNotMatch(key, /^(?:remote|connection|uiSession)\./, `inject 服务键不得用点号关联写法：${key}`);
+  }
+
+  // 模拟移除「点号→冒号静默规范化」兼容层后的宿主：服务键位置拒绝旧点号键，
+  // 但 JS 属性访问 remote.commands 保持点号不变。
+  const legacyDotKey = (key) => /^(?:remote|connection|uiSession)\./.test(key);
+  const calls = [];
+  const remote = {
+    commands: {
+      async execute(sessionId, line, attachments) {
+        calls.push([sessionId, line, attachments]);
+        if (sessionId === 'session-denied') return { ok: false, error: { message: 'peer denied' } };
+        return {
+          ok: true,
+          value: { commandId: 'cmd-1', result: { kind: 'success', text: JSON.stringify({ ok: true, entries: ['seq-1'] }) } },
+        };
+      },
+    },
+  };
+  const registered = [];
+  plugin.apply({
+    get(key) {
+      if (legacyDotKey(key)) throw new Error(`宿主不再兼容点号关联键：${key}`);
+      if (key === 'remote') return remote;
+      if (key === 'locale') return { register: () => () => {} };
+      return undefined;
+    },
+    effect: (fn) => fn(),
+    slots: {
+      inject(slot, register) { assert.equal(slot, 'sidebar.panellist'); return register(); },
+      register(options, component) { registered.push([options, component]); return () => {}; },
+    },
+  });
+  const main = registered.find(([options]) => options.name === 'main');
+  assert.ok(main, 'main 槽仍登记看板入口');
+  const face = main[0].inject();
+  const normalize = (value) => JSON.parse(JSON.stringify(value));
+  assert.deepEqual(normalize(await face.runDiscussion('session-root-1', { action: 'list', project_id: 'p-alpha' })), {
+    ok: true, entries: ['seq-1'],
+  });
+  assert.deepEqual(normalize(calls[0]), ['session-root-1', '/mind-discussion {"action":"list","project_id":"p-alpha"}', []]);
+  assert.deepEqual(normalize(await face.runDiscussion('session-denied', { action: 'list' })), { ok: false, reason: 'peer denied' });
 });
 
 test('认证动作路由：非 owner 403、非 POST 405、坏 JSON 400；owner 的请求交给同一 action 处理器', async () => {
