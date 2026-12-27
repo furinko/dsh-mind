@@ -308,6 +308,10 @@ test('自动绑定同时核对 DSH 父会话、转发来源、凭据、当前授
   assert.equal(h.seen.length, 3);
   h.events['agent/disposed'](h.ctx('owner'));
   assert.match((await decision).reason, /未交卷/);
+  deliver('owner', 'lead');
+  assert.equal(h.db.prepare("SELECT session_id FROM b_seats WHERE seat_id='owner'").get().session_id, null);
+  assert.match(h.db.prepare('SELECT last_error FROM b_intents WHERE id=?').get(id).last_error, /未交卷/);
+  assert.equal(await h.bind('owner'), id);
 });
 
 test('核验期间被中断不得创建总单或发起会话', async t => {

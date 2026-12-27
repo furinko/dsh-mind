@@ -56,38 +56,42 @@ export function guardJob(db, input) {
   return true;
 }
 
-function guardBinding(db, id, sessionId, parent) {
+function guardBinding(db, id, sessionId, parent, prior) {
   const job = assignment(db, id);
   const c = commission(db, job?.parent_id ?? id);
-  if (!c && !job) return;
+  if (!c && !job) return false;
   if (!active(c) || parent !== (job ? c.child_session_id : c.root_session_id)) {
     throw new Error('授权失败：总单已失效或父会话与派发方不符');
   }
   if (job) requireAssignment(db, job, parent);
-  const prior = db.prepare('SELECT child_session_id FROM b_intents WHERE id=?').get(id);
   const conflict = db.prepare(`
     SELECT 1 FROM b_commission_jobs j JOIN b_intents i ON i.id=j.intent_id
     WHERE j.parent_id=? AND j.seat_id<>? AND i.child_session_id=?
   `).get(c.intent_id, job?.seat_id ?? c.owner_seat_id, sessionId);
   if (conflict || sessionId === c.root_session_id || (job && c.child_session_id === sessionId)
-      || (prior?.child_session_id && prior.child_session_id !== sessionId)) {
+      || (prior && prior !== sessionId)) {
     throw new Error('授权失败：不可接管其他会话的派发，负责人、作者与验收人须独立');
   }
+  return true;
 }
 
+// 只有显式 org bind 指定席位。收件事件仅作首次绑定，不复活已退出的会话或覆盖后续解绑。
 export function bindOrder(db, { id, token, seat_id }, sessionId, parent) {
   return withTransaction(db, () => {
-    guardBinding(db, id, sessionId, parent);
-    const grant = db.prepare(`
-      UPDATE b_intents SET child_session_id=?, last_error=NULL
-      WHERE id=? AND seat_id=? AND state='delegated' AND submit_token=?
-    `).run(sessionId, id, seat_id, String(token));
-    if (!grant.changes) throw new Error(`绑定授权失败：任务 ${id}、席位 ${seat_id} 与 token 不匹配，或任务不在 delegated 状态`);
-    return bindSeat(db, { seat_id, sessionId });
+    const order = db.prepare(`
+      SELECT seat_id, child_session_id FROM b_intents WHERE id=? AND submit_token=? AND state='delegated'
+    `).get(id, String(token));
+    if (!seat_id && (!order || order.child_session_id)) return;
+    if (!order || (seat_id && order.seat_id !== seat_id)) {
+      throw new Error(`绑定授权失败：任务 ${id}、席位 ${seat_id} 与 token 不匹配，或任务不在 delegated 状态`);
+    }
+    const managed = guardBinding(db, id, sessionId, parent, order.child_session_id);
+    if (!seat_id && !managed) return;
+    db.prepare('UPDATE b_intents SET child_session_id=?, last_error=NULL WHERE id=?').run(sessionId, id);
+    return bindSeat(db, { seat_id: order.seat_id, sessionId });
   });
 }
 
-// DSH 只在真实收件事件里提供父子会话。消息只给单号和凭据，席位永远由派单记录确定。
 export function bindDelivery(db, message, sessionId, parent) {
   const source = message?.source;
   if (!sessionId || !parent || source?.kind !== 'agent-message' || source.senderSessionId !== parent) return;
@@ -95,8 +99,7 @@ export function bindDelivery(db, message, sessionId, parent) {
     const match = part.type === 'text' && /\nMind 派单 (t-\d+) ([\w-]+)$/.exec(part.text);
     if (!match) continue;
     const [, id, token] = match;
-    if (!assignment(db, id) && !commission(db, id)) continue;
-    const row = db.prepare("SELECT seat_id FROM b_intents WHERE id=? AND submit_token=? AND state='delegated'").get(id, token);
-    if (row) return bindOrder(db, { id, token, seat_id: row.seat_id }, sessionId, parent);
+    const bound = bindOrder(db, { id, token }, sessionId, parent);
+    if (bound) return bound;
   }
 }
