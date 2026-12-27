@@ -25,6 +25,7 @@ async function fixture(t) {
       const { description, prompt } = JSON.parse(args);
       const seat = description.split(' · ')[0];
       seen.push({ seat, prompt, parent: agent.session.id });
+      state.deliver?.(seat, prompt, agent.session.id);
       if (state.fail === seat) throw new Error('拒绝唤醒');
       return { results: [{ callId: id, result: { isError: false, value: { kind: 'activation', name: seat } } }] };
     } },
@@ -307,4 +308,51 @@ test('自动绑定同时核对 DSH 父会话、转发来源、凭据、当前授
   assert.equal(h.seen.length, 3);
   h.events['agent/disposed'](h.ctx('owner'));
   assert.match((await decision).reason, /未交卷/);
+});
+
+test('核验期间被中断不得创建总单或发起会话', async t => {
+  const h = await fixture(t);
+  const decision = h.act('lead', request);
+  h.abort.abort();
+  assert.equal((await decision).ok, false);
+  assert.deepEqual(h.seen, []);
+  assert.equal(h.db.prepare('SELECT count(*) n FROM b_intents').get().n, 0);
+});
+
+test('交接时复查项目有效性，失效的派单不能占用负责人席位', async t => {
+  const h = await fixture(t);
+  const decision = h.act('lead', request);
+  await tick();
+  const { id, submit_token: token } = h.db.prepare('SELECT id, submit_token FROM b_intents').get();
+  h.db.exec("UPDATE b_projects SET state='cancelled' WHERE project_id='p'");
+  const bound = await h.org({ action: 'bind', id, token, seat_id: 'owner' }, 'owner');
+  assert.equal(bound.ok, false);
+  assert.equal(h.db.prepare('SELECT child_session_id FROM b_intents').get().child_session_id, null);
+  h.abort.abort();
+  assert.equal((await decision).ok, false);
+});
+
+test('收件绑定先于失败回执，按真实交付继续，不撤回已派任务', async t => {
+  const h = await fixture(t);
+  h.deliver = (seat, prompt, senderSessionId) => h.events['agent/inbox/inserted']({
+    ...h.ctx(seat), message: { source: { kind: 'agent-message', senderSessionId }, content: [{ type: 'text', text: prompt }] },
+  });
+  h.fail = 'owner';
+  const decision = h.act('lead', request);
+  await tick();
+  const parent = h.db.prepare('SELECT id, state, child_session_id FROM b_intents').get();
+  assert.equal(parent.state, 'delegated');
+  assert.equal(parent.child_session_id, 'owner');
+  h.fail = 'reader';
+  const scheduled = h.act('owner', { action: 'schedule', id: parent.id, jobs });
+  await tick();
+  const submit = (seat, id, extra) => h.act(seat, { action: 'submit', id, ...evidence, ...extra }).then(ok);
+  await submit('writer', 't-2');
+  await submit('reader', 't-3');
+  await tick();
+  await submit('qa', 't-4', { verdict: 'done' });
+  const { review_id } = ok(await scheduled);
+  ok(await h.act('owner', approve(parent.id, review_id)));
+  ok(await decision);
+  assert.deepEqual(h.seen.map(s => s.seat), ['owner', 'writer', 'reader', 'qa']);
 });

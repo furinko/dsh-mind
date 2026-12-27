@@ -178,11 +178,10 @@ function receive(db, a, caller) {
   const input = { id, callerSessionId: session, token: a.token, result: a.result, artifacts: a.artifacts };
   const job = assignment(db, id);
   const parent = commission(db, job?.parent_id ?? id);
-  if (!parent) return submitIntent(db, input);
+  if (!job && !parent) return submitIntent(db, input);
   return withTransaction(db, () => {
-    const c = requireOwner(db, parent.intent_id, job ? parent.child_session_id : session);
     if (job) {
-      requireAssignment(db, job, c.child_session_id);
+      requireAssignment(db, job, parent?.child_session_id);
       const bound = db.prepare(`SELECT 1 FROM b_intents i JOIN b_seats s ON s.seat_id=i.seat_id
         WHERE i.id=? AND i.seat_id=? AND i.child_session_id=? AND s.session_id=?`).get(id, job.seat_id, session, session);
       need(session && bound, '分工单仅接受该单已绑定的会话交卷');
@@ -192,6 +191,7 @@ function receive(db, a, caller) {
         db.prepare('UPDATE b_commission_jobs SET finding=? WHERE intent_id=?').run(a.verdict, id);
       }
     } else {
+      const c = requireOwner(db, id, session);
       need(a.artifacts?.length, '总单须附交付引用');
       finish(db, c, { ...caller, parentId: id }, a);
     }

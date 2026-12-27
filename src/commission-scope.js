@@ -5,23 +5,26 @@ import { bindSeat } from './org.js';
 export function commission(db, id) {
   const row = db.prepare(`
     SELECT c.*, i.project_id, i.title, i.criteria, i.state, i.blocked_reason, i.child_session_id,
-           i.seat_id, p.state AS project_state, p.owner_seat_id AS current_owner, s.session_id,
+           i.seat_id, p.state AS project_state, s.seat_id AS current_owner, s.session_id,
            w.status AS plan_state
     FROM b_commissions c JOIN b_intents i ON i.id = c.intent_id
     LEFT JOIN b_projects p ON p.project_id = i.project_id
     LEFT JOIN b_work_plans w ON w.id=c.plan_id AND w.project_id=i.project_id
-    LEFT JOIN b_seats s ON s.seat_id = c.owner_seat_id AND s.project_id = i.project_id AND s.state = 'active'
+    LEFT JOIN b_seats s ON s.seat_id = p.owner_seat_id AND s.project_id = i.project_id AND s.state = 'active'
     WHERE c.intent_id = ?
   `).get(id);
   if (row) row.authors = JSON.parse(row.authors);
   return row;
 }
 
+function active(c) {
+  return c?.state === 'delegated' && c.blocked_reason == null && c.project_state === 'active'
+    && c.current_owner === c.owner_seat_id && c.seat_id === c.owner_seat_id && (!c.plan_id || c.plan_state === 'active');
+}
+
 export function requireOwner(db, id, sessionId) {
   const c = commission(db, id);
-  if (!sessionId || !c || c.state !== 'delegated' || c.blocked_reason != null
-      || c.project_state !== 'active' || c.current_owner !== c.owner_seat_id || c.seat_id !== c.owner_seat_id
-      || (c.plan_id && c.plan_state !== 'active')
+  if (!sessionId || !active(c)
       || c.child_session_id !== sessionId || c.session_id !== sessionId || c.root_session_id === sessionId) {
     throw new Error('授权失败：需要当前项目有效总单及已绑定该单的负责人会话');
   }
@@ -56,12 +59,11 @@ export function guardJob(db, input) {
 function guardBinding(db, id, sessionId, parent) {
   const job = assignment(db, id);
   const c = commission(db, job?.parent_id ?? id);
-  if (!c) return;
-  if (job) requireAssignment(db, job, c.child_session_id);
-  if (parent !== (job ? c.child_session_id : c.root_session_id) ||
-      c.state !== 'delegated' || c.blocked_reason != null || c.current_owner !== c.owner_seat_id) {
+  if (!c && !job) return;
+  if (!active(c) || parent !== (job ? c.child_session_id : c.root_session_id)) {
     throw new Error('授权失败：总单已失效或父会话与派发方不符');
   }
+  if (job) requireAssignment(db, job, parent);
   const prior = db.prepare('SELECT child_session_id FROM b_intents WHERE id=?').get(id);
   const conflict = db.prepare(`
     SELECT 1 FROM b_commission_jobs j JOIN b_intents i ON i.id=j.intent_id

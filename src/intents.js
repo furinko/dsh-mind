@@ -191,7 +191,7 @@ export function submitIntent(db, input = {}) {
     return { ok: false, id: key, state: row.state, reason: `任务 ${key} 当前状态是 ${row.state}，只有 delegated 能交卷` };
   }
 
-  if ((assignment(db, key) || commission(db, key)) && !input.received) {
+  if (!input.received && (assignment(db, key) || commission(db, key))) {
     throw new Error('授权失败：请经总单交卷流程核验身份及证据');
   }
   let auth = null;
@@ -516,7 +516,7 @@ export function rollbackDelegatedIntent(db, input = {}) {
   db.prepare(`
     UPDATE b_intents SET state = 'open', child_session_id = NULL, submit_token = NULL,
       delegated_at = NULL, last_error = ?, last_activity_at = ?, blocked_reason = ?, blocked_at = ?
-    WHERE id = ? AND state = 'delegated' AND (? IS NULL OR submit_token = ?)
+    WHERE id = ? AND state = 'delegated' AND (? IS NULL OR (submit_token = ? AND child_session_id IS NULL))
   `).run(reason, now, input.blockedReason ?? null, input.blockedAt ?? null, id, input.token ?? null, input.token ?? null);
   return { ok: false, id, state: 'open', woken: false, reason };
 }
@@ -540,7 +540,7 @@ export function rollbackDelegatedIntent(db, input = {}) {
  * | 失败 | state | 清理 |
  * |---|---|---|
  * | 缺 `delegate` 端口（写库前拒绝） | 保持 `open` | 无（尚未写库） |
- * | 无调用环境 / 抛错且无已提交成功回执 / 回执不可靠 | 保持或回 `open` | 已预占则清空 `child_session_id`、`submit_token` 并记录原因 |
+ * | 无调用环境 / 抛错或回执不可靠且无收件绑定 | 保持或回 `open` | 已预占则清空 `child_session_id`、`submit_token` 并记录原因 |
  * | 派发成功但宿主未回传会话 id | **停在 `delegated`** + `last_error` | 无（已派发，只是不知道它是谁） |
  * | 子代理跑失败 / 不回 | **停在 `delegated`** | 无（我们知道派出去了，只是不知结果） |
  *
@@ -633,20 +633,6 @@ export async function delegateIntent(db, input = {}) {
     return { ok: false, id: key, woken: false, reason: `任务 ${key} 已不在 open 状态，未重复派发` };
   }
 
-  /**
-   * 失败收口：回 `open` + `last_error`。这一跳**没有真派出去**，所以把痕迹清掉
-   * （`child_session_id` / `submit_token` 都归 NULL，让重派从干净状态开始）。
-   */
-  const fail = (stage, message) => {
-    try {
-      rollbackDelegatedIntent(db, {
-        id: key, token, reason: message, now,
-        blockedReason: task.blocked_reason ?? null, blockedAt: task.blocked_at ?? null,
-      });
-    } catch { /* 写不进去也照原样返回，不吞掉真实原因 */ }
-    return { ok: false, id: key, state: 'open', woken: false, stage, reason: message };
-  };
-
   // 6 派发：**只给 description + prompt**。`cwd` 由宿主工具自己填，我们给了反而是第二次猜。
   // 岗位卡的身份部分：只读库（扫描时已投影），**这里不做文件 IO**
   const card = seat.post_id ? loadPostBody(db, seat.post_id) : null;
@@ -675,27 +661,25 @@ export async function delegateIntent(db, input = {}) {
   try {
     dispatched = await input.delegate(dispatchArgs);
   } catch (e) {
-    return fail('dispatch', `派发失败：${e?.message ?? e}`);
+    dispatched = { ok: false, error: `派发失败：${e?.message ?? e}` };
   }
-  if (!dispatched || dispatched.ok !== true) {
+
+  // 7 收件事件可能先于宿主回执。本次派发已绑定时不因迟到的错误回滚，更不能覆盖后续派发。
+  const row = db.prepare('SELECT state, last_error, submit_token, child_session_id FROM b_intents WHERE id=?').get(key);
+  if (!row || row.submit_token !== token || row.state === 'cancelled') {
+    return {
+      ok: false, id: key, ...(row && { state: row.state }), woken: false, stage: 'dispatch',
+      reason: row?.last_error || '派发已撤销或替换，未继续执行',
+    };
+  }
+  if (row.child_session_id) return { ok: true, id: key, state: row.state, woken: true, child: null };
+  if (dispatched?.ok !== true) {
     const reason = typeof dispatched?.error === 'string' && dispatched.error
       ? dispatched.error
       : '宿主 subagent 工具未返回可靠成功：回执形状不可靠（results 长度不为 1 或 callId 对不上）';
-    return fail('dispatch', reason);
-  }
-
-  /*
-   * 7 派发成功：官方 `subagent` 工具当前只回传 `{ kind:'activation', name }`，不回传子会话 id。
-   *   即使端口回执的 value 里夹带 id 类字段也不采用、不猜测；`child_session_id` 只由子代理
-   *   `org bind`（凭任务 id + token）写入。这里停在 `delegated` 并写下"宿主未回传会话 id"的事实，
-   *   回 `open` 会抹掉"有人试过"，重派会第二次投进同一个地方。
-   */
-  const afterDispatch = db.prepare('SELECT state, last_error FROM b_intents WHERE id = ?').get(key);
-  if (afterDispatch?.state === 'open') {
-    return {
-      ok: false, id: key, state: 'open', woken: false, stage: 'dispatch',
-      reason: afterDispatch.last_error ?? '派发已由安全闸回滚，未继续执行',
-    };
+    return { ...rollbackDelegatedIntent(db, {
+      id: key, token, reason, now, blockedReason: task.blocked_reason, blockedAt: task.blocked_at,
+    }), stage: 'dispatch' };
   }
 
   db.prepare(`UPDATE b_intents SET last_error = ?, last_activity_at = ?
