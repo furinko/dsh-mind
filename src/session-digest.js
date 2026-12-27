@@ -8,6 +8,7 @@
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import { zstdDecompressSync } from 'node:zlib';
 
 /** 切分首尾相接的 zstd frames；遇到非法 magic 即停止，绝不无限循环。 */
@@ -44,18 +45,30 @@ export function splitZstdFrames(buf) {
   return frames;
 }
 
+// 兼容没有末尾换行的独立事件帧，不能只凭正文中相邻的花括号断行。
+function isEventLine(line) {
+  if (!line.trimEnd().endsWith('}')) return false;
+  try { return typeof JSON.parse(line)?.type === 'string'; }
+  catch { return false; }
+}
+
 /** 把一个 session 文件解成纯文本（支持明文 jsonl 与多 frame zstd）。 */
 export function decodeSessionFile(file) {
   const raw = readFileSync(file);
   if (!file.endsWith('.zstd')) return raw.toString('utf8');
-  const frames = splitZstdFrames(raw);
-  if (frames.length === 0) return '';
-  const chunks = [];
-  for (const frame of frames) {
-    try { chunks.push(zstdDecompressSync(frame).toString('utf8')); }
-    catch { /* 单帧坏了不拖垮其它帧 */ }
+  // 帧边界可能落在 JSON 行或 UTF-8 字符内部。跳过坏帧可能丢掉用户的只读指令。
+  const decoder = new StringDecoder('utf8');
+  let text = '', tail = '';
+  for (const frame of splitZstdFrames(raw)) {
+    let chunk;
+    try { chunk = decoder.write(zstdDecompressSync(frame)); }
+    catch { break; }
+    if (tail && /^[ \t]*\{/.test(chunk) && isEventLine(tail)) chunk = '\n' + chunk;
+    text += chunk;
+    const start = chunk.lastIndexOf('\n') + 1;
+    tail = start ? chunk.slice(start) : tail + chunk;
   }
-  return chunks.join('\n');
+  return text + decoder.end();
 }
 
 /** 旧宿主有纯文本消息；旧草稿里的提醒可能在结束标签前被截断。 */

@@ -2,10 +2,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { zstdCompressSync } from 'node:zlib';
+import { constants, zstdCompressSync } from 'node:zlib';
 import { openIndex } from '../src/db.js';
 import {
-  readSessionDigest, extractSessionDigest, composeCandidateDraft, splitZstdFrames,
+  decodeSessionFile, readSessionDigest, extractSessionDigest, composeCandidateDraft, splitZstdFrames,
 } from '../src/session-digest.js';
 import { proposeCandidate, prepareCandidate, listCandidates } from '../src/doc-candidates.js';
 import { createTempDir } from './helpers/temp-dir.js';
@@ -151,4 +151,46 @@ test('zstd 多 frame session 文件：逐帧解压并取到后面的正文（修
   assert.equal(d.found, true, d.reason);
   assert.equal(d.userText, 'zstd 会话请求');
   assert.equal(d.assistantText, 'zstd 会话正文答复');
+});
+
+test('压缩帧可切在中文字符中间，跨帧的只读请求仍能阻止回填', () => {
+  const root = createTempDir('mind-digest-split-');
+  const dir = join(root, 'session');
+  mkdirSync(dir);
+  const file = join(dir, 'session.v4.jsonl.zstd');
+  const raw = Buffer.from([
+    line({ type: 'user/message', data: { text: '保留这段' } }),
+    line({ type: 'assistant/message', data: { text: '公开' } }),
+    line({ type: 'user/message', data: { text: '请勿写入记忆' } }),
+    line({ type: 'assistant/message', data: { text: '这段不能进入旧候选' } }),
+    line({ type: 'session/title', data: { title: '不应保存的标题' } }),
+  ].join('\n'));
+  const cut = raw.indexOf('记忆') + 1;
+  writeFileSync(file, Buffer.concat([zstdCompressSync(raw.subarray(0, cut)), zstdCompressSync(raw.subarray(cut))]));
+  assert.deepEqual(readSessionDigest('session', { root }), {
+    found: true, sessionTitle: '', userText: '保留这段', assistantText: '公开',
+  });
+  assert.equal(decodeSessionFile(file), raw.toString());
+});
+
+test('坏帧可能包含拒绝留存的指令，只读取此前可靠的内容', () => {
+  const file = join(createTempDir('mind-digest-damaged-'), 'session.jsonl.zstd');
+  const before = line({ type: 'user/message', data: { text: '可留存' } }) + '\n';
+  const bad = zstdCompressSync(line({ type: 'user/message', data: { text: '只读' } }) + '\n', {
+    params: { [constants.ZSTD_c_checksumFlag]: 1 },
+  });
+  bad[bad.length - 1] ^= 1;
+  const after = line({ type: 'assistant/message', data: { text: '无法确定可否留存' } });
+  writeFileSync(file, Buffer.concat([zstdCompressSync(before), bad, zstdCompressSync(after)]));
+  assert.equal(decodeSessionFile(file), before);
+});
+
+test('兼容逐帧独立事件，正文中的相邻花括号不构成事件边界', () => {
+  const file = join(createTempDir('mind-digest-events-'), 'session.jsonl.zstd');
+  const first = line({ type: 'user/message', data: { text: '示例 }{ 不是分隔符' } });
+  const next = line({ type: 'assistant/message', data: { text: '已收到' } });
+  const cut = first.indexOf('}{') + 1;
+  const frames = [first.slice(0, cut), first.slice(cut), next].map(s => zstdCompressSync(s));
+  writeFileSync(file, Buffer.concat(frames));
+  assert.equal(decodeSessionFile(file), first + '\n' + next);
 });
