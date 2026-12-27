@@ -238,6 +238,15 @@ CREATE TABLE IF NOT EXISTS b_work_route_events (
 CREATE INDEX IF NOT EXISTS b_work_route_events_plan ON b_work_route_events(plan_id, id);
 `;
 
+// 只保存暂缓的组织事件序号。正文仍由宿主会话提供。
+const DDL_REPLAY_PENDING = `
+CREATE TABLE IF NOT EXISTS b_replay_pending (
+  session_id TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  PRIMARY KEY (session_id, seq)
+) WITHOUT ROWID;
+`;
+
 /**
  * 建"只靠 DDL、不走迁移梯子"的几张表。
  *
@@ -256,6 +265,7 @@ function ensureExtraTables(db) {
   db.exec(DDL_WORK_PLANS);
   db.exec(DDL_WORK_SLICES);
   db.exec(DDL_WORK_ROUTE_EVENTS);
+  db.exec(DDL_REPLAY_PENDING);
 }
 
 /** scope 的种类。`org` 全局；`project` 项目内；`seat` 席位私有；`post` 岗位级（跨项目）。 */
@@ -600,7 +610,7 @@ CREATE TABLE IF NOT EXISTS b_orphan_scope (
 
 const ALL_TABLES = [
   'b_items', 'b_fts', 'b_vocab', 'b_edges',
-  'b_intents', 'b_watermark', 'b_evolve',
+  'b_intents', 'b_watermark', 'b_replay_pending', 'b_evolve',
   'b_seats', 'b_skill_refs', 'b_posts', 'b_orphan_scope',
   // v11
   'b_projects', 'b_attempts', 'b_intent_team_links',
@@ -824,7 +834,7 @@ export function openIndex(path) {
  */
 export const REQUIRED_SCHEMA_OBJECTS = [
   // 表（`b_fts` 是虚拟表，`sqlite_master.type` 仍是 table；它的 shadow 表由 FTS5 自建，不列）
-  'table:b_items', 'table:b_vocab', 'table:b_edges', 'table:b_watermark', 'table:b_evolve',
+  'table:b_items', 'table:b_vocab', 'table:b_edges', 'table:b_watermark', 'table:b_replay_pending', 'table:b_evolve',
   'table:b_fts',
   'table:b_intents', 'table:b_intent_team_links', 'table:b_attempts', 'table:b_projects',
   'table:b_project_events', 'table:b_project_discussion',
@@ -1908,14 +1918,26 @@ export function withTransaction(db, work) {
   }
 }
 
+// 每条宿主消息都要读写进度。按连接复用两条语句，水位仍以事务内的查询为准。
+const cursors = new WeakMap();
+function progressStatements(db) {
+  if (!cursors.has(db)) cursors.set(db, {
+    read: db.prepare('SELECT last_seq FROM b_watermark WHERE session_id = ?'),
+    advance: db.prepare(`
+      INSERT INTO b_watermark(session_id, last_seq) VALUES(?, ?)
+      ON CONFLICT(session_id) DO UPDATE SET last_seq = MAX(last_seq, excluded.last_seq)
+    `),
+  });
+  return cursors.get(db);
+}
+
 /**
  * @param {DatabaseSync} db
  * @param {string} sessionId
  * @returns {number} 已消费到的 seq，-1 表示未消费
  */
 export function watermark(db, sessionId) {
-  const r = db.prepare('SELECT last_seq FROM b_watermark WHERE session_id = ?').get(sessionId);
-  return r ? Number(r.last_seq) : -1;
+  return progressStatements(db).read.get(sessionId)?.last_seq ?? -1;
 }
 
 /**
@@ -1925,10 +1947,7 @@ export function watermark(db, sessionId) {
  * @param {number} seq
  */
 export function advanceWatermark(db, sessionId, seq) {
-  db.prepare(`
-    INSERT INTO b_watermark(session_id, last_seq) VALUES(?, ?)
-    ON CONFLICT(session_id) DO UPDATE SET last_seq = MAX(last_seq, excluded.last_seq)
-  `).run(sessionId, seq);
+  progressStatements(db).advance.run(sessionId, seq);
 }
 
 /**

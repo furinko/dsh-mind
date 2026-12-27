@@ -1,5 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { join } from 'node:path';
+import { createTempDir } from './helpers/temp-dir.js';
 import { openIndex, watermark, stats } from '../src/db.js';
 import {
   applyEvent, replaySession, rebuild, fingerprint, MIND_EVENTS,
@@ -20,6 +22,8 @@ const asserted = (seq, id, title = `美术资源统一放在 assets 目录${id}`
 });
 
 const session = (id, events) => ({ id, events });
+const handoff = seq => ({ seq, type: 'mind/handoff', data: { from: 'a', to: 'b' } });
+const end = seq => ({ seq, type: 'turn/end' });
 
 test('只消费 mind/* 事件，原生会话事件被忽略', () => {
   const db = fresh();
@@ -285,4 +289,79 @@ test('只重放记忆不越过未消费的组织事件，恢复完整重放保�
   assert.equal(replaySession(db, s).consumed, 0);
   assert.equal(run().consumed, 0);
   assert.equal(db.prepare("SELECT weight FROM b_edges WHERE kind='handoff'").get().weight, 1);
+});
+
+test('分段补放只移除已经提交的交接，后续普通消息不能越过余下的交接', (t) => {
+  const file = join(createTempDir('mind-replay-'), 'parts.db');
+  let db = openIndex(file);
+  t.after(() => db.close());
+  const id = 'parts';
+  const log = [handoff(0), end(1), handoff(2), end(3), end(4)];
+  const send = (events, options) => replaySession(db, session(id, events), options);
+  const weight = () => db.prepare("SELECT weight FROM b_edges WHERE kind='handoff'").get()?.weight;
+  send(log.slice(0, 4), { memoryOnly: true });
+  assert.equal(send([log[0]]).pendingFrom, 2);
+  db.close();
+  db = openIndex(file);
+  assert.equal(send([log[4]]).pendingFrom, 2);
+  assert.equal(weight(), 1);
+  assert.equal(stats(db).sessions, 1);
+  assert.equal(watermark(db, id), -1);
+  assert.throws(() => send([...log, { seq: 5, type: 'mind/item-asserted' }]), /payload/);
+  assert.equal(weight(), 1);
+  assert.equal(send([log[2]]).lastSeq, 4);
+  assert.equal(watermark(db, id), 4);
+  assert.equal(send(log).consumed, 0);
+  assert.equal(weight(), 2);
+  assert.equal(db.prepare('SELECT count(*) n FROM b_replay_pending').get().n, 0);
+});
+
+test('旧普通消息不阻塞新记忆，补齐唯一待办即可推进到已接收的位置', (t) => {
+  const db = fresh();
+  t.after(() => db.close());
+  const log = [handoff(0), end(1), end(2), asserted(3, 'arrived')];
+  const send = (id, events, options) => replaySession(db, session(id, events), options);
+  for (const id of ['later', 'now']) send(id, log.slice(0, 3), { memoryOnly: true });
+  const progress = send('later', [log[1], log[3]]);
+  assert.equal(progress.pendingFrom, 0);
+  assert.equal(progress.consumed, 1);
+  assert.equal(watermark(db, 'later'), -1);
+  assert.equal(send('later', [log[0]]).lastSeq, 3);
+  const calls = [];
+  const result = send('now', log.slice(1, 3), { read(from, to) {
+    calls.push([from, to]);
+    return log.slice(from, to);
+  } });
+  assert.deepEqual(calls, [[0, 1]]);
+  assert.deepEqual(result, { consumed: 1, skipped: 0, lastSeq: 2 });
+  assert.equal(stats(db).sessions, 2);
+});
+
+test('过期或非法序号不掩盖真实缺口，稀疏快照不能证明连续', (t) => {
+  const db = fresh();
+  t.after(() => db.close());
+  const log = [end(0), handoff(1), end(2), asserted(3, 'late')];
+  const send = (events, read) => replaySession(db, session('gap', events), { read });
+  send([log[0]]);
+  const tail = Object.freeze([end(NaN), log[0], handoff('1'), log[3]]);
+  for (const read of [undefined, () => Array(2)]) {
+    assert.deepEqual(send(tail, read), { consumed: 0, skipped: 4, lastSeq: 0, pendingFrom: 1 });
+    assert.equal(stats(db).items, 0);
+  }
+  assert.equal(send(tail, (from, to) => log.slice(from, to)).consumed, 2);
+  assert.equal(send(log).consumed, 0);
+});
+
+test('旧库仅保留最早待补序号时，不假定后面没有交接', (t) => {
+  const db = fresh();
+  t.after(() => db.close());
+  db.exec("INSERT INTO b_watermark VALUES ('deferred:old', 0), ('items:old', 3)");
+  const log = [handoff(0), end(1), handoff(2), end(3), end(4)];
+  const send = events => replaySession(db, session('old', events));
+  send([log[0]]);
+  assert.ok(send([log[4]]).pendingFrom != null);
+  assert.equal(send(log).lastSeq, 4);
+  assert.equal(send(log).consumed, 0);
+  assert.equal(db.prepare("SELECT weight FROM b_edges WHERE kind='handoff'").get().weight, 2);
+  assert.equal(stats(db).sessions, 1);
 });

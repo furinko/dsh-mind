@@ -102,74 +102,101 @@ export function applyEvent(db, event) {
   }
 }
 
+function readGap(read, from, to) {
+  const rows = read?.(from, to);
+  if (!Array.isArray(rows) || rows.length !== to - from) return;
+  for (let i = 0; i < rows.length; i++) {
+    if (rows[i]?.seq !== from + i) return;
+  }
+  return rows;
+}
+
+const isOrg = (ev) => MIND_EVENTS.has(ev.type) && !ITEM_EVENTS.has(ev.type);
+
 /**
- * 从上次水位起消费一个会话。
+ * 从上次水位起消费一个会话。交接会累加边权，读取和推进水位必须在同一事务内。
  *
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {{id:string, events:ReadonlyArray<any>}} session
  * @param {{memoryOnly?:boolean, read?:(from:number,to:number)=>ReadonlyArray<any>}} [options]
  * @returns {{consumed:number, skipped:number, lastSeq:number, pendingFrom?:number}}
  */
-export function replaySession(db, session, { memoryOnly = false, read } = {}) {
-  const sid = session.id;
-  // 完整进度与记忆进度各自连续。仅记录第一条待补的组织事件，不复制日志。
-  const partial = 'items:' + sid;
-  const deferred = 'deferred:' + sid;
-  const start = watermark(db, sid);
-  let { events } = session;
-  const first = Number(events[0]?.seq);
-  const check = memoryOnly || first > start + 1 || events.some((ev) => MIND_EVENTS.has(ev.type));
-  const seen = check ? Math.max(start, watermark(db, partial)) : start;
-  const pending = !memoryOnly && check ? watermark(db, deferred) : -1;
-  const from = pending > start ? pending : seen + 1;
-  let pendingFrom;
+export function replaySession(db, session, options = {}) {
+  return withTransaction(db, () => replayBatch(db, session, options));
+}
 
-  // 宿主逐条推送，写入回滚或切回完整模式后，要先补齐缺口。
-  if (first > from && (read || from > 0 || pending >= 0)) {
-    const gap = read?.(from, first);
-    if (gap?.length === first - from && gap.every((ev, i) => ev?.seq === from + i)) {
-      events = [...gap, ...events];
-    } else {
-      // 缺的只是已搁置的组织事件时，记忆仍可独立向前推进。
-      if (pending <= start || first > seen + 1) {
-        return { consumed: 0, skipped: events.length, lastSeq: start, pendingFrom: from };
-      }
-      memoryOnly = true;
-      pendingFrom = from;
+function replayBatch(db, { id, events }, { memoryOnly = false, read }) {
+  const partial = 'items:' + id;
+  const deferred = 'deferred:' + id;
+  const start = watermark(db, id);
+  const seen = Math.max(start, watermark(db, partial));
+  const first = seen > start ? watermark(db, deferred) : -1;
+  const from = !memoryOnly && first >= 0 ? first : seen + 1;
+  let pending = first;
+  let lastSeq = seen;
+  let skipped = 0;
+  let unavailable = false;
+  const batch = [];
+
+  // 旧库只有第一处待补位置，无法推断后面哪些序号是交接，须逐条确认。
+  const next = !memoryOnly && first >= 0
+    ? db.prepare('SELECT seq FROM b_replay_pending WHERE session_id=? AND seq>? ORDER BY seq LIMIT 1')
+    : null;
+  const legacy = next && next.get(id, start)?.seq !== first;
+  function collect(ev) {
+    if (ev.seq > lastSeq) {
+      lastSeq = ev.seq;
+      if (MIND_EVENTS.has(ev.type)) batch.push(ev);
+      else if (!memoryOnly) skipped++;
+    } else if (next && ev.seq === pending) {
+      if (isOrg(ev)) batch.push(ev);
+      else if (!legacy) return;
+      if (legacy) pending = pending < seen ? pending + 1 : -1;
+      else pending = next.get(id, pending)?.seq ?? -1;
     }
   }
 
-  const fold = () => {
-    let consumed = 0;
-    let skipped = 0;
-    const previous = memoryOnly ? seen : start;
-    let lastSeq = previous;
-    for (const ev of events) {
-      const seq = Number(ev.seq);
-      if (!Number.isSafeInteger(seq) || seq <= lastSeq) continue;
-      lastSeq = seq;
-      const item = ITEM_EVENTS.has(ev.type);
-      if (memoryOnly && !item) {
-        if (MIND_EVENTS.has(ev.type)) {
-          db.prepare('INSERT OR IGNORE INTO b_watermark(session_id, last_seq) VALUES (?, ?)').run(deferred, seq);
-        }
-        continue;
-      }
-      if (item && seq <= seen) continue;
-      if (applyEvent(db, ev)) consumed++;
-      else skipped++;
-    }
-    if (lastSeq > previous) {
-      advanceWatermark(db, memoryOnly ? partial : sid, lastSeq);
-      if (!memoryOnly && (pending >= 0 || seen > start)) {
-        db.prepare('DELETE FROM b_watermark WHERE session_id IN (?, ?) AND last_seq <= ?').run(deferred, partial, lastSeq);
+  // 先证实新消息连续。仅缺已接收的组织历史时，新的记忆仍可照收。
+  for (const ev of events) {
+    const need = next && !unavailable && pending >= 0 ? pending : lastSeq + 1;
+    if (!Number.isSafeInteger(ev?.seq) || ev.seq < need) continue;
+    if (ev.seq > need && (read || lastSeq >= 0)) {
+      const gap = readGap(read, need, ev.seq);
+      if (gap) {
+        for (const row of gap) collect(row);
+      } else if (ev.seq > lastSeq + 1) {
+        return { consumed: 0, skipped: events.length, lastSeq: start, pendingFrom: from };
+      } else {
+        unavailable = true;
       }
     }
-    return { consumed, skipped, lastSeq, ...(pendingFrom == null ? {} : { pendingFrom }) };
-  };
-  // 交接会累加边权，必须和水位一起提交。普通消息只更新一行。
-  return seen > start || pending >= 0 || events.some((ev) => MIND_EVENTS.has(ev.type))
-    ? withTransaction(db, fold) : fold();
+    collect(ev);
+  }
+
+  let consumed = 0;
+  for (const ev of batch) {
+    if (ev.seq > seen && (memoryOnly || pending >= 0) && isOrg(ev)) {
+      db.prepare('INSERT INTO b_replay_pending(session_id,seq) VALUES (?,?)').run(id, ev.seq);
+      if (pending < 0) pending = ev.seq;
+    } else if (applyEvent(db, ev)) consumed++;
+  }
+
+  if (first !== pending) {
+    if (first >= 0) {
+      const through = pending < 0 ? seen : pending - 1;
+      db.prepare('DELETE FROM b_replay_pending WHERE session_id=? AND seq<=?').run(id, through);
+    }
+    if (pending >= 0) advanceWatermark(db, deferred, pending);
+  }
+  if (memoryOnly || pending >= 0) {
+    if (lastSeq > seen) advanceWatermark(db, partial, lastSeq);
+  } else {
+    if (lastSeq > start) advanceWatermark(db, id, lastSeq);
+    if (seen > start) db.prepare('DELETE FROM b_watermark WHERE session_id IN (?, ?)').run(deferred, partial);
+  }
+  const result = { consumed, skipped, lastSeq };
+  if (!memoryOnly && pending >= 0) result.pendingFrom = pending;
+  return result;
 }
 
 /**
@@ -210,7 +237,7 @@ export function rebuild(db, sessions) {
   }
   db.exec('BEGIN');
   try {
-    for (const t of ['b_items', 'b_edges', 'b_vocab', 'b_intents', 'b_watermark']) {
+    for (const t of ['b_items', 'b_edges', 'b_vocab', 'b_intents', 'b_watermark', 'b_replay_pending']) {
       db.exec(`DELETE FROM ${t}`);
     }
     db.exec("INSERT INTO b_fts(b_fts) VALUES('rebuild')");
