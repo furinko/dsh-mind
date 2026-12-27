@@ -84,6 +84,7 @@ schema 目标 **v27**（讨论时间线 v15/v16 + 语义通道两列 v17 + 交�
    └ 未绑子会话不继承 Lead；显式 member/projects 优先，不被自动扩宽
 召回  模型理解意图 → search(query/ids) 或 continue(项目目标/任务/进度)；scope 与 ids 受会话权限约束
 任务  intent open（判据必填）→ delegate（带身份卡 + 一次性凭据）→ submit（artifacts）→ show → close
+总单 commission → 负责人 schedule → 成员分工交付 → 独立复验 → 负责人按需 rework → 提交总单 → Lead 终审
 交付  artifacts 一条交付物一行，ref 要能直接打开；**不登记 ≠ 没有产物**（artifactsRegistered 分开报）
 记忆  remember（ifWrong 必填 · 证据边 · pinned）→ recall（by id / by query，先排后截断）→ correct / forget
 沉淀  mind:extract 教"两条观察 → 一条结论"；证据观察保持 active，重复证据边稳定并集
@@ -128,7 +129,7 @@ schema 目标 **v27**（讨论时间线 v15/v16 + 语义通道两列 v17 + 交�
 `用户提问 → Lead 判断 → 派给席位 → 交付 → 汇报` 这条链已经在组件层完整：
 派活带身份卡与判据、交卷带产物、验收能回看全部 attempts。
 
-最小 M2 已有 Project（目标 / owner 席位 / 状态）与 intent.project_id；项目负责人可 owner 交卷，Lead 最终验收。
+M2 支持项目总单。Lead 确定本单的作者和独立验收人。负责人用本单授权拆分、退回或验收，Mind 依据已提交记录衔接下一步。计划、成员工单和各轮尝试仍用原账本。新增授权与复验两表，备份对账覆盖 20 张权威表。具体调用和中断恢复见 README 的「授权项目负责人调度」。
 **还差的是**：人员需求流转。Project 讨论切片的真实 GUI/真实回复验收已完成（`c862f3d`）；P9b 在 agent 工具面补了多 Peer 一次派发（每席位独立 intent/dispatch，receipt 仍由 attempts 投影）；P9c 把看板讨论页改成 checkbox 多选并统一发 `seat_ids`，有 linkedom 渲染级回归，但**真实 GUI 点击与真实多席位回复仍没做**。订阅、窄屏/双主题等后续群聊能力不在当前范围，按真实新需求再议，不冒充平台级完成。
 
 三条约束（不能越过）：
