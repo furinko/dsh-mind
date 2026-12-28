@@ -2,7 +2,7 @@
 
 Updated: 2026-12-28
 
-> **状态**：阶段 0（止损与认证通道）与阶段 0.5（宿主真机 spike）已完成并实测通过；阶段 1（持久会话群聊核心、模型人设、界面与命名焕新）代码已落地，自动化门禁、真机后端持久会话链路与人设 A/B 已完成（实测数字与最新 GUI 视觉版待点击验收项见 [STATUS.md](STATUS.md)）；阶段 2（执行写权限与自动恢复/自动验收闭环）尚未实现。未实现部分不得写成已完成。
+> **当前实现**支持点名 Lead、跨主会话回看、群内确认、正式派单和分轮交付。自动验收与工单自动故障恢复尚未实现。验证范围见 [STATUS.md](STATUS.md)。
 > 本文只记已拍板的目标、契约、边界和默认参数，不写真库计数、本机路径或个人数据。旧 P9 切片契约与验收记录归档在 [PROJECT-DISCUSSION.md](PROJECT-DISCUSSION.md)（历史档案）。
 
 ## 1. 目标与核心原则
@@ -11,11 +11,19 @@ Updated: 2026-12-28
 
 1. **一条时间线、发言只有一份正文**：用户与席位的话都是 `b_project_discussion` 里的消息行，不挂 `done`/`submitted` 工单徽标。席位发言由后端在子会话回合结束时自动写回（按事件幂等键去重），模型**不调发帖/交卷工具**。
 2. **聊天与干活分层**：
-   - 阶段 1 讨论轮一律**只读**：只读 guard 放行 `read / read_image / glob / grep / skill`，拒绝其余一切工具（包括写文件、shell、`intent`/`org`/`discussion` 工具）。
-   - 阶段 2 才引入「执行轮」（挂正式 `intent`、自包含判据、单写者锁、写权限按次授权）与群内任务卡（只投影 `intent_id` 与状态，不复制判据/交付正文）。
+   - 发言会话保留只读文件与技能工具，另允许查组织和本项目的共享资料、用 `discussion propose` 提出任务。拒绝写文件、shell、写记忆、调用 `intent` 或 `org`。
+   - 用户确认后另走普通工单。执行会话独立绑定实际席位，投递与交付沿用 `delegateIntent` 和 `submitIntent`。
 3. **不随机挑人、不伪造流式**：不做概率冒泡；正在说的回合显示「发言中」占位泡与本地计时，交卷落库后占位消失、正式气泡出现。`pass`、错误、取消、`event` 提示**绝不进入其他成员的上下文**。
 4. **权限与身份恒定，模型与化身可变**：`seat_id`、岗位卡规则、权限边界稳定；席位持久群会话 id 存在 `b_group_members.session_id`（**绝不放 `b_seats.session_id`**，后者会被 `agent/disposed` 清掉）。人设是当前模型的「化身皮相」，不能覆盖岗位职责、权限和证据要求。
 5. **电子洁癖与单一实现**：所有讨论入口（GUI 认证 HTTP、`discussion` agent 工具、`/mind-discussion` 兼容命令）统一走 `src/discussions.js` 门面 → 同一个 `env.roomService`（`src/room.js`）。旧 P9 的 `dispatchReplyToSeat`/`replyMany` 已删除，不留两套派单实现；数据库 `b_project_discussion` 只追加新消息行、不 UPDATE 改写历史。
+
+### Lead、群成员与工单如何接续
+
+1. 用户在成员栏点 Lead，或输入 `@Lead`、`@Astra` 或当前 Lead 昵称。Lead 的群内身份保存在项目下，沿用选中根窗口的模型和人设。它不占用执行席位，默认接话、全员回应和成员互相点名都不会自动把它叫来。
+2. 根窗口只收到最多三个近期群的项目标识与消息序号。需要接续时，调用 `discussion list`，用 `seq` 读指定消息和直接引用，或用 `limit` 取最近几条。根模型用 `discussion post` 公开发言时显示为 Lead。群内发言不会自动收到私聊正文。共享记忆的边界见[范围规则](scope-policy.md)。
+3. 直接回应用户时，模型按本条请求判断是否需要实际修改。普通成员只能提议自己接手，Lead 可指定本项目的真实执行席位。自动接力、收尾和已结束项目不能提议。每条用户消息对同一席位只保留一条提议。
+4. 用户核对卡片上的执行成员、任务、范围、验收和当前目录。在认证看板点击确认或拒绝。确认会重新检查根窗口、目录、项目状态、实际岗位、技能和占用情况，按数据库中的原卡开单。不同席位可以同时工作。同席有执行中任务时，本入口拒绝继续派发。宿主负责实际文件权限，改动范围是工单约束，未建立逐路径沙箱或文件冲突锁。
+5. 派发只带本次请求、直接引用和既有工单信息。宿主拒派后卡片显示待派发，用户可显式重派原工单。交付记录引用每轮 `b_attempts`，后续打回和重做保留原轮结论。停止发言只影响群聊队列，已确认的工单继续由工单操作管理。
 
 ## 2. 默认参数（标注落地阶段）
 
@@ -30,11 +38,13 @@ Updated: 2026-12-28
 | 群公告 `notice` | `b_group_rooms.notice` 可读写；留空时显示项目 `goal`（不复制进设置表） | 阶段 1 已实现 |
 | 人设模式 `persona_mode` 与挂载 | **`medium`**（可切 `light` / `off`）。**预设卡可出厂但默认零挂载**：出厂 `modelRules: []`、`seatBindings: {}`、Lead 人设关闭，全部成员落 `general`（昵称用岗位名、不注入风格）。用户在「心智空间 → 设置」自行挂到模型（按模型关键词规则）或挂到席位，或在群成员卡临时锁定卡 / `'general'`；`off` 不注入风格与备注 | 阶段 1 已实现 |
 | 成员模型顶班 `modelOverride` | 成员设置里可填 `{ provider, model }`（或 `null` 清除）：首回合经 `startActivation` `agentOptions` 传入，续聊前按需 `selectModel`（内存缓存已应用值，切换才调） | 阶段 1 已实现 |
-| 动手档位 `write_mode` | 列已建，阶段 1 **固定 `'readonly'`**（store 层只接受 `'readonly'`）；`confirm`（默认先问我再干）/ `direct` 留阶段 2 | 阶段 2（未实现） |
-| 执行单写者锁 / 负责人先自动验收 / 任务卡与「通过/打回」 | 任务卡只在群投影引用 `b_intents`/`b_attempts`；负责人先验（禁自审），返工上限 2 次，异常才问用户 | 阶段 2（未实现） |
+| 发言权限 `write_mode` | 固定 `readonly`。群内提议在本人点确认后创建普通工单 | 已实现 |
+| 工单状态与验收 | 任务卡引用 `b_intents` 和 `b_attempts`。通过和打回沿用主会话与看板 | 自动验收未实现 |
 | 工单自动故障恢复三梯队与白名单候选池 / 冷却 | 手动版已在阶段 0 落地（`intent requeue` 与总览「退回重派」）；自动三层恢复梯、用户白名单候选池（不试未列模型）、10 分钟冷却表、`recovery_mode`（默认 `safe`）与写风险判定留阶段 2（用户手动停止绝不自动重试） | 阶段 0 手动部分已实现；自动部分阶段 2 |
 
-## 3. 存储契约（schema v28）
+## 3. 存储契约（沿用 v29，无新增表或字段）
+
+提议以 `proposal` 保存执行席位、标题、范围和验收快照。本人操作时追加 `decision`，按项目与提议序号去重，同时记录操作窗口与时间。确认记录和普通工单在同一事务写入，确认记录含工单 id，拒绝记录不含。群列表将决策投影回原卡。超过最近 200 条仍保留待操作卡片与对应的用户原话。新工单的 `receipt` 标记为 `channelWork`，按工单与交付轮次去重。
 
 - `b_project_discussion`（主键 `(project_id, seq)` 不变）：新增 `author_name TEXT`、`meta TEXT`（JSON 展示快照 `{ personaId, color, avatarKind, avatarUrl, postLabel, modelLabel }`，历史气泡用当时快照，改人设不回写）。
   - 新 `kind`：`'message'`（`body` 存发言原文；`seat_id` 为空为用户发言、`author_name='你'`，非空为成员发言）、`'pass'`（`body` 为 NULL）、`'event'`（`body` 为系统灰字提示）。
@@ -43,9 +53,11 @@ Updated: 2026-12-28
   - `store` 层保留 `listDiscussionEntries(db, { projectId, after, limit })` 的 `after` 严格增量游标；UI 的 `discussion_list` 返回最近 200 条构成的完整房间视图与真实最大 `lastSeq`。
 - `b_group_members`（PK `(project_id, seat_id)`，索引 `b_group_members_session(session_id)`）：`session_id`（**仅 `startSession` 被宿主受理后才落库**，首包前用内存 `sessionIndex` 保证 guard/受管识别立即生效，避免失败留下续不上的幽灵 id）、`last_seen_seq`（只前进，只推进到实际注入的最后一条 `seq`）、`persona_override`、`display_name_override`、`persona_note`、`model_override`（JSON）、`enabled`（是否允许被 AI 接力拉起；用户显式 `seat_ids` 仍可指定）。
 - `b_group_rooms`（PK `project_id`）：`admin_seat_id`、`reply_mode`、`max_hops`、`persona_mode`、`notice`、`write_mode`。
-- 简报指纹 `briefStamps` 放内存 Map：内容未变不重复发简报，变了或插件重启首轮重发一次对齐规则/花名册/模型。两张新表已纳入 `scripts/backup-mind.mjs` 的 **`AUTHORITY_TABLES`（共 22 张）**；预检与对账口径见 [DEPLOY-PRECHECK.md](DEPLOY-PRECHECK.md)。
+- 简报指纹 `briefStamps` 保存在内存。简报变化或插件重启后重新发一次。备份范围和核对步骤见 [DEPLOY-PRECHECK.md](DEPLOY-PRECHECK.md)。
 
 ## 4. 宿主会话、事件与防伪造边界（阶段 0.5 真机 spike 已验证）
+
+宿主对旧会话明确返回 `NOT_RESUMABLE` 时，丢弃旧指针并按原成员身份重建一次，保留成员设置、群记录和未决提议。超时或中断不重发。确认和拒绝只走认证用户的 `discussion_confirm` 和 `discussion_dismiss` 看板动作。模型工具、兼容命令、普通文本和引用均不能替用户授权。
 
 续聊取最近 30 条未读的他人发言。首次创建或丢弃会话后重建时，取最近 30 条有效发言，包括成员自己的历史答复。指定回复的消息及其直接引用即使已读、超窗或由本人发出，也会按当前项目和序号单独补齐。相同序号只发一次，保留当时署名，正文沿用清洗与长度限制。补读旧消息不会回退游标，系统事件和工单回执不进入对话。
 
@@ -89,7 +101,7 @@ Updated: 2026-12-28
 - **阶段 0（已完成并真机验证）**：认证 HTTP 替代 slash 命令、`last_error` 清理与红字过滤、`skill` guard 放行、`requeueIntent` 与总览 `retry`、模型参数支持、运行期 `b_intents` 错误落 `last_error`、早期 P9 探针数据在线备份后清理。
 - **阶段 0.5（已完成真机 spike）**：`startActivation(delivery:'caller')`、冷恢复记忆、精确撤回 settled 免模型唤醒、`selectModel` 切模型保记忆、`interrupt` 快速停止全部实测通过（要点已沉淀在 §4）。
 - **阶段 1（代码已落地；自动化门禁、真机后端链路与人设 A/B 已完成，最新 GUI 视觉版待刷新点击验收，以 `STATUS.md` 为准）**：v28 存储与备份对账、持久会话与增量简报、管理员接话与 `@` 护栏、`[PASS]`、插话与停止、模型人设与浓度开关、模型覆盖顶班、`DiscussionRoom` 与命名焕新（含外壳锁定内滚与零 `innerHTML` 轻量富文本）、单一 `executeDiscussion` 门面。schema v27→v28 幂等加表加列、保留旧行，升级前先做在线备份。
-- **阶段 2（未实现）**：`write_mode` 三档与确认流、项目单写者锁、执行轮在同一持久会话挂 `intent` 并后端写回 `b_attempts`、负责人先自动验收/限次返工、群里请示与验收回复映射、自动三层恢复梯与白名单池/冷却表、「请某人总结收口」按钮、执行轮人设剥离与 A/B 评测。
+- **阶段 2（部分落地）** 已实现群内提议、用户确认与普通工单联动。负责人自动验收、自动返工与工单自动恢复仍待讨论。
 - **阶段 3（可选）**：圆桌节奏模式（后端事实事件推进）、房间列表与未读提示、群纪要、隔离 worktree 并行写。
 
 **验收纪律**：先红后绿与关键分支变异校验；`node --test "test/*.test.js"`、`node scripts/eval.mjs --min-recall=0.85`、`node scripts/smoke.mjs`、`node scripts/verify-profile-install.mjs --selftest` 与 `node --check` 全过；禁用→启用重载后做真实 GUI 验证并在 `STATUS.md` 如实记录（未实测项明确写未验证）。不推公开远端、不自动整机重启。
