@@ -1297,7 +1297,8 @@ window.__ModuleLoader__.load({
 
       const listPanel = h(Panel, {
         title: '档案', icon: 'folder',
-        subtitle: `${docs.total} 篇文档 · 列表显示最近 ${docs.recent.length} 篇（正文经认证接口读取）`,
+        style: narrow ? undefined : { position: 'sticky', top: 0, alignSelf: 'start', background: T.bg, borderRadius: T.radius, paddingBottom: 4 },
+        subtitle: `${docs.total} 篇 · 列最近 ${docs.recent.length} 篇`,
         actions: h(Button, {
           variant: 'primary', size: 'sm', icon: 'spark', 'data-mind-doc-new': true,
           onClick: () => patch({
@@ -1316,7 +1317,12 @@ window.__ModuleLoader__.load({
         })),
       recent.length === 0
         ? h(Empty, { icon: 'folder' }, docs.total === 0 ? '还没有档案。点「新建文档」或在对话里用 document 写入。' : '当前筛选没有文档，换个关键字试试。')
-        : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } }, recent.map((d) => h(Card, {
+        : h('div', {
+          'data-mind-doc-list-scroll': true, title: narrow ? undefined : '列表内滚动查看更多文档',
+          style: narrow
+            ? { display: 'flex', flexDirection: 'column', gap: 8 }
+            : { display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 'min(520px, calc(100vh - 300px))', overflowY: 'auto', scrollbarWidth: 'thin', paddingRight: 4 },
+        }, recent.map((d) => h(Card, {
           key: d.id, 'data-mind-doc-item': d.id,
           style: {
             display: 'flex', flexDirection: 'column', gap: 5, padding: '10px 12px', cursor: 'pointer',
@@ -1334,7 +1340,14 @@ window.__ModuleLoader__.load({
 
       const editorPanel = h(Panel, {
         title: ui.editing ? (ui.selectedId ? '编辑文档' : '新建文档') : '文档详情', icon: 'folder',
-        subtitle: ui.editing ? '保存时旧版本写入修订记录，id/owner/scope 不变' : '从列表选一篇文档查看或编辑',
+        style: narrow ? undefined : { position: 'sticky', top: 0, alignSelf: 'start', background: T.bg, borderRadius: T.radius, paddingBottom: 4 },
+        subtitle: ui.editing ? '保存时旧版本写入修订记录，id/owner/scope 不变' : '从左侧选一篇文档查看或编辑',
+      },
+      h('div', {
+        'data-mind-doc-editor-scroll': true,
+        style: narrow
+          ? { display: 'flex', flexDirection: 'column', gap: 10 }
+          : { display: 'flex', flexDirection: 'column', gap: 10, maxHeight: 'calc(100vh - 245px)', overflowY: 'auto', scrollbarWidth: 'thin', paddingRight: 4 },
       },
       !ui.editing
         ? h(Empty, { icon: 'folder' }, narrow ? '点「新建文档」开始写一篇档案。' : '从左侧选一篇文档查看或编辑。')
@@ -1402,7 +1415,7 @@ window.__ModuleLoader__.load({
               }, '恢复')))) : null,
           ui.revisionPreview ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 5, marginTop: 4, padding: '9px 11px', borderRadius: T.radiusSm, background: T.layer2, border: `1px solid ${T.warn}` } },
             h('div', { style: { fontSize: 11.5, color: T.warn, fontWeight: 500 } }, `历史版本 #${ui.revisionPreview.id} · ${ui.revisionPreview.title}`),
-            h('div', { style: { fontSize: 12, color: T.text2, lineHeight: 1.6, whiteSpace: 'pre-wrap', maxHeight: 220, overflowY: 'auto', overflowWrap: 'anywhere' } }, ui.revisionPreview.body)) : null));
+            h('div', { style: { fontSize: 12, color: T.text2, lineHeight: 1.6, whiteSpace: 'pre-wrap', maxHeight: 220, overflowY: 'auto', overflowWrap: 'anywhere' } }, ui.revisionPreview.body)) : null)));
 
       return h('div', { ref: rootRef, 'data-mind-docs-root': true, style: { display: 'flex', flexDirection: 'column', gap: 14, minWidth: 0 } },
         feedback,
@@ -1410,7 +1423,7 @@ window.__ModuleLoader__.load({
           ? (ui.editing ? editorPanel : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 14 } }, candidatesBlock, listPanel))
           : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 14 } },
             candidatesBlock,
-            h('div', { style: { display: 'grid', gridTemplateColumns: 'minmax(230px, 290px) minmax(0, 1fr)', gap: 14, alignItems: 'start' } }, listPanel, editorPanel)));
+            h('div', { style: { display: 'grid', gridTemplateColumns: 'minmax(260px, 330px) minmax(0, 1fr)', gap: 14, alignItems: 'start' } }, listPanel, editorPanel)));
     }
 
     function skillStatusTone(status) {

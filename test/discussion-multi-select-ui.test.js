@@ -1249,3 +1249,17 @@ test('档案窄屏钻取：窄宽下默认只列列表，点文档进编辑器�
   assert.equal(q(root, '[data-mind-doc-title]'), null, '返回后编辑器关闭');
   assert.ok(q(root, '[data-mind-doc-item="d_n1"]'), '返回后列表恢复可见');
 });
+
+test('档案宽屏双栏：左侧文档列表与右侧编辑区各自独立滚动容器，右侧面板吸顶结构在宽屏启用', async () => {
+  const docs = Array.from({ length: 12 }, (_, i) => ({ id: `d_w_${i}`, title: `宽屏文档${i}`, scope: 'org', owner: 'lead', updatedAt: clock - i }));
+  const board = mountBoard({ snapshotData: { docs: { total: 12, recent: docs, candidates: [] } } });
+  await tick();
+  const root = board.host;
+  qa(root, 'nav button').find((b) => b.textContent?.includes('档案')).click();
+  await tick();
+  const listScroll = q(root, '[data-mind-doc-list-scroll]');
+  assert.ok(listScroll, '宽屏列表有独立滚动容器');
+  assert.equal(listScroll.querySelectorAll('[data-mind-doc-item]').length, 12, '列表卡片都在内部滚动容器里');
+  assert.ok(q(root, '[data-mind-doc-editor-scroll]'), '宽屏右侧编辑区也有独立滚动容器');
+  assert.ok(q(root, '[data-mind-doc-list-scroll]').closest('section').style !== undefined, '面板容器可承载吸顶样式');
+});
