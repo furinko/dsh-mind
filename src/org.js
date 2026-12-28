@@ -172,15 +172,18 @@ export function unbindSeat(db, input = {}) {
     };
   }
 
-  // 只解除活指针；state / roles / updated_at / 任务都不是解绑的写入对象。
-  const r = db.prepare(`
-    UPDATE b_seats SET session_id = NULL, bound_at = NULL
-    WHERE seat_id = ? AND state = 'active' AND session_id = ?
-  `).run(seatId, boundSession);
-  if (!r.changes) {
+  if (!releaseSeatIfBound(db, seatId, boundSession)) {
     return { ok: false, seat_id: seatId, state: row.state, reason: `席位 ${seatId} 的绑定已变化，本次未写入` };
   }
   return { ok: true, seat_id: seatId, sessionId: boundSession, changed: true, alreadyUnbound: false };
+}
+
+/** 仅释放指定会话仍持有的席位。调用方须先核准解绑或退回权限。 */
+export function releaseSeatIfBound(db, seatId, sessionId) {
+  return db.prepare(`
+    UPDATE b_seats SET session_id = NULL, bound_at = NULL
+    WHERE seat_id = ? AND state = 'active' AND session_id = ?
+  `).run(seatId, sessionId).changes > 0;
 }
 
 /**

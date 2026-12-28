@@ -20,7 +20,7 @@
  */
 import { randomBytes } from 'node:crypto';
 import { loadPostBody } from './posts.js';
-import { projectProblem, seatProblem, seatStatus, unbindSeat } from './org.js';
+import { projectProblem, releaseSeatIfBound, seatProblem, seatStatus } from './org.js';
 import { intentReadScope } from './intent-scope.js';
 import { effectiveSeatSkills } from './skill-mounts.js';
 import { DISPATCH_PENDING_NOTE, projectDiscussionReceipt } from './discussion-store.js';
@@ -913,7 +913,8 @@ export function requeueIntent(db, input = {}) {
         WHERE id = ? AND state = 'delegated' AND child_session_id = ?
       `).run(now, key, row.child_session_id);
       if (!r.changes) throw new IntentWriteConflict(`任务 ${key} 在退回前状态或子会话已变化，本次未写入`);
-      unbindSeat(db, { seatId: row.seat_id, sessionId: row.child_session_id, callerIsLead: true });
+      // 退回的对象是这次派发。席位若已换人，保留新执行者的绑定。
+      releaseSeatIfBound(db, row.seat_id, row.child_session_id);
       return { ok: true, id: key, state: 'open', seatId: row.seat_id };
     });
   } catch (e) {

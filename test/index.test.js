@@ -2149,6 +2149,44 @@ test('绑了席位的会话：记忆存量只列"我能取回的"（与本会话
   assert.doesNotMatch(block, /project:gameX/, '取不回的东西不许摆在"存量"里');
 });
 
+test('生产入口：同一席位已换人，退回旧工单不能解绑新执行者', async () => {
+  const dir = createTempDir('mind-requeue-');
+  const h = boot({ db: join(dir, 'idx.db'), postsDir: mkPostsDir([{ id: 'design' }]), services: {
+    skills: { get: async () => undefined },
+    agents: { get: (id) => id === 'new-worker' ? { status: 'running' } : undefined },
+    tools: { execute: async ({ calls }) => ({ results: calls.map(call => ({
+      callId: call.id, result: { isError: false, value: { kind: 'activation', name: 'designer' } },
+    })) }) },
+  } });
+  await h.refreshPosts.initial;
+  const db = new DatabaseSync(h.dbFile, { readOnly: true });
+  const org = (args, caller = ROOT_LEAD) => h.tools.get('org').execute(args, caller);
+  const intent = (args, caller = ROOT_LEAD) => h.tools.get('intent').execute(args, caller);
+  const seat_id = 'designer';
+  async function assign(sessionId) {
+    const caller = { agent: { session: { id: sessionId, header: { origin: 'subagent' } } } };
+    const { id } = await intent({ action: 'open', title: sessionId, criteria: '提交图标' });
+    const sent = await intent({ action: 'delegate', id, seat_id });
+    assert.ok(sent.ok, sent.reason);
+    const token = db.prepare('SELECT submit_token FROM b_intents WHERE id=?').get(id).submit_token;
+    const bound = await org({ action: 'bind', id, seat_id, token }, caller);
+    assert.ok(bound.ok, bound.reason);
+    return { id, caller };
+  }
+  try {
+    assert.ok((await org({ action: 'open', seat_id, post_id: 'design', project_id: 'app' })).ok);
+    const old = await assign('old-worker');
+    const current = await assign('new-worker');
+    const show = () => intent({ action: 'show', id: current.id }, current.caller);
+    assert.equal((await show()).ok, true);
+    const result = await intent({ action: 'requeue', id: old.id });
+    assert.equal(result.state, 'open', result.reason);
+    assert.equal(db.prepare('SELECT session_id FROM b_seats WHERE seat_id=?').get(seat_id).session_id, 'new-worker');
+    assert.equal((await show()).state, 'delegated');
+    assert.equal((await intent({ action: 'submit', id: current.id, result: '新图标' }, current.caller)).auth, 'session');
+  } finally { db.close(); }
+});
+
 test('未绑定时不广播全量目录，根会话仍能主动检索', async () => {
   const h = boot();
   await h.tools.get('remember').execute(single('没绑席位也能看见存量', { scope: 'project:gameX' }), ROOT_LEAD);
