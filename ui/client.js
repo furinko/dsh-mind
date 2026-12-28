@@ -213,7 +213,7 @@ window.__ModuleLoader__.load({
 
     function Panel({ title, subtitle, icon, actions, children, style }) {
       return h('section', { style: { display: 'flex', flexDirection: 'column', gap: 10, minWidth: 0, ...style } },
-        h('div', { style: { display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' } },
+        h('div', { style: { display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap', flexShrink: 0 } },
           h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 } },
             icon ? h('span', { style: { color: T.text3, display: 'inline-flex' } }, h(Icon, { name: icon, size: 16 })) : null,
             h('div', { style: { display: 'flex', flexDirection: 'column', gap: 1, minWidth: 0 } },
@@ -313,6 +313,48 @@ window.__ModuleLoader__.load({
     function activeFirst(projects) {
       const list = Array.isArray(projects) ? projects : [];
       return [...list.filter((p) => p.state === 'active'), ...list.filter((p) => p.state !== 'active')];
+    }
+
+    /** 量出栅格顶部到外层滚动视口底部的可用高度：让左右面板铺满到底，不用写死像素上限。 */
+    function useScrollFillHeight(ref, active) {
+      const [h, setH] = React.useState(520);
+      React.useEffect(() => {
+        const el = ref.current;
+        if (!active || !el || typeof el.getBoundingClientRect !== 'function') return undefined;
+        const win = typeof window !== 'undefined' ? window : globalThis;
+        let sc = el.parentElement;
+        while (sc) {
+          try {
+            const st = typeof getComputedStyle === 'function' ? getComputedStyle(sc) : null;
+            if (st && /(auto|scroll)/.test(st.overflowY || '')) break;
+          } catch { /* 取不到计算样式就继续往上找 */ }
+          sc = sc.parentElement;
+        }
+        const measure = () => {
+          const node = ref.current;
+          if (!node) return;
+          const top = node.getBoundingClientRect().top;
+          const bottomEdge = sc && typeof sc.getBoundingClientRect === 'function'
+            ? sc.getBoundingClientRect().bottom
+            : (Number(win.innerHeight) || 800);
+          const next = Math.max(240, Math.floor(bottomEdge - top - 12));
+          setH((prev) => (prev === next ? prev : next));
+        };
+        measure();
+        let ro = null;
+        if (typeof ResizeObserver === 'function') {
+          ro = new ResizeObserver(measure);
+          ro.observe(sc || el);
+        }
+        if (sc && typeof sc.addEventListener === 'function') sc.addEventListener('scroll', measure, { passive: true });
+        if (typeof win.addEventListener === 'function') win.addEventListener('resize', measure);
+        return () => {
+          try { ro?.disconnect(); } catch { /* 已断开 */ }
+          if (sc && typeof sc.removeEventListener === 'function') sc.removeEventListener('scroll', measure);
+          if (typeof win.removeEventListener === 'function') win.removeEventListener('resize', measure);
+        };
+      }, [active]);
+      return h;
     }
 
     /** 绑定活性：明确 false 才是失效；缺字段 / null 都只能显示未知，不能把历史绑定画成在线。 */
@@ -1172,6 +1214,8 @@ window.__ModuleLoader__.load({
         return () => { try { ro.disconnect(); } catch { /* 已断开 */ } };
       }, []);
       const narrow = width < 760;
+      const gridRef = React.useRef(null);
+      const fillH = useScrollFillHeight(gridRef, !narrow);
 
       const run = async (input, okMessage) => {
         if (!sessionId || typeof runBoardAction !== 'function') {
@@ -1297,7 +1341,7 @@ window.__ModuleLoader__.load({
 
       const listPanel = h(Panel, {
         title: '档案', icon: 'folder',
-        style: narrow ? undefined : { position: 'sticky', top: 0, alignSelf: 'start', background: T.bg, borderRadius: T.radius, paddingBottom: 4 },
+        style: narrow ? undefined : { position: 'sticky', top: 0, height: fillH, alignSelf: 'start', background: T.bg, borderRadius: T.radius },
         subtitle: `${docs.total} 篇 · 列最近 ${docs.recent.length} 篇`,
         actions: h(Button, {
           variant: 'primary', size: 'sm', icon: 'spark', 'data-mind-doc-new': true,
@@ -1321,7 +1365,7 @@ window.__ModuleLoader__.load({
           'data-mind-doc-list-scroll': true, title: narrow ? undefined : '列表内滚动查看更多文档',
           style: narrow
             ? { display: 'flex', flexDirection: 'column', gap: 8 }
-            : { display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 'min(520px, calc(100vh - 300px))', overflowY: 'auto', scrollbarWidth: 'thin', paddingRight: 4 },
+            : { display: 'flex', flexDirection: 'column', gap: 8, flex: '1 1 auto', minHeight: 0, overflowY: 'auto', scrollbarWidth: 'thin', paddingRight: 4 },
         }, recent.map((d) => h(Card, {
           key: d.id, 'data-mind-doc-item': d.id,
           style: {
@@ -1340,45 +1384,54 @@ window.__ModuleLoader__.load({
 
       const editorPanel = h(Panel, {
         title: ui.editing ? (ui.selectedId ? '编辑文档' : '新建文档') : '文档详情', icon: 'folder',
-        style: narrow ? undefined : { position: 'sticky', top: 0, alignSelf: 'start', background: T.bg, borderRadius: T.radius, paddingBottom: 4 },
+        style: narrow ? undefined : { position: 'sticky', top: 0, height: fillH, alignSelf: 'start', background: T.bg, borderRadius: T.radius },
         subtitle: ui.editing ? '保存时旧版本写入修订记录，id/owner/scope 不变' : '从左侧选一篇文档查看或编辑',
       },
       h('div', {
         'data-mind-doc-editor-scroll': true,
         style: narrow
           ? { display: 'flex', flexDirection: 'column', gap: 10 }
-          : { display: 'flex', flexDirection: 'column', gap: 10, maxHeight: 'calc(100vh - 245px)', overflowY: 'auto', scrollbarWidth: 'thin', paddingRight: 4 },
+          : { display: 'flex', flexDirection: 'column', gap: 10, flex: '1 1 auto', minHeight: 0, paddingRight: 4 },
       },
       !ui.editing
         ? h(Empty, { icon: 'folder' }, narrow ? '点「新建文档」开始写一篇档案。' : '从左侧选一篇文档查看或编辑。')
-        : h(Card, { style: { display: 'flex', flexDirection: 'column', gap: 9 } },
-          !ui.selectedId ? h('label', { style: { display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: T.text3 } }, '作用域（新文档）',
+        : h(Card, {
+          'data-mind-doc-editor-card': true,
+          style: { display: 'flex', flexDirection: 'column', gap: 9, ...(narrow ? {} : { flex: '1 1 auto', minHeight: 0, overflowY: 'auto', scrollbarWidth: 'thin' }) },
+        },
+          !ui.selectedId ? h('label', { style: { display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: T.text3, flexShrink: 0 } }, '作用域（新文档）',
             h('input', {
               'data-mind-doc-scope': true, value: ui.scope ?? 'org', disabled: Boolean(ui.busy),
               onChange: (e) => patch({ scope: e.target.value }),
               placeholder: 'org | project:<id> | seat:<project>/<seat> | post:<post_id>',
               style: { color: T.text, background: T.layer2, border: `1px solid ${T.border2}`, borderRadius: T.radiusSm, padding: '7px 10px', fontFamily: T.mono, fontSize: 12 },
             })) : null,
-          h('label', { style: { display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: T.text3 } }, '标题',
+          h('label', { style: { display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: T.text3, flexShrink: 0 } }, '标题',
             h('input', {
               'data-mind-doc-title': true, value: ui.title, disabled: Boolean(ui.busy),
               onChange: (e) => patch({ title: e.target.value }),
               style: { color: T.text, background: T.layer2, border: `1px solid ${T.border2}`, borderRadius: T.radiusSm, padding: '7px 10px', fontFamily: T.font, fontSize: 13, fontWeight: 600 },
             })),
-          h('label', { style: { display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: T.text3 } }, `正文${ui.body ? ` · ${ui.body.length} 字符` : ''}`,
+          h('label', {
+            style: narrow
+              ? { display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: T.text3 }
+              : { display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: T.text3, flex: '1 1 auto', minHeight: 120 },
+          }, `正文${ui.body ? ` · ${ui.body.length} 字符` : ''}`,
             h('textarea', {
               'data-mind-doc-body': true, rows: 14, value: ui.body, disabled: Boolean(ui.busy),
               onChange: (e) => patch({ body: e.target.value }),
               placeholder: '在这里直接编辑文档正文…',
-              style: { resize: 'vertical', minHeight: 240, color: T.text, background: T.layer2, border: `1px solid ${T.border2}`, borderRadius: T.radiusSm, padding: '10px 12px', fontFamily: T.font, fontSize: 13, lineHeight: 1.65 },
+              style: narrow
+                ? { resize: 'vertical', minHeight: 240, color: T.text, background: T.layer2, border: `1px solid ${T.border2}`, borderRadius: T.radiusSm, padding: '10px 12px', fontFamily: T.font, fontSize: 13, lineHeight: 1.65 }
+                : { resize: 'none', flex: '1 1 auto', minHeight: 100, width: '100%', color: T.text, background: T.layer2, border: `1px solid ${T.border2}`, borderRadius: T.radiusSm, padding: '10px 12px', fontFamily: T.font, fontSize: 13, lineHeight: 1.65 },
             })),
-          h('label', { style: { display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: T.text3 } }, '来源定位（可选）',
+          h('label', { style: { display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: T.text3, flexShrink: 0 } }, '来源定位（可选）',
             h('input', {
               'data-mind-doc-source': true, value: ui.sourceRef, disabled: Boolean(ui.busy),
               onChange: (e) => patch({ sourceRef: e.target.value }),
               style: { color: T.text, background: T.layer2, border: `1px solid ${T.border2}`, borderRadius: T.radiusSm, padding: '7px 10px', fontFamily: T.mono, fontSize: 12 },
             })),
-          h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', flexShrink: 0 } },
             h(Button, {
               variant: 'primary', size: 'sm', icon: 'check', 'data-mind-doc-save': true,
               disabled: Boolean(ui.busy), onClick: saveDoc,
@@ -1401,7 +1454,7 @@ window.__ModuleLoader__.load({
                 variant: 'secondary', size: 'sm', 'data-mind-doc-delete-cancel': true,
                 disabled: Boolean(ui.busy), onClick: () => patch({ deleteArmed: false }),
               }, '取消'))) : null,
-          ui.selectedId && Array.isArray(ui.revisions) && ui.revisions.length > 0 ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 5, paddingTop: 6, borderTop: `1px solid ${T.border}` } },
+          ui.selectedId && Array.isArray(ui.revisions) && ui.revisions.length > 0 ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 5, paddingTop: 6, borderTop: `1px solid ${T.border}`, flexShrink: 0 } },
             h('div', { style: { fontSize: 11.5, color: T.text3, fontWeight: 500 } }, '历史版本'),
             ...ui.revisions.slice(0, 6).map((rev) => h('div', { key: rev.id, style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 11.5, color: T.text2 } },
               h('span', { style: { flex: '1 1 160px', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, `#${rev.id} · ${rev.title} · ${ago(rev.replacedAt)}`),
@@ -1423,7 +1476,7 @@ window.__ModuleLoader__.load({
           ? (ui.editing ? editorPanel : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 14 } }, candidatesBlock, listPanel))
           : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 14 } },
             candidatesBlock,
-            h('div', { style: { display: 'grid', gridTemplateColumns: 'minmax(260px, 330px) minmax(0, 1fr)', gap: 14, alignItems: 'start' } }, listPanel, editorPanel)));
+            h('div', { ref: gridRef, 'data-mind-docs-grid': true, style: { display: 'grid', gridTemplateColumns: 'minmax(280px, 360px) minmax(0, 1fr)', gap: 14, alignItems: 'start' } }, listPanel, editorPanel)));
     }
 
     function skillStatusTone(status) {
@@ -1835,7 +1888,7 @@ window.__ModuleLoader__.load({
         ((data && data.notices) || []).map((n, i) => h(Banner, { key: `notice-${i}`, tone: 'warn' }, n))),
 
       h('div', { style: { flex: '1 1 auto', minHeight: 0, overflowY: 'auto', padding: '0 18px 16px' } },
-        h('div', { style: { maxWidth: 1120, width: '100%', margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 14 } },
+        h('div', { style: { maxWidth: 1560, width: '100%', margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 14 } },
           !data && state.status !== 'error' ? empty('打开后正在读取本机 mind-data…') : null,
           data ? (tab === 'now' ? h(NowTab, {
             data, sessionId, runBoardAction: props.runBoardAction, onRefresh: load, t: translate,
