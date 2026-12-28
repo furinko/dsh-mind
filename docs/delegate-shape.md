@@ -14,6 +14,8 @@
 | `done` / `cancelled` | 终态 | Lead |
 
 **每个非终态都必须有出边**——已写成枚举断言（`INTENT_STATES` 的 6 个状态逐个断言能被某个动作推走）。这条比任何单点修复值钱：它今天拦下过两次死锁，两次都是靠人眼发现的。
+
+> **2026-12-28 核对补充（尚未改代码）**：表中 `delegated → open`（投递失败回退）目前只覆盖 `delegateIntent` 同步调用失败时的 `rollbackDelegatedIntent`；子会话在运行期报错（如模型额度耗尽、未能 `submit`）卡在 `delegated` 时，现行代码没有非终态回 `open` 的出口（`reopen` 限 `rejected`，`close(rejected)` 限 `submitted`，`delegate` 限 `open`），只剩终态 `cancelled`。此外 `delegateIntent` 每次预占会把 `child_session_id` 置 `NULL`、随后由新绑定覆盖，与下文注释「`child_session_id` 为历史、永不判死」的字面含义不完全一致。运行期失败恢复、`requeueIntent` 与统一模型路由规划见 [DISCUSSION-GROUP-CHAT.md](DISCUSSION-GROUP-CHAT.md) §6A（待实现），落地前以 `src/intents.js` 为准。
 `done` 只能从 `submitted` 来；`cancelled` 可从任何非终态来（Lead 关单）。
 ## 二、`b_intents` 列
 业务列 8 + `id` + 两个时间戳 + `submit_auth` = 12 物理列（按"业务列"数是 8）。

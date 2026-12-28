@@ -51,7 +51,7 @@ P9 切片解决的是「可信审计闭环」：真实子代理、权限闸、`i
   - **必须独立于 `b_seats.session_id`**：宿主本地 continuable activation 空闲自然收尾时会 dispose 子 Agent handle 并触发 `agent/disposed`，现有 `clearSeatBinding` 会清 `b_seats.session_id`；把持久会话 id 放那里会每轮被清、且「组织」页绑定状态乱跳。`b_seats.session_id` 继续只表示瞬时在线绑定指针。
 - 读游标与发言统计：`last_seen_seq`（已注入给该成员的最近一条消息 seq）、`last_spoke_turn`。
 - 身份与风格：`persona_override`（**默认 `NULL` = 跟随本轮实际运行模型**；用户手动锁定某席位固定人设时才写具体 `persona_id`）、`display_name_override`（可选自定义昵称）、`persona_note`（每席位可自定义补充）、静音/参与偏好。人设不写死在创建档案那一刻。
-- 模型与运行参数（可选覆盖）：`model` / `agentOptions` 等；未配置时按宿主继承规则取。
+- 模型与运行参数：席位默认模型读写统一走席位模型配置（供群聊与正式派活共用，见 §6A）；本表只缓存该群持久会话的当前模型选择/运行参数快照，不另立一份互相漂移的模型权威。
 - 房间/批次运行控制：管理员席位 `admin_seat_id`（默认 `b_projects.owner_seat_id`）、`reply_mode`、`write_mode`、`max_hops`，以及当前批次 `busy`/`batch_id`/待跑队列（存内存运行态 + 必要持久化检查点；重启恢复时**不自动重放状态不确定的执行轮**，只恢复时间线展示并标出在途项已中断/待确认）。
 
 ## 4. 宿主执行链路与已核契约（实现前必须过 spike）
@@ -134,6 +134,79 @@ P9 切片解决的是「可信审计闭环」：真实子代理、权限闸、`i
    - **仅三种情况在群里请示用户**：负责人自己执行的工单（禁自审）、负责人验收后明确判断需要用户拍板、或用户开启「每单我亲自验」开关。请示以群消息/轻量确认卡发出（写明工单号与待拍板点），用户在群里明确回复或点「通过/打回」按钮完成验收；文本回复只在能唯一对应到待验收工单且意图明确时映射为 `closeIntent` 结论，**歧义时反问确认，绝不靠猜去关单**。
    - 任务卡上的「通过 / 打回」按钮始终可用（走认证 `POST /mind-board/action`，与总览同一权威），只是快捷方式而非必经步骤。
 
+## 6A. 模型路由与运行故障恢复底座（正式工作流与群聊共用；规划，待实现）
+
+> 定位：这是 `intents` / 执行底座层的通用能力，不是群聊私有的补丁。普通 `intent`、`work_plan`、总单/分工单（`commissions`）与群聊执行轮统一复用同一套路由、运行记录与恢复通道，避免「同一件事两处实现」。未实现前，现行代码口径仍以 `src/intents.js` 为准。
+
+### 现状核出的三个缺口（代码证据）
+
+1. **派发不带模型参数**：`delegateIntent` 经 `invokeSubagent` 调官方 `subagent` 工具时 payload 固定只有 `{ description, prompt }`（`test/intents-rework.test.js` 断言键集合锁死这两项）。子代理模型只能由宿主 `subagent` 工具配置 / `subagentModelSelection.defaultRoute()` 或父会话继承决定：mind 的席位与任务无法表达「本单用哪个模型」，主模型额度耗尽时按同默认路由派出的新子代理会反复撞同一堵墙。
+2. **运行期报错交不了卷，`delegated` 被卡成事实死锁**：
+   - `b_attempts` 只在 `submitIntent` 成功时插入；子会话因模型额度/限流/Provider 错误在回合中途终止时不会调 `intent submit`，因此**这次失败连一条 attempt 记录都不会留下**。
+   - 工单停在 `delegated` 时：`closeIntent(verdict='rejected')` 只接受 `submitted`；`reopenIntent` 只接受 `rejected`；`delegateIntent` 预占 SQL 只更新 `state='open'`；`rollbackDelegatedIntent` 只覆盖 `delegateIntent` 调用当下同步失败的路径。于是运行期失败的唯一状态出口只剩终态 `closeIntent(cancelled)`——而 `cancelled` 会把工单作废。状态机「每个非终态都有出边」的枚举断言只证明了图论上有边，没覆盖「运行期失败到不了这条边」。
+   - 作废重开新 `intent` 会丢失原 `intent_id`（`work_slices` / `commissions` / 来源引用都要重建）；且原 `b_intents.child_session_id` 在下一次 `delegateIntent` 时又被置 `NULL`、随后被新子会话覆盖（`delegate-shape.md` 注释写它是「历史会话 id 永不判死」已与现行覆盖行为不符），前次运行轨迹随之断档。看板目前只有 `staleDelegated` 超时计数，不做失败归因与状态恢复。
+3. **盲重试有写副作用风险**：执行型任务可能已改了一半文件、跑了部分命令才撞上 429/额度耗尽。取消后按原始 criteria 重开一个新子代理从零跑，极易重复写文件或覆盖半成品；而把基础设施故障硬塞进 `rejected` 又会污染验收语义（`rejected` 本意是「交卷质量不达标」，要求非空整改 note 并留下 `verdict='rejected'` 交卷记录）。
+
+### 设计原则：三种事实分开记账
+
+| 事实 | 语义 | 处理通道 |
+|---|---|---|
+| **验收不通过** | 模型正常交卷，质量/判据不达标 | 现有 `submitted → rejected → reopen → open`（note 写整改标准），不动模型路由语义 |
+| **运行中断 / 基础设施失败** | 模型额度耗尽、限流、鉴权/计费、模型不可用、Provider 异常或会话不可恢复，导致未能正常交卷 | 记入 `b_intent_runs` 运行账本，走下面的恢复梯（续跑 / 受守卫重派 / 阻塞上报），**不伪装成 rejected，也不默认 cancel 作废** |
+| **控制面主动取消** | 用户/Lead 明确不要这张单了 | 现有 `cancelled`（终态），绝不自动复活或自动重试 |
+
+### 运行账本 `b_intent_runs`（每次模型运行尝试一行）
+
+不往 `b_attempts` 里塞未交卷失败（避免 `verdict IS NULL` 被误读成「待验收」）。新表每次启动/续跑一个执行回合记一行：
+`run_id`（PK）、`intent_id`、`run_seq`（该工单内递增，与 `b_attempts.attempt` 交卷序号分开）、`seat_id`、`child_session_id`（**每次运行各自的子会话 id 都留档**，即使主表 `child_session_id` 后续被覆盖也不丢历史）、`model_provider`、`model_id`、`reasoning_effort`、`persona_id`（可空，仅展示标签）、`started_at`、`ended_at`、`outcome`（`'submitted' | 'quota' | 'rate_limit' | 'auth_quota' | 'model_unavailable' | 'provider_error' | 'aborted_user' | 'interrupted' | 'cancelled'`）、`error_code`、`http_status`、`tool_calls`（计数）、`write_calls`（写工具/非白名单 shell 计数，用于副作用分级）、`submitted_attempt`（若成功交卷关联的 `b_attempts.attempt`）、`note`（脱敏简短说明，**不存原始响应体**）。新表纳入 `AUTHORITY_TABLES` 与备份对账。
+
+### 三层恢复梯（按成本与安全性由轻到重）
+
+1. **第 1 层：原会话原地换模型续跑（首选）**
+   - 适用：原 `childId` 会话可恢复、回合已终止（`turn/end` 已落或已确认空闲/中断完成）。
+   - 做法：调 `ctx.subagents.selectModel(childId, 新模型选择, authority, signal)` 在原会话内切模型（保留全部对话历史与已执行工具轨迹），随后 `deliverPrompt(childId, 续跑输入, { delivery:'queue', ... })`。
+   - **工单状态不动**：`b_intents` 保持 `delegated`、`child_session_id` 不变，因此 `submitIntent` 的 `session` 授权（`callerSessionId === row.child_session_id`）天然继续有效；`submit_token` 保持不变或轮换后经续跑输入下发。
+   - 续跑输入由后端自动组装（不靠报错模型自己总结）：告知原模型因 `<code/HTTP status>` 中断并已切换到新模型；提示「本会话历史中保留了中断前的全部工具调用与结果，先只读核实现场（如 `git status`/`git diff`/读目标文件）确认进度，从中断点继续完成原判据，不要从零重做或重复执行已成功的写操作」，并附原判据要点。记一条新 `b_intent_runs` 行。
+2. **第 2 层：原会话不可续 → 同工单受守卫退回 `open` 重派**
+   - 新增内部受守卫函数 `requeueIntent`（触发者：Lead、获授权的项目 owner、或系统恢复器在策略允许范围内调用；总单/分工单须过与 `commissions` 一致的作用域守卫，不旁路授权）。
+   - **前置硬闸（先验活 + 事务内 CAS 更新）**：
+     1. 原执行子会话已确认停止/空闲（非在途模型轮、inbox 无未执行旧派单；必要时先 `interrupt` 并等待 idle 后再 requeue）——**严禁旧子代理还活着就重派**；
+     2. 把旧 `child_session_id`、模型与失败原因写入 `b_intent_runs` 结清上一 run；
+     3. 事务内 CAS `UPDATE b_intents SET state='open', submit_token=NULL, submit_auth=NULL, delegated_at=NULL, last_error=? ... WHERE id=? AND state='delegated' AND child_session_id=?`（比对原 `child_session_id` 防并发覆盖）；**使旧会话后续即使醒来也失去 `session` 与旧 `token` 交卷授权**；席位 `b_seats.session_id` 活指针若仍指向旧会话按现有解绑规则清理，防 `seat` 授权误放。
+   - 重派用原 `intent.id`（不变），`delegateIntent` 预占照常写库并生成新 `submit_token`。给新执行体的首联文本 = 原任务判据 + **现场交接包**（前次运行的模型与中断 `code/status`、前次写入/编辑过的文件路径清单、执行过的关键命令与成功失败状态摘要、最后一次助手文本摘要）+「磁盘可能已有部分前次改动，第一步先核查 `git status`/`git diff` 与文件现状，在已有进度上续做」。工单 `id`、criteria 主体、`work_slices`/`commissions` 关联保持不变。
+3. **第 3 层：自动恢复兜不住 → 标阻塞打包问人一次**
+   - 触发条件：候选池所有模型均不可用/处于冷却、已达单任务自动恢复次数上限（默认 `2` 次）、非额度类异常反复出现、或已发生写副作用且原会话不可续而策略不允许自动重开新会话。
+   - 做法：用现有 `setIntentBlocked`（扩展允许受权系统恢复器写入；当前实现限 `callerIsLead`）写清 `blocked_reason`（含尝试过的模型列表与各自错误类别/HTTP 状态、已观察到的写改动摘要），在看板「派出去还没回」与（若来自群聊）群消息里发一次汇总告警，**不反复刷消息、不叫醒 Lead 空转**。用户点「换模型续跑/重派」或回复明确指令后解除阻塞继续走第 1/2 层。
+
+### 错误分类与副作用分级（诚实边界）
+
+- **结构化错误来源**：订阅子会话 `session/event` 的 `turn/end`（`event.data.reason.kind === 'error'` 时读取 `reason.error.code` 与 `reason.error.status`）以及 `agent/error` 事件，不靠匹配自然语言报错字符串猜额度；宿主 `endingDiagnostic` 本来就只暴露 `code` 与 HTTP `status`、刻意省略原始响应体防泄露，落库也只写 code/status 与脱敏摘要。
+- **错误分类白名单**（实现前用本机真实失败事件与隔离测试确认各 provider 实际 `code` 值再建映射表）：
+  - **可换模型类**：`quota`（额度/计费耗尽）、`rate_limit`（HTTP 429）、`auth_quota`（HTTP 401/402/403 中确认为配额/权限不足的类）、`model_unavailable`（模型不存在/下架/路由不可用）。
+  - **不触发模型切换类**：用户主动停止（`aborted` 且原因为 user / 手动 interrupt）、模型正常完成但交付不达标（走 `rejected` 返工）、业务/代码逻辑错误（模型应自行修复的问题）。**用户主动停止绝不自动重试。**
+- **副作用分级（宁可保守，不假装能静态判全 shell 只读）**：
+  - `none`：本轮尚未调用任何工具，或仅调用白名单只读工具（`read`/`glob`/`grep`/`read_image` 等）及严格只读命令白名单（如 `git status`/`git diff`/`git log`）→ 允许自动走第 1 层，原会话不可续时也允许自动走第 2 层（设次数上限）。
+  - `write_risk`：调用过文件写/编辑工具，或执行过不在只读白名单内的 shell/终端命令（**非白名单 shell 一律保守按 `write_risk` 算**）→ **第 1 层原会话续跑可自动**（记忆与工具轨迹连续，由续跑契约要求先核现场）；**第 2 层重开新会话重派默认需人工/owner 确认**，除非该任务/房间显式处于 `'auto'`（放手）策略档。
+
+### 模型来源与候选池（白名单池，绝不乱试扣费模型）
+
+三层优先级：
+1. **单次任务/本轮显式指定**（用户点名或 Lead 派单指定）；
+2. **席位默认模型**（席位/成员档案上配置的 `provider` + `model` + `reasoning_effort`）；
+3. **全局/项目默认候选链**：`primary` + `fallbacks`（有序数组），**fallback 池完全由用户在设置里显式列出的 `{provider, model}` 白名单构成，系统绝不自动尝试用户未列出的模型**（避免偷偷切到昂贵模型烧额度）。
+
+- **路由预检与宿主政策合规**：直接调 `ctx.subagents.startActivation({ agentOptions })` 会绕过 `subagent` 工具包装层的路由校验，因此 mind 适配层必须自己做：① 调 `llm.resolveCallConfig(selection, signal)` 预检 provider/model/effort 可解析（与宿主 `validateModelSelection` 同一接口）；② 若宿主存在 `subagentModelSelection` 服务且提供 `allowedRoutes()`，显式选择的路线还须通过该白名单检查；未开启或白名单不含时按宿主政策拒绝并回报原因。
+- **模型冷却表（防排队任务集体撞同一堵墙）**：某 `{provider, model}` 刚发生 `quota` / `rate_limit` / `model_unavailable` 失败，进入短期冷却（默认 10 分钟 TTL，或直到用户点「恢复可用」/报告额度已恢复）。排队未开跑的回合/新派任务选模型时**直接跳过冷却中的模型**，从候选池选第一个健康项起跑；**已经在正常运行的其他任务不主动打断**。自动换模型重试同一回合设上限（默认 2 次），防网络抖动空转。
+- **恢复激进度档位 `recovery_mode`**：
+  - `'safe'`（建议默认）：`none` 副作用自动第 1/2 层；`write_risk` 自动第 1 层、第 2 层先问人；
+  - `'auto'`（放手）：`write_risk` 也允许自动第 2 层（带现场交接包，最多 2 次），超限进第 3 层。
+
+### 与现有工作流/工单体系的接线检查项
+
+- `work_slices` / `commissions`（`b_commission_jobs` 等）关联的是 `intent_id`：第 1 层不改 `b_intents.state`；第 2 层只走 `delegated → open`（原 `id` 不变）再经 `delegateIntent` 正常推进。实现时必须补状态投影与授权测试，证明切片/分工单在 `delegated → open → delegated → submitted → done` 全链路上状态派生、负责人权限与完成计数不漂移。
+- 派发适配收拢为单一函数：若经官方 `subagent` 工具传 `provider`/`model`/`reasoning_effort`（宿主 `modelSelectionEnabled` 开启时支持），需放开 `test/intents-rework.test.js` 锁死 `['description','prompt']` 的旧断言为「显式指定模型时才带对应字段」；若统一改走 `startActivation` 以支持 `delivery:'caller'` 和指定 `agentOptions`，按上文补齐 preflight、白名单、`child_session_id` 直接落库与按轮 guard 安装，收拢进同一个适配函数，不保留两套并存派活实现。
+- `b_group_members` 中的席位模型偏好与正式工单的席位默认模型使用同一字段来源（席位默认模型以 `b_seats`/席位配置为准，群聊成员档案只做群会话当前运行缓存，避免群聊改模型与正式派活读两份配置不一致）。
+
 ## 7. 看板「讨论」页 UI 与读写通道
 
 ### 7.1 界面布局与交互
@@ -204,6 +277,7 @@ P9 切片解决的是「可信审计闭环」：真实子代理、权限闸、`i
 - 投影修跨 attempt 串染：`ENTRY_SELECT` 联表取对应 `attempt` 的 `verdict`/`note`，UI 按 attempt 结论显示并展示打回理由；`requestReply` 改用服务端完整条目回写，部分失败也同步新增成功项；修 `canReply` 与 `ownerWarning` 禁用逻辑。
 - 只读 guard 放行 `skill`；讨论回复 criteria 对 owner 席位明确「本轮只是群/讨论只读发言，不行使负责人验收权」消除身份 prompt 打架；统一 `discussion` 工具与 guard 口径；更新过时的页脚文案。
 - 经在线一致性备份后清理早期 P9 验收探针留下的讨论时间线测试数据（具体范围执行前与用户确认是只清时间线测试行还是连同测试工单归档；不在文档记录真实行数与备份文件名）。
+- **工作流模型故障止损（与 §6A 衔接，先于 spike）**：监听子会话 `turn/end` 错误与 `agent/error`，`delegated` 工单因子代理异常终止未交卷时把真实失败类别与 HTTP status 落到 `last_error` 并在看板可见（不无声卡死）；提供手动「换模型续跑/重派」安全通道解开 `delegated` 只能 `cancelled` 的困局（第 1 层同会话切模型优先，其次受守卫退回 `open` 同工单重派）；打通 `delegateIntent` 显式模型参数与席位默认模型并做 preflight/宿主白名单校验。
 - 验收：先红后绿回归 + 全量 `node --test` + `smoke.mjs` + `verify-profile-install --selftest`；禁用→启用重载后真实 GUI 点击核验。
 
 ### 阶段 0.5：宿主链路真机 spike（不过则不硬上持久会话）
@@ -214,6 +288,7 @@ P9 切片解决的是「可信审计闭环」：真实子代理、权限闸、`i
 3. `session/event` 折叠正文与工具调用计数完整准确，连续两轮不串正文、重启插件后恢复映射不重复写消息。
 4. 按轮切换只读/执行 guard 生效，执行轮中 `write/edit` 可用而讨论轮被拒；项目写锁互斥有效；`interrupt` 能终止正在跑的回合且迟到回调不写库。
 5. `ctx.subagents.selectModel` 在驻留与冷恢复两种状态下都能切换该成员模型且不丢历史记忆，下一回合实际模型与简报注入的人设化身一致；手动锁定 `persona_override` 时模型标签仍如实显示实际模型。
+6. 模拟/隔离制造模型中断后：第 1 层原会话换模型续跑保留工具轨迹且 `session` 交卷授权仍有效；第 2 层 `requeueIntent` 后旧子会话即使被唤醒也无法再用 `session` 或旧 `token` 交卷；`work_plan` / `commissions` 关联在 `delegated → open → delegated → submitted → done` 链路不漂移。
 - **兜底预案**：若第 2 条在真实宿主上无法可靠拦截（例如消息在监听注册前已被领取），持久会话方案降级为「每个席位保留 `childId` 但允许宿主通知投递，同时在 guard/prompt 层阻止 Lead 行动」需重新评估成本；或改为「每次新会话 + 后端拼有预算的共同快照上下文包」，群聊 UI 与数据模型不变。spike 结论写入本文后再进阶段 1。
 
 ### 阶段 1：群聊核心闭环
@@ -250,4 +325,5 @@ P9 切片解决的是「可信审计闭环」：真实子代理、权限闸、`i
 | 并发写保护 | 项目级单写者锁；讨论只读可并发 |
 | 默认验收 | 负责人先验（禁自审），自动返工上限 2 次，异常才在群里找用户 |
 | 随机冒泡 | 第一版不做 |
-| 模型套人设 | 岗位/权限/会话记忆（`seat_id`+`childId`）恒定，人设默认**跟随本轮实际运行模型**（`persona_override=NULL`；可手动锁定）；群内可直接换模型并走同会话 `selectModel` 不丢记忆；额度不足手动换或可选白名单安全 fallback；执行轮强制不注入风格段；人设浓度可切 `off/light/medium` 并过 A/B 对照评测闸 |
+| 模型套人设 | 岗位/权限/会话记忆（`seat_id`+`childId`）恒定，人设默认**跟随本轮实际运行模型**（`persona_override=NULL`；可手动锁定）；群内可直接换模型并走同会话 `selectModel` 不丢记忆；额度顶班走共用模型路由底座；执行轮强制不注入风格段；人设浓度可切 `off/light/medium` 并过 A/B 对照评测闸 |
+| 模型路由与故障恢复（群聊与正式工作流共用） | fallback 池=用户显式白名单模型（不乱试未列模型）；恢复梯：① 原会话 `selectModel` 续跑（首选）→ ② 受守卫 `requeueIntent` 同工单退回 `open` 带现场包重派 → ③ `blocked_reason` 打包问人一次；默认 `recovery_mode='safe'`；用户停止绝不自动重试；非白名单 shell 按写风险算；模型冷却默认 10 分钟 |
