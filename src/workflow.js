@@ -19,14 +19,14 @@ import { textBlocks, toolOutput } from './host/tool-contract.js';
 /** 工具 action 全集（顺序即 schema enum）。 */
 export const WORKFLOW_ACTIONS = [
   'plan', 'show', 'list', 'assign', 'add_slice', 'escalate',
-  'progress', 'complete', 'fallback', 'promote', 'close',
+  'progress', 'complete', 'fallback', 'promote', 'close', 'cancel',
 ];
 
 /** 计划档位。 */
 export const WORK_PLAN_PROFILES = ['light', 'standard', 'strict'];
 
-/** 计划状态：active → promoted → done，或停滞超限 → blocked。 */
-export const WORK_PLAN_STATUSES = ['active', 'blocked', 'promoted', 'done'];
+/** 计划状态：active → promoted → done，或停滞超限 → blocked；active/blocked 可显式作废为 cancelled（终态，done/promoted 不可作废）。 */
+export const WORK_PLAN_STATUSES = ['active', 'blocked', 'promoted', 'done', 'cancelled'];
 
 /** 切片路由。 */
 export const SLICE_ROUTES = ['self', 'delegate'];
@@ -1347,6 +1347,43 @@ export function closePlan(db, input = {}) {
   }
 }
 
+/**
+ * 作废未完成计划：把 active / blocked 计划标为 cancelled 并记审计事件（含必填 reason）。
+ * 不改动切片完成状态、不伪造交付；done / promoted 已是结果态，拒绝作废改写历史。
+ */
+export function cancelPlan(db, input = {}) {
+  const action = 'cancel';
+  try {
+    if (!isObj(input)) return fail(action, '参数必须是对象');
+    const planId = txt(pick(input, 'planId', 'plan_id'));
+    if (!planId) return fail(action, '缺少 plan_id');
+    const reason = txt(pick(input, 'reason'));
+    if (!reason) return fail(action, '作废计划必须给 reason：为什么不再继续这个计划');
+    const planRow = getPlanRow(db, planId);
+    if (!planRow) return fail(action, `计划 ${planId} 不存在`);
+    const actor = txt(input.actor) || 'lead';
+    const now = stamp(input.now);
+    const state = planRow.status;
+    if (state === 'cancelled') {
+      return snapshot(db, planId, action, { alreadyCancelled: true }, { actor, rootSessionId: planRow.root_session_id });
+    }
+    if (!['active', 'blocked'].includes(state)) {
+      return fail(action, `计划 ${planId} 当前状态是 ${state}；只有 active / blocked 计划能作废（done / promoted 不改写历史）`);
+    }
+    withTx(db, () => {
+      const r = db.prepare("UPDATE b_work_plans SET status = 'cancelled', updated_at = ? WHERE id = ? AND status IN ('active','blocked')").run(now, planId);
+      if (!r.changes) throw new Error('计划状态在作废判定与写入之间已变，本次未写入');
+      appendEvent(db, {
+        planId, sliceId: null, kind: 'cancelled', fromRoute: null, toRoute: null,
+        reason, payload: { from: state }, actor, now,
+      });
+    });
+    return snapshot(db, planId, action, { cancelled: true, alreadyCancelled: false }, { actor, rootSessionId: planRow.root_session_id });
+  } catch (e) {
+    return fail(action, `作废计划失败：${e?.message ?? e}`);
+  }
+}
+
 // 两类单据可关联，但一次列表查询只覆盖其中一类。
 export function ledgerList(field, rows) {
   return {
@@ -1404,7 +1441,7 @@ export function workflowTool(db) {
     description: '工作路由的计划账本，管理计划与切片，仅根 Lead 可用。list/show 不查 intent 项目工作单。plan 用 goal 和非空 slices 建计划，add_slice 传 slice 或平铺字段。'
       + '每片必填 title，默认 self 须 m0_reason，delegate 须 deliverable、互斥 write_scope、acceptance、required_role。'
       + 'assign 须 assignee_kind 和 assignee_ref，escalate 须 to_route，progress 记进度，complete 交证据。'
-      + '委派或 fallback 完成时另交 result_ref 和非 Lead 的独立 reviewer。promote 立项，active 计划 close 须无未完成切片或缺口。show 查完整账本，list 列计划。',
+      + '委派或 fallback 完成时另交 result_ref 和非 Lead 的独立 reviewer。promote 立项，close 只关无未完成切片/缺口的计划，cancel 给 reason 作废 active/blocked 废计划（不改切片状态）。show 查完整账本，list 列计划。',
     parameters: {
       type: 'object',
       properties: {
@@ -1420,7 +1457,7 @@ export function workflowTool(db) {
         assignee_ref: { type: 'string', description: '席位 id 或子代理名，不能是 Lead 或 reviewer' },
         to_route: { type: 'string', enum: SLICE_ROUTES },
         trigger: { type: 'string', description: 'escalate 必填' },
-        reason: { type: 'string', description: 'escalate/fallback/promote 必填，close 可选' },
+        reason: { type: 'string', description: 'escalate/fallback/promote/cancel 必填，close 可选' },
         satisfied: { type: 'boolean' },
         in_loop: { type: 'boolean' },
         progressing: { type: 'boolean', description: '默认 true，false 计停滞' },
@@ -1430,7 +1467,7 @@ export function workflowTool(db) {
         evidence: { type: 'string', description: 'complete 必填验收证据' },
         approved_by: { type: 'string', description: 'fallback 批准人，默认 actor' },
         project_id: { type: 'string', description: 'promote 目标项目' },
-        status: { type: 'string', description: 'list 可筛选 active/blocked/promoted/done/all' },
+        status: { type: 'string', description: 'list 可筛选 active/blocked/cancelled/promoted/done/all' },
         limit: { type: 'number', description: '默认 5，上限 50' },
         max_rounds: { type: 'number', description: '默认 20，达到上限仍未满足则 blocked' },
         max_stalls: { type: 'number', description: '默认 2，连续停滞触发重规划' },
@@ -1480,6 +1517,7 @@ export function workflowTool(db) {
         if (action === 'fallback') return fallbackSlice(db, { ...a, actor });
         if (action === 'promote') return promotePlan(db, { ...a, actor });
         if (action === 'close') return closePlan(db, { ...a, actor });
+        if (action === 'cancel') return cancelPlan(db, { ...a, actor });
         return { ok: false, action, reason: `未知 action：${action}` };
       } catch (e) {
         return { ok: false, action, reason: `work_plan ${action} 失败：${e?.message ?? e}` };

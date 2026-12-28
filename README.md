@@ -70,7 +70,7 @@ v3 真正要做的只有三样：
 
 `org list`、`org project_list` 和 `intent list` 都可传 `project_id`，只在原有可见范围内筛选。省略时保持原范围，空白或未知项目返回空列表。
 
-手动分工时按独立交付物建计划切片。估算工作量时计入联调、测试与说明，明确每个文件由谁写。用 `work_plan assign` 的 `intent_id` 关联工作单，再用 `intent delegate` 派发。单片写入的模型回执列出当前切片、剩余数和缺口。用 `work_plan list` 查计划，`work_plan show` 查完整记录。
+手动分工时按独立交付物建计划切片。`close` 只关全完成且无缺口计划；未完成但已废弃的计划用 `work_plan cancel` 并给 `reason` 作废，不伪造切片完成。估算工作量时计入联调、测试与说明，明确每个文件由谁写。用 `work_plan assign` 的 `intent_id` 关联工作单，再用 `intent delegate` 派发。单片写入的模型回执列出当前切片、剩余数和缺口。用 `work_plan list` 查计划，`work_plan show` 查完整记录。
 
 独立复核可一次覆盖多个切片，逐项核实证据和回归用例。遇到争议、证据不足或用户明确要求时再追加复核。修复后复验最终产物。
 

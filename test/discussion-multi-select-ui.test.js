@@ -1119,7 +1119,7 @@ test('总览层级：待处理卡排在工作流路由之前，已收口计划�
         submitted: [{ id: 't_overview_1', title: '待验收交卷优先看', criteria: '判据', artifacts: [], submittedAt: clock }],
         delegated: [{ id: 't_overview_2', title: '在途任务第二看', seat: 'art-p1', project: 'repos', hours: 1, stale: false }],
       },
-      workflow: { plans: [mkPlan('wp_done_old', '已收口历史计划不该刷屏', 'done'), mkPlan('wp_live_one', '进行中计划目标', 'active')] },
+      workflow: { plans: [mkPlan('wp_done_old', '已收口历史计划不该刷屏', 'done'), mkPlan('wp_cancel_old', '已作废计划也不该刷屏', 'cancelled'), mkPlan('wp_live_one', '进行中计划目标', 'active')] },
     },
   });
   await tick();
@@ -1130,6 +1130,7 @@ test('总览层级：待处理卡排在工作流路由之前，已收口计划�
   assert.ok(text.indexOf('待验收交卷优先看') < text.indexOf('工作流路由'), '待验收排在工作流路由之前');
   assert.ok(text.indexOf('在途任务第二看') < text.indexOf('工作流路由'), '在途任务排在工作流路由之前');
   assert.equal(text.includes('已收口历史计划不该刷屏'), false, '已收口计划不在总览工作流面板里刷屏');
+  assert.equal(text.includes('已作废计划也不该刷屏'), false, '已作废计划也不在总览工作流面板里刷屏');
   assert.match(text, /进行中计划目标/);
 });
 

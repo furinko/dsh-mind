@@ -1380,3 +1380,84 @@ test('恶意/边界输入：引号与注入串安全落库或返回可读失败�
   assert.ok(Number.isInteger(fallbackNow.plan.createdAt) && fallbackNow.plan.createdAt > 0);
   looseCheck(fallbackNow);
 });
+
+test('cancelPlan：作废未完成计划须给 reason、只作废 active/blocked、不改切片状态、幂等且不覆盖 done', async (t) => {
+  const { cancelPlan } = await import('../src/workflow.js');
+  const db = memoryDb(t);
+  try {
+    const mk = createPlan(db, {
+      goal: '待作废计划甲', profile: 'standard', actor: 'lead',
+      slices: [
+        { title: '片一', route: 'self', m0_reason: '小改' },
+        { title: '片二', route: 'self', m0_reason: '小改二' },
+      ],
+    });
+    assert.equal(mk.ok, true, mk.reason);
+    const pid = mk.planId ?? mk.plan?.id;
+
+    const noReason = cancelPlan(db, { planId: pid, actor: 'lead' });
+    assert.equal(noReason.ok, false);
+    assert.match(noReason.reason, /reason/);
+    assert.equal(getPlan(db, pid).plan.status, 'active');
+
+    const c1 = cancelPlan(db, { planId: pid, reason: '方向调整，旧计划作废', actor: 'lead' });
+    assert.equal(c1.ok, true, c1.reason);
+    assert.equal(c1.plan.status, 'cancelled');
+    assert.equal(c1.slices.filter((s) => s.status === 'done').length, 0, '作废计划不得把未完成切片标成 done');
+    const ev = db.prepare("SELECT kind, reason FROM b_work_route_events WHERE plan_id = ? AND kind = 'cancelled'").all(pid);
+    assert.equal(ev.length, 1);
+    assert.match(ev[0].reason, /方向调整/);
+
+    const c2 = cancelPlan(db, { planId: pid, reason: '重复作废', actor: 'lead' });
+    assert.equal(c2.ok, true);
+    assert.equal(c2.alreadyCancelled, true, '重复作废幂等返回 alreadyCancelled');
+
+    assert.equal(closePlan(db, { planId: pid, actor: 'lead' }).ok, false, '已作废计划不能走 closePlan 变 done');
+    assert.ok(listPlans(db, { status: 'cancelled' }).some((p) => p.id === pid), 'listPlans 可按 cancelled 过滤');
+
+    const okPlan = createPlan(db, {
+      goal: '先完成再测试不可作废', profile: 'standard', actor: 'lead',
+      slices: [{ title: '单片', route: 'self', m0_reason: '小改' }],
+    });
+    const pid2 = okPlan.planId ?? okPlan.plan?.id;
+    const sc = getPlan(db, pid2).slices[0].id;
+    const comp = completeSlice(db, { planId: pid2, sliceId: sc, evidence: '自验通过' });
+    assert.equal(comp.ok, true, comp.reason);
+    assert.equal(closePlan(db, { planId: pid2, actor: 'lead', reason: '完成关账' }).ok, true);
+    const afterDone = cancelPlan(db, { planId: pid2, reason: '想作废已完成', actor: 'lead' });
+    assert.equal(afterDone.ok, false, 'done 计划不可被作废改写历史');
+    assert.equal(getPlan(db, pid2).plan.status, 'done');
+  } finally { db.close(); }
+});
+
+test('work_plan 工具入口 action=cancel：仅根 Lead 可调，缺 reason 拒绝，正常作废返回 content 文本可读', async (t) => {
+  const db = memoryDb(t);
+  try {
+    const tool = workflowTool(db);
+    assert.ok(tool.parameters.properties.action.enum.includes('cancel'));
+    assert.ok(tool.parameters.properties.status.description.includes('cancelled'));
+
+    const planned = await tool.execute({
+      action: 'plan', goal: '工具层作废链路测试',
+      slices: [{ title: '未完成切片', route: 'self', m0_reason: '改一行' }],
+    }, ROOT);
+    const pid = planned.planId ?? planned.plan?.id;
+    assert.equal(planned.ok, true, planned.reason);
+
+    const subDenied = await tool.execute({ action: 'cancel', plan_id: pid, reason: '子代理想作废' }, CHILD);
+    assert.equal(subDenied.ok, false);
+    assert.match(subDenied.reason, /根 Lead/);
+
+    const noWhy = await tool.execute({ action: 'cancel', plan_id: pid }, ROOT);
+    assert.equal(noWhy.ok, false);
+    assert.match(noWhy.reason, /reason/);
+
+    const doneCancel = await tool.execute({ action: 'cancel', plan_id: pid, reason: '确认作废' }, ROOT);
+    assert.equal(doneCancel.ok, true, doneCancel.reason);
+    assert.equal(doneCancel.plan.status, 'cancelled');
+
+    const listed = await tool.execute({ action: 'list', status: 'cancelled' }, ROOT);
+    assert.equal(listed.ok, true);
+    assert.ok(listed.plans.some((p) => p.id === pid));
+  } finally { db.close(); }
+});

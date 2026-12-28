@@ -351,13 +351,13 @@ window.__ModuleLoader__.load({
     /** 总览里的流程账本：只读展示 Lead 的路由、承接者、缺口与停滞/升级记录。 */
     function WorkflowPanel({ data }) {
       const allPlans = (data && data.workflow && Array.isArray(data.workflow.plans)) ? data.workflow.plans : [];
-      const plans = allPlans.filter((p) => p.status !== 'done');
+      const plans = allPlans.filter((p) => p.status !== 'done' && p.status !== 'cancelled');
       if (plans.length === 0) return null;
       const planTone = (status) => status === 'done' ? 'success' : status === 'blocked' ? 'danger' : status === 'promoted' ? 'warn' : 'brand';
       const sliceTone = (s) => s.status === 'done' ? 'success' : s.status === 'blocked' ? 'danger' : s.status === 'in_progress' ? 'brand' : 'neutral';
       return h(Panel, {
         title: '工作流路由', icon: 'shield',
-        subtitle: `进行中计划 ${plans.length} 个（已收口不在这里刷屏）· 缺口红标提醒补齐`,
+        subtitle: `进行中计划 ${plans.length} 个（已收口/已作废不在这里刷屏）· 缺口红标提醒补齐`,
       },
       h('div', { style: { display: 'flex', flexDirection: 'column', gap: 10 } }, ...plans.map((plan) => {
         const slices = Array.isArray(plan.slices) ? plan.slices : [];
