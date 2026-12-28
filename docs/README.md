@@ -11,6 +11,7 @@
 | 开发、验证命令与发布边界 | [DEVELOPMENT.md](DEVELOPMENT.md) |
 | 派活状态机与授权 | [delegate-shape.md](delegate-shape.md) |
 | Project 讨论切片 | [PROJECT-DISCUSSION.md](PROJECT-DISCUSSION.md) |
+| Project 群聊重设计（方案主体已拍板，待实现） | [DISCUSSION-GROUP-CHAT.md](DISCUSSION-GROUP-CHAT.md) |
 | 跨 scope 策略：谁能看见什么 | [scope-policy.md](scope-policy.md) |
 | 已延期事项与重开条件 | [DEFERRED.md](DEFERRED.md) |
 
