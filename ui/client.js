@@ -58,7 +58,7 @@ window.__ModuleLoader__.load({
         'discussion.loading': '打开中…',
         'discussion.noSession': '先打开一个聊天窗口再进房间。',
         'discussion.noProject': '暂时没有可进的项目。',
-        'discussion.readOnly': '项目已结束，这里只读翻看。',
+        'discussion.readOnly': '项目已结束，仍可继续聊天（不派新工单）',
         'discussion.snapshot': '席位状态取自最近一次核验，实际派单时按所在会话复查。',
         'discussion.ownerAbsent': '负责人 {owner} 在本项目无活跃席位。请先用 org open 恢复席位。',
         'discussion.ownerPending': '负责人 {owner} 的技能待复验{detail}。',
@@ -76,7 +76,7 @@ window.__ModuleLoader__.load({
         'discussion.loading': 'Opening…',
         'discussion.noSession': 'Open a chat window first to enter the room.',
         'discussion.noProject': 'No project to open yet.',
-        'discussion.readOnly': 'This project has ended; messages are read-only.',
+        'discussion.readOnly': 'Project ended — chat still open (no new tasks).',
         'discussion.snapshot': 'Seat status reflects the last check; dispatch verifies it again in the current session.',
         'discussion.ownerAbsent': 'Owner {owner} has no active seat in this project. Restore the seat with org open first.',
         'discussion.ownerPending': 'Skills for owner {owner} need rechecking{detail}.',
@@ -1253,7 +1253,11 @@ window.__ModuleLoader__.load({
       const [maxHopsInput, setMaxHopsInput] = React.useState(null);
       const [highlightSeq, setHighlightSeq] = React.useState(null);
       const [newBelow, setNewBelow] = React.useState(false);
+      const [memberRailOpen, setMemberRailOpen] = React.useState(true);
+      const [memberFilter, setMemberFilter] = React.useState('');
+      const [roomWidth, setRoomWidth] = React.useState(1180);
 
+      const roomRootRef = React.useRef(null);
       const viewJsonRef = React.useRef('');
       const viewRefLastSeq = React.useRef(0);
       const itemsRef = React.useRef([]);
@@ -1381,6 +1385,18 @@ window.__ModuleLoader__.load({
         }
       }, [view]);
 
+      // 监听房间宽度：窄屏时右侧成员栏改为浮层抽屉，不挤压消息气泡宽度。
+      React.useEffect(() => {
+        const el = roomRootRef.current;
+        if (!el || typeof ResizeObserver !== 'function') return undefined;
+        const ro = new ResizeObserver((entries) => {
+          const w = entries && entries[0] && entries[0].contentRect ? entries[0].contentRect.width : 0;
+          if (typeof w === 'number' && w > 0) setRoomWidth(w);
+        });
+        ro.observe(el);
+        return () => { try { ro.disconnect(); } catch { /* 已断开 */ } };
+      }, []);
+
       // 输入框随内容自动增高（52–180px），无 scrollHeight 的环境静默跳过。
       React.useEffect(() => {
         const el = inputRef.current;
@@ -1409,7 +1425,9 @@ window.__ModuleLoader__.load({
       const room = view?.room ?? {};
       const items = view?.items ?? [];
       const projectState = view?.projectState ?? orderedProjects.find((p) => p.projectId === projectId)?.state ?? 'active';
-      const readOnly = Boolean(view?.readOnly) || projectState !== 'active';
+      // 项目完结不等于禁言：readOnly 只由服务端显式 readOnly=true 决定；完结项目给提示但仍可聊天。
+      const readOnly = Boolean(view?.readOnly);
+      const projectEnded = Boolean(view?.projectEnded) || projectState !== 'active';
       const canWrite = Boolean(sessionId && projectId) && !readOnly;
       const nameOfSeat = (sid) => members.find((m) => m.seatId === sid)?.displayName || sid;
       const openMember = members.find((m) => m.seatId === openMemberId) ?? null;
@@ -1639,7 +1657,7 @@ window.__ModuleLoader__.load({
               'data-mind-bubble': 'user',
               style: {
                 maxWidth: '78%', background: T.brandSoft, color: T.text, border: `1px solid ${T.border}`,
-                borderRadius: '14px 14px 4px 14px', padding: '7px 12px 5px', minWidth: 0, boxShadow: T.shadow,
+                borderRadius: '12px 12px 3px 12px', padding: '7px 12px 5px', minWidth: 0, boxShadow: T.shadow,
                 ...(bubbleOutline ? { outline: bubbleOutline } : {}),
               },
             },
@@ -1673,7 +1691,7 @@ window.__ModuleLoader__.load({
             h('div', {
               'data-mind-bubble': 'seat',
               style: {
-                background: T.layer1, border: `1px solid ${T.border}`, borderRadius: '4px 14px 14px 14px',
+                background: T.bg, border: `1px solid ${T.border}`, borderRadius: '3px 12px 12px 12px',
                 padding: '8px 12px 5px', color: T.text, minWidth: 0, boxShadow: T.shadow,
                 ...(bubbleOutline ? { outline: bubbleOutline } : {}),
               },
@@ -1713,149 +1731,37 @@ window.__ModuleLoader__.load({
         color: T.text, background: T.bg, border: `1px solid ${T.border2}`, borderRadius: 6,
         padding: '3px 8px', fontFamily: T.font, fontSize: 12, lineHeight: '20px', boxSizing: 'border-box',
       };
+      const quietIconBtn = (active) => ({
+        display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 4,
+        padding: '4px 8px', borderRadius: 7, fontSize: 12, lineHeight: '18px', cursor: 'pointer',
+        fontFamily: T.font, border: `1px solid ${active ? T.brand : 'transparent'}`,
+        background: active ? T.brandSoft : 'transparent', color: active ? T.brand : T.text2,
+      });
+      const narrowRoom = roomWidth < 840;
+      const fq = memberFilter.trim().toLowerCase();
+      const railMembers = fq
+        ? members.filter((m) => [m.displayName, m.postLabel, m.seatId].some((v) => String(v ?? '').toLowerCase().includes(fq)))
+        : members;
 
-      return h('div', {
-        'data-mind-discussion-room': projectId || true,
-        'aria-label': translate('discussion.tab'),
-        style: {
-          display: 'flex', flexDirection: 'column', gap: 8, flex: '1 1 auto', height: '100%',
-          minHeight: 0, minWidth: 0, overflow: 'hidden', boxSizing: 'border-box',
-        },
-      },
-      h('div', {
-        style: {
-          display: 'flex', flexDirection: 'column', gap: 8, minWidth: 0, flexShrink: 0,
-          padding: '9px 12px', borderRadius: T.radius, background: T.layer1, border: `1px solid ${T.border}`,
-        },
-      },
-      h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0 } },
-        h('span', {
-          style: {
-            width: 28, height: 28, borderRadius: 8, background: T.brandSoft, color: T.brand,
-            display: 'inline-flex', alignItems: 'center', justifyContent: 'center', flex: '0 0 auto',
-          },
-        }, h(Icon, { name: 'chat', size: 15 })),
-        h('label', { style: { display: 'inline-flex', alignItems: 'center', minWidth: 0, maxWidth: '100%' } },
-          h('select', {
-            'aria-label': translate('discussion.project'), 'data-mind-discussion-project': true,
-            value: projectId, onChange: (e) => setProjectId(e.target.value),
-            style: {
-              ...inputStyle, fontWeight: 600, fontSize: 12.5, padding: '4px 9px', borderRadius: 8,
-              maxWidth: '100%', cursor: 'pointer',
-            },
-          }, orderedProjects.map((p) => h('option', { key: p.projectId, value: p.projectId }, `${p.projectId} · ${ROOM_PROJECT_STATE[p.state] ?? p.state}`)))),
-        view?.messageCount != null ? h('span', { style: { fontSize: 11.5, color: T.text3 } }, `${view.messageCount} 条发言`) : null,
-        h('div', { style: { marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' } },
-          h('button', {
-            type: 'button', 'data-mind-room-settings-toggle': true, 'aria-expanded': settingsOpen ? 'true' : 'false',
-            onClick: () => setSettingsOpen((v) => !v),
-            style: {
-              ...QUOTE_BTN_STYLE, fontSize: 12, padding: '4px 8px', borderRadius: 8,
-              color: settingsOpen ? T.brand : T.text2, background: settingsOpen ? T.brandSoft : 'transparent',
-              border: `1px solid ${settingsOpen ? T.brand : T.border}`,
-            },
-          }, settingsOpen ? '收起设置' : '房间设置'),
-          h(Button, {
-            variant: 'secondary', size: 'sm', icon: 'refresh', 'data-mind-room-refresh': true,
-            onClick: () => load(), disabled: loading || !projectId || !sessionId,
-          }, loading && !view ? translate('discussion.loading') : translate('discussion.refresh')),
-          h(Button, {
-            variant: roomBusy ? 'danger' : 'ghost', size: 'sm', 'data-mind-room-stop': true,
-            onClick: stopRoom, disabled: !canWrite || busyAction || sending,
-          }, roomBusy ? '停止发言' : '停止'))),
+      const insertSnippetAtCaret = (before, after = '') => {
+        if (!canWrite) return;
+        const el = inputRef.current;
+        const pos = el && Number.isSafeInteger(el.selectionStart) ? Math.min(el.selectionStart, draft.length) : draft.length;
+        const next = draft.slice(0, pos) + before + after + draft.slice(pos);
+        const caret = pos + before.length;
+        setDraft(next);
+        setMention(null);
+        try {
+          el?.focus?.();
+          if (el && typeof el.setSelectionRange === 'function') el.setSelectionRange(caret, caret);
+        } catch { /* 测试环境不支持选区时忽略 */ }
+      };
 
-      members.length > 0 ? h('div', {
-        role: 'group', 'aria-label': '房间成员',
-        style: { display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center', minWidth: 0 },
-      }, members.map((m) => {
-        const expanded = openMemberId === m.seatId;
-        const reasonsTitle = Array.isArray(m.reasons) && m.reasons.length ? m.reasons.join('；') : m.seatId;
-        return h('button', {
-          type: 'button', key: m.seatId, 'data-mind-room-member': m.seatId,
-          'aria-expanded': expanded ? 'true' : 'false', title: reasonsTitle,
-          onClick: () => setOpenMemberId(expanded ? null : m.seatId),
-          style: {
-            display: 'inline-flex', alignItems: 'center', gap: 5, padding: '2px 10px 2px 3px',
-            borderRadius: 999, fontSize: 12, lineHeight: '22px', cursor: 'pointer', fontFamily: T.font,
-            border: `1px solid ${expanded || m.busy ? T.brand : T.border}`,
-            background: expanded ? T.brandSoft : m.busy ? T.brandSoft : T.bg,
-            color: T.text, opacity: m.enabled === false ? 0.5 : 1, maxWidth: '100%', transition: 'background 120ms ease',
-          },
-        },
-        h(PersonAvatar, { kind: m.avatarKind, color: m.color, size: 24, src: m.avatarUrl }),
-        h('span', { style: { fontWeight: 600 } }, m.displayName),
-        m.postLabel ? h('span', { style: { fontSize: 11, color: T.text3 } }, m.postLabel) : null,
-        m.isAdmin ? h('span', { style: { fontSize: 10.5, color: T.brand, background: T.brandSoft, borderRadius: 4, padding: '0 4px' } }, '接话') : null,
-        m.isOwner ? h('span', { style: { fontSize: 10.5, color: T.text2 } }, '负责人') : null,
-        m.busy ? h('span', { style: { fontSize: 10.5, color: T.brand, fontWeight: 600 } }, '· 发言中') : null,
-        m.ready === false ? h('span', {
-          'data-mind-member-warn': m.seatId, title: reasonsTitle,
-          style: { width: 6, height: 6, borderRadius: 3, background: T.warn, display: 'inline-block', flex: '0 0 auto' },
-        }) : null,
-        m.enabled === false ? h('span', { style: { fontSize: 10.5, color: T.text3 } }, '暂停') : null);
-      })) : null,
-
-      openMember ? h('div', {
-        'data-mind-member-card': openMember.seatId,
-        style: {
-          display: 'flex', flexDirection: 'column', gap: 8, padding: '10px 12px',
-          borderRadius: T.radiusSm, background: T.bg, border: `1px solid ${T.border2}`, minWidth: 0,
-          boxShadow: T.shadow,
-        },
-      },
-      h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 11.5, color: T.text2 } },
-        h(PersonAvatar, { kind: openMember.avatarKind, color: openMember.color, size: 26, src: openMember.avatarUrl }),
-        h('span', { style: { color: T.text, fontWeight: 650, fontSize: 12.5 } }, openMember.displayName),
-        h('span', { style: { fontFamily: T.mono, color: T.text3, fontSize: 11 } }, openMember.seatId),
-        h('span', null, `状态：${statusLabelMap[openMember.state] || openMember.state || '未知'}（${openMember.state || 'unknown'}）${openMember.ready === false ? ' · 未就绪' : ''}`),
-        typeof onOpenSettings === 'function' ? h(Button, {
-          variant: 'ghost', size: 'sm', 'data-mind-go-persona-settings': true,
-          onClick: () => onOpenSettings(), title: '去设置页配头像、建人设卡',
-          style: { fontSize: 11.5, padding: '2px 8px' },
-        }, '去设置页配头像/建卡') : null,
-        h('button', {
-          type: 'button', 'aria-label': '收起成员设置', 'data-mind-member-close': true,
-          onClick: () => setOpenMemberId(null),
-          style: { ...QUOTE_BTN_STYLE, marginLeft: 'auto', fontSize: 14, color: T.text2, padding: '0 4px' },
-        }, '×')),
-      openMember.reasons?.length ? h('div', { style: { fontSize: 11.5, color: T.text3, lineHeight: 1.5 } },
-        `最近原因：${openMember.reasons.join('；')}`) : h('div', { style: { fontSize: 11.5, color: T.text3 } }, '最近原因：无'),
-      h('div', { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 } },
-        h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12, color: T.text2 } },
-          '人设',
-          h('select', {
-            'aria-label': '人设', 'data-mind-member-persona': true, value: personaSelectValue,
-            onChange: (e) => {
-              const v = e.target.value;
-              setPersonaValues((cur) => ({ ...cur, [openMember.seatId]: v }));
-              void saveMember(openMember.seatId, { personaOverride: v || null });
-            },
-            style: inputStyle,
-          }, personaOptions.map(([value, label]) => h('option', { key: value || 'default', value }, label)))),
-        h('input', {
-          type: 'text', 'aria-label': '模型覆盖', 'data-mind-member-model': true,
-          placeholder: '顶班模型 provider/model（留空保存即恢复默认）',
-          value: modelInputs[openMember.seatId] ?? '',
-          onChange: (e) => setModelInputs((cur) => ({ ...cur, [openMember.seatId]: e.target.value })),
-          onKeyDown: (e) => { if (e.key === 'Enter') { e.preventDefault(); saveModelOverride(openMember.seatId); } },
-          style: { ...inputStyle, flex: '1 1 240px', minWidth: 150, fontFamily: T.mono, fontSize: 11.5 },
-        }),
-        h(Button, {
-          variant: 'secondary', size: 'sm', 'data-mind-member-model-save': true,
-          onClick: () => saveModelOverride(openMember.seatId),
-        }, '保存模型'),
-        h(Button, {
-          variant: openMember.enabled === false ? 'primary' : 'secondary', size: 'sm', 'data-mind-member-toggle-enabled': true,
-          onClick: () => saveMember(openMember.seatId, { enabled: !openMember.enabled }),
-        }, openMember.enabled === false ? '恢复参与' : '暂停参与')),
-      h('div', { style: { fontSize: 11, color: T.text3, lineHeight: 1.5 } },
-        '模型顶班在同一会话内切换：换模型后群名与说话人设跟随新模型，前面的聊天记忆保留。')) : null,
-
-      settingsOpen ? h('div', {
+      const settingsPanelNode = settingsOpen ? h('div', {
         'data-mind-room-settings': true,
         style: {
           display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 12, fontSize: 12, color: T.text2,
-          padding: '7px 10px', borderRadius: T.radiusSm, background: T.bg, border: `1px solid ${T.border}`,
+          padding: '8px 14px', borderBottom: `1px solid ${T.border}`, background: T.layer1, flexShrink: 0,
         },
       },
       h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: 5 } },
@@ -1889,69 +1795,159 @@ window.__ModuleLoader__.load({
         },
         h('option', { value: 'medium' }, '适中'),
         h('option', { value: 'light' }, '淡'),
-        h('option', { value: 'off' }, '关闭')))) : null,
+        h('option', { value: 'off' }, '关闭')))) : null;
 
-      (readOnly || noticeText) ? h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, fontSize: 11.5 } },
-        h('span', { style: { fontSize: 10.5, color: T.text3, flex: '0 0 auto' } }, readOnly ? '状态' : '公告'),
-        readOnly ? h('span', { 'data-mind-room-notice': true, style: { fontSize: 11.5, color: T.warn } }, translate('discussion.readOnly'))
-          : h('span', {
-            'data-mind-room-notice': true, title: noticeText,
-            style: { fontSize: 11.5, color: T.text3, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 },
-          }, noticeText.length > 80 ? `${noticeText.slice(0, 80)}…` : noticeText)) : null),
-
-      !sessionId ? h(Banner, { tone: 'warn', role: 'note', style: { flexShrink: 0 } }, translate('discussion.noSession'))
-        : !projectId ? h(Banner, { tone: 'neutral', role: 'note', style: { flexShrink: 0 } }, translate('discussion.noProject')) : null,
-      error ? h(Banner, { tone: 'danger', role: 'alert', style: { flexShrink: 0 } }, error) : null,
-      hint ? h('div', { role: 'status', style: { fontSize: 11.5, color: T.text3, flexShrink: 0 } }, hint) : null,
-
-      h('div', { style: { position: 'relative', minWidth: 0, minHeight: 0, flex: '1 1 auto', display: 'flex', flexDirection: 'column' } },
-        h('ol', {
-          'data-mind-discussion-timeline': true, 'aria-label': translate('discussion.tab'),
-          ref: listRef, onScroll: handleScroll,
-          style: {
-            margin: 0, padding: '14px 14px 12px', listStyle: 'none', display: 'flex', flexDirection: 'column', gap: 12,
-            overflowY: 'auto', overscrollBehavior: 'contain', flex: '1 1 auto', minHeight: 180, minWidth: 0,
-            background: T.bg, borderRadius: T.radius, border: `1px solid ${T.border}`,
-          },
-        },
-        items.length === 0
-          ? h('li', { style: { listStyle: 'none', textAlign: 'center', color: T.text3, fontSize: 12.5, padding: '26px 8px' } },
-            loading ? translate('discussion.loading') : readOnly ? translate('discussion.readOnly') : '这个房间还很安静，说第一句话吧。')
-          : items.map(renderItem)),
-        newBelow ? h('button', {
-          type: 'button', 'data-mind-new-below': true, onClick: scrollToLatest,
-          style: {
-            position: 'absolute', bottom: 12, left: '50%', transform: 'translateX(-50%)',
-            padding: '4px 14px', borderRadius: 999, border: `1px solid ${T.brand}`,
-            background: T.bg, color: T.brand, fontWeight: 600, fontSize: 11.5, cursor: 'pointer', fontFamily: T.font, boxShadow: T.shadow,
-          },
-        }, '↓ 有新消息') : null),
-
-      h('div', {
+      const noticeBarNode = (readOnly || projectEnded || noticeText) ? h('div', {
         style: {
-          position: 'relative', display: 'flex', flexDirection: 'column', gap: 7, minWidth: 0, flexShrink: 0,
-          padding: '9px 12px 10px', borderRadius: T.radius, background: T.layer1, border: `1px solid ${T.border}`,
+          display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flexShrink: 0,
+          padding: '5px 14px', fontSize: 11.5, lineHeight: '18px',
+          borderBottom: `1px solid ${T.border}`,
+          background: projectEnded ? T.warnSoft : T.bg,
         },
       },
-      quoteDraft ? h('div', {
-        'data-mind-quote-draft': true,
+      h('span', { style: { fontSize: 10.5, color: projectEnded ? T.warn : T.text3, flex: '0 0 auto' } },
+        projectEnded ? '完结' : readOnly ? '状态' : '公告'),
+      readOnly || projectEnded ? h('span', { 'data-mind-room-notice': true, style: { fontSize: 11.5, color: projectEnded ? T.warn : T.text2 } }, translate('discussion.readOnly'))
+        : h('span', {
+          'data-mind-room-notice': true, title: noticeText,
+          style: { fontSize: 11.5, color: T.text3, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 },
+        }, noticeText.length > 80 ? `${noticeText.slice(0, 80)}…` : noticeText),
+      projectEnded && noticeText ? h('span', {
+        title: noticeText, style: { fontSize: 11, color: T.text3, marginLeft: 'auto', maxWidth: '45%', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+      }, `公告：${noticeText}`) : null) : null;
+
+      const memberCardNode = openMember ? h('div', {
+        'data-mind-member-card': openMember.seatId,
         style: {
-          display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, color: T.text2,
-          background: T.bg, borderLeft: `3px solid ${T.brand}`, borderRadius: 5, padding: '4px 8px', minWidth: 0,
+          display: 'flex', flexDirection: 'column', gap: 7, padding: '9px 14px', flexShrink: 0,
+          borderBottom: `1px solid ${T.border}`, background: T.layer1, minWidth: 0,
         },
       },
-      h('span', { style: { flex: '1 1 auto', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
-        `引用 ${quoteDraft.authorName || ''}：${quoteDraft.excerpt || `回复 #${quoteDraft.seq}`}`),
-      h('button', {
-        type: 'button', 'aria-label': '取消引用', 'data-mind-quote-cancel': true, onClick: () => setQuoteDraft(null),
-        style: { ...QUOTE_BTN_STYLE, fontSize: 14, color: T.text2 },
-      }, '×')) : null,
+      h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 11.5, color: T.text2 } },
+        h(PersonAvatar, { kind: openMember.avatarKind, color: openMember.color, size: 26, src: openMember.avatarUrl }),
+        h('span', { style: { color: T.text, fontWeight: 650, fontSize: 12.5 } }, openMember.displayName),
+        h('span', { style: { fontFamily: T.mono, color: T.text3, fontSize: 11 } }, openMember.seatId),
+        h('span', null, `状态：${statusLabelMap[openMember.state] || openMember.state || '未知'}（${openMember.state || 'unknown'}）${openMember.ready === false ? ' · 未就绪' : ''}`),
+        h('button', {
+          type: 'button', 'data-mind-card-mention': openMember.seatId, disabled: !canWrite,
+          onClick: () => insertSnippetAtCaret(`@${openMember.displayName} `),
+          style: { ...QUOTE_BTN_STYLE, fontSize: 11.5, color: canWrite ? T.brand : T.text3, padding: '2px 6px', border: `1px solid ${T.border2}`, borderRadius: 5 },
+        }, '@ 提到 TA'),
+        typeof onOpenSettings === 'function' ? h(Button, {
+          variant: 'ghost', size: 'sm', 'data-mind-go-persona-settings': true,
+          onClick: () => onOpenSettings(), title: '去设置页配头像、建人设卡',
+          style: { fontSize: 11.5, padding: '2px 8px' },
+        }, '去设置页配头像/建卡') : null,
+        h('button', {
+          type: 'button', 'aria-label': '收起成员设置', 'data-mind-member-close': true,
+          onClick: () => setOpenMemberId(null),
+          style: { ...QUOTE_BTN_STYLE, marginLeft: 'auto', fontSize: 14, color: T.text2, padding: '0 4px' },
+        }, '×')),
+      h('div', { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 } },
+        h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12, color: T.text2 } },
+          '人设',
+          h('select', {
+            'aria-label': '人设', 'data-mind-member-persona': true, value: personaSelectValue,
+            onChange: (e) => {
+              const v = e.target.value;
+              setPersonaValues((cur) => ({ ...cur, [openMember.seatId]: v }));
+              void saveMember(openMember.seatId, { personaOverride: v || null });
+            },
+            style: inputStyle,
+          }, personaOptions.map(([value, label]) => h('option', { key: value || 'default', value }, label)))),
+        h('input', {
+          type: 'text', 'aria-label': '模型覆盖', 'data-mind-member-model': true,
+          placeholder: '顶班模型 provider/model（留空保存即恢复默认）',
+          value: modelInputs[openMember.seatId] ?? '',
+          onChange: (e) => setModelInputs((cur) => ({ ...cur, [openMember.seatId]: e.target.value })),
+          onKeyDown: (e) => { if (e.key === 'Enter') { e.preventDefault(); saveModelOverride(openMember.seatId); } },
+          style: { ...inputStyle, flex: '1 1 200px', minWidth: 140, fontFamily: T.mono, fontSize: 11.5 },
+        }),
+        h(Button, {
+          variant: 'secondary', size: 'sm', 'data-mind-member-model-save': true,
+          onClick: () => saveModelOverride(openMember.seatId),
+        }, '保存模型'),
+        h(Button, {
+          variant: openMember.enabled === false ? 'primary' : 'secondary', size: 'sm', 'data-mind-member-toggle-enabled': true,
+          onClick: () => saveMember(openMember.seatId, { enabled: !openMember.enabled }),
+        }, openMember.enabled === false ? '恢复参与' : '暂停参与')),
+      h('div', { style: { fontSize: 11, color: T.text3, lineHeight: 1.45 } },
+        openMember.reasons?.length ? `最近原因：${openMember.reasons.join('；')} · ` : '最近原因：无 · ',
+        '模型顶班在同一持久会话内切换，人设与显示名跟随新模型、记忆保留。')) : null;
 
-      mention && mentionCandidates.length > 0 ? h('div', {
+      const headerNode = h('div', {
+        style: {
+          display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0, flexShrink: 0,
+          padding: '9px 14px', background: T.layer1, borderBottom: `1px solid ${T.border}`,
+        },
+      },
+      h('span', {
+        style: {
+          width: 28, height: 28, borderRadius: '50%', background: T.brandSoft, color: T.brand,
+          display: 'inline-flex', alignItems: 'center', justifyContent: 'center', flex: '0 0 auto',
+        },
+      }, h(Icon, { name: 'chat', size: 15 })),
+      h('label', { style: { display: 'inline-flex', alignItems: 'center', minWidth: 0, maxWidth: '100%' } },
+        h('select', {
+          'aria-label': translate('discussion.project'), 'data-mind-discussion-project': true,
+          value: projectId, onChange: (e) => setProjectId(e.target.value),
+          style: {
+            ...inputStyle, background: 'transparent', border: '1px solid transparent',
+            fontWeight: 650, fontSize: 13.5, padding: '3px 4px', borderRadius: 6, maxWidth: '100%', cursor: 'pointer',
+          },
+        }, orderedProjects.map((p) => h('option', { key: p.projectId, value: p.projectId }, `${p.projectId} · ${ROOM_PROJECT_STATE[p.state] ?? p.state}`)))),
+      h('span', { style: { fontSize: 11.5, color: T.text3 } },
+        view?.messageCount != null ? `${members.length} 人 · ${view.messageCount} 条发言` : `${members.length} 人`),
+      h('div', { style: { marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' } },
+        h('button', {
+          type: 'button', 'data-mind-room-members-toggle': true, 'aria-pressed': memberRailOpen ? 'true' : 'false',
+          onClick: () => setMemberRailOpen((v) => !v), title: memberRailOpen ? '收起右侧成员列表' : '展开成员列表',
+          style: quietIconBtn(memberRailOpen),
+        }, h(Icon, { name: 'people', size: 13 }), `${members.length}`),
+        h('button', {
+          type: 'button', 'data-mind-room-settings-toggle': true, 'aria-expanded': settingsOpen ? 'true' : 'false',
+          onClick: () => setSettingsOpen((v) => !v),
+          style: quietIconBtn(settingsOpen),
+        }, '房间设置'),
+        h(Button, {
+          variant: 'ghost', size: 'sm', icon: 'refresh', 'data-mind-room-refresh': true,
+          onClick: () => load(), disabled: loading || !projectId || !sessionId,
+        }, loading && !view ? translate('discussion.loading') : translate('discussion.refresh')),
+        h(Button, {
+          variant: roomBusy ? 'danger' : 'ghost', size: 'sm', 'data-mind-room-stop': true,
+          onClick: stopRoom, disabled: !canWrite || busyAction || sending,
+        }, roomBusy ? '停止发言' : '停止')));
+
+      const timelineNode = h('div', {
+        style: { position: 'relative', minWidth: 0, minHeight: 0, flex: '1 1 auto', display: 'flex', flexDirection: 'column' },
+      },
+      h('ol', {
+        'data-mind-discussion-timeline': true, 'aria-label': translate('discussion.tab'),
+        ref: listRef, onScroll: handleScroll,
+        style: {
+          margin: 0, padding: '14px 16px', listStyle: 'none', display: 'flex', flexDirection: 'column', gap: 12,
+          overflowY: 'auto', overscrollBehavior: 'contain', flex: '1 1 auto', minHeight: 180, minWidth: 0,
+          background: T.layer1, border: 'none',
+        },
+      },
+      items.length === 0
+        ? h('li', { style: { listStyle: 'none', textAlign: 'center', color: T.text3, fontSize: 12.5, padding: '30px 8px' } },
+          loading ? translate('discussion.loading') : readOnly ? translate('discussion.readOnly') : '这个房间还很安静，说第一句话吧。')
+        : items.map(renderItem)),
+      newBelow ? h('button', {
+        type: 'button', 'data-mind-new-below': true, onClick: scrollToLatest,
+        style: {
+          position: 'absolute', bottom: 12, left: '50%', transform: 'translateX(-50%)',
+          padding: '4px 14px', borderRadius: 999, border: `1px solid ${T.brand}`,
+          background: T.bg, color: T.brand, fontWeight: 600, fontSize: 11.5, cursor: 'pointer', fontFamily: T.font, boxShadow: T.shadow,
+        },
+      }, '↓ 有新消息') : null);
+
+      const mentionPopupNode = mention && mentionCandidates.length > 0 ? h('div', {
         ref: mentionPopupRef, 'data-mind-mention-popup': true, role: 'listbox',
         onMouseDown: (e) => e.preventDefault(),
         style: {
-          position: 'absolute', bottom: '100%', left: 12, right: 12, marginBottom: 6, zIndex: 30,
+          position: 'absolute', bottom: 'calc(100% + 4px)', left: 0, right: 0, zIndex: 30,
           display: 'flex', flexDirection: 'column', gap: 2, padding: 5, borderRadius: T.radiusSm,
           background: T.bg, border: `1px solid ${T.border2}`, boxShadow: T.shadow,
           maxHeight: 220, overflowY: 'auto', minWidth: 0, boxSizing: 'border-box',
@@ -1970,64 +1966,188 @@ window.__ModuleLoader__.load({
       h(PersonAvatar, { kind: m.avatarKind, color: m.color, size: 22, src: m.avatarUrl }),
       h('span', { style: { color: T.text, fontWeight: 600 } }, `@${m.displayName}`),
       m.postLabel ? h('span', { style: { fontSize: 11, color: T.text3 } }, m.postLabel) : null,
-      m.isAdmin ? h('span', { style: { marginLeft: 'auto', fontSize: 10.5, color: T.brand } }, '接话') : null))) : null,
+      m.isAdmin ? h('span', { style: { marginLeft: 'auto', fontSize: 10.5, color: T.brand } }, '接话') : null))) : null;
 
-      members.some((m) => m.ready !== false) ? h('div', {
-        'data-mind-at-chips': true, style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6, minWidth: 0 },
-      },
-      h('span', { style: { fontSize: 11, color: T.text3, marginRight: 2 } }, '点名'),
-      members.filter((m) => m.ready !== false).map((m) => {
-        const on = checkedSeatIds.includes(m.seatId);
-        return h('button', {
-          type: 'button', key: m.seatId, 'data-mind-at-chip': m.seatId, 'aria-pressed': on ? 'true' : 'false',
-          disabled: !canWrite,
-          onClick: () => setCheckedSeatIds((cur) => on ? cur.filter((id) => id !== m.seatId) : [...cur, m.seatId]),
-          style: {
-            padding: '2px 10px', borderRadius: 12, fontSize: 11.5, lineHeight: '18px', fontWeight: on ? 600 : 500,
-            cursor: canWrite ? 'pointer' : 'not-allowed', fontFamily: T.font,
-            background: on ? T.brandSoft : T.bg, color: on ? T.brand : T.text2,
-            border: `1px solid ${on ? T.brand : T.border}`, opacity: canWrite ? 1 : 0.5,
-            transition: 'background 120ms ease, color 120ms ease',
-          },
-        }, `@${m.displayName}`);
-      })) : null,
-
-      h('textarea', {
-        ref: inputRef,
-        'aria-label': translate('discussion.placeholder'), 'data-mind-discussion-input': true,
-        value: draft, onChange: handleDraftChange, onKeyDown: handleKeyDown,
-        onBlur: (e) => {
-          const nextFocus = e.relatedTarget;
-          const popup = mentionPopupRef.current;
-          if (popup && nextFocus && typeof popup.contains === 'function' && popup.contains(nextFocus)) return;
-          setMention(null);
-          setMentionIndex(0);
-        },
-        placeholder: translate('discussion.placeholder'),
-        disabled: !canWrite, rows: 2,
+      const composerNode = h('div', {
         style: {
-          resize: 'none', minHeight: 52, maxHeight: 180, width: '100%', boxSizing: 'border-box',
-          color: T.text, background: T.bg, border: `1px solid ${T.border2}`,
-          borderRadius: 10, padding: '9px 11px', fontFamily: T.font, fontSize: 13, lineHeight: 1.6,
-          minWidth: 0,
+          position: 'relative', display: 'flex', flexDirection: 'column', gap: 6, minWidth: 0, flexShrink: 0,
+          padding: '7px 14px 10px', background: T.bg, borderTop: `1px solid ${T.border}`,
         },
-      }),
+      },
+      quoteDraft ? h('div', {
+        'data-mind-quote-draft': true,
+        style: {
+          display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, color: T.text2,
+          background: T.layer2, borderLeft: `3px solid ${T.brand}`, borderRadius: 5, padding: '4px 8px', minWidth: 0,
+        },
+      },
+      h('span', { style: { flex: '1 1 auto', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
+        `引用 ${quoteDraft.authorName || ''}：${quoteDraft.excerpt || `回复 #${quoteDraft.seq}`}`),
+      h('button', {
+        type: 'button', 'aria-label': '取消引用', 'data-mind-quote-cancel': true, onClick: () => setQuoteDraft(null),
+        style: { ...QUOTE_BTN_STYLE, fontSize: 14, color: T.text2 },
+      }, '×')) : null,
+
+      h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', minWidth: 0, minHeight: 22 } },
+        members.some((m) => m.ready !== false) ? h('div', {
+          'data-mind-at-chips': true, style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 4, minWidth: 0 },
+        },
+        h('span', { style: { fontSize: 11, color: T.text3, marginRight: 2 } }, '点名'),
+        members.filter((m) => m.ready !== false).map((m) => {
+          const on = checkedSeatIds.includes(m.seatId);
+          return h('button', {
+            type: 'button', key: m.seatId, 'data-mind-at-chip': m.seatId, 'aria-pressed': on ? 'true' : 'false',
+            disabled: !canWrite,
+            onClick: () => setCheckedSeatIds((cur) => on ? cur.filter((id) => id !== m.seatId) : [...cur, m.seatId]),
+            style: {
+              padding: '1px 8px', borderRadius: 10, fontSize: 11, lineHeight: '17px', fontWeight: on ? 600 : 500,
+              cursor: canWrite ? 'pointer' : 'not-allowed', fontFamily: T.font,
+              background: on ? T.brandSoft : T.layer1, color: on ? T.brand : T.text2,
+              border: `1px solid ${on ? T.brand : T.border}`, opacity: canWrite ? 1 : 0.5,
+            },
+          }, `@${m.displayName}`);
+        })) : null,
+        h('button', {
+          type: 'button', 'data-mind-insert-code': true, disabled: !canWrite, title: '在光标处插入代码块模板',
+          onClick: () => insertSnippetAtCaret('\n```\n', '\n```\n'),
+          style: { ...quietIconBtn(false), marginLeft: 'auto', fontSize: 11, padding: '2px 7px', color: T.text3 },
+        }, '插入代码块')),
+
+      h('div', { style: { position: 'relative', minWidth: 0 } },
+        mentionPopupNode,
+        h('textarea', {
+          ref: inputRef,
+          'aria-label': translate('discussion.placeholder'), 'data-mind-discussion-input': true,
+          value: draft, onChange: handleDraftChange, onKeyDown: handleKeyDown,
+          onBlur: (e) => {
+            const nextFocus = e.relatedTarget;
+            const popup = mentionPopupRef.current;
+            if (popup && nextFocus && typeof popup.contains === 'function' && popup.contains(nextFocus)) return;
+            setMention(null);
+            setMentionIndex(0);
+          },
+          placeholder: translate('discussion.placeholder'),
+          disabled: !canWrite, rows: 2,
+          style: {
+            resize: 'none', minHeight: 48, maxHeight: 180, width: '100%', boxSizing: 'border-box',
+            color: T.text, background: T.layer1, border: `1px solid ${T.border}`,
+            borderRadius: 8, padding: '8px 10px', fontFamily: T.font, fontSize: 13, lineHeight: 1.6,
+            minWidth: 0,
+          },
+        })),
+
       h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0 } },
         h(Button, {
           variant: 'primary', size: 'sm', icon: 'send', 'data-mind-discussion-send': true,
           onClick: () => send(false), disabled: !canWrite || !draft.trim() || sending,
-          style: { padding: '6px 14px', borderRadius: 9, fontWeight: 600 },
+          style: { padding: '5px 16px', borderRadius: 8, fontWeight: 600 },
         }, sending ? translate('discussion.sending')
           : checkedSeatIds.length > 0 ? `发送（叫 ${checkedSeatIds.map(nameOfSeat).join('、')} 回应）` : translate('discussion.send')),
         h(Button, {
-          variant: 'secondary', size: 'sm', 'data-mind-silent-send': true,
+          variant: 'ghost', size: 'sm', 'data-mind-silent-send': true,
           onClick: () => send(true), disabled: !canWrite || !draft.trim() || sending,
-          style: { padding: '6px 11px', borderRadius: 9 },
+          style: { fontSize: 11.5 },
         }, '仅记录'),
         h('span', { style: { fontSize: 11, color: T.text3, marginLeft: 'auto' } },
           readOnly ? translate('discussion.readOnly')
             : checkedSeatIds.length > 0 ? '只叫勾选成员回应 · 正文 @ 也会识别'
-              : 'Enter 发送 · Shift+Enter 换行'))));
+              : 'Enter 发送 · Shift+Enter 换行 · @ 可点名')));
+
+      const renderRailMember = (m) => {
+        const expanded = openMemberId === m.seatId;
+        const reasonsTitle = Array.isArray(m.reasons) && m.reasons.length ? m.reasons.join('；') : m.seatId;
+        const dotColor = m.busy ? T.brand : m.enabled === false ? T.text3 : m.ready !== false ? T.success : T.warn;
+        const nameRow = h('div', { style: { display: 'flex', alignItems: 'center', gap: 5, minWidth: 0 } },
+          h('span', { style: { fontSize: 12.5, fontWeight: 600, color: T.text, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, m.displayName),
+          h('span', {
+            title: m.busy ? '发言中' : m.enabled === false ? '暂停' : '在线',
+            style: { width: 6, height: 6, borderRadius: 3, background: dotColor, display: 'inline-block', flex: '0 0 auto', marginLeft: 'auto' },
+          }));
+        const metaTags = h('div', { style: { display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap', fontSize: 10.5, lineHeight: '15px', color: T.text3 } },
+          m.postLabel ? h('span', null, m.postLabel) : null,
+          m.isAdmin ? h('span', { style: { color: T.brand, fontWeight: 600 } }, '接话') : null,
+          m.isOwner ? h('span', { style: { color: T.text2 } }, '负责人') : null,
+          m.busy ? h('span', { style: { color: T.brand, fontWeight: 600 } }, '· 发言中') : null,
+          m.ready === false ? h('span', {
+            'data-mind-member-warn': m.seatId, title: reasonsTitle,
+            style: { width: 6, height: 6, borderRadius: 3, background: T.warn, display: 'inline-block', flex: '0 0 auto' },
+          }) : null,
+          m.enabled === false ? h('span', { style: { color: T.text3 } }, '暂停') : null);
+        return h('button', {
+          type: 'button', key: m.seatId, 'data-mind-room-member': m.seatId,
+          'aria-expanded': expanded ? 'true' : 'false', title: reasonsTitle,
+          onClick: () => {
+            setOpenMemberId(expanded ? null : m.seatId);
+            if (!expanded && narrowRoom) setMemberRailOpen(false);
+          },
+          style: {
+            display: 'flex', alignItems: 'center', gap: 8, padding: '6px 8px', width: '100%', textAlign: 'left',
+            borderRadius: 8, cursor: 'pointer', fontFamily: T.font,
+            border: `1px solid ${expanded ? T.border2 : 'transparent'}`,
+            background: expanded ? T.brandSoft : 'transparent',
+            color: T.text, opacity: m.enabled === false ? 0.5 : 1, maxWidth: '100%', boxSizing: 'border-box',
+          },
+        },
+        h(PersonAvatar, { kind: m.avatarKind, color: m.color, size: 30, src: m.avatarUrl }),
+        h('div', { style: { display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0, flex: '1 1 auto' } }, nameRow, metaTags));
+      };
+
+      const railNode = memberRailOpen ? h('aside', {
+        'data-mind-room-member-rail': true, 'aria-label': '群成员列表',
+        style: {
+          width: 224, flexShrink: 0, background: T.layer1, borderLeft: `1px solid ${T.border}`,
+          display: 'flex', flexDirection: 'column', minHeight: 0,
+          ...(narrowRoom ? { position: 'absolute', right: 0, top: 0, bottom: 0, zIndex: 24, boxShadow: T.shadow } : {}),
+        },
+      },
+      h('div', {
+        style: {
+          display: 'flex', alignItems: 'center', justifyContent: 'space-between',
+          padding: '10px 12px 6px', fontSize: 12, fontWeight: 600, color: T.text2, flexShrink: 0,
+        },
+      },
+      h('span', null, `群成员（${members.length}）`),
+      narrowRoom ? h('button', {
+        type: 'button', 'aria-label': '收起成员栏', onClick: () => setMemberRailOpen(false),
+        style: { ...QUOTE_BTN_STYLE, fontSize: 13 },
+      }, '×') : null),
+      h('div', { style: { padding: '0 10px 8px', flexShrink: 0 } },
+        h('input', {
+          type: 'text', value: memberFilter, placeholder: '搜索昵称 / 岗位…',
+          'aria-label': '搜索群成员', 'data-mind-member-filter': true,
+          onChange: (e) => setMemberFilter(e.target.value ?? ''),
+          style: {
+            width: '100%', boxSizing: 'border-box', fontFamily: T.font, fontSize: 11.5,
+            padding: '4px 8px', borderRadius: 6, color: T.text, background: T.bg, border: `1px solid ${T.border}`,
+          },
+        })),
+      h('div', {
+        role: 'group', 'aria-label': '房间成员',
+        style: { flex: '1 1 auto', overflowY: 'auto', overscrollBehavior: 'contain', padding: '0 6px 10px', display: 'flex', flexDirection: 'column', gap: 2, minHeight: 0 },
+      },
+      railMembers.length === 0 ? h('div', { style: { padding: '14px 8px', fontSize: 11.5, color: T.text3, textAlign: 'center' } },
+        members.length === 0 ? '还没有席位成员' : '没有匹配的成员') : null,
+      railMembers.map(renderRailMember))) : null;
+
+      return h('div', {
+        ref: roomRootRef,
+        'data-mind-discussion-room': projectId || true,
+        'aria-label': translate('discussion.tab'),
+        style: {
+          display: 'flex', flexDirection: 'row', flex: '1 1 auto', height: '100%',
+          minHeight: 0, minWidth: 0, overflow: 'hidden', boxSizing: 'border-box',
+          border: `1px solid ${T.border}`, borderRadius: T.radius, background: T.bg, boxShadow: T.shadow,
+          position: 'relative',
+        },
+      },
+      h('div', { style: { display: 'flex', flexDirection: 'column', flex: '1 1 auto', minWidth: 0, minHeight: 0 } },
+        headerNode, settingsPanelNode, noticeBarNode,
+        !sessionId ? h(Banner, { tone: 'warn', role: 'note', style: { flexShrink: 0, margin: '8px 12px 0' } }, translate('discussion.noSession'))
+          : !projectId ? h(Banner, { tone: 'neutral', role: 'note', style: { flexShrink: 0, margin: '8px 12px 0' } }, translate('discussion.noProject')) : null,
+        error ? h(Banner, { tone: 'danger', role: 'alert', style: { flexShrink: 0, margin: '8px 12px 0' } }, error) : null,
+        hint ? h('div', { role: 'status', style: { fontSize: 11.5, color: T.text3, flexShrink: 0, margin: '4px 12px 0' } }, hint) : null,
+        memberCardNode, timelineNode, composerNode),
+      railNode);
     }
 
     /** 档案列表来自快照。打开档案后才通过认证接口读取候选预览。 */

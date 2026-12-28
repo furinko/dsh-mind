@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 
 import { openIndex } from '../src/db.js';
 import { openSeat } from '../src/org.js';
-import { openProject } from '../src/projects.js';
+import { openProject, closeProject } from '../src/projects.js';
 import { getGroupMember, saveGroupMember } from '../src/room-store.js';
 import { createRoomService, parseMentions, roomReadOnlyGuard } from '../src/room.js';
 import { createPersonaSettings } from '../src/persona-settings.js';
@@ -568,6 +568,47 @@ test('出厂默认零挂载：预设卡可选但默认全部落 general 岗位�
     assert.equal(ps.deleteUserCard('room-card-a').ok, true);
     assert.equal(svc.listView('p').members[0].personaOverride, null, '删卡后成员手动锁引用被清为 null');
     assert.equal(svc.listView('p').members[0].displayName, '房间卡乙', '引用清理后回落到席位绑定卡乙');
+    svc.dispose();
+  } finally { db.close(); }
+});
+
+
+test('项目 closeProject 完结后仍可群聊讨论与请求回应：项目状态不被重开、不产生 intent、跨项目席位仍拦截', async () => {
+  const db = openIndex(':memory:');
+  try {
+    setupProject(db, 'p', ['owner']);
+    setupProject(db, 'other', ['other-owner']);
+    const closed = closeProject(db, { project_id: 'p', verdict: 'done' });
+    assert.equal(closed.ok, true);
+
+    const ps = createPersonaSettings(db);
+    const fb = fakeBridge();
+    const svc = newSvc(db, fb, { personaSettings: ps, modelForSeat: () => ({ provider: 'prov-ds', model: 'deepseek-v4' }) });
+
+    const list = svc.listView('p');
+    assert.equal(list.readOnly, false, '完结项目 listView readOnly=false');
+    assert.equal(list.projectEnded, true, '完结项目 projectEnded=true');
+
+    const posted = await svc.postMessage('p', { body: '项目结了我们复个盘：当时哪一步最险？', seat_ids: ['owner'], session_id: 'root-1' });
+    assert.equal(posted.ok, true, posted.reason);
+    await settleDispatch(svc, 'p');
+    assert.equal(fb.calls.start.length, 1, '完结项目发言仍真实起子会话');
+    const sid = fb.calls.start[0].childId;
+    assert.match(fb.calls.start[0].text, /本项目已结项/, '简报提示成员项目已结项但可继续只读讨论');
+    fb.emitEnd(sid, '最险的是联调那一步，先小步验证做对了。', 'completed', 8001);
+    await settleDispatch(svc, 'p');
+    assert.ok(svc.listView('p').items.some((i) => i.kind === 'seat' && i.body.includes('联调')), '完结项目成员回复自动落群');
+
+    const rep = await svc.requestReply('p', { seq: posted.entry.seq, seat_id: 'owner', session_id: 'root-1' });
+    assert.equal(rep.ok, true, `完结项目 requestReply 可用：${rep.reason ?? ''}`);
+    await settleDispatch(svc, 'p');
+
+    assert.equal(db.prepare("SELECT state FROM b_projects WHERE project_id='p'").get().state, 'done', '群聊发言绝不自动重开已完结项目');
+    assert.equal(Number(db.prepare('SELECT COUNT(*) AS n FROM b_intents').get().n), 0, '完结项目群聊不产生任何工单 intent');
+
+    // 跨项目席位即便在可聊模式下也依然拒绝
+    const cross = await svc.postMessage('p', { body: '乱叫别项目席位', seat_ids: ['other-owner'], session_id: 'root-1' });
+    assert.equal(cross.ok, false, '跨项目席位在完结项目里仍被拒');
     svc.dispose();
   } finally { db.close(); }
 });

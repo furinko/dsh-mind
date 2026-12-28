@@ -527,7 +527,7 @@ function createRoomServer(init = {}) {
       const items = p.items.map((i) => ({ ...i }));
       return {
         ok: true, action: 'discussion_list', projectId: input.project_id,
-        projectState: p.state, readOnly: p.state !== 'active',
+        projectState: p.state, readOnly: Boolean(p.forceReadOnly), projectEnded: p.state !== 'active',
         lastSeq: items.reduce((m, i) => Math.max(m, i.seq || 0), 0),
         messageCount: items.filter((i) => i.kind === 'user' || i.kind === 'seat').length,
         room: { ...p.room }, members: p.members.map((m) => ({ ...m })), items, entries: items,
@@ -1471,23 +1471,37 @@ test('换在线根会话：旧 sessionId 的慢 list 响应作废，新请求带
   board.unmount();
 });
 
-test('只读项目（projectState done / readOnly true）：输入与发送禁用、历史可看、公告位显示只读说明', async () => {
+test('项目完结不冻结聊天：已完结项目可继续发言；服务端显式 readOnly=true 时仍兜底禁用输入发送', async () => {
   const board = await openDiscussion({
     room: { closedItems: [userItem(1, '关闭项目的历史发言'), seatItem(2, '当年的回复')] },
   });
   await selectOption(board, q(board.host, '[data-mind-discussion-project]'), 'closed');
   assert.equal(q(board.host, '[data-mind-discussion-project]').value, 'closed');
 
-  assert.equal(q(board.host, '[data-mind-discussion-input]').disabled, true, '只读项目输入框禁用');
-  assert.equal(q(board.host, '[data-mind-discussion-send]').disabled, true, '只读项目发送按钮禁用');
-  assert.equal(q(board.host, '[data-mind-silent-send]').disabled, true, '只读项目「仅记录」也禁用');
+  assert.equal(q(board.host, '[data-mind-discussion-input]').disabled, false, '完结项目输入框不禁用');
+  assert.equal(q(board.host, '[data-mind-silent-send]').disabled, true, '空草稿时仅记录仍禁用（空文本检查）');
   assert.match(board.host.textContent, /关闭项目的历史发言/);
   assert.match(board.host.textContent, /当年的回复/);
-  assert.match(q(board.host, '[data-mind-room-notice]').textContent, /项目已结束，这里只读翻看。/);
+  assert.match(q(board.host, '[data-mind-room-notice]').textContent, /仍可继续聊天/);
 
-  // 即使脚本强派 Enter 键也不会发请求（组件内 canWrite 二次兜底）
+  await setValue(board, q(board.host, '[data-mind-discussion-input]'), '项目结了也来聊两句');
   await pressKey(board, q(board.host, '[data-mind-discussion-input]'), 'Enter');
-  assert.equal(board.actionCalls.filter((c) => c.input.action === 'discussion_post').length, 0);
+  const posts = board.actionCalls.filter((c) => c.input.action === 'discussion_post');
+  assert.equal(posts.length, 1, '完结项目按 Enter 能发出 discussion_post');
+  assert.equal(posts[0].input.project_id, 'closed');
+  assert.equal(posts[0].input.body, '项目结了也来聊两句');
+  assert.ok(board.roomServer.projects.closed.items.some((i) => i.body === '项目结了也来聊两句'), '发言落入该项目时间线');
+  assert.equal(board.actionCalls.some((c) => c.input.action === 'reopen'), false, '群聊发言不会触发重开项目');
+
+  // 服务端显式 readOnly=true 时组件兜底禁用仍然有效
+  board.roomServer.projects.closed.forceReadOnly = true;
+  q(board.host, '[data-mind-room-refresh]').click();
+  await tick();
+  assert.equal(q(board.host, '[data-mind-discussion-input]').disabled, true, '显式只读时输入框禁用');
+  assert.equal(q(board.host, '[data-mind-discussion-send]').disabled, true, '显式只读时发送按钮禁用');
+  assert.equal(q(board.host, '[data-mind-silent-send]').disabled, true, '显式只读时仅记录禁用');
+  await pressKey(board, q(board.host, '[data-mind-discussion-input]'), 'Enter');
+  assert.equal(board.actionCalls.filter((c) => c.input.action === 'discussion_post').length, 1, '显式只读时强按 Enter 也不发新请求');
   board.unmount();
 });
 
@@ -1701,7 +1715,7 @@ test('总览负责人核验提示保留 snapshot/owner* 词条；已关闭项目
   q(board.host, '[data-mind-room-refresh]').click();
   await tick();
   const { host } = board;
-  assert.match(host.textContent, /项目已结束，这里只读翻看。/);
+  assert.match(host.textContent, /仍可继续聊天/);
   assert.doesNotMatch(roomRoot(host).textContent, /org reindex|修复岗位/);
   board.unmount();
 });
@@ -3119,4 +3133,45 @@ test('LeadPersonaBadge（10）：插槽注册、默认 off/开启变 on、浮层
   assert.ok(q(env2.host, '[data-mind-lead-badge]'), 'fetch 兜底也能渲染徽章');
   m2.unmount();
   assert.equal(env2.timers.countInterval(10000), 0);
+});
+
+
+test('QQ 风群聊布局：右侧群成员栏带搜索过滤与折叠开关，成员卡「@ 提到 TA」与工具栏「插入代码块」可用', async () => {
+  const board = await openDiscussion({ room: { items: [] } });
+  const room = roomRoot(board.host);
+
+  const rail = q(room, '[data-mind-room-member-rail]');
+  assert.ok(rail, '默认展开右侧群成员栏');
+  assert.match(rail.textContent, /群成员（3）/);
+  assert.equal(qa(rail, '[data-mind-room-member]').length, 3, '右侧栏列出全部 3 名成员');
+
+  // 成员搜索框过滤
+  const filterInput = q(rail, '[data-mind-member-filter]');
+  await setValue(board, filterInput, '猫猫');
+  assert.deepEqual(qa(q(room, '[data-mind-room-member-rail]'), '[data-mind-room-member]').map((b) => b.getAttribute('data-mind-room-member')), ['dev-p1'], '搜索只留匹配成员');
+  await setValue(board, q(room, '[data-mind-member-filter]'), '');
+  assert.equal(qa(q(room, '[data-mind-room-member-rail]'), '[data-mind-room-member]').length, 3, '清空搜索恢复全部成员');
+
+  // 点击右侧成员行在左列展开成员设置卡，并可用「@ 提到 TA」
+  q(q(room, '[data-mind-room-member-rail]'), '[data-mind-room-member="art-p1"]').click();
+  await tick();
+  assert.ok(q(room, '[data-mind-member-card="art-p1"]'), '成员卡仍正常打开');
+  q(room, '[data-mind-card-mention="art-p1"]').click();
+  await tick();
+  assert.equal(q(room, '[data-mind-discussion-input]').value, '@大肥鱼 ', '点「@ 提到 TA」在草稿插入 @昵称');
+
+  // 工具栏插入代码块模板
+  q(room, '[data-mind-insert-code]').click();
+  await tick();
+  assert.match(q(room, '[data-mind-discussion-input]').value, /```/);
+
+  // 折叠与重新展开右侧成员栏
+  q(room, '[data-mind-room-members-toggle]').click();
+  await tick();
+  assert.equal(q(room, '[data-mind-room-member-rail]'), null, '点击成员数按钮收起右侧栏');
+  q(room, '[data-mind-room-members-toggle]').click();
+  await tick();
+  assert.ok(q(room, '[data-mind-room-member-rail]'), '再次点击展开右侧栏');
+
+  board.unmount();
 });

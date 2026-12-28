@@ -250,6 +250,18 @@ export function createRoomService({ db, bridge, deps = {} }) {
     return null;
   }
 
+  // 已完结/已取消项目只冻结新工单，不冻结聊天：群里仍可只读讨论，席位只查存在、未归档且属于本项目。
+  async function checkTargetsForRoom(projectId, proj, seatIds, exec) {
+    if (proj.state === 'active') return checkSeatsForCall(projectId, seatIds, exec);
+    for (const sid of seatIds) {
+      const row = db.prepare('SELECT project_id, state FROM b_seats WHERE seat_id = ?').get(sid);
+      if (!row) return `席位 ${sid} 不存在`;
+      if (row.state !== 'active') return `席位 ${sid} 已归档`;
+      if (row.project_id !== projectId) return `席位 ${sid} 属于 ${row.project_id}，不在项目 ${projectId}`;
+    }
+    return null;
+  }
+
   function findMessageByDedup(projectId, kind, dedupKey) {
     if (!dedupKey) return null;
     const row = db.prepare(
@@ -440,6 +452,9 @@ export function createRoomService({ db, bridge, deps = {} }) {
       '直接把你对外说的话作为最终回复正文输出：系统会自动把正文发进群，不要调用任何发帖或交卷工具，也不要在正文开头写「名字：」前缀。',
     ].join('\n'));
     if (notice) blocks.push(`群公告：${notice}`);
+    if (proj?.state && proj.state !== 'active') {
+      blocks.push('项目状态提示：本项目已结项（终态），但群聊房间照常开放聊天与复盘；你只参与只读讨论，不要承诺去派发新工单或修改项目状态。');
+    }
     blocks.push(`本群成员花名册（只有确实需要对方接话时才 @）：\n${roster.join('\n') || '（暂无其他成员）'}\n点名写 @岗位名 最稳定，也可以写对方当前的群名。`);
     if (styleSnap.stylePrompt) {
       blocks.push(`你的说话风格设定（只影响口吻，绝不改变上面的岗位职责、权限与事实证据要求）：\n${styleSnap.stylePrompt}`);
@@ -570,7 +585,6 @@ export function createRoomService({ db, bridge, deps = {} }) {
     const projectIdStr = String(projectId ?? '').trim();
     const proj = projectRow(projectIdStr);
     if (!proj) return { ok: false, action: 'post', reason: `项目 ${projectIdStr || '(空)'} 不存在` };
-    if (proj.state !== 'active') return { ok: false, action: 'post', reason: `项目 ${projectIdStr} 当前是 ${proj.state}，群聊只读不可发言` };
     const body = String(input.body ?? '').trim();
     if (!body) return { ok: false, action: 'post', reason: '发言不能为空' };
     if (body.length > MESSAGE_MAX) return { ok: false, action: 'post', reason: `单条发言不能超过 ${MESSAGE_MAX} 字` };
@@ -607,7 +621,7 @@ export function createRoomService({ db, bridge, deps = {} }) {
         }
       }
       if (targets.length) {
-        const rejection = await checkSeatsForCall(projectIdStr, targets, exec);
+        const rejection = await checkTargetsForRoom(projectIdStr, proj, targets, exec);
         if (rejection) return { ok: false, action: 'post', reason: rejection };
       }
     }
@@ -649,7 +663,6 @@ export function createRoomService({ db, bridge, deps = {} }) {
     const projectIdStr = String(projectId ?? '').trim();
     const proj = projectRow(projectIdStr);
     if (!proj) return { ok: false, action: 'reply', projectId: projectIdStr, reason: `项目 ${projectIdStr || '(空)'} 不存在` };
-    if (proj.state !== 'active') return { ok: false, action: 'reply', projectId: projectIdStr, reason: `项目 ${projectIdStr} 非 active，不能请求回应` };
     const seq = Number(input.seq);
     if (!Number.isSafeInteger(seq) || seq < 1) return { ok: false, action: 'reply', projectId: projectIdStr, reason: 'reply 需要正整数 seq' };
     const source = readDiscussionEntry(db, projectIdStr, seq);
@@ -664,7 +677,7 @@ export function createRoomService({ db, bridge, deps = {} }) {
       targets = adminId ? [adminId] : [];
     }
     if (!targets.length) return { ok: false, action: 'reply', projectId: projectIdStr, reason: '没有可回应的席位' };
-    const rejection = await checkSeatsForCall(projectIdStr, targets, exec);
+    const rejection = await checkTargetsForRoom(projectIdStr, proj, targets, exec);
     if (rejection) return { ok: false, action: 'reply', projectId: projectIdStr, reason: rejection };
 
     const rt = ensureRuntime(projectIdStr);
@@ -777,7 +790,7 @@ export function createRoomService({ db, bridge, deps = {} }) {
     });
     view.lastSeq = maxSeq;
     return {
-      ok: true, action: 'list', projectId: projectIdStr, readOnly: proj.state !== 'active',
+      ok: true, action: 'list', projectId: projectIdStr, readOnly: false, projectEnded: proj.state !== 'active',
       personaOptions: personaState().options(), ...view,
     };
   }
