@@ -120,6 +120,11 @@ function makeRenderer(document) {
     const el = document.createElement(node.type);
     for (const [key, value] of Object.entries(node.props ?? {})) {
       if (key === 'key' || value === undefined || value === null) continue;
+      if (key === 'ref') {
+        if (typeof value === 'function') value(el);
+        else if (value && typeof value === 'object') value.current = el;
+        continue;
+      }
       if (key.startsWith('on') && typeof value === 'function') {
         el.addEventListener(key.slice(2).toLowerCase(), value);
         continue;
@@ -190,7 +195,7 @@ function makeRun(handler) {
 }
 
 /** 挂载整个看板；返回可查询的 DOM 与调用记录。 */
-function mountBoard({ handler, clientSource = CLIENT, t: hostT = null, boardAction = null, snapshotData = null } = {}) {
+function mountBoard({ handler, clientSource = CLIENT, t: hostT = null, boardAction = null, snapshotData = null, resizeObserver = null } = {}) {
   const { window, document } = parseHTML('<!doctype html><html><body><div id="host"></div></body></html>');
   const React = makeReact();
   let definition;
@@ -202,7 +207,7 @@ function mountBoard({ handler, clientSource = CLIENT, t: hostT = null, boardActi
   }
   const fetchLog = [];
   runInNewContext(clientSource, {
-    window, document, AbortController, queueMicrotask, console, crypto: globalThis.crypto,
+    window, document, AbortController, queueMicrotask, console, crypto: globalThis.crypto, ResizeObserver: resizeObserver ?? undefined,
     setInterval: () => 0, clearInterval: () => {}, setTimeout: () => 0, clearTimeout: () => {},
     fetch: async (url) => { fetchLog.push(String(url)); return { ok: true, status: 200, json: async () => ({ ok: true, ...snap }) }; },
   });
@@ -778,10 +783,24 @@ test('看板重做·记忆：搜索走只读快照查询，类型筛选在前端
     { id: 'i_1', kind: 'fact', title: '组织约定要同步', scope: 'org', state: 'active', updatedAt: clock, hasIfWrong: true },
     { id: 'i_2', kind: 'lesson', title: '构建踩坑记录', scope: 'project:repos', state: 'active', updatedAt: clock, hasIfWrong: false },
   ];
+  const memCalls = [];
   const board = mountBoard({
+    boardAction: async (sessionId, input) => {
+      memCalls.push({ sessionId, input });
+      if (input.action === 'memory_get' && input.id === 'i_2') {
+        return {
+          ok: true, action: 'memory_get',
+          item: {
+            id: 'i_2', title: '构建踩坑记录', body: '完整正文：先跑基线再改参数', evidence: 'npm test 退出码 1',
+            ifWrong: '不看基线直接改参数', scope: 'project:repos', trust: 'A', sourceType: 'verified', state: 'active',
+          },
+        };
+      }
+      return { ok: false, reason: '未预期动作' };
+    },
     snapshotData: {
       memory: {
-        totals: { all: 2, live: 2, edges: 1, graphEdges: 0 },
+        totals: { all: 2, live: 10, edges: 1, graphEdges: 0 },
         health: { summary: { status: 'ok' }, duplicates: { count: 0 }, derivedEdges: { invalid: { count: 0 } }, disputed: { count: 0 }, maturity: { staleEvidence: { count: 0 } }, zeroHit: { count: 0 }, staleTools: { count: 0 }, missingIfWrong: { count: 0 } },
         scopes: [{ scope: 'org', n: 1 }, { scope: 'project:repos', n: 1 }],
         kinds: [{ kind: 'fact', n: 1 }, { kind: 'lesson', n: 1 }],
@@ -807,11 +826,26 @@ test('看板重做·记忆：搜索走只读快照查询，类型筛选在前端
   await tick();
   assert.match(root.textContent, /构建踩坑记录/);
   assert.doesNotMatch(root.textContent, /组织约定要同步/, '类型筛选到 lesson 后 fact 条目不显示');
-  // 点标题展开详情：看 id 与提示，不伪造正文内容。
+  assert.match(root.textContent, /全部 10/, '全部类型徽标用可读存量总数，与分类计数同一口径，不显示当前页长度');
+  const scopeSelect = q(root, '[data-mind-memory-scope-select]');
+  assert.ok(scopeSelect, '范围筛选用紧凑下拉');
+  assert.equal(String(scopeSelect.tagName).toLowerCase(), 'select');
+  const scopeOpt = [...scopeSelect.querySelectorAll('option')].find((o) => o.getAttribute('value') === 'project:repos');
+  assert.ok(scopeOpt, '范围下拉含可选项目范围');
+  scopeOpt.selected = true;
+  scopeSelect.dispatchEvent(new board.window.Event('change'));
+  await tick();
+  assert.ok(board.fetchLog.some((u) => u.includes('scope=') && decodeURIComponent(u).includes('project:repos')), '切换范围触发带 scope 的快照查询');
+  const lessonAgain = q(root, '[data-mind-memory-kind="lesson"]');
+  if (lessonAgain) { lessonAgain.click(); await tick(); }
+
+  // 点标题展开详情：经认证 memory_get 取回真实正文、出处与反事实。
   q(root, '[data-mind-memory-row="i_2"]').click();
   await tick();
-  assert.match(root.textContent, /i_2/);
-  assert.match(root.textContent, /摘要来自只读快照/);
+  assert.ok(memCalls.some((c) => c.input.action === 'memory_get' && c.input.id === 'i_2'), '展开详情调用 memory_get 认证动作');
+  assert.match(root.textContent, /完整正文：先跑基线再改参数/);
+  assert.match(root.textContent, /npm test 退出码 1/);
+  assert.match(root.textContent, /不看基线直接改参数/);
 });
 
 test('看板重做·档案：快照只给元数据，点击读取正文、编辑并保存走认证动作', async () => {
@@ -1068,4 +1102,150 @@ test('模式未定不预告组织入口，纯记忆面板只能浏览记忆，�
   q(host, 'header button').click();
   await tick();
   assert.deepEqual(tabs(), []);
+});
+
+test('总览层级：待处理卡排在工作流路由之前，已收口计划不占总览，顶部用紧凑摘要条而非指标卡', async () => {
+  const mkPlan = (id, goal, status) => ({
+    id, goal, status, profile: 'standard', revision: 1, updatedAt: clock,
+    slices: [{ id: id + '_s1', title: goal + '切片', route: 'delegate', status: 'planned' }], gaps: [],
+  });
+  const base = snapshot();
+  const board = mountBoard({
+    snapshotData: {
+      ...base,
+      now: {
+        ...base.now,
+        totals: { activeSeats: 5, submitted: 1, delegated: 1, staleDelegated: 0, rejected: 0, blocked: 0, liveTasks: 2 },
+        submitted: [{ id: 't_overview_1', title: '待验收交卷优先看', criteria: '判据', artifacts: [], submittedAt: clock }],
+        delegated: [{ id: 't_overview_2', title: '在途任务第二看', seat: 'art-p1', project: 'repos', hours: 1, stale: false }],
+      },
+      workflow: { plans: [mkPlan('wp_done_old', '已收口历史计划不该刷屏', 'done'), mkPlan('wp_live_one', '进行中计划目标', 'active')] },
+    },
+  });
+  await tick();
+  const root = board.host;
+  const text = root.textContent;
+  assert.ok(q(root, '[data-mind-overview-summary]'), '总览顶部是紧凑摘要条');
+  assert.ok(text.includes('待验收交卷优先看'), '待验收卡直接可见');
+  assert.ok(text.indexOf('待验收交卷优先看') < text.indexOf('工作流路由'), '待验收排在工作流路由之前');
+  assert.ok(text.indexOf('在途任务第二看') < text.indexOf('工作流路由'), '在途任务排在工作流路由之前');
+  assert.equal(text.includes('已收口历史计划不该刷屏'), false, '已收口计划不在总览工作流面板里刷屏');
+  assert.match(text, /进行中计划目标/);
+});
+
+test('讨论默认项目：数组首个是已关闭项目时默认选第一个 active 项目，不露出内部 after 游标', async () => {
+  const handler = (input) => input.action === 'list'
+    ? listOk(input.project_id === 'repos' ? [{ ...discussion(1, '活跃项目的讨论正文'), projectId: 'repos' }] : [])
+    : { ok: false };
+  const snap = snapshot({
+    projects: [
+      { projectId: 'closed', state: 'done', goal: 'g', discussionSeq: 0 },
+      { projectId: 'repos', state: 'active', goal: 'g', discussionSeq: 1 },
+    ],
+  });
+  const board = await openDiscussion({ handler, snapshotData: snap });
+  const select = q(board.host, '[data-mind-discussion-project]');
+  const options = [...select.querySelectorAll('option')];
+  assert.equal(options[0].getAttribute('value'), 'repos', '下拉把 active 项目排在前面');
+  const chosen = options.find((o) => o.selected) || options[0];
+  assert.equal(select.value || chosen.getAttribute('value'), 'repos');
+  assert.ok(board.run.calls.some((c) => c.input.action === 'list' && c.input.project_id === 'repos'), '默认按 active 项目加载讨论');
+  assert.match(board.host.textContent, /活跃项目的讨论正文/);
+  assert.doesNotMatch(board.host.textContent, /after=/, '界面文案不暴露内部增量游标');
+});
+
+test('技能页安全交互：岗位/席位可点选且有 datalist，强制导出与删除需二次确认', async () => {
+  const calls = [];
+  const boardAction = async (sessionId, input) => {
+    calls.push(input);
+    if (input.action === 'skill_get') return { ok: true, action: 'skill_get', id: input.id, name: 'demo', description: '演示', content: '## 正文', status: 'draft' };
+    if (input.action === 'skill_export') return { ok: true, action: 'skill_export', name: 'demo', file: 'C:/skills/demo/SKILL.md' };
+    if (input.action === 'skill_delete') return { ok: true, action: 'skill_delete', name: 'demo', removedFile: true };
+    if (input.action === 'post_skill_mount' || input.action === 'post_skill_unmount') return { ok: true, action: input.action, skills: [] };
+    return { ok: false, reason: '未预期动作' };
+  };
+  const base = snapshot();
+  const board = mountBoard({
+    boardAction,
+    snapshotData: {
+      skills: { builtins: [{ name: 'mind-verify', description: '验证', readOnly: true }], drafts: [{ id: 'sd_demo', name: 'demo', description: '演示', status: 'draft' }], external: [] },
+      people: {
+        ...base.people,
+        posts: [{ postId: 'plugin-eng', status: 'ok', reason: null, skills: ['demo'] }],
+        seats: [{ ...base.people.seats[0], seatId: 'art-p1', effectiveSkills: ['demo'], skillOverrides: [] }],
+      },
+    },
+  });
+  await tick();
+  const root = board.host;
+  qa(root, 'nav button').find((b) => b.textContent?.includes('技能')).click();
+  await tick();
+
+  const psInput = q(root, '[data-mind-post-skill]');
+  const listId = psInput.getAttribute('list');
+  assert.ok(listId && root.ownerDocument.getElementById(listId), '技能输入框挂接真实 datalist 提示');
+
+  q(root, '[data-mind-post-pick="plugin-eng"]').click();
+  await tick();
+  assert.equal(q(root, '[data-mind-post-id]').value, 'plugin-eng', '点选按钮填入岗位 id');
+  q(root, '[data-mind-seat-pick="art-p1"]').click();
+  await tick();
+  assert.equal(q(root, '[data-mind-seat-id]').value, 'art-p1', '点选按钮填入席位 id');
+
+  q(root, '[data-mind-skill-item="sd_demo"]').click();
+  await tick();
+  assert.ok(q(root, '[data-mind-skill-content]'), '技能编辑器已打开');
+
+  q(root, '[data-mind-skill-export-force]').click();
+  await tick();
+  assert.equal(calls.filter((c) => c.action === 'skill_export' && c.force === true).length, 0, '未确认前不发强制覆盖导出');
+  assert.ok(q(root, '[data-mind-skill-export-force-confirm]'), '显示强制覆盖二次确认');
+  q(root, '[data-mind-skill-export-force-confirm]').click();
+  await tick();
+  assert.equal(calls.filter((c) => c.action === 'skill_export' && c.force === true).length, 1, '确认后才发强制覆盖导出');
+
+  q(root, '[data-mind-skill-delete-current]').click();
+  await tick();
+  assert.equal(calls.filter((c) => c.action === 'skill_delete').length, 0, '未确认前不发删除');
+  assert.ok(q(root, '[data-mind-skill-delete-confirm]'), '显示删除二次确认');
+  q(root, '[data-mind-skill-delete-confirm]').click();
+  await tick();
+  assert.equal(calls.filter((c) => c.action === 'skill_delete').length, 1, '确认后才发删除');
+});
+
+test('档案窄屏钻取：窄宽下默认只列列表，点文档进编辑器（列表退场），吸顶返回按钮回到列表', async () => {
+  class FakeRO {
+    constructor(cb) { this.cb = cb; }
+    observe() { this.cb([{ contentRect: { width: 520 } }]); }
+    disconnect() {}
+  }
+  const doc = { id: 'd_n1', title: '窄屏文档', scope: 'org', owner: 'lead', updatedAt: clock };
+  const boardAction = async (sessionId, input) => {
+    if (input.action === 'doc_get') return { ok: true, doc: { id: 'd_n1', title: '窄屏文档', body: '窄屏正文', scope: 'org', sourceRef: '', updatedAt: clock }, revisions: [] };
+    if (input.action === 'doc_candidate_list') return { ok: true, candidates: [] };
+    return { ok: false, reason: '未预期动作' };
+  };
+  const board = mountBoard({
+    boardAction, resizeObserver: FakeRO,
+    snapshotData: { docs: { total: 1, recent: [doc], candidates: [] } },
+  });
+  await tick();
+  const root = board.host;
+  qa(root, 'nav button').find((b) => b.textContent?.includes('档案')).click();
+  await tick();
+
+  assert.ok(q(root, '[data-mind-doc-item="d_n1"]'), '窄屏初始显示列表');
+  assert.equal(q(root, '[data-mind-doc-title]'), null, '窄屏未编辑时不并排渲染编辑器');
+  assert.equal(q(root, '[data-mind-doc-back]'), null, '列表态不出现返回按钮');
+
+  q(root, '[data-mind-doc-item="d_n1"]').click();
+  await tick();
+  assert.equal(q(root, '[data-mind-doc-title]')?.value, '窄屏文档', '点文档立即进入编辑器');
+  assert.equal(q(root, '[data-mind-doc-item="d_n1"]'), null, '编辑器态列表退场，不用滚过长列表找编辑器');
+  assert.ok(q(root, '[data-mind-doc-back]'), '吸顶条提供返回列表按钮');
+
+  q(root, '[data-mind-doc-back]').click();
+  await tick();
+  assert.equal(q(root, '[data-mind-doc-title]'), null, '返回后编辑器关闭');
+  assert.ok(q(root, '[data-mind-doc-item="d_n1"]'), '返回后列表恢复可见');
 });

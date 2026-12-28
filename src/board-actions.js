@@ -11,6 +11,7 @@ import { callerIsRoot, callerSessionId } from './host/caller.js';
 import { writeDoc, updateDoc, getDoc, searchDocs, listDocs, listDocRevisions, getDocRevision, restoreDocRevision, deleteDoc } from './docs.js';
 import { saveSkillDraft, getSkillDraft, deleteSkillDraft, exportDraft, listDrafts, importSkillFile } from './skill-mine.js';
 import { setCandidateStatus, prepareCandidate, listCandidates } from './doc-candidates.js';
+import { recall as recallItems } from './recall.js';
 import { updatePostSkills } from './posts.js';
 import { setSeatSkillMounted } from './skill-mounts.js';
 import { liveReadiness, recomputeSeatSkillRefs } from './org.js';
@@ -53,6 +54,16 @@ export function executeBoardAction(db, input = {}, args2 = {}, env = {}) {
           .catch(e => ({ ok: false, action, id, reason: e.message }));
       }
       return { action, ...reopenIntent(db, { id, ...caller }) };
+    }
+
+    // ── 记忆正文详情（仅根 Lead；复用 recall 视角与投影，快照本身不带正文）──
+    if (action === 'memory_get') {
+      if (!caller.callerIsLead) return denied();
+      if (!id) return { ok: false, action, reason: 'memory_get 需要 id' };
+      const out = recallItems(db, { ids: [id], viewer: rootDocViewer, enforceScope: true });
+      const item = Array.isArray(out?.items) ? out.items.find((x) => x.id === id) : null;
+      if (!item) return { ok: false, action, id, reason: `记忆不存在或不可见：${id}` };
+      return { ok: true, action, item };
     }
 
     // ── 文档手动管理（仅根 Lead；正文只经认证命令传输）──

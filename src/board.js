@@ -14,7 +14,7 @@
  *
  * @module mind/board
  */
-import { catalog, stats, orphans } from './db.js';
+import { catalog, stats, orphans, parseScope } from './db.js';
 import { ownerReady, seatStatus } from './org.js';
 import { listProjects } from './projects.js';
 import { memoryHealth } from './health.js';
@@ -52,13 +52,28 @@ export function boardSnapshot(db, opts = {}) {
   const { enabled, pending, lastError } = embeddingStatus(db);
   const scopes = catalog(db);
 
-  // ② 记得：按作用域的可读存量 + 最近条目（只给标题，不给正文）
+  // ② 记忆：列表与 scopes/kinds 同为 active/disputed 口径；kind/scope/q 在 LIMIT 前过滤
+  const kindFilter = String(opts.kind ?? '').trim();
+  const scopeFilter = String(opts.scope ?? '').trim();
+  const where = ["state IN ('active','disputed')"];
+  const params = [];
+  if (query) { where.push('title LIKE ?'); params.push(`%${query}%`); }
+  if (kindFilter && kindFilter !== 'all') { where.push('kind = ?'); params.push(kindFilter); }
+  if (scopeFilter && scopeFilter !== 'all') {
+    try {
+      const sc = parseScope(scopeFilter);
+      where.push('scope_kind = ? AND scope_id = ?');
+      params.push(sc.kind, sc.id);
+    } catch { where.push('1 = 0'); }
+  }
+  const whereSql = `WHERE ${where.join(' AND ')}`;
   const recent = db.prepare(`
     SELECT id, kind, title, scope_kind, scope_id, state, updated_at, if_wrong
     FROM b_items
-    ${query ? 'WHERE title LIKE ?' : ''}
-    ORDER BY updated_at DESC LIMIT ?
-  `).all(...(query ? [`%${query}%`, TITLE_LIMIT] : [TITLE_LIMIT]));
+    ${whereSql}
+    ORDER BY updated_at DESC, id DESC LIMIT ?
+  `).all(...params, TITLE_LIMIT);
+  const matchedCount = Number(db.prepare(`SELECT COUNT(*) AS n FROM b_items ${whereSql}`).get(...params)?.n ?? 0);
   const activeTotal = counts.active;
 
   // 频次 / 最近条目上的 kind 分布：坐标系的粗版（不扫全表，只数可读存量）
@@ -93,6 +108,7 @@ export function boardSnapshot(db, opts = {}) {
       // 存量口径就是 `catalog()`：它只数可读存量（active / disputed），与目录层同一个来源
       scopes: scopes.map((s) => ({ scope: s.scope, n: s.n })),
       kinds: kindRows.map((r) => ({ kind: r.kind, n: Number(r.n) })),
+      matchedCount,
       recent: recent.map((r) => ({
         id: r.id, kind: r.kind, title: r.title,
         scope: r.scope_kind === 'org' ? 'org' : `${r.scope_kind}:${r.scope_id}`,
@@ -389,6 +405,7 @@ export function registerBoardRoute(db, opts = {}) {
         const url = new URL(req.url ?? BOARD_PATH, 'http://local');
         body = JSON.stringify(boardSnapshot(db, {
           memoryOnly: opts.memoryOnly, query: url.searchParams.get('q') ?? '', isSessionLive: opts.isSessionLive,
+          kind: url.searchParams.get('kind') ?? '', scope: url.searchParams.get('scope') ?? '',
           hasSkills: Boolean(getService?.('skills')),
         }));
       } catch (e) {

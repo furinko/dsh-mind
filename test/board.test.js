@@ -10,7 +10,7 @@ import { statSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { runInNewContext } from 'node:vm';
 import { openIndex } from '../src/db.js';
-import { write } from '../src/memory.js';
+import { write, setState } from '../src/memory.js';
 import { configureEmbedder, createEmbedder, resetEmbedRuntime } from '../src/embed.js';
 import { openSeat } from '../src/org.js';
 import { openProject } from '../src/projects.js';
@@ -442,5 +442,80 @@ test('快照：工作流账本带切片与缺口，但不吐 rootSessionId，长
     assert.equal(p.slices[0].route, 'delegate');
     assert.ok(p.gaps.some((g) => g.code === 'delegate-unassigned'));
     assert.equal(JSON.stringify(snap).includes('session-private-root-id'), false);
+  } finally { db.close(); }
+});
+
+test('快照记忆列表默认只列 active/disputed，筛选在 LIMIT 前生效且 matchedCount 一致', () => {
+  const db = openIndex(':memory:');
+  try {
+    for (let i = 0; i < 45; i++) {
+      write(db, { kind: 'fact', title: `项目事实${i}`, scope: 'project:repos', sourceType: 'verified', evidence: '核对', supports: [], ifWrong: '改回' });
+    }
+    write(db, { kind: 'lesson', title: '唯一结论条目', scope: 'project:repos', sourceType: 'verified', evidence: '实测', supports: [], ifWrong: '误用' });
+    const old = write(db, { kind: 'fact', title: '已被取代的旧参数', scope: 'project:repos', sourceType: 'verified', evidence: '旧证据', supports: [], ifWrong: '旧行为' });
+    assert.equal(setState(db, old.id, 'superseded').ok, true);
+    write(db, { kind: 'fact', title: '另一项目的记录', scope: 'project:other', sourceType: 'verified', evidence: '核对', supports: [], ifWrong: '误用' });
+
+    const base = boardSnapshot(db).memory;
+    assert.equal(base.recent.some((r) => r.state === 'superseded'), false, '默认最近列表不混入已取代旧条');
+    assert.equal(base.matchedCount, 47, '默认 matchedCount 与 active/disputed 可读存量一致');
+
+    const lessonOnly = boardSnapshot(db, { kind: 'lesson' }).memory;
+    assert.equal(lessonOnly.recent.length, 1, 'kind 过滤在 LIMIT 前生效（45 条 fact 不会挤掉 lesson）');
+    assert.equal(lessonOnly.recent[0].title, '唯一结论条目');
+    assert.equal(lessonOnly.matchedCount, 1);
+
+    const scoped = boardSnapshot(db, { scope: 'project:other' }).memory;
+    assert.equal(scoped.recent.length, 1);
+    assert.equal(scoped.recent[0].scope, 'project:other');
+    assert.equal(scoped.matchedCount, 1);
+  } finally { db.close(); }
+});
+
+test('memory_get 认证动作：根 Lead 取回完整正文/证据/反事实，非根拒绝，未知 id 可读失败', async () => {
+  const db = openIndex(':memory:');
+  try {
+    const w = write(db, {
+      kind: 'decision', title: '看板详情取全文验证', body: '完整正文段落：只对认证根 Lead 开放', scope: 'org',
+      sourceType: 'verified', evidence: '命令退出码 0', ifWrong: '误把标题当正文', supports: [], sourceRef: 'src/board.js',
+    });
+    assert.equal(w.ok, true);
+    const rootArgs = { agent: { session: { id: 'lead-root', header: {} } } };
+    const r = await executeBoardAction(db, { action: 'memory_get', id: w.id }, rootArgs);
+    assert.equal(r.ok, true, r.reason);
+    assert.equal(r.item.id, w.id);
+    assert.equal(r.item.body, '完整正文段落：只对认证根 Lead 开放');
+    assert.equal(r.item.evidence, '命令退出码 0');
+    assert.equal(r.item.ifWrong, '误把标题当正文');
+    assert.equal(r.item.scope, 'org');
+
+    assert.equal((await executeBoardAction(db, { action: 'memory_get', id: w.id }, { agent: { session: { id: 'sub', header: { origin: 'subagent' } } } })).ok, false, '子代理拒绝');
+    assert.equal((await executeBoardAction(db, { action: 'memory_get', id: w.id }, {})).ok, false, '缺会话身份拒绝');
+    const missing = await executeBoardAction(db, { action: 'memory_get', id: 'i_missing' }, rootArgs);
+    assert.equal(missing.ok, false);
+    assert.ok(missing.reason);
+
+    const routes = [];
+    const ctx = { get: () => ({ register: (route) => { routes.push(route); return () => {}; } }) };
+    assert.equal(registerBoardRoute(db, boardOpts(ctx)).registered, true);
+    const actionRoute = routes.find((x) => x.path === BOARD_ACTION_PATH);
+    const out = { status: null, body: null };
+    const res = { writeHead(s) { out.status = s; }, end(b) { out.body = b ?? null; } };
+    const req = {
+      method: 'POST', url: BOARD_ACTION_PATH,
+      async *[Symbol.asyncIterator]() { yield JSON.stringify({ action: 'memory_get', id: w.id }); },
+    };
+    await actionRoute.handler(req, res, { principal: { kind: 'owner' }, id: 'owner-1' });
+    assert.equal(out.status, 200);
+    assert.equal(JSON.parse(out.body).item.body, '完整正文段落：只对认证根 Lead 开放', '认证 action 路由同样能取回详情');
+
+    const snapRoute = routes.find((x) => x.path === BOARD_PATH);
+    const sOut = { status: null, body: null };
+    const sRes = { writeHead(s) { sOut.status = s; }, end(b) { sOut.body = b ?? null; } };
+    write(db, { kind: 'lesson', title: '路由过滤结论', scope: 'project:a', sourceType: 'verified', evidence: '实测', ifWrong: '误用', supports: [] });
+    await snapRoute.handler({ method: 'GET', url: `${BOARD_PATH}?kind=lesson&scope=project:a` }, sRes);
+    const snapBody = JSON.parse(sOut.body);
+    assert.equal(snapBody.memory.recent.length, 1);
+    assert.equal(snapBody.memory.recent[0].title, '路由过滤结论');
   } finally { db.close(); }
 });

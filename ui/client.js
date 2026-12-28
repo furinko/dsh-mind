@@ -13,8 +13,8 @@
  * （`src/board.js`）。**不碰 `/api`**：那条通道被 `dsh-api-*` 那一批官方插件占着，
  * 一个通道只容一个拦截器，新插件挤不进去（2026-12-01 真机撞过的墙）。
  *
- * 写操作：讨论走 `mind-discussion`，看板验收通过/打回/重开走 `mind-board`，
- * 都经宿主认证的 `remote.commands.execute`；不在无鉴权快照路由上加 POST。
+ * 写操作：讨论走 `mind-discussion`（经宿主认证的 `remote.commands.execute`），
+ * 看板验收与档案/技能/记忆正文读取走宿主认证 POST `/mind-board/action`；不在无鉴权快照路由上加写或正文。
  *
  * 约束（来自宿主文档 practices.md「UI」一节）：
  * - 不 require 任何 `@deepseek-ai/dsh-client-ui-*` 包（会随版本变，且坏一个就空白整格）；
@@ -242,26 +242,6 @@ window.__ModuleLoader__.load({
       }, h(Icon, { name: icon, size: 15 }), h('span', null, children));
     }
 
-    function StatCard({ label, value, icon, tone = 'neutral', hint }) {
-      const c = TONES[tone] ?? TONES.neutral;
-      return h('div', {
-        style: {
-          display: 'flex', alignItems: 'center', gap: 11, minWidth: 0, padding: '12px 13px',
-          background: T.layer1, border: `1px solid ${T.border}`, borderRadius: T.radius, boxShadow: T.shadow,
-        },
-      },
-      h('div', {
-        style: {
-          width: 34, height: 34, borderRadius: 9, background: c.bg, color: c.fg, flex: '0 0 auto',
-          display: 'flex', alignItems: 'center', justifyContent: 'center',
-        },
-      }, h(Icon, { name: icon, size: 17 })),
-      h('div', { style: { minWidth: 0, display: 'flex', flexDirection: 'column', gap: 1 } },
-        h('div', { style: { fontSize: 20, fontWeight: 650, lineHeight: '24px', color: T.text } }, String(value ?? '—')),
-        h('div', { style: { fontSize: 11.5, color: T.text2, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' } }, label),
-        hint ? h('div', { style: { fontSize: 11, color: T.text3, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' } }, hint) : null));
-    }
-
     function FilterChip({ active, onClick, children, ...rest }) {
       return h('button', {
         type: 'button', onClick, ...rest,
@@ -274,7 +254,7 @@ window.__ModuleLoader__.load({
       }, children);
     }
 
-    for (const plain of [Icon, Badge, Button, Banner, Panel, Card, Empty, StatCard, FilterChip]) {
+    for (const plain of [Icon, Badge, Button, Banner, Panel, Card, Empty, FilterChip]) {
       plain.__plain = true;
     }
 
@@ -290,8 +270,15 @@ window.__ModuleLoader__.load({
     }
 
     /** 读一次快照。失败也返回结构化结果——页面要能说清"是坏了还是真没有"。 */
-    async function readSnapshot(query, signal) {
-      const suffix = query ? `?q=${encodeURIComponent(query)}` : '';
+    async function readSnapshot(query, signal, filters = {}) {
+      const kind = filters.kind && filters.kind !== 'all' ? filters.kind : '';
+      const scope = filters.scope && filters.scope !== 'all' ? filters.scope : '';
+      let suffix = '';
+      if (query || kind || scope) {
+        suffix = `?q=${encodeURIComponent(query || '')}`;
+        if (kind) suffix += `&kind=${encodeURIComponent(kind)}`;
+        if (scope) suffix += `&scope=${encodeURIComponent(scope)}`;
+      }
       let res;
       try {
         res = await fetch(`${SNAPSHOT_PATH}${suffix}`, { headers: { accept: 'application/json' }, signal });
@@ -312,12 +299,20 @@ window.__ModuleLoader__.load({
     }
 
     function empty(text) {
-      return h('div', {
-        style: {
-          display: 'flex', alignItems: 'center', gap: 8, padding: '14px 12px', borderRadius: T.radius,
-          border: `1px dashed ${T.border2}`, color: T.text3, fontSize: 12, lineHeight: 1.55,
-        },
-      }, h(Icon, { name: 'spark', size: 15 }), h('span', null, text));
+      return h(Empty, { icon: 'spark' }, text);
+    }
+
+    function shortMiddle(text, max = 34) {
+      const str = String(text ?? '');
+      if (str.length <= max) return str;
+      const head = Math.ceil((max - 1) / 2);
+      const tail = Math.floor((max - 1) / 2);
+      return `${str.slice(0, head)}…${str.slice(str.length - tail)}`;
+    }
+
+    function activeFirst(projects) {
+      const list = Array.isArray(projects) ? projects : [];
+      return [...list.filter((p) => p.state === 'active'), ...list.filter((p) => p.state !== 'active')];
     }
 
     /** 绑定活性：明确 false 才是失效；缺字段 / null 都只能显示未知，不能把历史绑定画成在线。 */
@@ -355,13 +350,14 @@ window.__ModuleLoader__.load({
     /** ① 总览：先给要你处理的，再给项目/席位全貌。 */
     /** 总览里的流程账本：只读展示 Lead 的路由、承接者、缺口与停滞/升级记录。 */
     function WorkflowPanel({ data }) {
-      const plans = (data && data.workflow && Array.isArray(data.workflow.plans)) ? data.workflow.plans : [];
+      const allPlans = (data && data.workflow && Array.isArray(data.workflow.plans)) ? data.workflow.plans : [];
+      const plans = allPlans.filter((p) => p.status !== 'done');
       if (plans.length === 0) return null;
       const planTone = (status) => status === 'done' ? 'success' : status === 'blocked' ? 'danger' : status === 'promoted' ? 'warn' : 'brand';
       const sliceTone = (s) => s.status === 'done' ? 'success' : s.status === 'blocked' ? 'danger' : s.status === 'in_progress' ? 'brand' : 'neutral';
       return h(Panel, {
         title: '工作流路由', icon: 'shield',
-        subtitle: '先判定 → 缺岗位/席位先建 → 派单 → 独立验收；缺口红标提醒补齐，不把“没人/没技能”当退回自己做的理由',
+        subtitle: `进行中计划 ${plans.length} 个（已收口不在这里刷屏）· 缺口红标提醒补齐`,
       },
       h('div', { style: { display: 'flex', flexDirection: 'column', gap: 10 } }, ...plans.map((plan) => {
         const slices = Array.isArray(plan.slices) ? plan.slices : [];
@@ -369,7 +365,7 @@ window.__ModuleLoader__.load({
         const progress = plan.progress || null;
         return h(Card, {
           key: plan.id, 'data-mind-workflow-plan': plan.id,
-          style: { display: 'flex', flexDirection: 'column', gap: 9, borderColor: gaps.length > 0 ? T.danger : T.border },
+          style: { display: 'flex', flexDirection: 'column', gap: 9, borderColor: T.border },
         },
         h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
           h('span', { style: { fontFamily: T.mono, fontSize: 11, color: T.text3, background: T.layer2, padding: '1px 6px', borderRadius: 5 } }, plan.id),
@@ -442,7 +438,7 @@ window.__ModuleLoader__.load({
       const submitted = now.submitted || [];
       const delegated = now.delegated || [];
       const rejected = now.rejected || [];
-      const projects = now.projects || [];
+      const projects = activeFirst(now.projects || []);
       const seats = now.seats || [];
 
       async function act(taskId, input, okMessage) {
@@ -477,15 +473,16 @@ window.__ModuleLoader__.load({
         error && !error.taskId ? h(Banner, { tone: 'danger', role: 'alert' }, error.message) : null,
         notice ? h(Banner, { tone: 'success', role: 'status' }, notice) : null,
 
-        h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(152px, 1fr))', gap: 10 } },
-          h(StatCard, { label: '待你验收', value: totals.submitted, icon: 'inbox', tone: totals.submitted > 0 ? 'brand' : 'neutral', hint: totals.submitted > 0 ? '优先处理' : '暂无待办' }),
-          h(StatCard, { label: '派出去没回', value: totals.delegated, icon: 'send', tone: totals.staleDelegated > 0 ? 'warn' : 'neutral', hint: totals.staleDelegated > 0 ? `${totals.staleDelegated} 条超过 ${Math.round((now.staleMs || 86400000) / 3600000)} 小时无活动` : '在途任务' }),
-          h(StatCard, { label: '验收打回', value: totals.rejected ?? 0, icon: 'undo', tone: (totals.rejected ?? 0) > 0 ? 'warn' : 'neutral', hint: '可重开再派活' }),
-          h(StatCard, { label: '控制面阻塞', value: totals.blocked ?? 0, icon: 'alert', tone: (totals.blocked ?? 0) > 0 ? 'danger' : 'neutral', hint: (totals.blocked ?? 0) > 0 ? '需要决定怎么继续' : '没有阻塞' }),
-          h(StatCard, { label: '活跃席位', value: totals.activeSeats, icon: 'people', tone: 'neutral', hint: '本机组织' }),
-          h(StatCard, { label: '未结任务', value: totals.liveTasks, icon: 'clock', tone: 'neutral', hint: '不含已完成/已取消' })),
-
-        h(WorkflowPanel, { data }),
+        h('div', {
+          'data-mind-overview-summary': true,
+          style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', padding: '8px 10px', borderRadius: T.radiusSm, background: T.layer1, border: `1px solid ${T.border}`, fontSize: 12 },
+        },
+        h(Badge, { tone: totals.submitted > 0 ? 'brand' : 'neutral' }, `待验收 ${totals.submitted ?? 0}`),
+        h(Badge, { tone: totals.staleDelegated > 0 ? 'warn' : (totals.delegated > 0 ? 'brand' : 'neutral') }, `在途未回 ${totals.delegated ?? 0}`),
+        h(Badge, { tone: (totals.rejected ?? 0) > 0 ? 'warn' : 'neutral' }, `已打回 ${totals.rejected ?? 0}`),
+        h(Badge, { tone: (totals.blocked ?? 0) > 0 ? 'danger' : 'neutral' }, `阻塞 ${totals.blocked ?? 0}`),
+        h('span', { style: { marginLeft: 'auto', fontSize: 11.5, color: T.text3 } },
+          totals.staleDelegated > 0 ? `${totals.staleDelegated} 条超时在途 · ` : '', `活跃席位 ${totals.activeSeats ?? seats.length} · 未结 ${totals.liveTasks ?? 0}`)),
 
         h(Panel, {
           title: '需要你处理的', icon: 'inbox',
@@ -614,7 +611,7 @@ window.__ModuleLoader__.load({
                 : h('span', null, `负责人 ${p.owner ?? '—'}`),
               h('span', null, `未结 ${p.openTasks ?? 0} 条`)))))),
 
-        h(Panel, { title: '席位', icon: 'people', subtitle: seats.length > 0 ? `${seats.length} 个活跃席位` : '本机没有活跃席位' },
+        h(Panel, { title: '席位', icon: 'people', subtitle: seats.length > 0 ? `${seats.length} 个活跃席位 · ${translate('discussion.snapshot')}` : '本机没有活跃席位' },
           seats.length === 0
             ? h(Empty, { icon: 'people' }, '用 org open 创建席位并绑定会话后，这里会显示岗位与在线状态。')
             : h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 10 } }, seats.map((s) => h(Card, {
@@ -627,11 +624,28 @@ window.__ModuleLoader__.load({
               h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' } },
                 h('span', { style: { fontSize: 13, fontWeight: 600, color: T.text } }, `${s.project}/${s.seatId}`),
                 h(Badge, { tone: stateTone(s.state) }, s.state)),
-              h('div', { style: { fontSize: 11.5, color: T.text3, lineHeight: 1.5 } }, `${s.post} · ${bindingLabel(s)}${s.memory ? ` · 记忆 ${s.memory}` : ''}${s.docs ? ` · 文档 ${s.docs}` : ''}`)))))));
+              h('div', { style: { fontSize: 11.5, color: T.text3, lineHeight: 1.5 } }, `${s.post} · ${bindingLabel(s)}${s.memory ? ` · 记忆 ${s.memory}` : ''}${s.docs ? ` · 文档 ${s.docs}` : ''}`)))))),
+        h(WorkflowPanel, { data }));
     }
 
     /** ② 记忆：搜索、筛选、健康摘要与最近更新。 */
-    function MemoryTab({ data, query, onSearch, kind, scope, openId, setKind, setScope, setOpenId }) {
+    function MemoryTab({ data, query, onSearch, kind, scope, openId, setKind, setScope, setOpenId, sessionId, runBoardAction }) {
+      const [detail, setDetail] = React.useState(null);
+      React.useEffect(() => {
+        if (!openId) { setDetail(null); return undefined; }
+        if (!sessionId || typeof runBoardAction !== 'function') { setDetail({ id: openId, status: 'fallback' }); return undefined; }
+        let alive = true;
+        setDetail({ id: openId, status: 'loading' });
+        Promise.resolve(runBoardAction(sessionId, { action: 'memory_get', id: openId }))
+          .then((r) => {
+            if (!alive) return;
+            if (r?.ok && r.item) setDetail({ id: openId, status: 'ready', item: r.item });
+            else setDetail({ id: openId, status: 'fallback' });
+          })
+          .catch(() => { if (alive) setDetail({ id: openId, status: 'fallback' }); });
+        return () => { alive = false; };
+      }, [openId, sessionId, runBoardAction]);
+
       const mem = data && data.memory;
       if (!mem) return h(Empty, { icon: 'alert' }, '没有读到记忆数据');
       const health = mem.health;
@@ -639,6 +653,8 @@ window.__ModuleLoader__.load({
       const scopes = mem.scopes || [];
       const recent = mem.recent || [];
       const filtered = recent.filter((r) => (kind === 'all' || r.kind === kind) && (scope === 'all' || r.scope === scope));
+      const liveTotal = Number(mem.totals?.live ?? recent.length);
+      const matched = typeof mem.matchedCount === 'number' ? mem.matchedCount : filtered.length;
       const issues = health ? [
         ['重复', health.duplicates?.count ?? 0],
         ['坏边', health.derivedEdges?.invalid?.count ?? 0],
@@ -649,80 +665,97 @@ window.__ModuleLoader__.load({
         ['缺 ifWrong', health.missingIfWrong?.count ?? 0],
       ].filter(([, n]) => n > 0) : [];
 
-      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 16 } },
-        h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(152px, 1fr))', gap: 10 } },
-          h(StatCard, { label: '可读存量', value: mem.totals.live, icon: 'memory', tone: 'brand', hint: 'active + disputed' }),
-          h(StatCard, { label: '全部条目', value: mem.totals.all, icon: 'folder', tone: 'neutral', hint: '含已退役 / 已取代' }),
-          h(StatCard, { label: '证据边', value: mem.totals.edges, icon: 'shield', tone: 'neutral', hint: '结论级条目的依据' })),
+      const selectStyle = {
+        color: T.text, background: T.layer1, border: `1px solid ${T.border2}`, borderRadius: T.radiusSm,
+        padding: '3px 8px', fontFamily: T.font, fontSize: 12, lineHeight: '20px', maxWidth: '100%', minWidth: 0,
+      };
 
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 14, minWidth: 0 } },
+        h(Panel, {
+          title: '记忆检索', icon: 'memory',
+          subtitle: (query ? `按标题搜索「${query}」 · ` : '')
+            + (matched > recent.length ? `共 ${matched} 条匹配，列前 ${recent.length} 条（加关键字或筛选缩小范围）` : `${liveTotal} 条可读记忆 · 点击标题经认证接口看正文`),
+        },
         mem.embedding?.failed ? h(Banner, { tone: 'warn', role: 'status' },
           '最近一次向量请求失败，仍可用关键词检索。' + (mem.embedding.pending ? `${mem.embedding.pending} 条记忆待补向量。` : '')) : null,
-        h(Panel, { title: '最近更新', icon: 'clock', subtitle: query ? `按标题搜索「${query}」` : '看板只给标题；完整正文请在对话里按 id 召回' },
-          h('div', {
-            style: { display: 'flex', alignItems: 'center', gap: 8, padding: '6px 10px', borderRadius: T.radiusSm, background: T.layer1, border: `1px solid ${T.border2}` },
-          },
-          h('span', { style: { color: T.text3, display: 'inline-flex' } }, h(Icon, { name: 'search', size: 15 })),
-          h('input', {
-            type: 'search', 'data-mind-memory-search': true, value: query ?? '',
-            placeholder: '搜索记忆标题…', 'aria-label': '搜索记忆标题',
-            onChange: (e) => onSearch?.(e.target.value),
-            style: { flex: '1 1 auto', minWidth: 0, border: 'none', outline: 'none', background: 'transparent', color: T.text, fontFamily: T.font, fontSize: 12.5, lineHeight: '20px' },
-          }),
-          query ? h(Button, { variant: 'ghost', size: 'sm', 'data-mind-memory-clear': true, onClick: () => onSearch?.('') }, '清空') : null),
-          h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6 } },
-            h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' } },
-              h('span', { style: { fontSize: 11.5, color: T.text3, minWidth: 32 } }, '类型'),
-              h(FilterChip, { active: kind === 'all', 'data-mind-memory-kind': 'all', onClick: () => setKind('all') }, `全部 ${recent.length}`),
-              kinds.map((k) => h(FilterChip, { key: k.kind, active: kind === k.kind, 'data-mind-memory-kind': k.kind, onClick: () => setKind(k.kind) }, `${k.kind} ${k.n}`))),
-            h('div', { style: { display: 'flex', alignItems: 'flex-start', gap: 6, flexWrap: 'wrap' } },
-              h('span', { style: { fontSize: 11.5, color: T.text3, minWidth: 32, paddingTop: 3 } }, '范围'),
-              h(FilterChip, { active: scope === 'all', 'data-mind-memory-scope': 'all', onClick: () => setScope('all') }, '全部'),
-              scopes.map((s) => h(FilterChip, { key: s.scope, active: scope === s.scope, 'data-mind-memory-scope': s.scope, onClick: () => setScope(s.scope) }, `${s.scope} ${s.n}`)))),
-          filtered.length === 0
-            ? h(Empty, { icon: 'search' }, recent.length === 0 ? (query ? `没有标题包含「${query}」的记忆。` : '还没有记忆。') : '当前筛选没有匹配的记忆，换个类型或范围试试。')
-            : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } }, filtered.map((r) => h(Card, {
-              key: r.id, style: { display: 'flex', flexDirection: 'column', gap: 6, padding: '10px 12px' },
+        h('div', {
+          style: { display: 'flex', alignItems: 'center', gap: 8, padding: '6px 10px', borderRadius: T.radiusSm, background: T.layer1, border: `1px solid ${T.border2}` },
+        },
+        h('span', { style: { color: T.text3, display: 'inline-flex' } }, h(Icon, { name: 'search', size: 15 })),
+        h('input', {
+          type: 'search', 'data-mind-memory-search': true, value: query ?? '',
+          placeholder: '搜索记忆标题…', 'aria-label': '搜索记忆标题',
+          onChange: (e) => onSearch?.(e.target.value),
+          style: { flex: '1 1 auto', minWidth: 0, border: 'none', outline: 'none', background: 'transparent', color: T.text, fontFamily: T.font, fontSize: 12.5, lineHeight: '20px' },
+        }),
+        query ? h(Button, { variant: 'ghost', size: 'sm', 'data-mind-memory-clear': true, onClick: () => onSearch?.('') }, '清空') : null),
+        h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' } },
+            h('span', { style: { fontSize: 11.5, color: T.text3, minWidth: 32 } }, '类型'),
+            h(FilterChip, { active: kind === 'all', 'data-mind-memory-kind': 'all', onClick: () => setKind('all') }, `全部 ${liveTotal}`),
+            kinds.map((k) => h(FilterChip, { key: k.kind, active: kind === k.kind, 'data-mind-memory-kind': k.kind, onClick: () => setKind(k.kind) }, `${k.kind} ${k.n}`))),
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+            h('span', { style: { fontSize: 11.5, color: T.text3, minWidth: 32 } }, '范围'),
+            h('select', {
+              'data-mind-memory-scope-select': true, 'aria-label': '按范围筛选记忆',
+              value: scope, onChange: (e) => setScope(e.target.value), style: selectStyle,
+            },
+            h('option', { value: 'all' }, `全部范围（${liveTotal}）`),
+            scopes.map((sc) => h('option', { key: sc.scope, value: sc.scope }, `${shortMiddle(sc.scope, 38)} · ${sc.n}`))))),
+        filtered.length === 0
+          ? h(Empty, { icon: 'search' }, recent.length === 0 ? (query ? `没有标题包含「${query}」的记忆。` : '当前筛选没有匹配的可读记忆。') : '当前筛选没有匹配的记忆，换个类型或范围试试。')
+          : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } }, filtered.map((r) => {
+            const open = openId === r.id;
+            const d = open && detail && detail.id === r.id ? detail : null;
+            const it = d?.status === 'ready' ? d.item : null;
+            return h(Card, {
+              key: r.id, style: { display: 'flex', flexDirection: 'column', gap: 6, padding: '10px 12px', borderColor: open ? T.brand : T.border },
             },
             h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 } },
               h(Badge, { tone: r.kind === 'lesson' || r.kind === 'method' ? 'brand' : 'neutral' }, r.kind),
               h('button', {
-                type: 'button', 'data-mind-memory-row': r.id,
-                onClick: () => setOpenId(openId === r.id ? null : r.id),
+                type: 'button', 'data-mind-memory-row': r.id, 'aria-expanded': open ? 'true' : 'false',
+                onClick: () => setOpenId(open ? null : r.id),
                 style: {
                   flex: '1 1 auto', minWidth: 0, textAlign: 'left', background: 'transparent', border: 'none', padding: 0,
                   color: T.text, fontFamily: T.font, fontSize: 13, fontWeight: 500, lineHeight: 1.5, cursor: 'pointer',
-                  overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+                  ...(open ? { whiteSpace: 'normal', overflowWrap: 'anywhere' } : { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }),
                 },
               }, r.title),
               h('span', { style: { fontSize: 11, color: T.text3, flex: '0 0 auto' } }, ago(r.updatedAt))),
             h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', fontSize: 11.5, color: T.text3 } },
               h('span', { style: { fontFamily: T.mono, fontSize: 11 } }, r.scope),
               r.state && r.state !== 'active' ? h(Badge, { tone: stateTone(r.state) }, r.state) : null,
-              r.id === openId ? h('span', { style: { marginLeft: 'auto' } }, '点击标题收起') : h('span', { style: { marginLeft: 'auto' } }, '点击标题看详情')),
-            openId === r.id ? h('div', {
-              style: { display: 'flex', flexDirection: 'column', gap: 3, paddingTop: 6, borderTop: `1px solid ${T.border}`, fontSize: 11.5, color: T.text2, lineHeight: 1.6 },
+              h('span', { style: { marginLeft: 'auto' } }, open ? '点击标题收起' : '点击标题看详情')),
+            open ? h('div', {
+              'data-mind-memory-detail': r.id,
+              style: { display: 'flex', flexDirection: 'column', gap: 7, marginTop: 2, paddingTop: 8, borderTop: `1px solid ${T.border}`, fontSize: 12, color: T.text2, lineHeight: 1.6 },
             },
-            h('span', { style: { fontFamily: T.mono, color: T.text3 } }, r.id),
-            h('span', null, `「错了会怎样」${r.hasIfWrong ? '已填写' : '未填写'}`),
-            h('span', { style: { color: T.text3 } }, '摘要来自只读快照；要看正文请在对话里用 recall(ids) 取回。')) : null)))),
+            it ? h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' } },
+              h('span', { style: { fontFamily: T.mono, fontSize: 11, color: T.text3 } }, it.id),
+              it.trust ? h(Badge, { tone: 'neutral' }, `trust ${it.trust}`) : null,
+              it.state && it.state !== 'active' ? h(Badge, { tone: stateTone(it.state) }, it.state) : null) : null,
+            it ? h('div', {
+              style: {
+                background: T.layer2, borderRadius: T.radiusSm, padding: '8px 10px', color: T.text,
+                whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', lineHeight: 1.65,
+              },
+            }, it.body || '（这条记忆没有额外正文，标题即全部内容。）') : null,
+            it && it.evidence ? h('div', { style: { overflowWrap: 'anywhere' } }, h('span', { style: { color: T.text3 } }, '证据摘录：'), it.evidence) : null,
+            it ? h('div', { style: { overflowWrap: 'anywhere' } }, h('span', { style: { color: T.text3 } }, '错了会怎样：'), it.ifWrong || '未填写') : null,
+            it && it.sourceRef ? h('div', { style: { overflowWrap: 'anywhere' } }, h('span', { style: { color: T.text3 } }, '来源定位：'), h('span', { style: { fontFamily: T.mono, fontSize: 11.5 } }, it.sourceRef)) : null,
+            !it && d?.status === 'loading' ? h('span', { style: { color: T.text3 } }, '正在经认证接口读取正文…') : null,
+            !it && (!d || d.status === 'fallback') ? h('span', { style: { color: T.text3 } }, `当前环境未开放认证详情接口，先显示元数据；正文可在对话用 recall(ids) 按 ${r.id} 核对。`) : null) : null);
+          }))),
 
-        h(Panel, { title: '记忆健康', icon: 'shield', subtitle: health ? '只诊断，不自动改数据' : '当前快照未提供健康信息',
-          actions: health ? h(Badge, { tone: health.summary?.status === 'attention' ? 'danger' : 'success', dot: true }, health.summary?.status === 'attention' ? '需要处理' : '正常') : null },
-          !health ? h(Empty, { icon: 'shield' }, '未见健康信息。')
-            : issues.length === 0
-              ? h(Empty, { icon: 'check' }, '未见需要处理的记忆问题。')
-              : h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } }, issues.map(([label, n]) => h(Badge, { key: label, tone: 'warn' }, `${label} ${n}`)))),
-
-        h(Panel, { title: '分布', icon: 'folder', subtitle: '按作用域与类型统计可读存量' },
-          h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 10 } },
-            h(Card, { style: { display: 'flex', flexDirection: 'column', gap: 6, padding: '10px 12px' } },
-              h('div', { style: { fontSize: 11.5, color: T.text3, fontWeight: 500 } }, '按作用域'),
-              scopes.length === 0 ? h('span', { style: { fontSize: 12, color: T.text3 } }, '还没有记忆') : h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } },
-                scopes.map((s) => h(Badge, { key: s.scope, tone: 'neutral' }, `${s.scope} · ${s.n}`)))),
-            h(Card, { style: { display: 'flex', flexDirection: 'column', gap: 6, padding: '10px 12px' } },
-              h('div', { style: { fontSize: 11.5, color: T.text3, fontWeight: 500 } }, '按类型'),
-              kinds.length === 0 ? h('span', { style: { fontSize: 12, color: T.text3 } }, '还没有记忆') : h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } },
-                kinds.map((k) => h(Badge, { key: k.kind, tone: 'brand' }, `${k.kind} · ${k.n}`)))))));
+        h(Panel, {
+          title: '记忆健康', icon: 'shield', subtitle: health ? '只诊断，不自动改数据' : '当前快照未提供健康信息',
+          actions: health ? h(Badge, { tone: health.summary?.status === 'attention' ? 'danger' : 'success', dot: true }, health.summary?.status === 'attention' ? '需要处理' : '正常') : null,
+        },
+        !health ? h(Empty, { icon: 'shield' }, '未见健康信息。')
+          : issues.length === 0
+            ? h('div', { style: { fontSize: 12, color: T.text3 } }, '未见需要处理的记忆问题。')
+            : h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } }, issues.map(([label, n]) => h(Badge, { key: label, tone: 'warn' }, `${label} ${n}`)))));
     }
 
     /** ③ 组织：按项目看席位，再看岗位卡与无主记忆。 */
@@ -813,12 +846,13 @@ window.__ModuleLoader__.load({
 
     function DiscussionTab({ data, sessionId, runDiscussion, t, refreshId }) {
       const projects = data?.now?.projects ?? [];
+      const orderedProjects = activeFirst(projects);
       const seats = data?.now?.seats ?? [];
-      const [projectId, setProjectId] = React.useState(projects[0]?.projectId ?? '');
+      const [projectId, setProjectId] = React.useState(() => orderedProjects[0]?.projectId ?? '');
       // 多选席位：保存座位 id 数组；空数组表示一个都没选（此时不允许派发）。
       // 首帧就直接勾上本项目的第一个 ready 席位，避免“渲染出来却一个没勾”的中间态闪烁。
       const [seatIds, setSeatIds] = React.useState(() => {
-        const firstProject = projects[0]?.projectId ?? '';
+        const firstProject = orderedProjects[0]?.projectId ?? '';
         const firstSeat = seats.find((s) => s.project === firstProject && s.state === 'ready');
         return firstSeat ? [firstSeat.seatId] : [];
       });
@@ -850,7 +884,7 @@ window.__ModuleLoader__.load({
       };
 
       React.useEffect(() => {
-        if (!projects.some((p) => p.projectId === projectId)) setProjectId(projects[0]?.projectId ?? '');
+        if (!projects.some((p) => p.projectId === projectId)) setProjectId(activeFirst(projects)[0]?.projectId ?? '');
       }, [projects, projectId]);
       const ownerWarning = ownerNotice(data, selectedProject, t);
       // 只作废之前的派单拒绝；不能重建 load、释放在途闸门或抹掉读取/发言错误。
@@ -1022,7 +1056,7 @@ window.__ModuleLoader__.load({
       return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 12, minWidth: 0 } },
         h(Panel, {
           title: t('discussion.tab'), icon: 'chat',
-          subtitle: `项目内统一时间线 · after=${after.current} · ${entries.length} ${t('discussion.entries')}`,
+          subtitle: `项目内统一时间线 · 共 ${entries.length} ${t('discussion.entries')}`,
           actions: h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' } },
             h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, color: T.text2 } }, t('discussion.project'),
               h('select', {
@@ -1032,7 +1066,7 @@ window.__ModuleLoader__.load({
                   color: T.text, background: T.layer1, border: `1px solid ${T.border2}`, borderRadius: T.radiusSm,
                   padding: '4px 8px', fontFamily: T.font, fontSize: 12, lineHeight: '20px',
                 },
-              }, projects.map((p) => h('option', { key: p.projectId, value: p.projectId }, `${p.projectId} · ${p.state}`)))),
+              }, orderedProjects.map((p) => h('option', { key: p.projectId, value: p.projectId }, `${p.projectId} · ${p.state}`)))),
             h(Button, {
               variant: 'secondary', size: 'sm', icon: 'refresh', onClick: () => load(true),
               disabled: loading || !projectId || !sessionId || Boolean(busy),
@@ -1069,7 +1103,8 @@ window.__ModuleLoader__.load({
               : [...current, s.seatId])),
             style: { margin: 0, accentColor: T.brand },
           }), s.seatId);
-        }))) : null,
+        })),
+        h('div', { style: { fontSize: 11, color: T.text3, lineHeight: 1.5 } }, t('discussion.snapshot'))) : null,
 
         !sessionId ? h('p', { role: 'note', style: { margin: 0, fontSize: 12, color: T.text3 } }, t('discussion.noSession')) : null,
         selectedProject && selectedProject.state !== 'active' ? h('p', { role: 'note', style: { margin: 0, fontSize: 12, color: T.warn } }, t('discussion.readOnly')) : null,
@@ -1105,7 +1140,7 @@ window.__ModuleLoader__.load({
         h(Card, { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
           h('textarea', {
             'aria-label': t('discussion.placeholder'), 'data-mind-discussion-input': true,
-            value: draft, onChange: (e) => { setDraft(e.target.value); setClientId(newClientId()); }, placeholder: t('discussion.placeholder'),
+            value: draft, onChange: (e) => { setDraft(e.target.value); setClientId(newClientId()); }, placeholder: selectedProject?.state !== 'active' ? '项目已关闭，仅可查看历史讨论' : t('discussion.placeholder'),
             disabled: !canWrite || Boolean(busy), rows: 3,
             style: {
               resize: 'vertical', minHeight: 68, color: T.text, background: T.layer2, border: `1px solid ${T.border2}`,
@@ -1117,24 +1152,38 @@ window.__ModuleLoader__.load({
               variant: 'primary', icon: 'send', 'data-mind-discussion-send': true, onClick: send,
               disabled: !draft.trim() || !canWrite || Boolean(busy),
             }, busy === 'post' ? t('discussion.sending') : t('discussion.send')),
-            h('span', { style: { fontSize: 11, color: T.text3, marginLeft: 'auto' } }, `after=${after.current} · ${entries.length} ${t('discussion.entries')}`)))));
+            h('span', { style: { fontSize: 11, color: T.text3, marginLeft: 'auto' } }, `${entries.length} ${t('discussion.entries')}`)))));
     }
 
     /** 档案列表来自快照。打开档案后才通过认证接口读取候选预览。 */
     function DocsTab({ data, sessionId, runBoardAction, ui, setUi, onRefresh, refreshId }) {
       const docs = (data && data.docs) || { total: 0, recent: [] };
       const patch = (p) => setUi((cur) => ({ ...cur, ...p }));
+      const [width, setWidth] = React.useState(1024);
+      const rootRef = React.useRef(null);
+      React.useEffect(() => {
+        const el = rootRef.current;
+        if (!el || typeof ResizeObserver !== 'function') return undefined;
+        const ro = new ResizeObserver((entries) => {
+          const w = entries && entries[0] && entries[0].contentRect ? entries[0].contentRect.width : 0;
+          if (typeof w === 'number' && w > 0) setWidth(w);
+        });
+        ro.observe(el);
+        return () => { try { ro.disconnect(); } catch { /* 已断开 */ } };
+      }, []);
+      const narrow = width < 760;
+
       const run = async (input, okMessage) => {
         if (!sessionId || typeof runBoardAction !== 'function') {
-          patch({ error: '当前没有可执行 Host 命令的根会话，操作未发送' });
+          patch({ error: '当前没有可执行根会话身份的认证通道，操作未发送' });
           return null;
         }
-        patch({ busy: true, error: null, notice: null });
+        patch({ busy: true, busyKind: input.action, error: null, notice: null });
         let result;
         try { result = await runBoardAction(sessionId, input); }
         catch (e) { result = { ok: false, reason: String(e?.message ?? e) }; }
-        if (!result?.ok) { patch({ busy: false, error: result?.reason ?? '操作失败' }); return null; }
-        patch({ busy: false, notice: typeof okMessage === 'function' ? okMessage(result) : okMessage });
+        if (!result?.ok) { patch({ busy: false, busyKind: null, error: result?.reason ?? '操作失败' }); return null; }
+        patch({ busy: false, busyKind: null, notice: typeof okMessage === 'function' ? okMessage(result) : okMessage });
         return result;
       };
       const openDoc = async (id) => {
@@ -1214,140 +1263,154 @@ window.__ModuleLoader__.load({
       }, [ids, sessionId, runBoardAction, refreshId]);
       const current = preview?.sessionId === sessionId && preview?.ids === ids ? preview : null;
       const candidates = current?.candidates ?? cards;
-      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 14 } },
-        ui.error ? h(Banner, { tone: 'danger', role: 'alert' }, ui.error) : null,
-        ui.notice ? h(Banner, { tone: 'success', role: 'status' }, ui.notice) : null,
-        current?.error ? h(Banner, { tone: 'danger', role: 'alert' }, current.error) : null,
-        candidates.length > 0 ? h(Panel, {
-          title: '待归档候选', icon: 'spark',
-          subtitle: `${candidates.length} 条来自会话的归档提醒 · 「据此新建」会从会话记录提取可编辑草稿，不会自动保存`,
-        },
-        h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } }, ...candidates.map((c) => h(Card, {
-          key: c.id, 'data-mind-doc-candidate': c.id,
-          style: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', padding: '9px 12px' },
-        },
-        h('div', { style: { display: 'flex', flexDirection: 'column', gap: 3, flex: '1 1 240px', minWidth: 0 } },
-          h('span', { style: { fontSize: 12.5, color: T.text, lineHeight: 1.55, fontWeight: c.title ? 600 : 400 } }, c.title || c.reason || '会话可能值得归档'),
-          c.excerpt ? h('span', { style: { fontSize: 11.5, color: T.text2, lineHeight: 1.5 } }, `${String(c.excerpt).replace(/\s+/g, ' ').trim().slice(0, 150)}${String(c.excerpt).length > 150 ? '…' : ''}`) : null,
-          c.title && c.reason ? h('span', { style: { fontSize: 11, color: T.text3 } }, c.reason) : null,
-          h('span', { style: { fontSize: 11, color: T.text3 } }, c.sessionId ? `${ago(c.createdAt)} · 会话 ${c.sessionId.slice(0, 12)}${c.sessionId.length > 12 ? '…' : ''}` : ago(c.createdAt))),
-        h(Button, {
-          variant: 'primary', size: 'sm', icon: 'folder', 'data-mind-doc-candidate-new': c.id, disabled: Boolean(ui.busy),
-          onClick: () => prepareCandidateNew(c.id),
-        }, '据此新建'),
-        h(Button, {
-          variant: 'ghost', size: 'sm', icon: 'x', 'data-mind-doc-candidate-dismiss': c.id, disabled: Boolean(ui.busy),
-          onClick: () => dismissCandidate(c.id),
-        }, '忽略'))))) : null,
-        h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: 14, alignItems: 'start' } },
-          h(Panel, {
-            title: '档案', icon: 'folder',
-            subtitle: `${docs.total} 篇文档 · 标题元数据只读快照；正文读取/修改走认证命令`,
-            actions: h(Button, {
-              variant: 'primary', size: 'sm', icon: 'spark', 'data-mind-doc-new': true,
-              onClick: () => patch({
-                selectedId: null, title: '', body: '', sourceRef: '', scope: 'org', revisions: [],
-                candidateId: null, revisionPreview: null, deleteArmed: false,
-                editing: true, error: null, notice: '新建文档：填写标题和正文后保存',
-              }),
-            }, '新建文档'),
-          },
-          h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, padding: '6px 10px', borderRadius: T.radiusSm, background: T.layer1, border: `1px solid ${T.border2}` } },
-            h(Icon, { name: 'search', size: 14, style: { color: T.text3 } }),
-            h('input', {
-              type: 'search', 'data-mind-doc-search': true, value: ui.query ?? '', placeholder: '筛选文档标题 / 范围…',
-              onChange: (e) => patch({ query: e.target.value }),
-              style: { flex: '1 1 auto', minWidth: 0, border: 'none', outline: 'none', background: 'transparent', color: T.text, fontFamily: T.font, fontSize: 12.5 },
-            })),
-          recent.length === 0
-            ? h(Empty, { icon: 'folder' }, docs.total === 0 ? '还没有档案。点「新建文档」或在对话里用 document 写入。' : '当前筛选没有文档，换个关键字试试。')
-            : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } }, recent.map((d) => h(Card, {
-              key: d.id, 'data-mind-doc-item': d.id,
-              style: {
-                display: 'flex', flexDirection: 'column', gap: 5, padding: '10px 12px', cursor: 'pointer',
-                borderColor: ui.selectedId === d.id ? T.brand : T.border,
-              },
-              onClick: () => openDoc(d.id),
-            },
-            h('div', { style: { display: 'flex', alignItems: 'center', gap: 7 } },
-              h('span', { style: { fontSize: 13, fontWeight: 600, color: T.text, flex: '1 1 auto', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, d.title),
-              ui.selectedId === d.id ? h(Badge, { tone: 'brand' }, '编辑中') : null),
-            h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', fontSize: 11.5, color: T.text3 } },
-              h('span', { style: { fontFamily: T.mono, fontSize: 11 } }, d.scope),
-              h('span', null, `· ${d.owner}`),
-              h('span', { style: { marginLeft: 'auto' } }, ago(d.updatedAt))))))),
 
-          h(Panel, {
-            title: ui.editing ? (ui.selectedId ? '编辑文档' : '新建文档') : '文档详情', icon: 'folder',
-            subtitle: ui.editing ? '保存时旧版本会写入修订记录，文档 id/owner/scope 不变' : '从左侧选一篇文档查看或编辑',
+      const feedback = ((narrow && ui.editing) || ui.error || ui.notice || current?.error) ? h('div', {
+        style: { position: 'sticky', top: 0, zIndex: 5, display: 'flex', flexDirection: 'column', gap: 6, background: T.bg, borderRadius: T.radiusSm },
+      },
+      narrow && ui.editing ? h('div', { style: { display: 'flex', alignItems: 'center', gap: 8 } },
+        h(Button, { variant: 'secondary', size: 'sm', 'data-mind-doc-back': true, onClick: () => patch({ editing: false, error: null, deleteArmed: false }) }, '← 返回列表')) : null,
+      ui.error ? h(Banner, { tone: 'danger', role: 'alert' }, ui.error) : null,
+      ui.notice ? h(Banner, { tone: 'success', role: 'status' }, ui.notice) : null,
+      current?.error ? h(Banner, { tone: 'danger', role: 'alert' }, current.error) : null) : null;
+
+      const candidatesBlock = candidates.length > 0 ? h(Panel, {
+        title: '待归档候选', icon: 'spark',
+        subtitle: `${candidates.length} 条来自会话的归档提醒 · 「据此新建」会提取草稿但不会自动保存`,
+      },
+      h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } }, ...candidates.map((c) => h(Card, {
+        key: c.id, 'data-mind-doc-candidate': c.id,
+        style: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', padding: '9px 12px' },
+      },
+      h('div', { style: { display: 'flex', flexDirection: 'column', gap: 3, flex: '1 1 220px', minWidth: 0 } },
+        h('span', { style: { fontSize: 12.5, color: T.text, lineHeight: 1.55, fontWeight: c.title ? 600 : 400, overflowWrap: 'anywhere' } }, c.title || c.reason || '会话可能值得归档'),
+        c.excerpt ? h('span', { style: { fontSize: 11.5, color: T.text2, lineHeight: 1.5, overflowWrap: 'anywhere' } }, `${String(c.excerpt).replace(/\s+/g, ' ').trim().slice(0, 120)}${String(c.excerpt).length > 120 ? '…' : ''}`) : null,
+        c.title && c.reason ? h('span', { style: { fontSize: 11, color: T.text3 } }, c.reason) : null,
+        h('span', { style: { fontSize: 11, color: T.text3 } }, ago(c.createdAt))),
+      h(Button, {
+        variant: 'primary', size: 'sm', icon: 'folder', 'data-mind-doc-candidate-new': c.id, disabled: Boolean(ui.busy),
+        onClick: () => prepareCandidateNew(c.id),
+      }, '据此新建'),
+      h(Button, {
+        variant: 'ghost', size: 'sm', icon: 'x', 'data-mind-doc-candidate-dismiss': c.id, disabled: Boolean(ui.busy),
+        onClick: () => dismissCandidate(c.id),
+      }, '忽略'))))) : null;
+
+      const listPanel = h(Panel, {
+        title: '档案', icon: 'folder',
+        subtitle: `${docs.total} 篇文档 · 列表显示最近 ${docs.recent.length} 篇（正文经认证接口读取）`,
+        actions: h(Button, {
+          variant: 'primary', size: 'sm', icon: 'spark', 'data-mind-doc-new': true,
+          onClick: () => patch({
+            selectedId: null, title: '', body: '', sourceRef: '', scope: 'org', revisions: [],
+            candidateId: null, revisionPreview: null, deleteArmed: false,
+            editing: true, error: null, notice: '新建文档：填写标题和正文后保存',
+          }),
+        }, '新建文档'),
+      },
+      h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, padding: '6px 10px', borderRadius: T.radiusSm, background: T.layer1, border: `1px solid ${T.border2}` } },
+        h(Icon, { name: 'search', size: 14, style: { color: T.text3 } }),
+        h('input', {
+          type: 'search', 'data-mind-doc-search': true, value: ui.query ?? '', placeholder: '筛选标题 / 范围…',
+          onChange: (e) => patch({ query: e.target.value }),
+          style: { flex: '1 1 auto', minWidth: 0, border: 'none', outline: 'none', background: 'transparent', color: T.text, fontFamily: T.font, fontSize: 12.5 },
+        })),
+      recent.length === 0
+        ? h(Empty, { icon: 'folder' }, docs.total === 0 ? '还没有档案。点「新建文档」或在对话里用 document 写入。' : '当前筛选没有文档，换个关键字试试。')
+        : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } }, recent.map((d) => h(Card, {
+          key: d.id, 'data-mind-doc-item': d.id,
+          style: {
+            display: 'flex', flexDirection: 'column', gap: 5, padding: '10px 12px', cursor: 'pointer',
+            borderColor: ui.selectedId === d.id ? T.brand : T.border,
           },
-          !ui.editing
-            ? h(Empty, { icon: 'folder' }, '选择左侧文档；正文只在认证读取后显示，不放进无鉴权快照。')
-            : h(Card, { style: { display: 'flex', flexDirection: 'column', gap: 9 } },
-              !ui.selectedId ? h('label', { style: { display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: T.text3 } }, '作用域（新文档）',
-                h('input', {
-                  'data-mind-doc-scope': true, value: ui.scope ?? 'org', disabled: Boolean(ui.busy),
-                  onChange: (e) => patch({ scope: e.target.value }),
-                  placeholder: 'org | project:<id> | seat:<project>/<seat> | post:<post_id>',
-                  style: { color: T.text, background: T.layer2, border: `1px solid ${T.border2}`, borderRadius: T.radiusSm, padding: '7px 10px', fontFamily: T.mono, fontSize: 12 },
-                })) : null,
-              h('label', { style: { display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: T.text3 } }, '标题',
-                h('input', {
-                  'data-mind-doc-title': true, value: ui.title, disabled: Boolean(ui.busy),
-                  onChange: (e) => patch({ title: e.target.value }),
-                  style: { color: T.text, background: T.layer2, border: `1px solid ${T.border2}`, borderRadius: T.radiusSm, padding: '7px 10px', fontFamily: T.font, fontSize: 13, fontWeight: 600 },
-                })),
-              h('label', { style: { display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: T.text3 } }, `正文${ui.body ? ` · ${ui.body.length} 字符` : ''}`,
-                h('textarea', {
-                  'data-mind-doc-body': true, rows: 14, value: ui.body, disabled: Boolean(ui.busy),
-                  onChange: (e) => patch({ body: e.target.value }),
-                  placeholder: '在这里直接编辑文档正文…',
-                  style: { resize: 'vertical', minHeight: 240, color: T.text, background: T.layer2, border: `1px solid ${T.border2}`, borderRadius: T.radiusSm, padding: '10px 12px', fontFamily: T.font, fontSize: 13, lineHeight: 1.65 },
-                })),
-              h('label', { style: { display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: T.text3 } }, '来源定位（可选）',
-                h('input', {
-                  'data-mind-doc-source': true, value: ui.sourceRef, disabled: Boolean(ui.busy),
-                  onChange: (e) => patch({ sourceRef: e.target.value }),
-                  style: { color: T.text, background: T.layer2, border: `1px solid ${T.border2}`, borderRadius: T.radiusSm, padding: '7px 10px', fontFamily: T.mono, fontSize: 12 },
-                })),
-              h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
-                h(Button, {
-                  variant: 'primary', size: 'sm', icon: 'check', 'data-mind-doc-save': true,
-                  disabled: Boolean(ui.busy), onClick: saveDoc,
-                }, ui.busy ? '保存中…' : '保存文档'),
-                ui.selectedId ? h(Button, {
-                  variant: 'ghost', size: 'sm', icon: 'x', 'data-mind-doc-delete': true,
-                  disabled: Boolean(ui.busy), onClick: () => patch({ deleteArmed: true }),
-                }, '删除文档') : null,
-                ui.selectedId && Array.isArray(ui.revisions) && ui.revisions.length > 0
-                  ? h('span', { style: { fontSize: 11.5, color: T.text3 } }, `已有 ${ui.revisions.length} 个历史版本`)
-                  : null),
-              ui.deleteArmed && ui.selectedId ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8, padding: '10px 12px', borderRadius: T.radiusSm, background: T.dangerSoft, border: `1px solid ${T.danger}` } },
-                h('div', { style: { fontSize: 12, color: T.text, lineHeight: 1.6 } }, `确认删除文档《${ui.title}》？删除前当前内容会保留为审计修订快照，删除后看板不再显示，且不可从此处恢复。`),
-                h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
-                  h(Button, {
-                    variant: 'danger', size: 'sm', icon: 'x', 'data-mind-doc-delete-confirm': true,
-                    disabled: Boolean(ui.busy), onClick: deleteDocNow,
-                  }, ui.busy ? '删除中…' : '确认删除'),
-                  h(Button, {
-                    variant: 'secondary', size: 'sm', 'data-mind-doc-delete-cancel': true,
-                    disabled: Boolean(ui.busy), onClick: () => patch({ deleteArmed: false }),
-                  }, '取消'))) : null,
-              ui.selectedId && Array.isArray(ui.revisions) && ui.revisions.length > 0 ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 5, paddingTop: 6, borderTop: `1px solid ${T.border}` } },
-                h('div', { style: { fontSize: 11.5, color: T.text3, fontWeight: 500 } }, '历史版本'),
-                ...ui.revisions.slice(0, 6).map((rev) => h('div', { key: rev.id, style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 11.5, color: T.text2 } },
-                  h('span', { style: { flex: '1 1 160px', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, `#${rev.id} · ${rev.title} · ${ago(rev.replacedAt)}`),
-                  h(Button, {
-                    variant: 'ghost', size: 'sm', 'data-mind-doc-revision-view': rev.id, disabled: Boolean(ui.busy),
-                    onClick: () => viewRevision(rev.id),
-                  }, '查看'),
-                  h(Button, {
-                    variant: 'secondary', size: 'sm', 'data-mind-doc-revision-restore': rev.id, disabled: Boolean(ui.busy),
-                    onClick: () => restoreRevision(rev.id),
-                  }, '恢复')))) : null,
-              ui.revisionPreview ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 5, marginTop: 4, padding: '9px 11px', borderRadius: T.radiusSm, background: T.layer2, border: `1px solid ${T.warn}` } },
-                h('div', { style: { fontSize: 11.5, color: T.warn, fontWeight: 500 } }, `历史版本 #${ui.revisionPreview.id} · ${ui.revisionPreview.title}`),
-                h('div', { style: { fontSize: 12, color: T.text2, lineHeight: 1.6, whiteSpace: 'pre-wrap', maxHeight: 220, overflowY: 'auto', overflowWrap: 'anywhere' } }, ui.revisionPreview.body)) : null))));
+          onClick: () => openDoc(d.id),
+        },
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: 7 } },
+          h('span', { style: { fontSize: 13, fontWeight: 600, color: T.text, flex: '1 1 auto', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, d.title),
+          ui.selectedId === d.id ? h(Badge, { tone: 'brand' }, '编辑中') : null),
+        h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', fontSize: 11.5, color: T.text3 } },
+          h('span', { style: { fontFamily: T.mono, fontSize: 11, overflowWrap: 'anywhere' } }, d.scope),
+          h('span', null, `· ${d.owner}`),
+          h('span', { style: { marginLeft: 'auto' } }, ago(d.updatedAt)))))));
+
+      const editorPanel = h(Panel, {
+        title: ui.editing ? (ui.selectedId ? '编辑文档' : '新建文档') : '文档详情', icon: 'folder',
+        subtitle: ui.editing ? '保存时旧版本写入修订记录，id/owner/scope 不变' : '从列表选一篇文档查看或编辑',
+      },
+      !ui.editing
+        ? h(Empty, { icon: 'folder' }, narrow ? '点「新建文档」开始写一篇档案。' : '从左侧选一篇文档查看或编辑。')
+        : h(Card, { style: { display: 'flex', flexDirection: 'column', gap: 9 } },
+          !ui.selectedId ? h('label', { style: { display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: T.text3 } }, '作用域（新文档）',
+            h('input', {
+              'data-mind-doc-scope': true, value: ui.scope ?? 'org', disabled: Boolean(ui.busy),
+              onChange: (e) => patch({ scope: e.target.value }),
+              placeholder: 'org | project:<id> | seat:<project>/<seat> | post:<post_id>',
+              style: { color: T.text, background: T.layer2, border: `1px solid ${T.border2}`, borderRadius: T.radiusSm, padding: '7px 10px', fontFamily: T.mono, fontSize: 12 },
+            })) : null,
+          h('label', { style: { display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: T.text3 } }, '标题',
+            h('input', {
+              'data-mind-doc-title': true, value: ui.title, disabled: Boolean(ui.busy),
+              onChange: (e) => patch({ title: e.target.value }),
+              style: { color: T.text, background: T.layer2, border: `1px solid ${T.border2}`, borderRadius: T.radiusSm, padding: '7px 10px', fontFamily: T.font, fontSize: 13, fontWeight: 600 },
+            })),
+          h('label', { style: { display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: T.text3 } }, `正文${ui.body ? ` · ${ui.body.length} 字符` : ''}`,
+            h('textarea', {
+              'data-mind-doc-body': true, rows: 14, value: ui.body, disabled: Boolean(ui.busy),
+              onChange: (e) => patch({ body: e.target.value }),
+              placeholder: '在这里直接编辑文档正文…',
+              style: { resize: 'vertical', minHeight: 240, color: T.text, background: T.layer2, border: `1px solid ${T.border2}`, borderRadius: T.radiusSm, padding: '10px 12px', fontFamily: T.font, fontSize: 13, lineHeight: 1.65 },
+            })),
+          h('label', { style: { display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: T.text3 } }, '来源定位（可选）',
+            h('input', {
+              'data-mind-doc-source': true, value: ui.sourceRef, disabled: Boolean(ui.busy),
+              onChange: (e) => patch({ sourceRef: e.target.value }),
+              style: { color: T.text, background: T.layer2, border: `1px solid ${T.border2}`, borderRadius: T.radiusSm, padding: '7px 10px', fontFamily: T.mono, fontSize: 12 },
+            })),
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+            h(Button, {
+              variant: 'primary', size: 'sm', icon: 'check', 'data-mind-doc-save': true,
+              disabled: Boolean(ui.busy), onClick: saveDoc,
+            }, ui.busyKind === 'doc_save' ? '保存中…' : (ui.busy ? '处理中…' : '保存文档')),
+            ui.selectedId ? h(Button, {
+              variant: 'ghost', size: 'sm', icon: 'x', 'data-mind-doc-delete': true,
+              disabled: Boolean(ui.busy), onClick: () => patch({ deleteArmed: true }),
+            }, '删除文档') : null,
+            ui.selectedId && Array.isArray(ui.revisions) && ui.revisions.length > 0
+              ? h('span', { style: { fontSize: 11.5, color: T.text3 } }, `已有 ${ui.revisions.length} 个历史版本`)
+              : null),
+          ui.deleteArmed && ui.selectedId ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8, padding: '10px 12px', borderRadius: T.radiusSm, background: T.dangerSoft, border: `1px solid ${T.danger}` } },
+            h('div', { style: { fontSize: 12, color: T.text, lineHeight: 1.6 } }, `确认删除文档《${ui.title}》？删除前当前内容会保留为审计修订快照，删除后看板不再显示，且不可从此处恢复。`),
+            h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
+              h(Button, {
+                variant: 'danger', size: 'sm', icon: 'x', 'data-mind-doc-delete-confirm': true,
+                disabled: Boolean(ui.busy), onClick: deleteDocNow,
+              }, ui.busy ? '删除中…' : '确认删除'),
+              h(Button, {
+                variant: 'secondary', size: 'sm', 'data-mind-doc-delete-cancel': true,
+                disabled: Boolean(ui.busy), onClick: () => patch({ deleteArmed: false }),
+              }, '取消'))) : null,
+          ui.selectedId && Array.isArray(ui.revisions) && ui.revisions.length > 0 ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 5, paddingTop: 6, borderTop: `1px solid ${T.border}` } },
+            h('div', { style: { fontSize: 11.5, color: T.text3, fontWeight: 500 } }, '历史版本'),
+            ...ui.revisions.slice(0, 6).map((rev) => h('div', { key: rev.id, style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 11.5, color: T.text2 } },
+              h('span', { style: { flex: '1 1 160px', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, `#${rev.id} · ${rev.title} · ${ago(rev.replacedAt)}`),
+              h(Button, {
+                variant: 'ghost', size: 'sm', 'data-mind-doc-revision-view': rev.id, disabled: Boolean(ui.busy),
+                onClick: () => viewRevision(rev.id),
+              }, '查看'),
+              h(Button, {
+                variant: 'secondary', size: 'sm', 'data-mind-doc-revision-restore': rev.id, disabled: Boolean(ui.busy),
+                onClick: () => restoreRevision(rev.id),
+              }, '恢复')))) : null,
+          ui.revisionPreview ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 5, marginTop: 4, padding: '9px 11px', borderRadius: T.radiusSm, background: T.layer2, border: `1px solid ${T.warn}` } },
+            h('div', { style: { fontSize: 11.5, color: T.warn, fontWeight: 500 } }, `历史版本 #${ui.revisionPreview.id} · ${ui.revisionPreview.title}`),
+            h('div', { style: { fontSize: 12, color: T.text2, lineHeight: 1.6, whiteSpace: 'pre-wrap', maxHeight: 220, overflowY: 'auto', overflowWrap: 'anywhere' } }, ui.revisionPreview.body)) : null));
+
+      return h('div', { ref: rootRef, 'data-mind-docs-root': true, style: { display: 'flex', flexDirection: 'column', gap: 14, minWidth: 0 } },
+        feedback,
+        narrow
+          ? (ui.editing ? editorPanel : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 14 } }, candidatesBlock, listPanel))
+          : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 14 } },
+            candidatesBlock,
+            h('div', { style: { display: 'grid', gridTemplateColumns: 'minmax(230px, 290px) minmax(0, 1fr)', gap: 14, alignItems: 'start' } }, listPanel, editorPanel)));
     }
 
     function skillStatusTone(status) {
@@ -1378,11 +1441,12 @@ window.__ModuleLoader__.load({
       const openSkill = async (id) => {
         const r = await run({ action: 'skill_get', id }, null);
         if (!r) return;
-        patch({ selectedId: r.id, isNew: false, name: r.name, description: r.description, content: r.content });
+        patch({ selectedId: r.id, isNew: false, name: r.name, description: r.description, content: r.content, forceExportArmed: false, deleteArmed: false });
       };
       const newSkill = () => patch({
         selectedId: null, isNew: true, name: '', description: '',
         content: '## 什么时候用\n\n## 怎么做\n1. ',
+        forceExportArmed: false, deleteArmed: false,
         error: null, notice: '新建技能草稿：保存后还需导出才会写入 ~/.dsh/skills',
       });
       const saveSkill = async () => {
@@ -1415,7 +1479,7 @@ window.__ModuleLoader__.load({
         if (!ui.selectedId) return;
         const r = await run({ action: 'skill_delete', id: ui.selectedId }, (res) => `已删除技能 ${res.name}${res.removedFile ? '（旧文件已备份）' : ''}`);
         if (!r) return;
-        patch({ selectedId: null, isNew: false, name: '', description: '', content: '' });
+        patch({ selectedId: null, isNew: false, name: '', description: '', content: '', forceExportArmed: false, deleteArmed: false });
         onRefresh?.();
       };
       const postSkill = async (postId, name, mount) => {
@@ -1456,9 +1520,20 @@ window.__ModuleLoader__.load({
           disabled: Boolean(ui.busy), onClick: (e) => { if (e?.stopPropagation) e.stopPropagation(); patch({ selectedId: d.id }); run({ action: 'skill_delete', id: d.id }, (res) => `已删除技能 ${res.name}${res.removedFile ? '（旧文件已备份）' : ''}`).then((r) => { if (r) { patch({ selectedId: null, isNew: false, name: '', description: '', content: '' }); onRefresh?.(); } }); },
         }, '删除')));
 
-      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 14 } },
-        ui.error ? h(Banner, { tone: 'danger', role: 'alert' }, ui.error) : null,
-        ui.notice ? h(Banner, { tone: 'success', role: 'status' }, ui.notice) : null,
+      const knownSkillNames = [...new Set([
+        ...meta.builtins.map((x) => x.name),
+        ...meta.drafts.map((d) => d.name),
+        ...externalSkills.map((x) => x.name),
+        ...posts.flatMap((p) => (Array.isArray(p.skills) ? p.skills : [])),
+        ...seats.flatMap((x) => (Array.isArray(x.effectiveSkills) ? x.effectiveSkills : [])),
+        ...seats.flatMap((x) => (Array.isArray(x.skillOverrides) ? x.skillOverrides.map((o) => o.name) : [])),
+      ].filter(Boolean))];
+      const hasFeedback = Boolean(ui.error || ui.notice);
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 14, minWidth: 0 } },
+        h('datalist', { id: 'mind-skill-name-list' }, knownSkillNames.map((n) => h('option', { key: n, value: n }))),
+        hasFeedback ? h('div', { style: { position: 'sticky', top: 0, zIndex: 5, display: 'flex', flexDirection: 'column', gap: 8 } },
+          ui.error ? h(Banner, { tone: 'danger', role: 'alert' }, ui.error) : null,
+          ui.notice ? h(Banner, { tone: 'success', role: 'status' }, ui.notice) : null) : null,
         h(Panel, { title: '内建技能', icon: 'shield', subtitle: '随插件代码注册，每个用户都有；只读，不可改删' },
           h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6 } }, meta.builtins.map((s) => h(Card, {
             key: s.name, style: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', padding: '8px 12px' },
@@ -1529,14 +1604,25 @@ window.__ModuleLoader__.load({
                 h(Button, { variant: 'primary', size: 'sm', icon: 'check', 'data-mind-skill-save': true, disabled: Boolean(ui.busy), onClick: saveSkill }, ui.busy ? '保存中…' : '保存草稿'),
                 h(Button, { variant: 'primary', size: 'sm', icon: 'send', 'data-mind-skill-save-export': true, disabled: Boolean(ui.busy), onClick: saveAndExportSkill }, '保存并导出'),
                 h(Button, { variant: 'secondary', size: 'sm', icon: 'send', 'data-mind-skill-export-current': true, disabled: Boolean(ui.busy) || !ui.selectedId, onClick: () => exportSkill(false) }, '导出到宿主技能目录'),
-                h(Button, { variant: 'ghost', size: 'sm', icon: 'send', 'data-mind-skill-export-force': true, disabled: Boolean(ui.busy) || !ui.selectedId, onClick: () => exportSkill(true) }, '强制导出（覆盖文件）'),
-                h(Button, { variant: 'ghost', size: 'sm', icon: 'x', 'data-mind-skill-delete-current': true, disabled: Boolean(ui.busy) || !ui.selectedId, onClick: deleteSkill }, '删除草稿/技能'))))),
+                h(Button, { variant: 'ghost', size: 'sm', icon: 'send', 'data-mind-skill-export-force': true, disabled: Boolean(ui.busy) || !ui.selectedId, onClick: () => patch({ forceExportArmed: true, deleteArmed: false, error: null }) }, '强制导出（覆盖文件）'),
+                h(Button, { variant: 'ghost', size: 'sm', icon: 'x', 'data-mind-skill-delete-current': true, disabled: Boolean(ui.busy) || !ui.selectedId, onClick: () => patch({ deleteArmed: true, forceExportArmed: false, error: null }) }, '删除草稿/技能')),
+              ui.forceExportArmed && ui.selectedId ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 7, padding: '9px 11px', borderRadius: T.radiusSm, background: T.warnSoft, border: `1px solid ${T.warn}` } },
+                h('div', { style: { fontSize: 12, color: T.text, lineHeight: 1.6 } }, `确认强制覆盖导出 ${ui.name || ''}？已有同名 SKILL.md 会被覆盖（服务端先备份旧文件）。`),
+                h('div', { style: { display: 'flex', gap: 8, alignItems: 'center' } },
+                  h(Button, { variant: 'danger', size: 'sm', 'data-mind-skill-export-force-confirm': true, disabled: Boolean(ui.busy), onClick: () => { exportSkill(true).then(() => patch({ forceExportArmed: false })); } }, '确认覆盖导出'),
+                  h(Button, { variant: 'secondary', size: 'sm', 'data-mind-skill-export-force-cancel': true, disabled: Boolean(ui.busy), onClick: () => patch({ forceExportArmed: false }) }, '取消'))) : null,
+              ui.deleteArmed && ui.selectedId ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 7, padding: '9px 11px', borderRadius: T.radiusSm, background: T.dangerSoft, border: `1px solid ${T.danger}` } },
+                h('div', { style: { fontSize: 12, color: T.text, lineHeight: 1.6 } }, `确认删除技能草稿/技能 ${ui.name || ''}？（导出文件先备份；被岗位引用的删除可能被拒）`),
+                h('div', { style: { display: 'flex', gap: 8, alignItems: 'center' } },
+                  h(Button, { variant: 'danger', size: 'sm', 'data-mind-skill-delete-confirm': true, disabled: Boolean(ui.busy), onClick: () => { deleteSkill(); } }, '确认删除'),
+                  h(Button, { variant: 'secondary', size: 'sm', 'data-mind-skill-delete-cancel': true, disabled: Boolean(ui.busy), onClick: () => patch({ deleteArmed: false }) }, '取消'))) : null))),
 
         h(Panel, { title: '岗位技能装载', icon: 'shield', subtitle: '岗位卡 ## 技能 是默认清单；改动会写回岗位卡并立即重扫，影响该岗位所有未覆盖的席位' },
           h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' } },
-            h('input', { 'data-mind-post-id': true, value: ui.postId, placeholder: '岗位 id', onChange: (e) => patch({ postId: e.target.value }),
+            h('datalist', { id: 'mind-post-id-list' }, posts.map((p) => h('option', { key: p.postId, value: p.postId }))),
+            h('input', { 'data-mind-post-id': true, list: 'mind-post-id-list', value: ui.postId, placeholder: '岗位 id', onChange: (e) => patch({ postId: e.target.value }),
               style: { width: 140, color: T.text, background: T.layer2, border: `1px solid ${T.border2}`, borderRadius: T.radiusSm, padding: '5px 8px', fontFamily: T.mono, fontSize: 12 } }),
-            h('input', { 'data-mind-post-skill': true, value: ui.postSkill, placeholder: '技能 id', onChange: (e) => patch({ postSkill: e.target.value }),
+            h('input', { 'data-mind-post-skill': true, list: 'mind-skill-name-list', value: ui.postSkill, placeholder: '技能 id', onChange: (e) => patch({ postSkill: e.target.value }),
               style: { width: 170, color: T.text, background: T.layer2, border: `1px solid ${T.border2}`, borderRadius: T.radiusSm, padding: '5px 8px', fontFamily: T.mono, fontSize: 12 } }),
             h(Button, { variant: 'primary', size: 'sm', 'data-mind-post-mount': true, disabled: Boolean(ui.busy) || !ui.postId.trim() || !ui.postSkill.trim(), onClick: () => postSkill(ui.postId.trim(), ui.postSkill.trim(), true) }, '装载到岗位'),
             h(Button, { variant: 'secondary', size: 'sm', 'data-mind-post-unmount': true, disabled: Boolean(ui.busy) || !ui.postId.trim() || !ui.postSkill.trim(), onClick: () => postSkill(ui.postId.trim(), ui.postSkill.trim(), false) }, '从岗位卸载')),
@@ -1547,6 +1633,7 @@ window.__ModuleLoader__.load({
             },
             h('span', { style: { fontFamily: T.mono, fontSize: 12, color: T.text, fontWeight: 600 } }, p.postId),
             h(Badge, { tone: p.status === 'ok' ? 'success' : 'danger' }, p.status === 'ok' ? '岗位卡正常' : '岗位卡无效'),
+            h(Button, { variant: 'ghost', size: 'sm', 'data-mind-post-pick': p.postId, 'aria-label': `选择岗位 ${p.postId}`, onClick: () => patch({ postId: p.postId }) }, '选择'),
             (p.skills || []).length === 0 ? h('span', { style: { fontSize: 11.5, color: T.text3 } }, '未引用技能')
               : (p.skills || []).map((s) => h('span', { key: s, style: { display: 'inline-flex', alignItems: 'center', gap: 4, padding: '1px 6px 1px 9px', borderRadius: 999, background: T.brandSoft, color: T.brand, fontSize: 11.5 } },
                 s, h('button', {
@@ -1557,9 +1644,10 @@ window.__ModuleLoader__.load({
 
         h(Panel, { title: '席位技能覆盖', icon: 'people', subtitle: '有效技能 =（岗位技能 ∪ 席位追加）− 席位停用；只影响该席位，不修改岗位卡' },
           h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' } },
-            h('input', { 'data-mind-seat-id': true, value: ui.seatId, placeholder: '席位 id', onChange: (e) => patch({ seatId: e.target.value }),
+            h('datalist', { id: 'mind-seat-id-list' }, seats.map((x) => h('option', { key: x.seatId, value: x.seatId }, `${x.project}/${x.seatId}`))),
+            h('input', { 'data-mind-seat-id': true, list: 'mind-seat-id-list', value: ui.seatId, placeholder: '席位 id', onChange: (e) => patch({ seatId: e.target.value }),
               style: { width: 140, color: T.text, background: T.layer2, border: `1px solid ${T.border2}`, borderRadius: T.radiusSm, padding: '5px 8px', fontFamily: T.mono, fontSize: 12 } }),
-            h('input', { 'data-mind-seat-skill': true, value: ui.seatSkill, placeholder: '技能 id', onChange: (e) => patch({ seatSkill: e.target.value }),
+            h('input', { 'data-mind-seat-skill': true, list: 'mind-skill-name-list', value: ui.seatSkill, placeholder: '技能 id', onChange: (e) => patch({ seatSkill: e.target.value }),
               style: { width: 170, color: T.text, background: T.layer2, border: `1px solid ${T.border2}`, borderRadius: T.radiusSm, padding: '5px 8px', fontFamily: T.mono, fontSize: 12 } }),
             h(Button, { variant: 'primary', size: 'sm', 'data-mind-seat-mount': true, disabled: Boolean(ui.busy) || !ui.seatId.trim() || !ui.seatSkill.trim(), onClick: () => seatSkill(ui.seatId.trim(), ui.seatSkill.trim(), true) }, '为席位装载'),
             h(Button, { variant: 'secondary', size: 'sm', 'data-mind-seat-unmount': true, disabled: Boolean(ui.busy) || !ui.seatId.trim() || !ui.seatSkill.trim(), onClick: () => seatSkill(ui.seatId.trim(), ui.seatSkill.trim(), false) }, '从席位卸载')),
@@ -1570,6 +1658,7 @@ window.__ModuleLoader__.load({
             },
             h('span', { style: { fontFamily: T.mono, fontSize: 12, color: T.text, fontWeight: 600 } }, `${s.project}/${s.seatId}`),
             h('span', { style: { fontSize: 11.5, color: T.text3 } }, `岗位 ${s.post}`),
+            h(Button, { variant: 'ghost', size: 'sm', 'data-mind-seat-pick': s.seatId, 'aria-label': `选择席位 ${s.seatId}`, onClick: () => patch({ seatId: s.seatId }) }, '选择'),
             (s.effectiveSkills || []).length === 0 ? h('span', { style: { fontSize: 11.5, color: T.text3 } }, '当前无有效技能')
               : (s.effectiveSkills || []).map((name) => {
                 const ov = (s.skillOverrides || []).find((o) => o.name === name);
@@ -1612,7 +1701,7 @@ window.__ModuleLoader__.load({
       });
       const [skillsUi, setSkillsUi] = React.useState({
         selectedId: null, isNew: false, name: '', description: '', content: '',
-        postId: '', postSkill: '', seatId: '', seatSkill: '',
+        postId: '', postSkill: '', seatId: '', seatSkill: '', forceExportArmed: false, deleteArmed: false,
         busy: false, error: null, notice: null,
       });
       const alive = React.useRef(true);
@@ -1624,7 +1713,7 @@ window.__ModuleLoader__.load({
         inflight.current = ctl;
         setLoading(true);
         try {
-          const r = await readSnapshot(query || undefined, ctl.signal);
+          const r = await readSnapshot(query || undefined, ctl.signal, { kind: memKind, scope: memScope });
           if (!alive.current || ctl.signal.aborted) return;
           // 两次快照间可能已拒绝又恢复。仅顶部主动刷新成功时换代，不让定时轮询冲掉反馈。
           if (r.ok && manual) {
@@ -1637,7 +1726,7 @@ window.__ModuleLoader__.load({
         } finally {
           if (alive.current && !ctl.signal.aborted) setLoading(false);
         }
-      }, [query]);
+      }, [query, memKind, memScope]);
 
       React.useEffect(() => {
         alive.current = true;
@@ -1685,7 +1774,7 @@ window.__ModuleLoader__.load({
           background: T.bg, color: T.text, fontFamily: T.font, fontSize: 13, lineHeight: 1.5,
         },
       },
-      h('div', { style: { flex: '0 0 auto', padding: '18px 22px 12px', display: 'flex', flexDirection: 'column', gap: 12 } },
+      h('div', { style: { flex: '0 0 auto', padding: '14px 18px 10px', display: 'flex', flexDirection: 'column', gap: 10 } },
         h('header', { style: { display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' } },
           h('div', { style: { display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 } },
             h('div', {
@@ -1697,8 +1786,7 @@ window.__ModuleLoader__.load({
             h('div', { style: { minWidth: 0 } },
               h('h1', { style: { margin: 0, fontSize: 18, lineHeight: '24px', fontWeight: 650, letterSpacing: 0.2, color: T.text } }, '心智看板'),
               h('div', { style: { fontSize: 11.5, color: T.text3, marginTop: 2 } },
-                data ? `schema v${data.schemaVersion} · 更新于 ${ago(data.at)}` : '还没有读到数据',
-                data && ['now', 'discussion', 'people'].includes(tab) ? ` · ${translate('discussion.snapshot')}` : null))),
+                data ? `schema v${data.schemaVersion} · 更新于 ${ago(data.at)}` : '还没有读到数据'))),
           h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, flex: '0 0 auto' } },
             h(Button, { variant: 'secondary', size: 'sm', icon: 'refresh', onClick: () => load(true), disabled: loading }, loading ? '刷新中…' : '刷新'),
             close ? h(Button, { variant: 'ghost', size: 'sm', onClick: close }, '回到对话') : null)),
@@ -1706,7 +1794,8 @@ window.__ModuleLoader__.load({
         data && h('nav', {
           'aria-label': '心智看板',
           style: {
-            display: 'inline-flex', alignSelf: 'flex-start', gap: 3, padding: 4, borderRadius: 11, flexWrap: 'wrap',
+            display: 'flex', alignSelf: 'stretch', gap: 2, padding: 4, borderRadius: 11, flexWrap: 'nowrap',
+            maxWidth: '100%', overflowX: 'auto', scrollbarWidth: 'none', msOverflowStyle: 'none',
             background: T.layer1, border: `1px solid ${T.border}`,
           },
         }, tabs.map(([key, label, icon]) => {
@@ -1715,7 +1804,7 @@ window.__ModuleLoader__.load({
           return h('button', {
             key, type: 'button', 'aria-current': on ? 'page' : undefined, onClick: () => setTab(key),
             style: {
-              display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12.5, padding: '6px 12px', borderRadius: 8,
+              flex: '0 0 auto', display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12, padding: '5px 10px', borderRadius: 8,
               border: '1px solid transparent', cursor: 'pointer', fontFamily: T.font,
               ...(on ? { background: T.layer3, color: T.text, fontWeight: 600, boxShadow: T.shadow }
                 : { background: 'transparent', color: T.text2, fontWeight: 500 }),
@@ -1732,7 +1821,7 @@ window.__ModuleLoader__.load({
         state.status === 'error' ? h(Banner, { tone: 'danger', role: 'alert' }, `读取失败：${state.error}`) : null,
         ((data && data.notices) || []).map((n, i) => h(Banner, { key: `notice-${i}`, tone: 'warn' }, n))),
 
-      h('div', { style: { flex: '1 1 auto', minHeight: 0, overflowY: 'auto', padding: '0 22px 18px' } },
+      h('div', { style: { flex: '1 1 auto', minHeight: 0, overflowY: 'auto', padding: '0 18px 16px' } },
         h('div', { style: { maxWidth: 1120, width: '100%', margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 14 } },
           !data && state.status !== 'error' ? empty('打开后正在读取本机 mind-data…') : null,
           data ? (tab === 'now' ? h(NowTab, {
@@ -1749,6 +1838,7 @@ window.__ModuleLoader__.load({
                 data, query, onSearch: setQuery,
                 kind: memKind, scope: memScope, openId: memOpenId,
                 setKind: setMemKind, setScope: setMemScope, setOpenId: setMemOpenId,
+                sessionId, runBoardAction: props.runBoardAction,
               })
                 : tab === 'people' ? h(PeopleTab, { data })
                   : tab === 'docs' ? h(DocsTab, {
