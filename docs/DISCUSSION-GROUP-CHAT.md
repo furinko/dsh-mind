@@ -47,6 +47,8 @@ Updated: 2026-12-28
 
 ## 4. 宿主会话、事件与防伪造边界（阶段 0.5 真机 spike 已验证）
 
+续聊取最近 30 条未读的他人发言。首次创建或丢弃会话后重建时，取最近 30 条有效发言，包括成员自己的历史答复。指定回复的消息及其直接引用即使已读、超窗或由本人发出，也会按当前项目和序号单独补齐。相同序号只发一次，保留当时署名，正文沿用清洗与长度限制。补读旧消息不会回退游标，系统事件和工单回执不进入对话。
+
 实现集中在 `src/host/group-bridge.js`（所有宿主形状封装在 `src/host/` 内，经 `createGroupBridgeFromHost(host)` 接入；`room.js` 只见领域参数与回调，不见 `ctx`/`agent`/`inbox` 对象）：
 
 - 首回合 `subagents.startActivation({ provider:'spawn', childId, delivery:'caller', prompt:[{type:'text',text}], agentOptions? })`：指定 `childId`，首回合不往 Lead 发 `subagent-settled`；`act.result` 归一为恒 resolve `{ text, stopReason, diagnostic }`（仅作错误兜底，正常正文统一由 `turn/end` 单点写回，绝不双写）。

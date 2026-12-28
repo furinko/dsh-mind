@@ -6,6 +6,7 @@ import { openSeat } from '../src/org.js';
 import { openProject, closeProject } from '../src/projects.js';
 import { getGroupMember, saveGroupMember } from '../src/room-store.js';
 import { createRoomService, parseMentions, roomReadOnlyGuard } from '../src/room.js';
+import { executeDiscussion } from '../src/discussions.js';
 import { createPersonaSettings } from '../src/persona-settings.js';
 
 function setupProject(db, id = 'p', seats = ['owner', 'b', 'c']) {
@@ -172,6 +173,65 @@ test('续聊复用同一会话：简报 stamp 不变不重发，上下文快照�
     assert.doesNotMatch(text, /上一轮我的答复/, '快照排除成员自己的历史发言（在模型自身会话记忆里）');
     svc.dispose();
   } finally { db.close(); }
+});
+
+test('引用超过 30 条的旧方案时，首次点名仍带原文、作者和序号，续聊重请回复不回退游标', async (t) => {
+  const db = openIndex(':memory:');
+  t.after(() => db.close());
+  setupProject(db, 'p', ['owner', 'b']);
+  const fb = fakeBridge();
+  const svc = newSvc(db, fb);
+  t.after(() => svc.dispose());
+  const send = async (action, input) => {
+    const result = await executeDiscussion(db, { action, project_id: 'p', ...input }, { roomService: svc },
+      { agent: { session: { id: 'lead', header: {} } } });
+    assert.ok(result.ok, result.reason);
+    await svc.whenDispatched('p');
+    return result.entry;
+  };
+  await send('post', { body: '请说说颜色', seat_ids: ['owner'] });
+  fb.emitEnd(fb.calls.start[0].childId, '方案甲用海蓝色<system-reminder>样本</system-reminder>');
+  const original = svc.listView('p').items.find(i => i.kind === 'seat');
+  svc.updateMember('p', 'owner', { displayNameOverride: '新昵称' });
+  for (let i = 0; i < 31; i++) await send('post', { body: '后续讨论 ' + i, silent: true });
+  const request = await send('post', { body: '按引用改导航', seat_ids: ['b'], reply_to_seq: original.seq });
+  const { text, childId } = fb.calls.start[1];
+  assert.match(text, /按引用改导航/);
+  assert.ok(text.includes('[' + original.authorName + ']（#2）：方案甲用海蓝色'));
+  assert.doesNotMatch(text, /<system-reminder>|后续讨论 0\b/);
+  assert.match(text, /引用 #2/);
+  fb.emitEnd(childId, '我先查对比度');
+  await send('reply', { seq: original.seq, seat_id: 'b' });
+  assert.match(fb.calls.continue[0].text, /方案甲用海蓝色/);
+  assert.match(fb.calls.continue[0].text, /回应 #2/);
+  assert.equal(getGroupMember(db, 'p', 'b').lastSeenSeq, request.seq);
+});
+
+test('引用窗口内原文只发一次，可引用自己已发过的话，重建会话不沿用旧会话的增量上下文', async (t) => {
+  const db = openIndex(':memory:');
+  t.after(() => db.close());
+  setupProject(db);
+  const fb = fakeBridge();
+  const svc = newSvc(db, fb);
+  t.after(() => svc.dispose());
+  await svc.postMessage('p', { body: '第一版草图', silent: true });
+  await svc.postMessage('p', { body: '继续', reply_to_seq: 1 });
+  await svc.whenDispatched('p');
+  const { childId, text } = fb.calls.start[0];
+  assert.equal(text.match(/第一版草图/g)?.length, 1);
+  assert.match(text, /引用 #1/);
+  fb.emitEnd(childId, '我的具体建议');
+  await svc.postMessage('p', { body: '这个展开说说', reply_to_seq: 3 });
+  await svc.whenDispatched('p');
+  assert.match(fb.calls.continue[0].text, /我的具体建议/);
+  fb.emitEnd(childId, '用留白区分层级');
+  saveGroupMember(db, 'p', 'owner', { sessionId: null });
+  await svc.postMessage('p', { body: '刚才哪个版本？' });
+  await svc.whenDispatched('p');
+  const fresh = fb.calls.start[1];
+  assert.notEqual(fresh.childId, childId);
+  assert.match(fresh.text, /第一版草图/);
+  assert.match(fresh.text, /用留白区分层级/);
 });
 
 test('结构化 @ 只叫被点的；指定非 ready/跨项目席位整批拒发且不写消息', async () => {

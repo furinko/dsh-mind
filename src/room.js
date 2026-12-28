@@ -2,7 +2,7 @@
  * 项目群聊房间领域服务：唯一房间业务实现（GUI 认证路由与兼容 discussion 工具/命令共用）。
  *
  * - 发言正文只在消息行存一份；席位发言由子会话 turn/end 事件自动写回（幂等 dedup_key），模型不调发帖/交卷工具。
- * - 讨论轮始终只读 guard；游标只推进到实际注入的最后一条 seq；上下文只含他人有效发言，不含 pass/错误/系统事件。
+ * - 讨论轮始终只读。续聊增量取他人发言，重建时还原近期对话，指定回复和直接引用单独补齐。
  * - 串行话筒：同房间一次一个席位说话；显式点名首轮保证叫到，AI 互相接力受跳数与同席次数护栏约束。
  */
 import { randomUUID, createHash } from 'node:crypto';
@@ -355,6 +355,40 @@ export function createRoomService({ db, bridge, deps = {} }) {
       .catch((e) => finishFailedTurn(projectId, activeInfo, String(e?.message ?? e)));
   }
 
+  function turnMessages(projectId, seatId, member, sourceSeq) {
+    // 游标只描述旧会话已收到的内容。新会话需要最近的双方发言，包括成员自己的答复。
+    const after = member?.sessionId ? member.lastSeenSeq : 0;
+    const recent = db.prepare(`
+      SELECT seq, body, seat_id, author_name, in_reply_to_seq FROM b_project_discussion
+      WHERE project_id = ? AND seq > ? AND kind IN ('message','discussion')
+        AND (? OR seat_id IS NULL OR seat_id <> ?)
+      ORDER BY seq DESC LIMIT ?
+    `).all(projectId, after, member?.sessionId ? 0 : 1, seatId, CONTEXT_MESSAGES);
+    const bySeq = new Map(recent.map(row => [row.seq, row]));
+    // 只跟一层引用，按房间和序号取原文。即使已读、超窗或本人所写，也要能明确回应。
+    function include(seq) {
+      if (!seq) return null;
+      if (bySeq.has(seq)) return bySeq.get(seq);
+      const row = db.prepare(`
+        SELECT seq, body, seat_id, author_name, in_reply_to_seq FROM b_project_discussion
+        WHERE project_id = ? AND seq = ? AND kind IN ('message','discussion')
+      `).get(projectId, seq);
+      if (row) bySeq.set(seq, row);
+      return row;
+    }
+    const source = include(sourceSeq);
+    const quote = include(source?.in_reply_to_seq);
+    const lines = [...bySeq.values()].sort((a, b) => a.seq - b.seq).map(row => {
+      const author = row.seat_id ? cleanPromptText(row.author_name || row.seat_id, 80) : '用户';
+      return `[${author}]（#${row.seq}）：${cleanPromptText(row.body, CONTEXT_BODY_MAX)}`;
+    });
+    return {
+      lines,
+      focus: source ? `请回应 #${source.seq}${quote ? `（引用 #${quote.seq}）` : ''}。` : '',
+      snapshotLastSeq: Math.max(member?.lastSeenSeq ?? 0, ...bySeq.keys()),
+    };
+  }
+
   async function runDispatch(projectId, activeInfo) {
     const { seatId, sessionId, item, styleSnap } = activeInfo;
     const seat = db.prepare('SELECT seat_id, post_id, roles FROM b_seats WHERE seat_id = ?').get(seatId);
@@ -368,27 +402,15 @@ export function createRoomService({ db, bridge, deps = {} }) {
     const stamp = sha1(brief);
     const needBrief = briefStamps.get(sessionId) !== stamp;
 
-    const styles = stylesForProject(projectId);
-    const rows = db.prepare(`
-      SELECT seq, kind, body, seat_id, author_name FROM b_project_discussion
-      WHERE project_id = ? AND seq > ? AND (kind = 'message' OR kind = 'discussion')
-        AND (seat_id IS NULL OR seat_id <> ?)
-      ORDER BY seq DESC LIMIT ?
-    `).all(projectId, Number(member?.lastSeenSeq ?? 0), seatId, CONTEXT_MESSAGES).reverse();
-
-    const lines = rows.map((r) => {
-      const label = r.seat_id ? (styles.get(r.seat_id)?.displayName || r.author_name || r.seat_id) : '用户';
-      return `[${label}]（#${Number(r.seq)}）：${cleanPromptText(r.body, CONTEXT_BODY_MAX)}`;
-    });
-    const snapshotLastSeq = rows.length ? Number(rows[rows.length - 1].seq) : Number(member?.lastSeenSeq ?? 0);
+    const { lines, focus, snapshotLastSeq } = turnMessages(projectId, seatId, member, item.sourceSeq);
 
     const turnLine = item.closing
       ? `讨论接力已到达上限，请你（${styleSnap.displayName}）用 3–6 句收拢刚才的讨论：已达成的共识、仍未解决的分歧、下一步建议。这一条里绝对不要 @ 任何成员。`
-      : `现在轮到你（${styleSnap.displayName}）发言。没有新内容要补充就只回复 [PASS]。`;
+      : `现在轮到你（${styleSnap.displayName}）发言。${focus}没有新内容要补充就只回复 [PASS]。`;
 
     const parts = [];
     if (needBrief) parts.push(brief);
-    parts.push(lines.length ? `群聊新消息：\n${lines.join('\n')}` : '（目前没有新的他人发言，请接着群里最近的话题说。）');
+    parts.push(lines.length ? `群聊上下文：\n${lines.join('\n')}` : '（目前没有新的他人发言，请接着群里最近的话题说。）');
     parts.push(turnLine);
     const promptText = parts.join('\n\n');
 
@@ -412,7 +434,7 @@ export function createRoomService({ db, bridge, deps = {} }) {
       // 会话被受理后才把 session_id 落库（失败不会留下永远续不上的幽灵 session_id）。
       saveGroupMember(db, projectId, seatId, {
         sessionId: deliveredChildId,
-        lastSeenSeq: Math.max(Number(member?.lastSeenSeq ?? 0), snapshotLastSeq),
+        lastSeenSeq: snapshotLastSeq,
       }, now());
       started.result?.then((res) => {
         if (res && res.stopReason && res.stopReason !== 'completed') {
