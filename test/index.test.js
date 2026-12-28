@@ -3117,8 +3117,11 @@ test('钉住「将来」：目录与续接按任务读域取摘要，其他席�
     assert.equal((await show('t-1')).criteria, '原始判据');
     assert.equal((await show('t-3')).ok, false);
     assert.equal((await resume(child('manager')))[0].id, 't-4');
-    assert.deepEqual(await resume(child('unknown')), []);
-    assert.deepEqual(await resume(child(' worker ')), [], '会话 id 不能去掉字符后匹配另一个绑定');
+    for (const id of ['unknown', ' worker ']) {
+      const denied = await h.tools.get('recall').execute({ mode: 'continue', projectId: 'demo' }, child(id));
+      assert.equal(denied.ok, false, '目录名和去掉字符后的会话 id 都不构成绑定');
+      assert.equal(denied.tasks, undefined);
+    }
     const root = { agent: { session: { id: 'worker', header: { cwd: 'C:/demo' } } } };
     assert.equal((await resume(root))[0].id, 't-4', '已绑席位的根 Lead 仍可读全项目');
   });
@@ -3139,7 +3142,9 @@ test('钉住「将来」：目录与续接按任务读域取摘要，其他席�
     const second = child('worker', 'C:/second-project');
     assert.match(catalog(second), /我的席位\n[^\n]*extra/);
     assert.deepEqual((await resume(second)).map((task) => task.id), ['t-5']);
-    const pin = await h.tools.get('remember').execute(single('仅限首项目的约定', { scope: 'project:demo', pinned: true }), worker);
+    const pinInput = single('仅限首项目的约定', { scope: 'project:demo', pinned: true });
+    assert.equal((await h.tools.get('remember').execute(pinInput, worker)).ok, false);
+    const pin = await h.tools.get('remember').execute(pinInput, child('manager'));
     assert.ok(pin.ok);
     assert.match(catalog(worker), /仅限首项目的约定/);
     assert.doesNotMatch(catalog(second), /仅限首项目的约定/);

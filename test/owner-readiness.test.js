@@ -5,7 +5,7 @@ import { join, dirname } from 'node:path';
 import { createRequire } from 'node:module';
 import { DatabaseSync } from 'node:sqlite';
 import { apply } from '../src/index.js';
-import { seatStatus, markAllSkillRefsStale } from '../src/org.js';
+import { bindSeat, seatStatus, markAllSkillRefsStale } from '../src/org.js';
 import { createTempDir } from './helpers/temp-dir.js';
 
 const project = { project_id: 'fixture', owner_seat_id: 'owner', goal: '隔离验证' };
@@ -155,6 +155,8 @@ test('目录层按当前 Agent 取证：A/B 交替、未核验、子会话、失
   assert.match(x.catalog(b), /缺少技能 `dsh-doc`/);
   assert.equal((await x.owner()).state, 'ready');
   assert.match(x.catalog(b), /缺少技能 `dsh-doc`/);
+  assert.doesNotMatch(x.catalog(child), /fixture|就绪|技能待复验/, '只有目录名时不展示项目席位');
+  bindSeat(x.db, { seat_id: 'owner', sessionId: 'child' });
   assert.match(x.catalog(child), /技能待复验/);
   assert.doesNotMatch(x.catalog({}), /fixture|就绪|技能待复验/, '无项目线索不自动展开席位');
   assert.equal((await x.owner(null)).state, 'pending', '无调用上下文不借上次根视图');

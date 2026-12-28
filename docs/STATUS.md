@@ -8,7 +8,7 @@ Updated: 2026-12-28（记忆/协作模式分离 + 负责人委托调度 + rememb
 
 ```
 分支 main（只保留这一条；合并前的本地状态只用本地标签保存，不入库）
-版本 3.0.0-alpha.1 · 测试全部通过（2026-12-28 群聊设置中心、Lead 会话人设与头像实测 961 条；含 FTS、席位作用域、openIndex 结构证明、备份对账、语义增量补算、看板动作、岗位卡创建、文档修订、技能装载、工作流账本、负责人委托调度、宿主适配器边界、宿主形状深层边界、记忆写入 origin 闸门、remember 批量 schema 与晋升继承、交接长度上限、候选提醒游标、岗位卡重扫串行、测试临时目录生命周期与脚本清理回归、群聊房间/私有卡加载与匹配/持久会话与群聊富文本/复制/内滚/键选 UI）
+版本 3.0.0-alpha.1 · 2026-12-28 全量自动测试 970 项通过，覆盖记忆与文档权限、工单退回、群聊引用和会话重建等场景。
 schema 目标 **v29**（讨论时间线 v15/v16 + 语义通道两列 v17 + 交接契约列 v18 + v19–v23 文档层/档案候选/负信号/访问台账/技能草稿 + v24 检索分词 + v25 文档修订表/席位技能覆盖表 + v26 工作流计划/切片/路由事件三张表 + v27 b_doc_candidates 增加 title/excerpt + v28 `b_group_members`/`b_group_rooms` 两表与讨论表 `author_name`/`meta` 两列 + v29 `b_mind_settings` 用户级 KV 设置表）
 工具面 15 个名字：13 个实装 + 2 个指路空壳
   实装 remember / recall / forget / correct / status / org / intent / discussion / document / promote / report / skill_mine / work_plan
@@ -29,6 +29,8 @@ schema 目标 **v29**（讨论时间线 v15/v16 + 语义通道两列 v17 + 交�
 
 | 切片 | 现在仍起作用的结论 |
 |---|---|
+| 会话权限（2026-12-28） | 记忆和文档遵循[范围规则](scope-policy.md)。未绑定子会话只能读公共记忆和文档。升级、候选与撤回都核实宿主身份、目标和每条来源。非根会话的 `status` 只提供统计和体检摘要。 |
+| 退回与引用（2026-12-28） | 退回旧工单只解除原执行会话仍持有的绑定。群聊会单独补齐指定消息及一层直接引用，重建会话时恢复最近双方发言。隔离测试覆盖了工具入口和发给成员的实际提示文本，未调用真实模型。 |
 | P0 可信底座 | 未知/更高 `user_version` 拒绝加载；`b_intents` 非空时 `rebuild()` 拒绝；**迁移失败会关连接**（2026-12-10 补） |
 | P1a–P1c 项目控制面 | 项目 open/close/reopen、分层验收、owner 不可自审；Lead 在工作流层成立 |
 | P2 写入正确性 | `search_text`/`trust`/`b_vocab` 三条写入路径统一走 `write()`；`FULL_COLUMNS` 是召回契约 |
@@ -51,7 +53,7 @@ schema 目标 **v29**（讨论时间线 v15/v16 + 语义通道两列 v17 + 交�
 | 技能沉淀（v23） | `skill_mine`：lesson/method → SKILL.md 草稿 → 确认后才写 `~/.dsh/skills/`，已存在拒绝覆盖 |
 | 跨 scope 升级（v21） | `promote` 三动作（升级/撤回/不适用）；post 由成员定、project 由 owner、org 仅 Lead；"不适用"是席位级负信号。晋升未填的 `kind`/`title`/`body`/`sourceType`/`evidence`/`ifWrong`/`sourceRef`/`supports`/`pinned` 在来源条目一致时自动继承，多条来源不一致的字段须显式给（由 `write()` 校验拒绝）；工具 `execute` 生产入口升级/撤回/冲突有回归（修复工具 `patch` 漏传 `supports`/`ifWrong` 导致入口必拒）。来源血缘只写 `b_edges` 的 `promotes` 边，不重复写入 `derived_from`（后者是成熟度证据字段，写旧来源 id 会在旧条 superseded 后把新晋升条判成非活跃证据 / `stale_evidence` 并触发体检 `attention`）；调用方显式传 `patch.derivedFrom` 时才写 `derived_from`；晋升后健康保持 `ok` 与 `rollback` 撤回有回归 |
 | 语义通道（v17） | `embed.js` 可选：只认 `MIND_EMBED_ENDPOINT/MODEL`（可选 `MIND_EMBED_KEY` 鉴权），缺省完全走词面；命中与 bm25 用 RRF(k=60) 融合，不配 provider 时零开销。2026-12-15 用仓内种子集 + 本地 512 维中文模型实测（`eval.mjs --vector`，阈值 0.5）：Recall@5 0.882→**0.941**、MRR@10 0.853→**0.912**、paraphrase 6/8→**7/8**，误召回 0.333 不变、串项目 0；阈值 0.4 会把误召回升到 0.667，0.6 起收益消失，故保持 0.5。**向量新鲜度（2026-12-15）**：remember/correct/promote 成功后后台增量补算（`embedItems`）；合并改正文会清空旧向量，provider 等待期间内容再变则不写回过期响应；启动回填 + 每 5 分钟重试失败/遗漏（`createEmbeddingScheduler`）；失败不影响写入、查询退回词面并记日志，`status` 返回 `embedding{enabled,model,active,pending,lastSuccessAt,lastError,...}` 供观测 |
-| 访问台账（v22） | 召回命中留痕（同 item+session 一分钟一次）；`status` 报被多席位看过的条目；`recall cross_seat` 要 reason、只回标题、上限 5 |
+| 访问台账（v22） | 召回命中留痕（同 item+session 一分钟一次）。根 Lead 可通过 `status` 查看台账，使用 `recall cross_seat` 须填 reason，只回标题、上限 5 条。 |
 | 每轮标题层 | `turn-context.js` 只在**有用户原话**时给标题，收窄到当前项目 + org，太短或零命中不注入——与 memory-spec §六「top-20 每轮注入」不是同一件事 |
 | 节点汇报 / 巩固体检 | `report` 只按节点（立项/方案/交卷/验收/阻塞/结项）与待拍板清单，不做日报；`maintain` 装配时只读体检，`scripts/maintain.mjs` 管周期 |
 | 交接契约（v18） | `project_handoff` 可带五段 JSON（决策/假设/未决/风险/影响面），续接读回；同一 `b_projects` 行，不加五列。`recordHandoff` 拒绝超长交接：`summary` ≤300 字、`next_action` ≤200 字（`HANDOFF_SUMMARY_MAX`/`HANDOFF_NEXT_ACTION_MAX`），超限不改旧交接，schema 描述同步写上限 |

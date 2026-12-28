@@ -47,13 +47,18 @@ test('生产入口：status 与看板共享重复记忆体检，不写库，不�
   try {
     await new Promise((resolve) => setTimeout(resolve, 20));
     const before = statSync(file);
-    const status = await h.tools.get('status').execute({}, {});
-    assert.equal(status.health.summary.status, 'attention');
-    assert.equal(status.health.duplicates.count, 1);
-    assert.equal(status.health.duplicates.groups[0].n, 2);
+    for (const caller of [{}, { agent: { session: { id: 'child', header: { origin: 'subagent', cwd: '/repos' } } } }]) {
+      const status = await h.tools.get('status').execute({}, caller);
+      assert.equal(status.health.summary.status, 'attention');
+      assert.equal(status.health.summary.duplicates, 1);
+      assert.doesNotMatch(JSON.stringify(status), /重复部署规则|project:repos/);
+      assert.equal(status.access, undefined);
+    }
 
     const catalog = h.sections.find((section) => section.name === 'mind:catalog').text();
     const lead = await h.tools.get('status').execute({}, { agent: { session: { id: 'lead', header: {} } } });
+    assert.equal(lead.health.duplicates.count, 1);
+    assert.equal(lead.health.duplicates.groups[0].n, 2);
     assert.match(lead.pending, /重复记忆/);
     assert.doesNotMatch(catalog, /重复记忆/);
     assert.doesNotMatch(catalog, /重复部署规则/, '全局告警不附其他项目的记忆标题');

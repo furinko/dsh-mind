@@ -9,6 +9,8 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { apply } from '../src/index.js';
 import { openIndex } from '../src/db.js';
+import { bindSeat, openSeat } from '../src/org.js';
+import { openProject } from '../src/projects.js';
 import { createTempDir } from './helpers/temp-dir.js';
 
 function fakeHost(extraServices = {}) {
@@ -280,11 +282,143 @@ test('同一个跨会话条目不能借更正、退役绕过可读范围', async
   }
 });
 
+const childCaller = (id) => ({ agent: { session: { id, header: { origin: 'subagent', cwd: '/alpha' } } } });
+
+function bootProject(mode) {
+  const path = join(createTempDir('mind-editor-'), 'items.db');
+  const db = openIndex(path);
+  try {
+    openSeat(db, { seat_id: 'owner', post_id: 'pm', project_id: 'alpha' });
+    openSeat(db, { seat_id: 'artist', post_id: 'art', project_id: 'alpha' });
+    openSeat(db, { seat_id: 'other', post_id: 'art', project_id: 'beta' });
+    openProject(db, { project_id: 'alpha', owner_seat_id: 'owner', goal: '完成内部打样' });
+    bindSeat(db, { seat_id: 'owner', sessionId: 'manager' });
+    bindSeat(db, { seat_id: 'artist', sessionId: 'worker' });
+  } finally { db.close(); }
+  return boot({ db: path, mode });
+}
+
+test('未绑定子会话可读公共内容，不能借目录名看项目或改公共记忆与同名文档', async () => {
+  for (const mode of ['full', 'memory']) {
+    const h = bootProject(mode);
+    const child = childCaller('unbound');
+    const run = (tool, args, caller = child) => h.tools.get(tool).execute(args, caller);
+    const shared = await run('remember', single('公共用词规范'), ROOT_LEAD);
+    const project = await run('remember', single('项目专属色板', { scope: 'project:alpha', pinned: true }), ROOT_LEAD);
+    const spec = { op: 'write', title: '公共规程', body: '保留原文' };
+    const doc = await run('document', spec, ROOT_LEAD);
+    assert.ok(shared.id && project.id && doc.id);
+    for (const scope of [undefined, 'org', 'project:alpha']) {
+      assert.equal((await run('remember', single('覆盖公共记忆', { scope, lead: true }))).ok, false);
+      assert.equal((await run('document', { ...spec, scope, body: '越权改写' })).ok, false);
+    }
+    assert.equal((await run('correct', { id: shared.id, ...single('替换公共用词') })).ok, false);
+    assert.equal((await run('forget', { id: shared.id })).ok, false);
+    assert.equal((await run('document', { op: 'read', id: doc.id })).doc.body, spec.body);
+    const read = await run('recall', { ids: [shared.id, project.id] });
+    assert.deepEqual(read.items.map((r) => r.id), [shared.id]);
+    assert.deepEqual(read.denied, [project.id]);
+    assert.deepEqual((await run('recall', { query: '项目专属色板' })).items, []);
+    assert.doesNotMatch(h.sections[0].text(child), /项目专属色板|完成内部打样/);
+  }
+});
+
+test('成员只写自己的席位和岗位，省略范围的更正与退役沿用原条目', async () => {
+  for (const mode of ['full', 'memory']) {
+    const h = bootProject(mode);
+    const run = (tool, args) => h.tools.get(tool).execute(args, childCaller('worker'));
+    const project = await h.tools.get('remember').execute(single('项目交付', { scope: 'project:alpha' }), childCaller('manager'));
+    assert.equal((await run('recall', { ids: [project.id] })).items[0].id, project.id);
+    assert.equal((await run('forget', { id: project.id })).ok, false);
+    assert.equal((await run('correct', { id: project.id, ...single('转入个人', { scope: 'seat:artist' }) })).ok, false);
+    for (const scope of ['org', 'project:alpha', 'post:pm', 'seat:owner', 'seat:beta/artist']) {
+      assert.equal((await run('remember', single('越权写入', { scope }))).ok, false, scope);
+      assert.equal((await run('document', { op: 'write', title: '越权文档', body: '草稿', scope })).ok, false, scope);
+    }
+    const batch = await run('remember', { items: [
+      single('公共用词', { scopeKind: 'org' }), single('岗位流程', { scope: 'post:art' }),
+      single('个人记录', { scope: 'member:artist' }), single('个人清单', { scope: 'seat:alpha/artist' }),
+    ] });
+    assert.deepEqual(batch.results.map((r) => r.ok), [false, true, true, true]);
+    const own = await run('remember', single('默认个人草稿'));
+    const doc = await run('document', { op: 'write', title: '默认个人文档', body: '初稿' });
+    assert.equal((await run('recall', { ids: [own.id] })).items[0].scope, 'seat:alpha/artist');
+    assert.equal((await run('document', { op: 'read', id: doc.id })).doc.scope, 'seat:alpha/artist');
+    assert.equal((await run('correct', { id: own.id, ...single('越权共享', { scope: 'org' }) })).ok, false);
+    const changed = await run('correct', { id: own.id, ...single('个人修订稿') });
+    assert.ok(changed.ok, changed.reason);
+    assert.equal((await run('forget', { id: changed.id })).ok, true);
+  }
+});
+
+test('跨席位查标题只给有理由的根 Lead', async () => {
+  const h = bootProject('full');
+  const { id } = await h.tools.get('remember').execute(single('外组私有记录', { scope: 'seat:beta/other', body: '私有正文' }), ROOT_LEAD);
+  const recall = h.tools.get('recall');
+  const args = { cross_seat: true, ids: [id], reason: '复核范围' };
+  for (const caller of [{}, childCaller('unbound'), childCaller('worker'), childCaller('manager')]) {
+    assert.equal((await recall.execute(args, caller)).ok, false);
+  }
+  assert.equal((await recall.execute({ ...args, reason: '' }, ROOT_LEAD)).ok, false);
+  const result = await recall.execute(args, ROOT_LEAD);
+  assert.equal(result.items[0].title, '外组私有记录');
+  assert.doesNotMatch(JSON.stringify(result), /私有正文/);
+});
+
+test('升级和撤回核实宿主身份、项目负责人和每条来源，不适用只标自己能读的内容', async () => {
+  const h = bootProject('full');
+  const owner = childCaller('manager'), worker = childCaller('worker'), stranger = childCaller('unbound');
+  const save = (title, scope) => h.tools.get('remember').execute(single(title, { scope }), ROOT_LEAD);
+  const a = await save('个人打样经验', 'seat:alpha/artist');
+  const b = await save('另一项目经验', 'seat:beta/other');
+  const run = (caller, args) => h.tools.get('promote').execute(args, caller);
+  const move = { op: 'promote', ids: [a.id], target: 'project:alpha', reason: '本项目通用' };
+  for (const caller of [{}, stranger, owner, worker]) {
+    assert.equal((await run(caller, { ...move, target: 'org', actor: { lead: true } })).ok, false);
+  }
+  assert.equal((await run(worker, move)).ok, false);
+  assert.equal((await run(owner, { ...move, ids: [a.id, b.id], title: '混合来源' })).ok, false);
+  assert.equal((await run(worker, { ...move, ids: [b.id], target: 'post:art' })).ok, false);
+  assert.equal((await run(worker, { op: 'not_applicable', itemId: b.id })).ok, false);
+  const promoted = await run(owner, move);
+  assert.ok(promoted.ok, promoted.reason);
+  assert.equal((await run(worker, { op: 'not_applicable', itemId: promoted.id })).ok, true);
+  const undo = { op: 'rollback', id: promoted.id };
+  for (const caller of [{}, stranger, worker]) assert.equal((await run(caller, undo)).ok, false);
+  assert.deepEqual((await run(owner, undo)).restored, [a.id]);
+  const post = await run(worker, { ...move, target: 'post:art' });
+  assert.ok(post.ok, post.reason);
+  assert.deepEqual((await run(worker, { op: 'rollback', id: post.id })).restored, [a.id]);
+});
+
+test('身份查询报错时不授予 Lead，升级、撤回和写入一律拒绝', async () => {
+  const h = bootProject('full');
+  await h.refreshPosts.initial;
+  const input = single('已核对的项目决定', { scope: 'project:alpha' });
+  const { id } = await h.tools.get('remember').execute(input, ROOT_LEAD);
+  const move = { op: 'promote', ids: [id], target: 'org', reason: '通用' };
+  const promoted = await h.tools.get('promote').execute(move, ROOT_LEAD);
+  assert.ok(promoted.ok, promoted.reason);
+  const other = await h.tools.get('remember').execute(single('另一条项目决定', { scope: 'project:alpha' }), ROOT_LEAD);
+  assert.ok(other.id);
+  const db = new DatabaseSync(h.dbFile);
+  try {
+    db.exec('ALTER TABLE b_projects RENAME TO unavailable_projects');
+    for (const caller of [childCaller('manager'), ROOT_LEAD]) {
+      assert.equal((await h.tools.get('remember').execute(input, caller)).ok, false);
+      assert.equal((await h.tools.get('document').execute({ op: 'write', title: '草案', body: '新文档' }, caller)).ok, false);
+      assert.equal((await h.tools.get('promote').execute({ ...move, ids: [other.id] }, caller)).ok, false);
+      assert.equal((await h.tools.get('promote').execute({ op: 'rollback', id: promoted.id }, caller)).ok, false);
+    }
+    assert.equal(db.prepare("SELECT count(*) n FROM b_items WHERE state='active'").get().n, 2);
+  } finally { db.close(); }
+});
+
 test('单写、批量及更正同样按宿主身份核准目标，拒绝时不合并、不取代', async () => {
   for (const mode of ['full', 'memory']) {
-    const path = join(createTempDir('mind-editor-'), 'items.db');
-    const h = boot({ db: path, mode });
-    const caller = { agent: { session: { id: 'worker', header: { origin: 'subagent', cwd: '/alpha' } } } };
+    const h = bootProject(mode);
+    const path = h.dbFile;
+    const caller = childCaller('manager');
     const remember = h.tools.get('remember');
     const secret = single('另一项目批次规则', { scope: 'project:beta' });
     const other = await remember.execute(secret, ROOT_LEAD);

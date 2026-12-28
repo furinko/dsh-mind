@@ -4,12 +4,12 @@
  * 三条边界：
  * 1. 文档不是断言——它没有 trust / evidence / 反事实，不该按"可信度"排序；
  * 2. 文档不参与"状态机"——改版就是覆盖写，不保留 superseded 链（原文在会话与仓库里）；
- * 3. 文档按 scope 可见性与记忆同一套规则（`viewerScopes`），不另造一套鉴权。
+ * 3. 文档与记忆共用可见范围（`viewerScopes`）和写权限（`canWriteScope`）。
  *
  * @module mind/docs
  */
 import { randomUUID } from 'node:crypto';
-import { indexTerms, parseScope, scopeKey, selectQueryTerms, viewerScopes, withTransaction } from './db.js';
+import { canWriteScope, defaultWriteScope, indexTerms, parseScope, scopeKey, selectQueryTerms, viewerScopes, withTransaction } from './db.js';
 
 const TITLE_MAX = 200;
 
@@ -57,15 +57,15 @@ export function writeDoc(db, input = {}) {
   if (!title) throw new Error('文档标题不能为空');
   if (title.length > TITLE_MAX) throw new Error(`文档标题超过 ${TITLE_MAX} 字`);
   if (!body) throw new Error('文档正文不能为空');
-  const scope = parseScope(input.scope ?? 'org');
+  const scope = parseScope(input.scope ?? defaultWriteScope(input.viewer?.actor));
   // undefined = 调用方没给（覆盖时保留旧来源）；null / 空白字符串 = 显式清空；其余 = 新来源。
   const sourceRef = normalizedSourceRef(input.sourceRef);
   const createOnly = input.createOnly === true;
 
   return withTransaction(db, () => {
-    // 工具调用在查重前就要校验读域，避免同名覆盖不可见文档或泄露冲突信息。
+    // 查重前就校验写权限，避免只读者覆盖同名文档或获知冲突信息。
     const { viewer } = input;
-    if (viewer && !canAccessDoc(db, viewer, scope.kind, scope.id)) {
+    if (viewer && !canWriteScope(viewer.actor, scope)) {
       throw new Error('当前会话不能写入该文档范围');
     }
     const now = input.now ?? Date.now();

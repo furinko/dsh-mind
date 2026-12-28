@@ -4,7 +4,7 @@
 export function callerSessionId(args2) {
   try {
     const value = args2?.agent?.session?.id;
-    return typeof value === 'string' && value ? value : null;
+    return typeof value === 'string' && value.trim() ? value : null;
   } catch {
     return null;
   }

@@ -33,6 +33,8 @@ test('权限：同岗位跨项目由成员自己决定', () => {
 
 test('升级：新建目标 scope 条目，原条目 superseded，并留 promotes 边', () => {
   const db = openIndex(':memory:');
+  seedSeat(db, 'art-1', 'art', 'gameX');
+  seedSeat(db, 'art-2', 'art', 'gameX');
   const a = write(db, base({ title: '存档用 protobuf', scope: 'seat:gameX/art-1' }));
   const b = write(db, base({ title: '存档格式定为 protobuf', scope: 'seat:gameX/art-2' }));
 
@@ -66,6 +68,7 @@ test('升级：没给 reason 直接拒（和 ifWrong 同构）', () => {
 
 test('撤回：提升条目转 retired，原条目恢复 active', () => {
   const db = openIndex(':memory:');
+  seedSeat(db, 'art-1', 'art', 'gameX');
   const a = write(db, base({ title: '存档用 protobuf', scope: 'seat:gameX/art-1' }));
   const p = promote(db, {
     ids: [a.id], target: 'post:art', reason: '同岗位跨项目适用', actor: member,
@@ -73,12 +76,30 @@ test('撤回：提升条目转 retired，原条目恢复 active', () => {
   });
   assert.equal(p.ok, true, p.reason);
 
-  const r = rollbackPromotion(db, { id: p.id, reason: '服务端不适用' });
+  assert.equal(rollbackPromotion(db, { id: p.id }).ok, false);
+  assert.equal(rollbackPromotion(db, { id: p.id, actor: owner }).ok, false, '同岗位的其他人不能恢复我的私有条目');
+  const r = rollbackPromotion(db, { id: p.id, actor: member, reason: '服务端不适用' });
   assert.equal(r.ok, true, r.reason);
   assert.deepEqual(r.restored, [a.id]);
   assert.equal(db.prepare('SELECT state FROM b_items WHERE id = ?').get(a.id).state, 'active');
   assert.equal(db.prepare('SELECT state FROM b_items WHERE id = ?').get(p.id).state, 'retired');
   db.close();
+});
+
+test('升级只收活跃来源，撤回时任一来源已退役就保持所有条目原状', (t) => {
+  const db = openIndex(':memory:');
+  t.after(() => db.close());
+  const a = write(db, base({ title: '初稿口径', scope: 'project:gameX' }));
+  const b = write(db, base({ title: '审核口径', scope: 'project:gameY' }));
+  const move = { ids: [a.id, b.id], target: 'org', actor: lead, reason: '共同要求', patch: { title: '统一口径' } };
+  const result = promote(db, move);
+  assert.ok(result.ok, result.reason);
+  assert.equal(promote(db, move).ok, false);
+  db.prepare("UPDATE b_items SET state='retired' WHERE id=?").run(b.id);
+  assert.equal(rollbackPromotion(db, { id: result.id, actor: lead }).ok, false);
+  const state = db.prepare('SELECT state FROM b_items WHERE id=?');
+  assert.deepEqual([a.id, b.id, result.id].map((id) => state.get(id).state), ['superseded', 'retired', 'active']);
+  assert.equal(db.prepare("SELECT count(*) n FROM b_edges WHERE kind='rolls-back'").get().n, 0);
 });
 
 test('不适用：两个席位标同一类问题 → 进体检报告', () => {
@@ -121,15 +142,17 @@ test('候选：同项目不同席位 → project 目标，只有 owner 看得到
   db.close();
 });
 
-test('候选：同岗位不同项目 → post 目标，成员自己看得到', () => {
+test('候选：同岗位跨项目只给同时持有来源席位的成员和 Lead', () => {
   const db = openIndex(':memory:');
   seedSeat(db, 'art-1', 'art', 'gameX');
   seedSeat(db, 'art-2', 'art', 'gameY');
   write(db, base({ title: '贴图统一放 assets/art', scope: 'seat:art-1' }));
-  write(db, base({ title: '贴图统一放 assets/art 下', scope: 'seat:art-2' }));
+  write(db, base({ title: '贴图统一放 assets/art 下', scope: 'seat:gameY/art-2' }));
 
+  assert.deepEqual(reviewCandidates(db, { actor: member }), []);
+  assert.equal(reviewCandidates(db, { actor: lead }).length, 1);
   const view = reviewCandidates(db, {
-    actor: { seats: [{ seat_id: 'art-1', post_id: 'art', project_id: 'gameX', is_owner: 0 }], lead: false },
+    actor: { seats: [...member.seats, { seat_id: 'art-2', post_id: 'art', project_id: 'gameY' }], lead: false },
   });
   assert.equal(view.length, 1);
   assert.equal(view[0].target, 'post:art');
@@ -236,7 +259,7 @@ test('promote 回归：来源血缘只记 b_edges.promotes，不重复写 derive
     const h = memoryHealth(db);
     assert.equal(h.derivedFrom.invalid.count, 0, '晋升后无指向非活跃来源的坏边');
     assert.equal(h.summary.status, 'ok', '单次晋升不应把记忆健康打成 attention');
-    const rb = rollbackPromotion(db, { id: r.id, reason: '撤回测试' });
+    const rb = rollbackPromotion(db, { id: r.id, actor: lead, reason: '撤回测试' });
     assert.equal(rb.ok, true, rb.reason);
     assert.deepEqual(rb.restored, [a.id]);
   } finally { db.close(); }

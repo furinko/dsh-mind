@@ -9,7 +9,7 @@
 import { mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join as pathJoin } from 'node:path';
 import { homedir } from 'node:os';
-import { openIndex, stats, catalog, scopeKey, parseScope, viewerScopes } from './db.js';
+import { openIndex, stats, catalog, scopeKey, parseScope, canWriteScope, defaultWriteScope } from './db.js';
 import { recall } from './recall.js';
 import { MATURITY_WEIGHT } from './maturity.js';
 import { REMEMBER_FIELDS, SKILLS, SKILL_SOURCE } from './skills.js';
@@ -35,7 +35,7 @@ import { openProject, listProjects, closeProject, reopenProject, listProjectEven
 import { writeDoc, searchDocs, getDoc, docCount } from './docs.js';
 import { createDocTracker, proposeCandidate, listCandidates, markSessionDocumented, textOfEvent, docCandidateNotice } from './doc-candidates.js';
 import { composeCandidateDraft } from './session-digest.js';
-import { actorOf, promote, rollbackPromotion, markNotApplicable, reviewCandidates } from './promote.js';
+import { promote, rollbackPromotion, markNotApplicable, reviewCandidates } from './promote.js';
 import { visibleUserText } from './turn-context.js';
 import { logAccess, accessReport, shapeCrossSeat, CROSS_SEAT_LIMIT } from './access-log.js';
 import { nodeReport, pendingDecisions, NODES } from './report.js';
@@ -172,7 +172,7 @@ function projectOfCwd(cwd) {
 }
 
 /**
- * 默认视角与目录一致：cwd 在绑定项目间消歧，未绑定时才单独定位项目。
+ * 默认视角与目录一致：子会话的 cwd 只在绑定项目间消歧。
  * 续接可指定任一绑定项目，普通检索只取当前项目。
  * 根 Lead 未绑定且没有指定视角时可读全组织。普通会话不能用参数换身份。
  */
@@ -200,12 +200,12 @@ function viewerOf(db, args2, args = {}, { continuation = false, memoryOnly = fal
   if (!isRoot || (memoryOnly && seatMember)) {
     const denied = projects.filter((p) => !allowed.includes(p));
     if (denied.length) {
-      return { error: `当前会话不能读取项目：${denied.join(', ')}；projects 不能越过席位与 cwd 范围` };
+      return { error: `当前会话不能读取项目：${denied.join(', ')}；projects 不能越过当前席位的项目范围` };
     }
   }
   const lead = !seatMember && args.member === undefined && !Array.isArray(args.projects) && isRoot;
   return {
-    member, projects, lead, sessionId,
+    member, projects, lead, sessionId, actor: scope.actor,
     currentProject,
     taskScope: continuation ? scope : null,
   };
@@ -229,7 +229,7 @@ function documentTool(db, tracker) {
         op: { type: 'string', enum: ['write', 'search', 'read', 'candidates'] },
         title: { type: 'string', description: 'write：文档标题（同 scope 下同名即覆盖）' },
         body: { type: 'string', description: 'write：正文（Markdown）' },
-        scope: { type: 'string', description: 'write：org | project:<id> | seat:<id> | post:<id>，默认 org' },
+        scope: { type: 'string', description: 'write：org 仅 Lead | project:<id> 仅负责人或 Lead | seat:<id> 本人 | post:<id> 本岗位。根默认 org，成员默认当前席位' },
         source_ref: { type: 'string', description: 'write：原文位置（仓库路径 / 链接）' },
         id: { type: 'string', description: 'read：文档 id' },
         query: { type: 'string', description: 'search：查询词' },
@@ -374,18 +374,20 @@ function promoteTool(db, env = {}) {
     },
     output: out({ type: 'object' }),
     async execute(args, args2) {
-      const actor = actorOf(db, callerSessionId(args2));
+      const viewer = viewerOf(db, args2);
+      const { actor } = viewer;
+      if (!actor) return { ok: false, reason: viewer.error ?? '需要宿主会话身份' };
       try {
         if (args.op === 'review') return { ok: true, candidates: reviewCandidates(db, { actor }) };
         if (args.op === 'rollback') {
-          const result = rollbackPromotion(db, { id: args.id, reason: args.reason });
+          const result = rollbackPromotion(db, { id: args.id, reason: args.reason, actor });
           if (result.ok) env.embed?.schedule?.(Array.isArray(result.restored) ? result.restored : []);
           return result;
         }
         if (args.op === 'not_applicable') {
           const seatId = actor.seats[0]?.seat_id ?? null;
           if (!seatId) return { ok: false, reason: '未绑定席位的会话不能标「不适用」——它是席位级信号' };
-          return markNotApplicable(db, { itemId: args.itemId, seatId, reason: args.reason });
+          return markNotApplicable(db, { itemId: args.itemId, seatId, reason: args.reason, viewer });
         }
         const result = promote(db, {
           ids: args.ids, target: args.target, reason: args.reason, actor,
@@ -458,23 +460,18 @@ function rememberInputOf(raw, { batch = false } = {}) {
   return input;
 }
 
-// 写入、合并、取代与退役共用读取视角。更正若带新范围，旧条目和目标都须获准。
-function mayWriteMemory(db, exec, { scope, id }) {
-  const viewer = viewerOf(db, exec);
-  if (!viewer.sessionId) return false;
-  let target;
-  try { target = parseScope(scope); } catch { return false; }
-  if (viewer.lead) return true;
-  const scopes = viewerScopes(db, viewer);
-  const allows = ({ kind, id }) => scopes.some((s) => s.kind === kind && s.id === id);
-  if (!allows(target)) return false;
-  if (id === undefined) return true;
+// 更正和退役须能改原条目。只有显式换范围时才另查目标，不能把省略的范围当作 org。
+function mayEditMemory(db, exec, { scope, id }) {
+  const { actor } = viewerOf(db, exec);
+  if (!actor || typeof id !== 'string') return false;
   const source = db.prepare('SELECT scope_kind AS kind, scope_id AS id FROM b_items WHERE id = ?').get(id);
-  return source && allows(source);
+  if (!source || !canWriteScope(actor, source)) return false;
+  try { return scope == null || canWriteScope(actor, parseScope(scope)); } catch { return false; }
 }
 
 function memoryTools(db, env, collaboration) {
   const rejectMemory = new Map();
+  const scopeDescription = 'org（通用偏好，仅 Lead） | project:<项目>（负责人或 Lead） | seat:<项目>/<席位> | post:<岗位>。根默认 org，成员默认本席位，lesson 必填';
   return [
     {
       name: 'recall',
@@ -488,13 +485,13 @@ function memoryTools(db, env, collaboration) {
             mode: { type: 'string', enum: ['search', 'continue'] },
             projectId: { type: 'string', description: '续接目标，默认当前项目' },
             member: { type: 'string', description: '根 Lead 可指定其他成员视角；普通子代理不可换身份' },
-            cross_seat: { type: 'boolean', description: '跨范围只查标题，须填写 reason 并留痕' },
+            cross_seat: { type: 'boolean', description: '仅根 Lead 可跨范围查标题，须填写 reason 并留痕' },
           }),
           need: { type: 'boolean' },
           ids: { type: 'array', items: { type: 'string' }, description: '已知且当前视角可读的条目 id' },
           query: { type: 'string', description: '没看到想要的标题时，换个说法再查' },
           limit: { type: 'number', description: '默认 8，上限 32' },
-          projects: { type: 'array', items: { type: 'string' }, description: '可选项目子集；普通子代理不能越过席位与 cwd 范围' },
+          projects: { type: 'array', items: { type: 'string' }, description: '可选项目子集；普通子代理不能越过绑定项目范围' },
           reason: { type: 'string', description: '召回或跳过的理由' },
         },
       },
@@ -518,9 +515,14 @@ function memoryTools(db, env, collaboration) {
         }
         const viewer = viewerOf(db, args2, args, { continuation: args.mode === 'continue', memoryOnly: !collaboration });
         if (viewer.error) return { ok: false, reason: viewer.error };
+        if (args.cross_seat) {
+          if (!viewer.actor?.lead) return { ok: false, reason: '只有根 Lead 可用 cross_seat' };
+          if (!String(args.reason ?? '').trim()) return { ok: false, reason: 'cross_seat 需要 reason' };
+          if (viewer.taskScope) return { ok: false, reason: 'cross_seat 只用于检索标题' };
+        }
         if (viewer.taskScope) {
           const projectId = String(args.projectId ?? viewer.currentProject ?? '').trim();
-          if (!projectId) return { ok: false, reason: 'continue 需要 projectId，或当前席位/cwd 项目线索' };
+          if (!projectId) return { ok: false, reason: 'continue 需要可访问的项目，请核实席位绑定或指定 projectId' };
           if (!viewer.lead && !viewer.projects.includes(projectId)) {
             return { ok: false, reason: `当前会话不能续接项目 ${projectId}` };
           }
@@ -539,14 +541,7 @@ function memoryTools(db, env, collaboration) {
         if (embedder && args.query && !queryVector) {
           env.log?.('[mind] 查询向量生成失败，本次召回退回词面');
         }
-        // 跨席位：越界不是禁止，但要理由、要留痕。授权面不因它放宽——只是把可见集扩到全部。
-        let scopedViewer = viewer;
-        if (args.cross_seat) {
-          if (!String(args.reason ?? '').trim()) {
-            return { ok: false, reason: 'cross_seat 需要 reason：为什么必须越界查' };
-          }
-          scopedViewer = { ...viewer, lead: true, projects: [] };
-        }
+        const scopedViewer = args.cross_seat ? { ...viewer, lead: true, projects: [] } : viewer;
         const result = recall(db, {
           ids: args.ids,
           query: args.query,
@@ -568,10 +563,9 @@ function memoryTools(db, env, collaboration) {
         }
         return {
           ok: true, mode: 'search', ...result,
-          // 跨席位只回标题：正文要看得按 id 再取一次
           ...(args.cross_seat ? {
             items: shapeCrossSeat(result.items),
-            note: '跨席位查询只回标题；正文请按 id 再 recall',
+            note: '跨席位查询只回标题，正文仍按当前视角核验权限',
           } : {}),
           ...(args.reason ? { reason: args.reason } : {}),
         };
@@ -597,7 +591,7 @@ function memoryTools(db, env, collaboration) {
               + '填不出这一句，说明这条大概率不重要，那就别记。',
           },
           sourceRef: { type: 'string', description: '定位：文件路径 / 命令 / URL' },
-          scope: { type: 'string', description: 'org（通用偏好写 org） | project:<项目> | seat:<项目>/<席位> | post:<岗位>（lesson 必填）' },
+          scope: { type: 'string', description: scopeDescription },
           owner: { type: 'string' },
           pinned: {
             type: 'boolean',
@@ -630,7 +624,7 @@ function memoryTools(db, env, collaboration) {
                 evidence: { type: 'string', description: '逐字原文 ≤50 字，长定位放 sourceRef（必填）' },
                 ifWrong: { type: 'string', description: '反事实（必填）：这条若是错的，哪个具体行为会不同' },
                 sourceRef: { type: 'string' },
-                scope: { type: 'string', description: 'org（通用偏好写 org） | project:<项目> | seat:<项目>/<席位> | post:<岗位>；lesson 必填' },
+                scope: { type: 'string', description: scopeDescription },
                 scopeKind: { type: 'string', description: 'org | project | seat（旧叫法）' },
                 scopeId: { type: 'string' },
                 pinned: { type: 'boolean', description: '同单条：用户明确说"别忘"时才给 true' },
@@ -655,9 +649,18 @@ function memoryTools(db, env, collaboration) {
         },
       }),
       async execute(args, exec) {
-        const save = (input) => mayWriteMemory(db, exec, input)
-          ? write(db, input)
-          : { ok: false, action: 'rejected', reason: '无法核实会话或目标范围不可写' };
+        const { actor } = viewerOf(db, exec);
+        const save = (input) => {
+          const denied = { ok: false, action: 'rejected', reason: '无法核实会话或目标范围不可写' };
+          if (!actor) return denied;
+          if (input && typeof input === 'object' && input.scope == null && input.kind !== 'lesson') {
+            input.scope = defaultWriteScope(actor);
+          }
+          try {
+            if (!canWriteScope(actor, parseScope(input?.scope))) return denied;
+          } catch { return denied; }
+          return write(db, input);
+        };
         if (Array.isArray(args.items)) {
           const result = writeBatch(args.items, save, rejectMemory);
           env.embed?.schedule?.(result.results.filter((r) => r.ok).map((r) => r.id));
@@ -675,7 +678,7 @@ function memoryTools(db, env, collaboration) {
       parameters: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] },
       output: out({ type: 'object', properties: { ok: { type: 'boolean' } } }),
       async execute(args, exec) {
-        if (typeof args.id !== 'string' || !mayWriteMemory(db, exec, args)) return { ok: false, reason: '条目不存在或不在当前范围' };
+        if (!mayEditMemory(db, exec, args)) return { ok: false, reason: '条目不存在或不在当前可写范围' };
         return setState(db, args.id, 'retired');
       },
     },
@@ -706,7 +709,7 @@ function memoryTools(db, env, collaboration) {
       },
       output: out({ type: 'object', properties: { ok: { type: 'boolean' }, id: { type: 'string' } } }),
       async execute(args, exec) {
-        if (typeof args.id !== 'string' || !mayWriteMemory(db, exec, args)) return { ok: false, reason: '条目不存在或不在当前范围' };
+        if (!mayEditMemory(db, exec, args)) return { ok: false, reason: '条目不存在或不在当前可写范围' };
         const { id, ...patch } = args;
         const result = supersede(db, id, pickToolFields(patch));
         if (result.ok) env.embed?.schedule?.([result.id]);
@@ -726,7 +729,7 @@ function collaborationTools(db, indexPath, env, host, commissions) {
   return [
     {
       name: 'status',
-      description: '自检：存量、分布、索引健康、重复、争议与实际打开的库文件。根会话还可查看待验收和无主记录。',
+      description: '自检记忆存量与健康摘要。根 Lead 还可查看范围分布、重复条目、待验收项与访问台账。',
       parameters: { type: 'object', properties: {} },
       output: out({ type: 'object', properties: { items: { type: 'number' }, embedding: { type: 'object' } } }),
       async execute(args, args2) {
@@ -735,10 +738,12 @@ function collaborationTools(db, indexPath, env, host, commissions) {
         // `callerSession` = 工具执行时能看到的调用方会话；null 表示这一路拿不到（不猜）。
         // 只从第二参 `args2.agent.session.id` 取，不做任何身份候选探测。
         const callerSession = callerSessionId(args2);
+        const summary = { ok: true, ...stats(db), db: indexPath, callerSession };
+        const health = memoryHealth(db);
+        // 体检明细包含全库重复标题、条目 id 和会话记录，不能借自检绕过 recall 的读域。
+        if (!callerIsRoot(args2)) return { ...summary, health: { summary: health.summary } };
         return {
-          ok: true, ...stats(db), catalog: catalog(db), db: indexPath, callerSession,
-          health: memoryHealth(db),
-          ...(callerIsRoot(args2) && { pending: renderPending(db) }),
+          ...summary, catalog: catalog(db), health, pending: renderPending(db),
           // 访问台账：被多个席位看过的条目，是升级/降级最硬的证据
           access: accessReport(db),
           // 语义通道当前进程状态：启用/模型/缺向量条数/最近错误（不落库）
@@ -1605,13 +1610,11 @@ function registerMind(host, db, indexPath, embeddingScheduler, mode, signal, lif
       //   firstKeys=[agent, scope, signal, modelSelection, toolSet]）。所以这一层**能说"我的"**。
       //   取不到就按"未绑定"渲染，**不许抛**——它每轮都跑，抛一次就把用户整轮主干弄崩。
       text: (context) => {
-        let sessionId = null;
-        try { sessionId = context?.agent?.session?.id ?? null; } catch { sessionId = null; }
+        const sessionId = callerSessionId(context);
         try {
           const live = collaboration && host.hasSkills();
-          const header = context?.agent?.session?.header;
-          const isRoot = Boolean(sessionId && header && header.origin !== 'subagent');
-          const projectHint = projectOfCwd(header?.cwd);
+          const isRoot = callerIsRoot(context);
+          const projectHint = projectOfCwd(callerCwd(context));
           let docNotice = '';
           if (sessionId) {
             try {

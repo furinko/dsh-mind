@@ -10,51 +10,44 @@
  *
  * @module mind/promote
  */
-import { randomUUID } from 'node:crypto';
-import { bigrams, parseScope, scopeKey } from './db.js';
+import { bigrams, canWriteScope, parseScope, scopeKey, seatScopeIds, viewerScopes, withTransaction } from './db.js';
 import { write } from './memory.js';
-
-/**
- * 会话 → 席位身份（可能绑多个；取 owner 优先的那个）。
- *
- * @param {import('node:sqlite').DatabaseSync} db
- * @param {string|null} sessionId
- * @returns {{seats:Array<object>, lead:boolean}}
- */
-export function actorOf(db, sessionId) {
-  if (!sessionId) return { seats: [], lead: false };
-  try {
-    const seats = db.prepare(`
-      SELECT seat_id, post_id, project_id, is_owner FROM b_seats
-      WHERE session_id = ? AND state = 'active'
-    `).all(sessionId);
-    return { seats, lead: seats.length === 0 };
-  } catch {
-    return { seats: [], lead: true };
-  }
-}
 
 /** 这个 actor 能不能往 target 升级。返回 null 表示可以，否则返回拒绝理由。 */
 export function checkAuthority(actor, target) {
   if (!actor || !Array.isArray(actor.seats)) return '缺少调用方身份';
-  if (actor.lead) return null;                      // 根会话 = Lead，全可写
   const { kind, id } = target;
+  if (!['post', 'project', 'org'].includes(kind)) return `未知的升级目标：${scopeKey(kind, id)}`;
+  if (canWriteScope(actor, target)) return null;
   if (kind === 'org') return 'org 级只有 Lead / 用户能升';
-  if (kind === 'post') {
-    return actor.seats.some((s) => s.post_id === id) ? null : `只有 ${id} 岗位的成员能升到 post:${id}`;
+  if (kind === 'post') return `只有 ${id} 岗位的成员能升到 post:${id}`;
+  return `只有项目 ${id} 的 owner 能升到 project:${id}（成员可以提出，但由 owner 决定）`;
+}
+
+function activeSeats(db) {
+  const index = new Map();
+  for (const seat of db.prepare("SELECT seat_id, post_id, project_id FROM b_seats WHERE state = 'active'").all()) {
+    for (const id of seatScopeIds(seat)) index.set(id, seat);
   }
-  if (kind === 'project') {
-    const owner = actor.seats.some((s) => s.project_id === id && Number(s.is_owner) === 1);
-    return owner ? null : `只有项目 ${id} 的 owner 能升到 project:${id}（成员可以提出，但由 owner 决定）`;
-  }
-  return `未知的升级目标：${scopeKey(kind, id)}`;
+  return index;
+}
+
+// 目标已授权后，逐条核实来源。负责人能处理本项目席位的升级，岗位成员只能提交自己的经验。
+function canMoveSource(actor, target, row, seats) {
+  if (actor.lead === true) return true;
+  if (row.scope_kind !== 'seat') return false;
+  const seat = seats.get(row.scope_id);
+  if (!seat) return false;
+  if (target.kind === 'project') return seat.project_id === target.id;
+  return target.kind === 'post' && seat.post_id === target.id
+    && actor.seats.some((s) => s.seat_id === seat.seat_id);
 }
 
 /**
  * 把若干条升级成目标 scope 的一条。
  *
  * @param {import('node:sqlite').DatabaseSync} db
- * @param {{ids:string[], target:string, evidence:string, actor:object, patch:object, now?:number}} input
+ * @param {{ids:string[], target:string, reason:string, actor:object, patch?:object, now?:number}} input
  */
 export function promote(db, { ids, target, reason: why, actor, patch = {}, now = Date.now() }) {
   if (!Array.isArray(ids) || ids.length === 0) return { ok: false, reason: '至少给一条 ids' };
@@ -70,10 +63,34 @@ export function promote(db, { ids, target, reason: why, actor, patch = {}, now =
   const denied = checkAuthority(actor, scope);
   if (denied) return { ok: false, reason: denied };
 
-  const olds = ids.map((id) => db.prepare('SELECT * FROM b_items WHERE id = ?').get(id));
-  const missing = ids.filter((id, i) => !olds[i]);
-  if (missing.length) return { ok: false, reason: `条目不存在：${missing.join(', ')}` };
+  return withTransaction(db, () => {
+    const get = db.prepare("SELECT * FROM b_items WHERE id = ? AND state = 'active'");
+    const olds = ids.map((id) => get.get(id));
+    const seats = activeSeats(db);
+    if (olds.some((row) => !row || !canMoveSource(actor, scope, row, seats))) {
+      return { ok: false, reason: '来源不存在、已失效或无权升级' };
+    }
+    const res = write(db, {
+      ...inheritFields(olds, patch),
+      skipDedup: true,
+      scope: target,
+      derivedFrom: patch.derivedFrom ?? [],
+    });
+    if (!res.ok) return res;
+    const mark = db.prepare("UPDATE b_items SET state = 'superseded', updated_at = ? WHERE id = ?");
+    const edge = db.prepare(`
+      INSERT INTO b_edges(from_id, to_id, kind, weight) VALUES(?,?,'promotes',1.0)
+      ON CONFLICT(from_id, to_id, kind) DO UPDATE SET weight = 1.0
+    `);
+    for (const id of ids) {
+      mark.run(now, id);
+      edge.run(id, res.id);
+    }
+    return { ok: true, id: res.id, scope: scopeKey(scope.kind, scope.id), superseded: ids };
+  });
+}
 
+function inheritFields(olds, patch) {
   const INHERIT_COLUMNS = {
     kind: 'kind', title: 'title', body: 'body', sourceType: 'source_type',
     evidence: 'evidence', ifWrong: 'if_wrong', sourceRef: 'source_ref',
@@ -93,33 +110,7 @@ export function promote(db, { ids, target, reason: why, actor, patch = {}, now =
     merged.pinned = Boolean(olds[0].pinned);
   }
 
-  db.exec('BEGIN');
-  try {
-    const res = write(db, {
-      ...merged,
-      skipDedup: true,
-      scope: target,
-      derivedFrom: merged.derivedFrom ?? [],
-    });
-    if (!res.ok) {
-      db.exec('ROLLBACK');
-      return res;
-    }
-    const mark = db.prepare("UPDATE b_items SET state = 'superseded', updated_at = ? WHERE id = ?");
-    const edge = db.prepare(`
-      INSERT INTO b_edges(from_id, to_id, kind, weight) VALUES(?,?,'promotes',1.0)
-      ON CONFLICT(from_id, to_id, kind) DO UPDATE SET weight = 1.0
-    `);
-    for (const id of ids) {
-      mark.run(now, id);
-      edge.run(id, res.id);
-    }
-    db.exec('COMMIT');
-    return { ok: true, id: res.id, scope: scopeKey(scope.kind, scope.id), superseded: ids };
-  } catch (e) {
-    try { db.exec('ROLLBACK'); } catch { /* 保留原始异常 */ }
-    throw e;
-  }
+  return merged;
 }
 
 /**
@@ -127,15 +118,19 @@ export function promote(db, { ids, target, reason: why, actor, patch = {}, now =
  *
  * **原条目从来没被删**，所以这是"恢复"而不是"重建"。
  */
-export function rollbackPromotion(db, { id, reason, now = Date.now() } = {}) {
-  const item = db.prepare('SELECT id, state FROM b_items WHERE id = ?').get(id);
-  if (!item) return { ok: false, reason: `条目不存在：${id}` };
-  if (item.state !== 'active') return { ok: false, reason: `条目 ${id} 当前状态是 ${item.state}，只有 active 能撤回` };
-  const origins = db.prepare("SELECT from_id FROM b_edges WHERE to_id = ? AND kind = 'promotes'").all(id).map((r) => r.from_id);
-  if (origins.length === 0) return { ok: false, reason: `${id} 不是一次升级的结果（没有 promotes 边）` };
-
-  db.exec('BEGIN');
-  try {
+export function rollbackPromotion(db, { id, reason, actor, now = Date.now() } = {}) {
+  return withTransaction(db, () => {
+    const target = db.prepare("SELECT scope_kind AS kind, scope_id AS id FROM b_items WHERE id = ? AND state = 'active'").get(id);
+    if (!target || checkAuthority(actor, target)) return { ok: false, reason: '升级结果不存在、已失效或无权撤回' };
+    const sources = db.prepare(`
+      SELECT i.id, i.scope_kind, i.scope_id, i.state FROM b_edges e
+      LEFT JOIN b_items i ON i.id = e.from_id WHERE e.to_id = ? AND e.kind = 'promotes'
+    `).all(id);
+    const seats = activeSeats(db);
+    if (!sources.length || sources.some((row) => row.state !== 'superseded' || !canMoveSource(actor, target, row, seats))) {
+      return { ok: false, reason: '升级来源缺失、状态已变或无权恢复' };
+    }
+    const origins = sources.map((row) => row.id);
     db.prepare("UPDATE b_items SET state = 'retired', updated_at = ? WHERE id = ?").run(now, id);
     const restore = db.prepare("UPDATE b_items SET state = 'active', updated_at = ? WHERE id = ?");
     const edge = db.prepare(`
@@ -146,21 +141,19 @@ export function rollbackPromotion(db, { id, reason, now = Date.now() } = {}) {
       restore.run(now, origin);
       edge.run(id, origin);
     }
-    db.exec('COMMIT');
     return { ok: true, id, restored: origins, reason: String(reason ?? '') };
-  } catch (e) {
-    try { db.exec('ROLLBACK'); } catch { /* 保留原始异常 */ }
-    throw e;
-  }
+  });
 }
 
 /**
  * 消费方标「这条不适用于我」——不改条目状态，只记一笔负信号。
  */
-export function markNotApplicable(db, { itemId, seatId, reason, now = Date.now() } = {}) {
+export function markNotApplicable(db, { itemId, seatId, reason, viewer, now = Date.now() } = {}) {
   if (!itemId || !seatId) return { ok: false, reason: '需要 itemId 与 seatId' };
-  const item = db.prepare('SELECT id FROM b_items WHERE id = ?').get(itemId);
-  if (!item) return { ok: false, reason: `条目不存在：${itemId}` };
+  const item = db.prepare("SELECT scope_kind, scope_id FROM b_items WHERE id = ? AND state = 'active'").get(itemId);
+  if (!item || (viewer && !viewerScopes(db, viewer).some((s) => s.kind === item.scope_kind && s.id === item.scope_id))) {
+    return { ok: false, reason: '条目不存在或不可见' };
+  }
   db.prepare(`
     INSERT INTO b_not_applicable (item_id, seat_id, reason, at) VALUES(?,?,?,?)
     ON CONFLICT(item_id, seat_id) DO UPDATE SET reason = excluded.reason, at = excluded.at
@@ -209,12 +202,7 @@ export function reviewCandidates(db, { actor, minSim = 0.5, limit = 10 } = {}) {
       AND scope_kind IN ('seat','project','post')
   `).all();
 
-  const seatInfo = new Map();
-  try {
-    for (const s of db.prepare('SELECT seat_id, post_id, project_id FROM b_seats WHERE state = ?').all('active')) {
-      seatInfo.set(s.seat_id, { post: s.post_id, project: s.project_id });
-    }
-  } catch { /* 没有席位表就当无候选 */ }
+  const seatInfo = activeSeats(db);
 
   const sets = rows.map((r) => grams(r.title));
   const used = new Set();
@@ -241,14 +229,15 @@ export function reviewCandidates(db, { actor, minSim = 0.5, limit = 10 } = {}) {
     if (items.every((x) => x.scope_kind === 'seat')) {
       const seats = items.map((x) => seatInfo.get(x.scope_id)).filter(Boolean);
       if (seats.length === items.length) {
-        const posts = new Set(seats.map((s) => s.post));
-        const projects = new Set(seats.map((s) => s.project));
+        const posts = new Set(seats.map((s) => s.post_id));
+        const projects = new Set(seats.map((s) => s.project_id));
         if (posts.size === 1 && projects.size > 1) target = { kind: 'post', id: [...posts][0] };
         else if (projects.size === 1 && scopes.size > 1) target = { kind: 'project', id: [...projects][0] };
       }
     }
     if (!target) continue;
     if (checkAuthority(actor, target) !== null) continue;   // 看不到自己没权升的候选
+    if (!items.every((row) => canMoveSource(actor, target, row, seatInfo))) continue;
 
     out.push({
       target: scopeKey(target.kind, target.id),

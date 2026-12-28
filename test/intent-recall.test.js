@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { apply } from '../src/index.js';
 import { openIndex } from '../src/db.js';
 import { write } from '../src/memory.js';
-import { openSeat } from '../src/org.js';
+import { bindSeat, openSeat } from '../src/org.js';
 import { openProject } from '../src/projects.js';
 import { openIntent } from '../src/intents.js';
 import { createTempDir } from './helpers/temp-dir.js';
@@ -95,6 +95,15 @@ test('生产入口：确定性续接与受约束 recall，不再注册词面预�
     assert.equal((await docs.execute({ op: 'read', id: doc.id }, rootArgs)).doc.body, '待补充');
     const local = { op: 'write', scope: 'project:repos', title: '清单', body: '初稿' };
     assert.equal((await docs.execute(local, {})).ok, false);
+    assert.equal((await docs.execute(local, childArgs)).ok, false);
+    assert.equal((await recall.execute({ mode: 'continue' }, childArgs)).ok, false);
+    assert.deepEqual((await recall.execute({ ids: [progress.id] }, childArgs)).denied, [progress.id]);
+    const bindings = openIndex(file);
+    try {
+      bindSeat(bindings, { seat_id: 'owner', sessionId: 'child' });
+      openSeat(bindings, { seat_id: 'operator', post_id: 'plugin-eng', project_id: 'repos' });
+      bindSeat(bindings, { seat_id: 'operator', sessionId: 'operator-session' });
+    } finally { bindings.close(); }
     const added = await docs.execute(local, childArgs);
     assert.equal(added.action, 'added');
     assert.equal((await docs.execute({ ...local, body: '修订' }, childArgs)).action, 'updated');
@@ -102,7 +111,7 @@ test('生产入口：确定性续接与受约束 recall，不再注册词面预�
     try {
       assert.deepEqual(check.prepare('SELECT doc_id, replaced_by FROM b_doc_revisions').all()
         .map(r => [r.doc_id, r.replaced_by]), [[added.id, 'child']]);
-      assert.equal(check.prepare('SELECT owner FROM b_docs WHERE id = ?').get(added.id).owner, 'child');
+      assert.equal(check.prepare('SELECT owner FROM b_docs WHERE id = ?').get(added.id).owner, 'owner');
     } finally { check.close(); }
     const context = await recall.execute({ mode: 'continue', reason: '继续当前项目' }, rootArgs);
     assert.equal(context.ok, true, context.reason);
@@ -110,8 +119,9 @@ test('生产入口：确定性续接与受约束 recall，不再注册词面预�
     assert.deepEqual(context.tasks.map((task) => task.id), [intent.id]);
     assert.equal(context.memory.find((item) => item.id === progress.id).body, '下一步接入权限');
 
-    const childContext = await recall.execute({ mode: 'continue' }, childArgs);
-    assert.deepEqual(childContext.tasks, [], '未绑子代理不能借 continue 读项目任务');
+    const operator = { agent: { session: { id: 'operator-session', header: { origin: 'subagent' } } } };
+    const childContext = await recall.execute({ mode: 'continue' }, operator);
+    assert.deepEqual(childContext.tasks, [], '普通成员看不到未指派给自己的任务');
     assert.ok(childContext.memory.some((item) => item.id === progress.id));
 
     assert.equal((await recall.execute({ need: false }, childArgs)).skipped, true);

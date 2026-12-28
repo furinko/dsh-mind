@@ -386,7 +386,8 @@ test('M1-f 静态不变式：remember/correct 经唯一白名单 helper 收敛�
   assert.ok(rememberBlock.length > 0);
   assert.doesNotMatch(rememberBlock, /\bwrite\s*\(\s*db\s*,\s*args\b/, 'remember 单条不得把 args 直接传给 write');
   assert.match(rememberBlock, /\bsave\s*\(\s*rememberInputOf\(args\)\s*\)/);
-  assert.match(rememberBlock, /\bmayWriteMemory\(db, exec, input\)\s*\?\s*write\(db, input\)/);
+  assert.match(rememberBlock, /const \{ actor \} = viewerOf\(db, exec\)/);
+  assert.match(rememberBlock, /if \(!canWriteScope\(actor, parseScope\(input\?\.scope\)\)\) return denied;[\s\S]*?return write\(db, input\)/);
 
   const correctBlock = code.slice(code.indexOf("name: 'correct'"), code.indexOf("name: 'status'"));
   assert.ok(correctBlock.length > 0);

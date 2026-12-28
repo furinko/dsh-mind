@@ -84,8 +84,8 @@ test('共享工作区优先使用已绑定项目，标题与偏好一致且不�
   assert.match(bound, /可能相关[\s\S]*光栅缓存按帧清空/);
   assert.doesNotMatch(bound, /另组|个人笔记/);
   const other = sessionBlock(db, { ...options, sessionId: 'unbound' });
-  assert.match(other, /另组实现/);
-  assert.doesNotMatch(other, /使用逐帧回放|按帧清空|个人笔记/);
+  assert.doesNotMatch(other, /另组|使用逐帧回放|按帧清空|个人笔记/);
+  assert.match(sessionBlock(db, { ...options, sessionId: 'root', isRoot: true }), /另组实现/);
 });
 
 test('标题层：没有查询词就不注入（不给按时间排列的标题）', () => {

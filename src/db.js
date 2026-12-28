@@ -2018,6 +2018,30 @@ export function advanceWatermark(db, sessionId, seq) {
   progressStatements(db).advance.run(sessionId, seq);
 }
 
+/** 与可见集共用同一组席位键。只接受实际登记的项目和历史短名。 */
+export function seatScopeIds(seat) {
+  const canonical = seat.seat_id.includes('/') ? seat.seat_id : `${seat.project_id}/${seat.seat_id}`;
+  return [canonical, seatIdOf(seat.seat_id)];
+}
+
+/** 新条目或文档省略范围时，普通成员默认写当前席位。根会话保留 org 默认值。 */
+export function defaultWriteScope(actor) {
+  const seat = actor?.seats[0];
+  return seat && !actor.lead ? scopeKey('seat', seatScopeIds(seat)[0]) : 'org';
+}
+
+/** 写权限只认宿主身份与活跃绑定，不能从可见集、目录名或工具参数推导。 */
+export function canWriteScope(actor, { kind, id }) {
+  if (!actor || !Array.isArray(actor.seats)) return false;
+  if (actor.lead === true) return true;
+  return actor.seats.some((seat) => {
+    if (kind === 'project') return seat.project_id === id && Number(seat.is_owner) === 1;
+    if (kind === 'post') return seat.post_id === id;
+    if (kind === 'seat') return seatScopeIds(seat).includes(id);
+    return false;
+  });
+}
+
 /**
  * 席位可见的 scope 集合（**唯一一处构造**）。
  *
@@ -2066,10 +2090,7 @@ export function viewerScopes(db, viewer) {
     );
     const seat = findSeat.get(member) ?? findSeat.get(rawSeatId);
     if (seat) {
-      const canonical = seat.seat_id.includes('/') ? seat.seat_id : `${seat.project_id}/${seat.seat_id}`;
-      const legacy = seatIdOf(seat.seat_id);
-      add('seat', canonical);
-      add('seat', legacy);
+      for (const id of seatScopeIds(seat)) add('seat', id);
       if (seat.post_id) add('post', seat.post_id);
     } else {
       // 未知席位保留调用方给出的范围，让查询如实查不到，而不是猜一个项目前缀。
