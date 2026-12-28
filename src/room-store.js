@@ -37,6 +37,11 @@ CREATE TABLE IF NOT EXISTS b_group_rooms (
 
 export function ensureRoomTables(db) {
   db.exec(DDL_GROUP_MEMBERS);
+  // 早期 v28/v29 同名表没有模型覆盖列，CREATE IF NOT EXISTS 不会更新已有表。
+  const columns = db.prepare('PRAGMA table_info(b_group_members)').all();
+  if (!columns.some(column => column.name === 'model_override')) {
+    db.exec('ALTER TABLE b_group_members ADD COLUMN model_override TEXT');
+  }
   db.exec(DDL_GROUP_ROOMS);
 }
 

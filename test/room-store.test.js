@@ -373,6 +373,33 @@ test('群成员 modelOverride 存对象或 null 并校验 provider/model 必填'
 });
 
 
+test('早期群成员表缺 model_override 时升级或重开均可保留会话、游标和成员设置', () => {
+  for (const version of [28, 29]) {
+    const file = join(createTempDir('mind-room-model-column-'), 'idx.db');
+    let db = openIndex(file);
+    let original;
+    try {
+      original = saveGroupMember(db, 'p', 's', {
+        sessionId: 'existing', lastSeenSeq: 17, displayNameOverride: '席位甲', enabled: false,
+      }, 123);
+      db.exec('ALTER TABLE b_group_members DROP COLUMN model_override');
+      db.exec('PRAGMA user_version = ' + version);
+    } finally { db.close(); }
+    const modelOverride = { provider: 'provider', model: 'test' };
+    db = openIndex(file);
+    try {
+      assertCurrentStructure(db);
+      assert.deepEqual(getGroupMember(db, 'p', 's'), original);
+      assert.deepEqual(saveGroupMember(db, 'p', 's', { modelOverride }, 456).modelOverride, modelOverride);
+    } finally { db.close(); }
+    db = openIndex(file);
+    try {
+      assert.deepEqual(getGroupMember(db, 'p', 's'), { ...original, modelOverride, updatedAt: 456 });
+      assert.equal(db.prepare("SELECT count(*) AS n FROM pragma_table_info('b_group_members') WHERE name='model_override'").get().n, 1);
+    } finally { db.close(); }
+  }
+});
+
 test('v28 → v29 迁移：只新增 b_mind_settings 空表、user_version 推到当前版本，其余数据原样保留', () => {
   const dir = createTempDir('mind-room-v28-');
   const file = join(dir, 'idx.db');
