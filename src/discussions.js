@@ -1,6 +1,6 @@
 /**
- * Project 讨论的共享操作实现。agent 工具与 Host 用户命令都调用 executeDiscussion，
- * 不在 UI、HTTP 路由或工具里各写一份 SQL/权限判断。
+ * Project 讨论的共享操作实现。agent 工具、认证看板动作路由（board-actions）与 Host 用户命令
+ * 都调用 executeDiscussion，不在 UI、HTTP 路由或工具里各写一份 SQL/权限判断。
  */
 import { callerIsRoot, callerSessionId } from './host/caller.js';
 import { liveReadiness, projectProblem, seatProblem } from './org.js';
@@ -197,7 +197,7 @@ async function dispatchReplyToSeat(db, { projectId, anchor, seatId, source, inpu
         criteria: [
           `只读回复项目 ${projectId} 的讨论 #${anchor}，原文：`,
           source.body,
-          '只依据原文和必要的只读检查给出一条简洁、有依据的讨论回复。除任务要求的 org bind 与 intent submit 外，不得修改文件、写记忆、派发其他任务或执行任何写操作。',
+          '只依据原文和必要的只读检查给出一条简洁、有依据的讨论回复。本轮只以席位身份只读参与讨论，即使你是项目 owner 也不行使其验收/拒收权限。除任务要求的 org bind 与 intent submit 外，不得修改文件、写记忆、派发其他任务或执行任何写操作。',
           '完成后把回复正文作为 result 通过 intent submit 交回；不要手工向讨论区发消息，系统会把交卷自动投影成唯一 receipt。',
         ].join('\n'),
         projectId,
@@ -238,6 +238,9 @@ async function dispatchReplyToSeat(db, { projectId, anchor, seatId, source, inpu
     seatId,
     callerSession: sessionId,
     callerIsLead: true,
+    provider: input.provider,
+    model: input.model,
+    reasoningEffort: input.reasoning_effort,
     readiness: env.readiness,
     checkDispatch: () => env.checkDispatch?.(args2),
     delegate: (payload) => {

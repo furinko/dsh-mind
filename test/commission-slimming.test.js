@@ -5,7 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { apply } from '../src/index.js';
 import { createTempDir } from './helpers/temp-dir.js';
 
-const ROOT_NAMES = ['discussion', 'report', 'skill_mine', 'work_plan'];
+const ROOT_NAMES = ['report', 'skill_mine', 'work_plan'];
 const ROOT_AGENT = { session: { id: 'lead', header: { cwd: 'D:/fixture-work' } } };
 
 const LONG_CRITERIA = '全局硬约束：离线可复验、禁止联网、只用内置库。' + '详细接口与边界条款须逐条满足。'.repeat(30);
@@ -108,16 +108,15 @@ async function fixture(t, { withInclude = true } = {}) {
   return stateObj;
 }
 
-test('【生产入口】rootOnly 仅含 work_plan/discussion/report/skill_mine：根可见、子代理与无 header 会话不可见，promote 等仍普通注册', async (t) => {
+test('【生产入口】rootOnly 仅含 work_plan/report/skill_mine：根可见、子代理与无 header 会话不可见，discussion 等仍普通注册', async (t) => {
   const h = await fixture(t, { withInclude: true });
-  assert.equal(h.registries.length, 4, 'include 只应收到 4 个 rootOnly 工具');
-  assert.equal(h.registered.size, 11, '普通 register 剩 11 个工具');
+  assert.equal(h.registries.length, 3, 'include 只应收到 3 个 rootOnly 工具');
+  assert.equal(h.registered.size, 12, '普通 register 含 discussion 共 12 个工具');
   assert.equal(h.registered.has('work_plan'), false);
-  assert.equal(h.registered.has('discussion'), false);
   assert.equal(h.registered.has('report'), false);
   assert.equal(h.registered.has('skill_mine'), false);
 
-  for (const keep of ['promote', 'intent', 'org', 'recall', 'remember', 'document', 'correct', 'forget', 'status', 'artifact', 'delegate']) {
+  for (const keep of ['discussion', 'promote', 'intent', 'org', 'recall', 'remember', 'document', 'correct', 'forget', 'status', 'artifact', 'delegate']) {
     assert.equal(h.registered.has(keep), true, `${keep} 必须留在子代理可见的普通注册列表里`);
   }
 
@@ -136,14 +135,14 @@ test('【生产入口】rootOnly 仅含 work_plan/discussion/report/skill_mine�
     }
   }
 
-  // 根会话照常能调用这四个工具的业务逻辑（不是只藏起来但根也用不了）。
+  // 根会话照常能调用这些工具的业务逻辑（不是只藏起来但根也用不了）。
   assert.equal((await h.registered.get('intent').execute({ action: 'list', project_id: 'p' }, h.ctx('lead'))).ok, true);
   const listResult = h.registries.flatMap((r) => r.getAll(ROOT_AGENT));
   const byName = Object.fromEntries(listResult.map((tool) => [tool.name, tool]));
   assert.equal((await byName.report.execute({ op: 'pending' }, h.ctx('lead'))).ok, true);
   assert.equal((await byName.skill_mine.execute({ op: 'list' }, h.ctx('lead'))).ok, true);
   assert.equal((await byName.work_plan.execute({ action: 'list' }, h.ctx('lead'))).ok, true);
-  assert.equal((await byName.discussion.execute({ action: 'list', project_id: 'p' }, h.ctx('lead'))).ok, true);
+  assert.equal((await h.registered.get('discussion').execute({ action: 'list', project_id: 'p' }, h.ctx('lead'))).ok, true);
 
   // 无 include 的旧宿主回退：15 个全部走普通 register，不丢工具。
   const fallback = await fixture(t, { withInclude: false });

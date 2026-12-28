@@ -531,6 +531,35 @@ test('host-p2 isSessionLive：缺服务/无 get/任一抛错均 undefined；存�
   assert.ok(gets.every((name) => name === 'agents'));
 });
 
+test('host-p2 childBusy：运行中或 inbox 非空为 true，空闲且无待处理或无活 Agent 为 false，异常/缺服务 undefined', () => {
+  for (const bad of [undefined, null, {}, { get() { throw new Error('boom'); } }]) {
+    const host = createHostAdapter({ get: () => bad });
+    assert.equal(host.childBusy('s-1'), undefined);
+  }
+  assert.equal(createHostAdapter({ get: () => ({ get: () => ({}) }) }).childBusy(''), undefined);
+
+  const map = new Map([
+    ['running', { status: 'running', inbox: { nextTurn: [], nextStep: [] } }],
+    ['queued', { status: 'idle', inbox: { nextTurn: [{ id: 'm1' }], nextStep: [] } }],
+    ['step-queued', { status: 'idle', inbox: { nextTurn: [], nextStep: [{ id: 'm2' }] } }],
+    ['idle', { status: 'idle', inbox: { nextTurn: [], nextStep: [] } }],
+  ]);
+  let selfOk = true;
+  const agents = {
+    get(id) { if (this !== agents) selfOk = false; return map.get(id); },
+  };
+  const services = { agents };
+  const host = createHostAdapter({ get: (n) => services[n] });
+  assert.equal(host.childBusy('running'), true);
+  assert.equal(host.childBusy('queued'), true);
+  assert.equal(host.childBusy('step-queued'), true);
+  assert.equal(host.childBusy('idle'), false);
+  assert.equal(host.childBusy('gone'), false);
+  assert.equal(selfOk, true, 'agents.get 调用保留 agents 作为 this');
+  services.agents = undefined;
+  assert.equal(host.childBusy('idle'), undefined, '服务消失即时反映，不缓存');
+});
+
 test('host-p2 listAgents：缺服务/非函数/list 抛错返回 []；正常原样返回同一数组并保留 this；动态不缓存', () => {
   const broken = [
     undefined,
@@ -938,7 +967,7 @@ test('host-p2 log：缺 logger 不抛；有 logger 原样转发并保留 this；
   assert.doesNotThrow(() => guarded.log.warn('z'));
 });
 
-test('host-p2/P3 createHostAdapter：只暴露 18 个最小能力成员，不泄漏 raw ctx / get', () => {
+test('host-p2/P3 createHostAdapter：只暴露 19 个最小能力成员，不泄漏 raw ctx / get', () => {
   const ctx = {
     get() { return undefined; },
     logger: { info() {}, warn() {} },
@@ -946,12 +975,12 @@ test('host-p2/P3 createHostAdapter：只暴露 18 个最小能力成员，不泄
   };
   const host = createHostAdapter(ctx);
   assert.deepEqual(Object.keys(host).sort(), [
-    'agentEffect', 'effect', 'getService', 'hasSkills', 'inject', 'installAgentGuard',
+    'agentEffect', 'childBusy', 'effect', 'getService', 'hasSkills', 'inject', 'installAgentGuard',
     'invokeSubagent', 'isSessionLive', 'listAgents', 'log', 'on', 'pendingInboxMessages',
     'registerCommands', 'registerPromptSections', 'registerRoutes', 'registerSkills',
     'registerTools', 'withdrawInboxMessage',
   ]);
-  assert.equal(Object.keys(host).length, 18);
+  assert.equal(Object.keys(host).length, 19);
   assert.deepEqual(Object.keys(host.log).sort(), ['info', 'warn']);
   assert.equal(host.ctx, undefined);
   assert.equal(host.get, undefined);

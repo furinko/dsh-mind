@@ -529,6 +529,34 @@ test('多选：同一席位重复请求（existing 未派发）不算失败，�
   assert.doesNotMatch(status, /已派发到/, '幂等返回不得谎报成新派发');
 });
 
+test('回复已有 dispatch 的同一讨论（existing 复用旧 seq）不把本地完整卡片覆盖成空白', async () => {
+  const existingDispatch = {
+    seq: 5, kind: 'dispatch', projectId: 'repos', body: '请求 art-p1 只读回复讨论 #1',
+    createdAt: clock - 60_000, seatId: 'art-p1', intentId: 't-existing', intentState: 'delegated', attempt: 1,
+  };
+  const handler = (input) => {
+    if (input.action === 'list') {
+      // 增量 after=5 时服务端不再回 seq=5：客户端绝不能靠本地残缺对象覆盖后再指望增量拉回来。
+      return listOk(input.after > 0 ? [] : [discussion(1), existingDispatch]);
+    }
+    if (input.action === 'reply') {
+      return {
+        ok: true, multi: true, projectId: 'repos', seatIds: input.seat_ids,
+        results: input.seat_ids.map((seatId) => ({ seatId, ok: true, existing: true, dispatched: false, dispatchSeq: 5, attempt: 1, state: 'delegated' })),
+        created: 0,
+      };
+    }
+    return { ok: false, reason: '未预期的动作' };
+  };
+  const board = await openDiscussion({ handler });
+  assert.match(board.host.textContent, /请求 art-p1 只读回复讨论 #1/);
+  replyButtons(board.host)[0].click();
+  await tick();
+  assert.match(statusText(board.host), /已派发过/, 'existing 幂等提示照常显示');
+  assert.match(board.host.textContent, /请求 art-p1 只读回复讨论 #1/, '复用旧 seq 的 dispatch 卡片正文不能被覆盖成空白');
+  assert.doesNotMatch(board.host.textContent, /\b—\s*$/m);
+});
+
 test('字典：宿主 t 未收录词条（原样返回 key）时用本地字典兜底，界面不露出 key', async () => {
   // 宿主 t 只认识 sent 一个词条；其余原样返回 key，模拟宿主词表落后于插件。
   const hostT = (key) => (key === 'discussion.sent' ? '讨论已发送。' : key);

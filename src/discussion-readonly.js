@@ -9,7 +9,7 @@ export function discussionIntentFromMessage(message) {
   return match?.[1] ?? null;
 }
 
-const READ_TOOLS = new Set(['read', 'read_image', 'glob', 'grep']);
+const READ_TOOLS = new Set(['read', 'read_image', 'glob', 'grep', 'skill']);
 
 /**
  * 所有工具（含 scoped/PTC）都经过 guard；只有只读工具与讨论回复必需的两个受控写动作放行。

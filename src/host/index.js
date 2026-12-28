@@ -47,6 +47,7 @@ const DEFAULT_SKILL_SOURCE = 'runtime';
  *   hasSkills: () => boolean,
  *   invokeSubagent: (payload: any, options?: any) => Promise<{ok:boolean, value?:any, error?:string}>,
  *   isSessionLive: (sessionId: string) => boolean|undefined,
+ *   childBusy: (sessionId: string) => boolean|undefined,
  *   listAgents: () => any[],
  *   log: {info:(msg:string)=>void, warn:(msg:string)=>void},
  * }}
@@ -431,6 +432,24 @@ export function createHostAdapter(ctx) {
       try {
         if (!agents || typeof agents.get !== 'function') return undefined;
         return agents.get(sessionId) ? true : false;
+      } catch {
+        return undefined;
+      }
+    },
+
+    /**
+     * 子会话是否仍在忙（运行中或 inbox 有待处理消息）。无活 Agent 返回 false（冷/已停），
+     * 无 agents 服务/读取异常返回 undefined（未知，调用方必须按不可重派处理）。
+     */
+    childBusy(sessionId) {
+      if (typeof sessionId !== 'string' || !sessionId) return undefined;
+      const agents = softGet('agents');
+      try {
+        if (!agents || typeof agents.get !== 'function') return undefined;
+        const agent = agents.get(sessionId);
+        if (!agent) return false;
+        const pending = (agent.inbox?.nextTurn?.length ?? 0) + (agent.inbox?.nextStep?.length ?? 0);
+        return agent.status !== 'idle' || pending > 0;
       } catch {
         return undefined;
       }

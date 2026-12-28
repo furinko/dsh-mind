@@ -18,8 +18,8 @@ Updated: 2026-12-08
 ## 单一操作与权限
 
 - `src/discussions.js` 的 `executeDiscussion()` 是 `list / post / reply` 的唯一业务实现。
-- agent 调 `discussion` 工具；Web GUI 通过 `remote.commands.execute()` 调 `/mind-discussion` Host 命令；两者进入同一函数。
-- GUI 不新增 HTTP 写路由。既有 `/mind-board/snapshot` 仍只有 GET/HEAD 的只读看板，讨论正文也不经这条无鉴权路由输出。
+- agent 调 `discussion` 工具；**2026-12-28 起 Web GUI 改走认证 `POST /mind-board/action`**（`discussion_list / discussion_post / discussion_reply` 映射进 `executeDiscussion`，请求带在线根会话 `session_id` 用于权限与派生 Agent 身份）；`/mind-discussion` Host 命令保留为外部/兼容薄壳。三者进入同一函数，GUI 不再经 `remote.commands.execute` 产生 `command/run/done` 日志。
+- `/mind-board/action` 为 `auth: 'required'` + owner 校验的认证路由；既有 `/mind-board/snapshot` 仍只有 GET/HEAD 的只读看板，讨论正文也不经这条快照路由输出。
 - 根 Lead 可按项目读取、发送和请求回复；普通子代理只能读取当前活跃绑定席位所属项目，不能以 `post` 冒充 Lead，也不能以 `reply` 绕过 Lead-only 的 `delegateIntent`。
 - `reply` 只接受同一项目、active 且 `seatStatus().ready === true` 的席位。跨项目、归档、非 ready 或无宿主身份的调用均拒绝。
 
@@ -41,7 +41,7 @@ Updated: 2026-12-08
 
 官方 `subagent` 工具不接受 toolFilter，因此不能只靠 criteria 宣称只读。`agent/inbox/inserted` 在首条任务入队时提供确切 `agent + message`；插件从正式首联文本取得 intent id，并核对真实 dispatch 链接后，只给该 child 安装 monotonic `tools.guard()`。
 
-guard 放行 `read / read_image / glob / grep`、必要的 `org bind/list`、`intent submit/show/list/team_links` 和 `discussion list`；其余工具（含 `write / edit / remember / pwsh / run_code`）均拒绝。`org`/`intent` 的既有身份与状态机仍是第二道权限校验。普通子代理不匹配 dispatch，不安装 guard。生产入口用例覆盖首条任务接线、允许/拒绝矩阵与普通 child 反例；P6 兼容用例另证明普通输入不会恢复词面预注入。
+guard 放行 `read / read_image / glob / grep / skill`（技能加载为只读）、必要的 `org bind/list`、`intent submit/show/list/team_links` 和 `discussion list`；其余工具（含 `write / edit / remember / pwsh / run_code`）均拒绝。`org`/`intent` 的既有身份与状态机仍是第二道权限校验。普通子代理不匹配 dispatch，不安装 guard。生产入口用例覆盖首条任务接线、允许/拒绝矩阵与普通 child 反例；P6 兼容用例另证明普通输入不会恢复词面预注入。
 
 ## 已执行验证
 
@@ -146,7 +146,7 @@ guard 放行 `read / read_image / glob / grep`、必要的 `org bind/list`、`in
 - 只列**本项目**的 `ready` 席位；首帧默认勾上第一个 ready 席位（至少一个）。
 - 用户主动全部取消后保持「空选」状态，**不自动回填**；此时每条 discussion 的「请求只读回复」按钮禁用，不能派发。
 - 按钮文案按全部选中席位显示：`请求只读回复 · dev-p1, ops-p1`。
-- 提交时**统一发 `seat_ids`**（`action: 'reply', project_id, seq, seat_ids: [...]`），**绝不同时发 `seat_id`** —— 服务端两者互斥。调用仍经 `remote.commands.execute → /mind-discussion`，**没有新增 HTTP 写路由**。
+- 提交时**统一发 `seat_ids`**（`action: 'reply', project_id, seq, seat_ids: [...]`），**绝不同时发 `seat_id`** —— 服务端两者互斥。调用在 P9c 当时经 `remote.commands.execute → /mind-discussion`（**2026-12-28 起已改走认证 `POST /mind-board/action`**，见上文「单一操作与权限」）。
 - 逐席位结果：全成功 → 状态行显示「已派发到 A, B」；部分失败 → 失败席位在 `role="alert"` 里点名（`A（原因）、B（原因） 个席位派发失败`），**不显示派发成功**，成功的席位 dispatch 照常进时间线；整批被拒（`ok=false` 且无 `results`）→ 显示服务端 `reason`。
 - **Lead 复验收尾（45e3ec2 之后）**：字典缺省翻译器原先只查字典、不处理 `{name}`，宿主若不做替换通知会露出 `{seats}` 原文——现缺省分支自己替换；同一讨论对已派过席位的重复请求（`existing=true / dispatched=false`）原会落进「已派发到」谎报，现单独提示「已派发过，未重复发送」。两条各被一次变异咬红后还原复绿，全量 **450/450**。
 - **Lead 二次收尾（71f736b 之后）**：宿主 `t(key, params)` 对未收录词条原样返回 key 时，界面会露出 `discussion.xxx`；现命中即用宿主返回，未命中原样返回 key 时交给本地字典兜底（同时补上英文/中文 `{name}` 替换）。测试桩改为模拟“宿主词表落后于插件”这条真实路径，该回归被一次变异咬红后还原复绿。

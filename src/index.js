@@ -28,7 +28,7 @@ import { sessionBlock, renderPending, skillEpoch, markAllSkillRefsStale, noteSki
 import { boardSkillView, catalogSkillResults, forgetSkillScope, hasSkillSnapshot, requiresSkillScope, skillView } from './host/skill-view.js';
 import { createCommissions } from './commissions.js';
 import { bindDelivery, bindOrder } from './commission-scope.js';
-import { openIntent, closeIntent, reopenIntent, setIntentBlocked,
+import { openIntent, closeIntent, reopenIntent, requeueIntent, setIntentBlocked,
   getIntent, listIntents, delegateIntent, authorizeIntentRead, rollbackDelegatedIntent, INTENT_STATES } from './intents.js';
 import { openProject, listProjects, closeProject, reopenProject, listProjectEvents, recordHandoff, HANDOFF_SUMMARY_MAX, HANDOFF_NEXT_ACTION_MAX } from './projects.js';
 import { writeDoc, searchDocs, getDoc, docCount } from './docs.js';
@@ -1078,20 +1078,23 @@ function collaborationTools(db, indexPath, env, host, commissions) {
     {
       name: 'intent',
       description: '项目工作单（席位与交卷）。list/show 不查 work_plan 计划账本。来源不明先核实原操作，勿凭单边查询补建。open/delegate/submit；Lead 可 close 全部合法状态，项目 owner 可验收/拒收本项目成员提交；'
-        + 'rejected 后由 Lead reopen；block/unblock 记控制面阻塞；team_link/team_links 只登记一对多 Team 引用；'
+        + 'rejected 后由 Lead reopen；停稳的 delegated 可由 Lead requeue 退回 open 再 delegate（可换模型）；block/unblock 记控制面阻塞；team_link/team_links 只登记一对多 Team 引用；'
         + 'show 返回判据、当前交卷与全部 attempts。多席位用 commission 授权项目负责人，自动建计划和分工单。负责人 schedule 调度、rework 定向返工，独立实测通过后 submit 总单，Lead 终审。',
       parameters: {
         type: 'object',
         properties: {
           action: {
             type: 'string',
-            enum: ['commission', 'schedule', 'rework', 'open', 'delegate', 'submit', 'close', 'reopen', 'block', 'unblock',
+            enum: ['commission', 'schedule', 'rework', 'open', 'delegate', 'submit', 'close', 'reopen', 'requeue', 'block', 'unblock',
               'team_link', 'team_links', 'show', 'list'],
           },
           title: { type: 'string', description: 'open 用：一行说清要做什么' },
           criteria: { type: 'string', description: 'open 用，必填：怎样算完成（写不出就不许开）' },
           project_id: { type: 'string', description: 'list 按项目筛选；open 可指定 active 项目，delegate 校验或继承席位项目' },
           seat_id: { type: 'string', description: 'delegate 用：派给哪个席位（须已 open 且未归档）' },
+          provider: { type: 'string', description: 'delegate 可选：子代理 LLM provider id；须与 model 一起给，受宿主路由白名单约束' },
+          model: { type: 'string', description: 'delegate 可选：provider 下的模型 id；须与 provider 一起给' },
+          reasoning_effort: { type: 'string', description: 'delegate 可选：推理档位 id；须与 provider、model 一起给' },
           seat_ids: { type: 'array', items: { type: 'string' }, description: 'commission 带 project_id、title、criteria、作者名单和 reviewer，负责人由项目确定' },
           reviewer: { type: 'string', description: '独立验收席位' },
           review_id: { type: 'string', description: 'rework 和负责人 submit 须带最新复验单号' },
@@ -1169,6 +1172,9 @@ function collaborationTools(db, indexPath, env, host, commissions) {
                 // 父会话与根 Lead 身份只从第二参读：args 里传的不采信
                 callerSession: caller.callerSessionId,
                 callerIsLead: caller.callerIsLead,
+                provider: a.provider,
+                model: a.model,
+                reasoningEffort: a.reasoning_effort,
                 readiness: caller.callerIsLead ? await liveReadiness(db, env, args2, { intentId: a.id, seatIds: [a.seat_id] }) : undefined,
                 ...env.delivery(args2),
               }),
@@ -1197,6 +1203,18 @@ function collaborationTools(db, indexPath, env, host, commissions) {
             };
           } catch (e) {
             return errorReceipt('reopen', a.id, e.message);
+          }
+        }
+        if (a.action === 'requeue') {
+          try {
+            return {
+              action: 'requeue',
+              ...requeueIntent(db, {
+                id: a.id, callerIsLead: caller.callerIsLead, childBusy: (sid) => host.childBusy(sid),
+              }),
+            };
+          } catch (e) {
+            return errorReceipt('requeue', a.id, e.message);
           }
         }
         if (a.action === 'block' || a.action === 'unblock') {
@@ -1432,14 +1450,15 @@ function registerMind(host, db, indexPath, embeddingScheduler, mode, signal) {
     }),
   };
   const commissions = collaboration ? createCommissions(db, env) : null;
-  // 仅根会话可见的 4 个工具：work_plan、discussion、report、skill_mine。
-  // report 定位就是 Lead 汇报、discussion 的 post/reply 本就限根 Lead、skill_mine 面向 Lead 沉淀草稿。
+  // 仅根会话可见的 3 个工具：work_plan、report、skill_mine。
+  // discussion 走普通注册：post/reply 本就限根 Lead，list 需向绑定本项目的活跃席位开放，
+  // 业务权限由 executeDiscussion 的 access() 统一判定，与讨论只读 guard 保持一致。
   // promote 必须留给子代理：not_applicable（未绑席位不可调）、post 升级与 project 升级都依赖成员/owner 席位身份。
   host.registerTools([
     ...memoryTools(db, env, collaboration),
     documentTool(db, docTracker),
     ...(collaboration ? collaborationTools(db, indexPath, env, host, commissions) : []),
-  ], { rootOnly: ['work_plan', 'discussion', 'report', 'skill_mine'] });
+  ], { rootOnly: ['work_plan', 'report', 'skill_mine'] });
   const refreshPosts = collaboration ? registerCollaboration(host, db, env) : null;
 
   // 自产技能（能力库）：登记进宿主的 skills 服务，不是自己建一套技能目录。
@@ -1467,6 +1486,14 @@ function registerMind(host, db, indexPath, embeddingScheduler, mode, signal) {
       isSessionLive: (id) => host.isSessionLive(id),
       // 会话只用来选技能视图，绝不替换 webServer 认证出的操作者。
       skillViewFor: id => boardSkillView(env, id),
+      discussionEnv: {
+        hasSkills: env.hasSkills,
+        checkDispatch: env.checkDispatch,
+        invokeSubagent: env.invokeSubagent,
+        delivery: env.delivery,
+        childBusy: (sid) => host.childBusy(sid),
+        log: env.log,
+      },
     });
     if (r.registered) log.info(`[mind] 看板路由 ${BOARD_PATH}`);
     else if (r.reason) log.warn(`[mind] 看板未启用：${r.reason}`);
@@ -1670,6 +1697,30 @@ function registerMind(host, db, indexPath, embeddingScheduler, mode, signal) {
         }
       }
     } catch { /* 候选只是提醒，不许影响主路径 */ }
+    // 子会话运行期模型/宿主错误（额度、限流等）导致未交卷时，把结构化错误类别写进 last_error，
+    // 避免工单无声卡在 delegated 只剩 stale 计数。只记 code 与 HTTP status，不落可能含敏感响应体的原文；
+    // 不改 state（重试恢复后仍能正常交卷，submit 成功会清掉 last_error）。
+    if (collaboration && event?.type === 'turn/end' && event?.data?.reason?.kind === 'error') {
+      try {
+        const sid = session?.header?.id ?? session?.id;
+        if (sid) {
+          const task = db.prepare(
+            "SELECT id FROM b_intents WHERE child_session_id = ? AND state = 'delegated' ORDER BY last_activity_at DESC LIMIT 1",
+          ).get(sid);
+          if (task) {
+            const err = event.data.reason.error ?? {};
+            const parts = [
+              err.code != null && err.code !== '' ? `code=${String(err.code)}` : null,
+              err.status != null ? `HTTP ${String(err.status)}` : null,
+            ].filter(Boolean);
+            const reason = `执行子会话异常终止（${parts.length ? parts.join('，') : '未给出错误码'}），未交卷；可在看板退回重派或换模型重试`;
+            db.prepare("UPDATE b_intents SET last_error = ? WHERE id = ? AND state = 'delegated'").run(reason, task.id);
+          }
+        }
+      } catch (e) {
+        log.warn(`[mind] 记录子会话运行期错误失败：${e?.message ?? e}`);
+      }
+    }
     try {
       const result = replaySession(db, { id: session.header?.id ?? session.id, events: [event] }, {
         memoryOnly: !collaboration,
@@ -1710,8 +1761,8 @@ function registerCollaboration(host, db, env) {
   if (host.hasSkills()) {
     try { noteSkillsSeen(db); } catch { /* 仅记录服务存在 */ }
   }
-  // UI 写操作走宿主认证 commands Remote，与 agent discussion 工具共用 executeDiscussion。
-  // 不在现有无鉴权 /mind-board/snapshot 旁再开任何 POST 路由。
+  // GUI 讨论读写走认证 /mind-board/action（见 board.js/board-actions.js），不再刷 command/run+done 会话日志。
+  // 保留 /mind-discussion 与 /mind-board 命令作外部/兼容入口，与工具、认证路由共用 executeDiscussion / executeBoardAction。
   const commandRegistration = host.registerCommands([
     {
       label: 'mind-discussion-command',

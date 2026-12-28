@@ -4,7 +4,7 @@
  * 当前宿主 `tools.execute(input)` 只接受 `ToolBatchInput`：
  * `{ calls:[{ type:'tool-call', id, name, arguments:<JSON 字符串> }], agent, signal, toolStep? }`。
  * 这里负责生成 callId、组装 batch 载荷、按 callId 认领回执并归一化 `{ok, value?, error?}`；
- * 业务层只传 `{ description, prompt }`，不接触宿主工具对象或回执内部形状。
+ * 业务层传 `{ description, prompt }` 及可选模型路由字段（`provider/model/reasoning_effort`），不接触宿主工具对象或回执内部形状。
  */
 import { randomUUID } from 'node:crypto';
 
@@ -42,9 +42,14 @@ export async function invokeSubagent(tools, payload = {}, options = {}) {
   const callId = options?.callId ?? `mind-delegate-${randomUUID()}`;
   let argsJson;
   try {
+    const modelRoute = {};
+    if (payload?.provider != null) modelRoute.provider = payload.provider;
+    if (payload?.model != null) modelRoute.model = payload.model;
+    if (payload?.reasoning_effort != null) modelRoute.reasoning_effort = payload.reasoning_effort;
     argsJson = JSON.stringify({
       description: payload?.description,
       prompt: payload?.prompt,
+      ...modelRoute,
     });
   } catch (e) {
     let detail = '未知错误';

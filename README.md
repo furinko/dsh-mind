@@ -91,7 +91,7 @@ v3 真正要做的只有三样：
 | 负责人退回或认可 | `intent rework` 传总单 `id, review_id` 和含 `seat_id, note` 的 `jobs`，或 `submit` 带当前 `review_id, verdict=done`、结论与引用 | 只重派退回的成员并另开复验单。仅补验时只列评审。rework 的修复与补测要求一次列全，勿留到下轮追加。负责人采信已通过的独立实测证据，只对未覆盖或存疑点抽查（不默认重读全部产物或重跑全量套件）。通过后一次事务验收成员、完成切片、关计划并提交总单 |
 | Lead 核实交付并裁决 | `intent close` 验收或拒收总单 | Lead 核对总单判据、复验结论与证据一致性后裁决（抽查疑点即可，不默认重复全量实测）。保留各轮意见与交付证据。拒收后由 Lead 重开，并用原单号重新委托 |
 
-工具可见性：`work_plan`、`discussion`、`report`、`skill_mine` 在宿主支持 `tools.include` 时仅根会话可见（`rootOnly`），子代理工具面为其余 11 个工具（`promote` 因 `not_applicable`、post 与 project 升级依赖成员/owner 席位身份而保留）；无 `tools.include` 的宿主回退为全部普通注册。常驻 `mind:extract` 提示段同样按根/子代理分支：子代理版不含 `report` 指令，保留召回与写记忆规则。M2 派活首条仍保留末尾 `Mind 派单 <id> <token>` 行供自动绑定解析。
+工具可见性：`work_plan`、`report`、`skill_mine` 在宿主支持 `tools.include` 时仅根会话可见（`rootOnly`），子代理工具面为其余 12 个工具（`discussion` 的 `list` 对绑定本项目活跃席位开放，`post`/`reply` 仍由领域权限限定根 Lead；`promote` 因 `not_applicable`、post 与 project 升级依赖成员/owner 席位身份而保留）；无 `tools.include` 的宿主回退为全部普通注册。常驻 `mind:extract` 提示段同样按根/子代理分支：子代理版不含 `report` 指令，保留召回与写记忆规则。M2 派活首条仍保留末尾 `Mind 派单 <id> <token>` 行供自动绑定解析。
 
 唤醒信号只通知状态变化，真实进度以持久化工单为准。等待超时或中断后，原 Lead 用 `commission`、已绑定的负责人用 `schedule` 带原总单号续接。已派出的任务不会自动重复执行。成员退出且未交卷时先核实进度。取消撤回后续调度和交卷权限，已经运行的宿主进程与已经写入的文件须另行核查。写域是分工契约，文件访问仍由宿主权限控制。
 

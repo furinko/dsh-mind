@@ -20,10 +20,10 @@
  */
 import { randomBytes } from 'node:crypto';
 import { loadPostBody } from './posts.js';
-import { projectProblem, seatProblem, seatStatus } from './org.js';
+import { projectProblem, seatProblem, seatStatus, unbindSeat } from './org.js';
 import { intentReadScope } from './intent-scope.js';
 import { effectiveSeatSkills } from './skill-mounts.js';
-import { projectDiscussionReceipt } from './discussion-store.js';
+import { DISPATCH_PENDING_NOTE, projectDiscussionReceipt } from './discussion-store.js';
 import { withTransaction as transact } from './db.js';
 import { assignment, commission, guardJob, requireOwner } from './commission-scope.js';
 
@@ -256,7 +256,7 @@ export function submitIntent(db, input = {}) {
       // 判据和写入同一句 WHERE；任何一步失败都由事务同时撤销 attempt 与当前任务更新。
       const r = db.prepare(`
         UPDATE b_intents
-        SET state = 'submitted', result = ?, artifacts = ?, submit_auth = ?, last_activity_at = ?
+        SET state = 'submitted', result = ?, artifacts = ?, submit_auth = ?, last_error = NULL, last_activity_at = ?
         WHERE id = ? AND state = 'delegated'
       `).run(result, attemptArtifacts, auth, now, key);
       if (!r.changes) throw new IntentWriteConflict(
@@ -417,6 +417,22 @@ const clipPrompt = (value, limit) => {
   return text.length > limit ? `${text.slice(0, limit)}…（已截断）` : text;
 };
 
+/**
+ * 子代理模型路由参数归一：不指定时返回空对象（payload 保持 description+prompt 原形状）；
+ * 指定则 provider/model 必须成对非空。路由是否可用/允许由官方 subagent 工具及其宿主策略校验。
+ */
+function modelDispatchArgs(input) {
+  for (const [name, value] of [['provider', input.provider], ['model', input.model], ['reasoning_effort', input.reasoningEffort]]) {
+    if (value != null && typeof value !== 'string') return { error: `${name} 必须是字符串` };
+  }
+  const provider = String(input.provider ?? '').trim();
+  const model = String(input.model ?? '').trim();
+  const effort = String(input.reasoningEffort ?? '').trim();
+  if (!provider && !model && !effort) return { args: {} };
+  if (!provider || !model) return { error: '指定子代理模型必须同时给非空 provider 与 model（reasoning_effort 可选）' };
+  return { args: { provider, model, ...(effort ? { reasoning_effort: effort } : {}) } };
+}
+
 /** 最近一次带有效意见的拒收自动生成返工上下文，不需要 Lead 再手抄 note 或产物正文。 */
 function latestReworkContext(db, intentId) {
   const row = db.prepare(`
@@ -447,6 +463,7 @@ function latestReworkContext(db, intentId) {
  *
  * @param {{seatId:string, postId:string|null, id:string, title:string, criteria:string, token:string,
  *   identity?:string|null, rules?:string|null, duties?:string[], isProjectOwner?:boolean,
+ *   continuationNote?:string|null,
  *   rework?:{attempt:number, note:string, artifactRefs:string[], artifactsTotal:number}|null}} v
  * @returns {{role:'user', content:{type:'text', text:string}[]}}
  */
@@ -485,6 +502,10 @@ export function firstContactMessage(v) {
           `- …（仅列前 ${reworkRefs.length} 条，共 ${v.rework.artifactsTotal} 条，其余已省略）`,
         ] : []),
       ] : []),
+    ] : []),
+    ...(String(v.continuationNote ?? '').trim() ? [
+      '',
+      `前次运行交接：${clipPrompt(String(v.continuationNote).trim(), 1200)}`,
     ] : []),
     '',
     `你被派了一件事：任务 id ${v.id}；要做：${v.title}；判据：${v.criteria}`,
@@ -573,6 +594,10 @@ export async function delegateIntent(db, input = {}) {
   if (task.state !== 'open') {
     return { ok: false, id: key, state: task.state, reason: `任务 ${key} 当前状态是 ${task.state}，只有 open 能派` };
   }
+  const modelSpec = modelDispatchArgs(input);
+  if (modelSpec.error) {
+    return { ok: false, id: key, state: 'open', woken: false, reason: modelSpec.error };
+  }
 
   // 2 席位存在且 active
   const seat = db.prepare('SELECT seat_id, post_id, project_id, roles, state FROM b_seats WHERE seat_id = ?').get(seatId);
@@ -650,11 +675,13 @@ export async function delegateIntent(db, input = {}) {
     duties: seatDuties(seat.roles),
     brief: input.brief,
     isProjectOwner,
+    continuationNote: input.continuationNote,
     rework: latestReworkContext(db, key),
   });
   const dispatchArgs = {
     description: `${seatId} · ${task.title}`.slice(0, 200),
     prompt: contact.content[0].text,
+    ...modelSpec.args,
   };
 
   let dispatched;
@@ -684,7 +711,7 @@ export async function delegateIntent(db, input = {}) {
 
   db.prepare(`UPDATE b_intents SET last_error = ?, last_activity_at = ?
     WHERE id = ? AND state = 'delegated' AND submit_token = ? AND child_session_id IS NULL`)
-    .run('已派发；宿主未回传会话 id（子代理先绑定席位，之后按 seat 或 token 交卷）', now, key, token);
+    .run(DISPATCH_PENDING_NOTE, now, key, token);
 
   return {
     ok: true, id: key, state: 'delegated', woken: true,
@@ -751,7 +778,7 @@ export function closeIntent(db, input = {}) {
       };
     }
     const r = db.prepare(`
-      UPDATE b_intents SET state = 'cancelled', closed_at = ?, last_activity_at = ?
+      UPDATE b_intents SET state = 'cancelled', closed_at = ?, last_error = NULL, last_activity_at = ?
       WHERE id = ? AND state IN ('open','delegated','rejected')
     `).run(now, now, key);
     if (!r.changes) return { ok: false, id: key, state: row.state, reason: `任务 ${key} 的状态在验收前被改了，本次未写入` };
@@ -807,7 +834,7 @@ export function closeIntent(db, input = {}) {
 
       const closedAt = verdict === 'done' ? now : null;
       const r = db.prepare(`
-        UPDATE b_intents SET state = ?, closed_at = ?, last_activity_at = ?
+        UPDATE b_intents SET state = ?, closed_at = ?, last_error = NULL, last_activity_at = ?
         WHERE id = ? AND state = 'submitted'
       `).run(verdict, closedAt, now, key);
       if (!r.changes) throw new IntentWriteConflict(`任务 ${key} 的状态在判定与写入之间被改了（并发验收？），本次未写入`);
@@ -841,6 +868,90 @@ export function reopenIntent(db, input = {}) {
   `).run(now, key);
   if (!r.changes) return { ok: false, id: key, state: row.state, reason: `任务 ${key} 的状态在重开前被改了，本次未写入` };
   return { ok: true, id: key, state: 'open', closed_at: null };
+}
+
+/**
+ * 运行中断后的同工单退回重派（非终态 `delegated → open`），与 `reopen`（验收打回）分开：
+ * - 只有 Lead 可触发；总单/分工单仍走 commission 流程，不在此旁路；
+ * - 必须确认原执行子会话已停稳（`childBusy` 明确返回 false），防止新旧子代理同时改文件；
+ * - 同事务解绑仍指向旧子会话的席位活指针，使旧会话失去 seat 授权；token 靠 state=open 自动失效。
+ */
+export function requeueIntent(db, input = {}) {
+  const key = String(input.id ?? '').trim();
+  if (!key) return { ok: false, reason: 'intent requeue 需要 id' };
+  if (input.callerIsLead !== true) {
+    return { ok: false, id: key, reason: '授权失败：intent requeue 只允许根 Lead 发起' };
+  }
+  if (commission(db, key) || assignment(db, key)) {
+    return { ok: false, id: key, reason: `总单/分工单 ${key} 不走单工单退回重派；请用原 commission 流程续接或重派` };
+  }
+  const row = db.prepare('SELECT state, seat_id, child_session_id FROM b_intents WHERE id = ?').get(key);
+  if (!row) return { ok: false, id: key, reason: `无此任务：${key}` };
+  if (row.state !== 'delegated') {
+    return { ok: false, id: key, state: row.state, reason: `任务 ${key} 当前状态是 ${row.state}，只有 delegated 能退回重派` };
+  }
+  if (!row.child_session_id) {
+    return {
+      ok: false, id: key, state: row.state,
+      reason: `任务 ${key} 尚未记录执行子会话 id，无法确认旧代理已停；未退回重派（如需放弃可取消后重开）`,
+    };
+  }
+  const busy = typeof input.childBusy === 'function' ? input.childBusy(row.child_session_id) : undefined;
+  if (busy !== false) {
+    return {
+      ok: false, id: key, state: row.state,
+      reason: busy === true
+        ? '原执行子会话仍在运行；请先停止该会话再退回重派（避免双跑）'
+        : '无法确认原执行子会话已停止（活性未知）；未退回重派',
+    };
+  }
+  const now = input.now ?? Date.now();
+  try {
+    return transact(db, () => {
+      const r = db.prepare(`
+        UPDATE b_intents SET state = 'open', closed_at = NULL, last_error = NULL, last_activity_at = ?
+        WHERE id = ? AND state = 'delegated' AND child_session_id = ?
+      `).run(now, key, row.child_session_id);
+      if (!r.changes) throw new IntentWriteConflict(`任务 ${key} 在退回前状态或子会话已变化，本次未写入`);
+      unbindSeat(db, { seatId: row.seat_id, sessionId: row.child_session_id, callerIsLead: true });
+      return { ok: true, id: key, state: 'open', seatId: row.seat_id };
+    });
+  } catch (e) {
+    if (e instanceof IntentWriteConflict) return { ok: false, id: key, reason: e.message };
+    throw e;
+  }
+}
+
+/**
+ * 一步「退回 + 同工单重派」（供看板 retry 动作调用）：先 `requeueIntent` 退回 open，再走既有 `delegateIntent`
+ * 派活，保留原 `intent.id`、判据、计划/来源关联，并可更换模型与附现场交接说明。不另造第二条派活路径。
+ */
+export async function retryDelegatedIntent(db, input = {}) {
+  const key = String(input.id ?? '').trim();
+  if (!key) return { ok: false, action: 'retry', reason: 'retry 需要任务 id' };
+  const task = db.prepare('SELECT seat_id, last_error FROM b_intents WHERE id = ?').get(key);
+  if (!task) return { ok: false, action: 'retry', id: key, reason: `无此任务：${key}` };
+  const staleError = task.last_error && task.last_error !== DISPATCH_PENDING_NOTE ? task.last_error : '';
+  const note = String(input.note ?? '').trim() || (staleError
+    ? `上次运行未完成交卷（${staleError}）。磁盘或工作区可能已有部分改动，开工请先只读核查现场（如 git status / git diff），在已有进度上继续，不要重复已成功的写操作。`
+    : '上次运行未完成交卷。磁盘或工作区可能已有部分改动，开工请先只读核查现场（如 git status / git diff），确认进度后再继续原判据，不要重复已成功的写操作。');
+  const rq = requeueIntent(db, input);
+  if (!rq.ok) return { ...rq, action: 'retry' };
+  const delegated = await delegateIntent(db, {
+    id: key,
+    seatId: task.seat_id,
+    callerSession: input.callerSession ?? input.callerSessionId ?? null,
+    callerIsLead: input.callerIsLead,
+    readiness: input.readiness,
+    checkDispatch: input.checkDispatch,
+    delegate: input.delegate,
+    provider: input.provider,
+    model: input.model,
+    reasoningEffort: input.reasoningEffort,
+    continuationNote: note,
+    log: input.log,
+  });
+  return { ...delegated, action: 'retry', requeued: true };
 }
 
 /**

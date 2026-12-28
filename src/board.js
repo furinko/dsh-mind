@@ -23,6 +23,8 @@ import { listDocs, docCount } from './docs.js';
 import { SKILLS } from './skills.js';
 import { effectiveSeatSkills } from './skill-mounts.js';
 import { executeBoardAction } from './board-actions.js';
+import { DISPATCH_PENDING_NOTE } from './discussion-store.js';
+import { callerIsRoot } from './host/caller.js';
 import { listExternalSkillFiles } from './skill-mine.js';
 import { listPlans } from './workflow.js';
 
@@ -333,7 +335,7 @@ export function boardSnapshot(db, opts = {}) {
         lastActivityAt: activityOf(t),
         stale: now - activityOf(t) > STALE_DELEGATED_MS,
         blockedReason: t.blocked_reason ?? null,
-        lastError: t.last_error ?? null,
+        lastError: t.last_error && t.last_error !== DISPATCH_PENDING_NOTE ? t.last_error : null,
       })),
     },
     people: {
@@ -444,14 +446,35 @@ export function registerBoardRoute(db, opts = {}) {
       let input;
       try { input = JSON.parse(raw || '{}'); }
       catch { send(400, { ok: false, reason: '看板动作需要 JSON 请求体' }); return; }
-      // 认证由 webServer auth:'required' + peer.principal==='owner' 完成；根 Lead 身份由内部固定提供。
-      const env = { withoutAgent: true, get: getService };
-      if (typeof input?.skillSessionId === 'string' && input.skillSessionId &&
-        (input.action === 'reopen' || /^(post|seat)_skill_(mount|unmount)$/.test(input.action))) {
-        try { env.boardSkillView = opts.skillViewFor?.(input.skillSessionId); } catch { /* 无在线根视图：不借用其他窗口 */ }
+      // 认证由 webServer auth:'required' + peer.principal==='owner' 完成。
+      // 讨论读写与退回重派需要真实根 Agent 调 subagent 工具：按 session_id 解析在线根会话，
+      // 同时把它的真实会话 id 记入审计，不用合成 mind-board-web id 冒名。
+      const isDiscussion = /^discussion_(list|post|reply)$/.test(input?.action ?? '');
+      const useLiveRoot = isDiscussion || input?.action === 'retry';
+      const sessionHint = useLiveRoot
+        ? (typeof input?.session_id === 'string' ? input.session_id.trim() : '')
+        : (typeof input?.skillSessionId === 'string' ? input.skillSessionId : '');
+      let callAgent = { session: { id: `mind-board-web:${peer.id ?? 'owner'}`, header: {} } };
+      let signal;
+      if (useLiveRoot) {
+        let liveAgent;
+        try { liveAgent = sessionHint ? getService?.('agents')?.get?.(sessionHint) : undefined; }
+        catch { liveAgent = undefined; }
+        if (!liveAgent || liveAgent.session?.id !== sessionHint || !callerIsRoot({ agent: liveAgent })) {
+          send(200, { ok: false, action: input?.action, reason: '讨论/重派操作需要一个在线根会话窗口：session_id 须对应已加载的根会话' });
+          return;
+        }
+        callAgent = liveAgent;
+        signal = new AbortController().signal;
+      }
+      const env = { withoutAgent: true, get: getService, ...(useLiveRoot ? (opts.discussionEnv ?? {}) : {}) };
+      if (sessionHint &&
+        (useLiveRoot || input.action === 'reopen' || /^(post|seat)_skill_(mount|unmount)$/.test(input.action))) {
+        try { env.boardSkillView = opts.skillViewFor?.(sessionHint); } catch { /* 无在线根视图：不借用其他窗口 */ }
       }
       const result = await executeBoardAction(db, input, {
-        agent: { session: { id: `mind-board-web:${peer.id ?? 'owner'}`, header: {} } },
+        agent: callAgent,
+        ...(signal ? { signal } : {}),
       }, env);
       send(200, result);
     },

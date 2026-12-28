@@ -7,6 +7,9 @@
 
 export const DISCUSSION_KINDS = ['discussion', 'dispatch', 'receipt'];
 
+/** 投递成功但同步回执未带子会话 id 时的过程提示：不是错误，不作为红字展示。 */
+export const DISPATCH_PENDING_NOTE = '已派发；宿主未回传会话 id（子代理先绑定席位，之后按 seat 或 token 交卷）';
+
 // v15 的历史形状只供原位迁移使用；新库与 v16 迁移使用下面的当前 DDL。
 export const DDL_DISCUSSION_V15 = `
 CREATE TABLE IF NOT EXISTS b_project_discussion (
@@ -59,12 +62,11 @@ const ENTRY_SELECT = `
   SELECT d.project_id, d.seq, d.kind, d.body, d.actor_session_id, d.seat_id,
          d.intent_id, d.in_reply_to_seq, d.attempt AS timeline_attempt, d.dedup_key, d.created_at,
          i.state AS intent_state, i.last_error AS intent_last_error,
-         (SELECT a.result FROM b_attempts a
-           WHERE a.intent_id = d.intent_id AND a.attempt = d.attempt) AS attempt_result,
-         (SELECT a.submitted_at FROM b_attempts a
-           WHERE a.intent_id = d.intent_id AND a.attempt = d.attempt) AS attempt_submitted_at
+         a.result AS attempt_result, a.submitted_at AS attempt_submitted_at,
+         a.verdict AS attempt_verdict, a.note AS attempt_note
     FROM b_project_discussion d
     LEFT JOIN b_intents i ON i.id = d.intent_id
+    LEFT JOIN b_attempts a ON a.intent_id = d.intent_id AND a.attempt = d.attempt
 `;
 
 function numberOrNull(value) {
@@ -91,8 +93,19 @@ function toEntry(row) {
     seatId,
     intentId: row.intent_id ?? null,
     inReplyToSeq: anchor,
-    intentState: row.intent_state ?? null,
-    intentLastError: row.intent_last_error ?? null,
+    // receipt 的状态跟着自己那次 attempt 的验收结论走，不被后续返工/验收串染。
+    intentState: kind === 'receipt'
+      ? (row.attempt_verdict ?? 'submitted')
+      : (row.intent_state ?? null),
+    // last_error 只可能属于「当前未化解投递/执行失败」：固定过程提示、receipt 和已交卷/已结任务一律不投。
+    intentLastError: kind === 'dispatch'
+      && row.intent_last_error
+      && row.intent_last_error !== DISPATCH_PENDING_NOTE
+      && !['done', 'submitted', 'cancelled'].includes(row.intent_state)
+      ? row.intent_last_error
+      : null,
+    attemptVerdict: kind === 'receipt' ? (row.attempt_verdict ?? null) : null,
+    attemptNote: kind === 'receipt' ? (row.attempt_note ?? null) : null,
     attempt: numberOrNull(row.timeline_attempt),
     createdAt: Number(row.created_at),
     attemptSubmittedAt: numberOrNull(row.attempt_submitted_at),

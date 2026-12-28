@@ -166,13 +166,14 @@ test('apply 注册 15 个原语，且都带 output {schema, render}', () => {
   ]);
 });
 
-test('支持按会话列工具时，work_plan/discussion/report/skill_mine 只向根会话提供，promote 等仍向子代理开放', async () => {
+test('支持按会话列工具时，work_plan/report/skill_mine 只向根会话提供，discussion 走普通注册与业务权限', async () => {
   const sources = [];
   const h = boot({ include: (registry) => sources.push(registry) });
-  assert.equal(sources.length, 4, 'work_plan、discussion、report、skill_mine 四个 rootOnly 工具各进一个 include');
-  assert.equal(h.tools.size, 11);
+  assert.equal(sources.length, 3, 'work_plan、report、skill_mine 三个 rootOnly 工具各进一个 include');
+  assert.equal(h.tools.size, 12, '普通注册含 discussion（其 list/post/reply 权限由 executeDiscussion 统一判定）');
+  assert.ok(h.tools.has('discussion'), 'discussion 在普通注册表中，对绑定席位开放 list');
   const child = { session: { id: 'child', header: { origin: 'subagent' } } };
-  for (const name of ['work_plan', 'discussion', 'report', 'skill_mine']) {
+  for (const name of ['work_plan', 'report', 'skill_mine']) {
     const registry = sources.find((r) => r.get(name, ROOT_LEAD.agent)?.name === name);
     assert.ok(registry, `${name} 应有一个对根可见的 include registry`);
     const tool = registry.get(name, ROOT_LEAD.agent);
@@ -305,6 +306,138 @@ test('生产入口：discussion 工具与 mind-discussion 命令共用操作，�
   assert.deepEqual(routes.map((r) => [r.kind, r.path]), [
     ['exact', '/mind-board/snapshot'], ['exact', '/mind-board/action'],
   ], '讨论写入仍走认证命令；看板动作走 auth:required 的 webServer 路由');
+});
+
+test('生产入口：讨论读写走认证 /mind-board/action（经 apply 接线，不写 slash 命令日志），子代理异常 turn/end 落真实错误码', async (t) => {
+  const dir = createTempDir('mind-board-disc-http-');
+  const dbFile = join(dir, 'mind.db');
+  const routes = [];
+  const postsDir = mkPostsDir([{ id: 'plugin-eng' }]);
+  const rootAgent = { session: { id: 'root-live-http', header: { cwd: dir } } };
+  const toolBatches = [];
+  const toolsService = {
+    setRoot() {},
+    async execute(batch) {
+      toolBatches.push(batch);
+      return { results: batch.calls.map((c) => ({ callId: c.id, result: { isError: false, value: { kind: 'activation', name: 'a-1' } } })) };
+    },
+  };
+  const h = boot({
+    db: dbFile,
+    postsDir,
+    services: {
+      skills: { get: async () => undefined },
+      commands: { register() { return () => {}; } },
+      webServer: { register(route) { routes.push(route); return () => {}; } },
+      agents: { get: (id) => (id === rootAgent.session.id ? rootAgent : undefined), list: () => [rootAgent] },
+      tools: toolsService,
+    },
+  });
+  t.after(async () => {
+    for (const dispose of [...(h.effects ?? [])].reverse()) { try { await dispose?.(); } catch { /* 忽略重复清理 */ } }
+  });
+  const org = h.tools.get('org');
+  await org.execute({ action: 'open', seat_id: 'owner', post_id: 'plugin-eng', project_id: 'p-http' }, ROOT_LEAD);
+  await org.execute({ action: 'project_open', project_id: 'p-http', goal: 'HTTP 讨论验证', owner_seat_id: 'owner' }, ROOT_LEAD);
+  await org.execute({ action: 'open', seat_id: 'dev-http', post_id: 'plugin-eng', project_id: 'p-http' }, ROOT_LEAD);
+
+  const actionRoute = routes.find((r) => r.path === '/mind-board/action');
+  assert.ok(actionRoute);
+  const callHttp = async (body) => {
+    const out = {};
+    const res = { writeHead(s) { out.status = s; }, end(b) { out.body = b; } };
+    const req = { method: 'POST', async *[Symbol.asyncIterator]() { yield Buffer.from(JSON.stringify(body)); } };
+    await actionRoute.handler(req, res, { principal: { kind: 'owner' }, id: 'owner-1' });
+    return JSON.parse(out.body);
+  };
+
+  const posted = await callHttp({ action: 'discussion_post', session_id: rootAgent.session.id, project_id: 'p-http', body: 'HTTP 发言' });
+  assert.equal(posted.ok, true, posted.reason);
+  assert.equal(posted.entry.actorSessionId, rootAgent.session.id);
+  const replied = await callHttp({
+    action: 'discussion_reply', session_id: rootAgent.session.id, project_id: 'p-http', seq: posted.entry.seq, seat_ids: ['dev-http'],
+  });
+  assert.equal(replied.ok, true, replied.reason);
+  assert.equal(toolBatches.length, 1, '经 HTTP 路由 discussion_reply 走生产 invokeSubagent 派发');
+  assert.equal(toolBatches[0].agent, rootAgent, '派给 subagent 工具的 agent 必须是宿主在线根 Agent 对象');
+
+  const side = new DatabaseSync(dbFile);
+  try {
+    // 子代理绑定会话后，模拟运行期模型 429 额度错误 turn/end（未交卷）
+    const taskId = replied.results[0].intentId;
+    side.prepare("UPDATE b_intents SET child_session_id = 'child-err-1' WHERE id = ?").run(taskId);
+    const emit = h.handlers.get('session/event');
+    emit({ header: { id: 'child-err-1', origin: 'subagent' }, id: 'child-err-1' }, {
+      seq: 1, type: 'turn/end', data: { reason: { kind: 'error', error: { code: 'RATE_LIMIT', status: 429, message: 'raw secret body should not persist' } } },
+    });
+    const errRow = side.prepare('SELECT last_error, state FROM b_intents WHERE id = ?').get(taskId);
+    assert.equal(errRow.state, 'delegated', '运行期错误不伪造状态迁移');
+    assert.match(errRow.last_error, /429/);
+    assert.doesNotMatch(errRow.last_error, /raw secret body/);
+    const listed = await callHttp({ action: 'discussion_list', session_id: rootAgent.session.id, project_id: 'p-http' });
+    const dEntry = listed.entries.find((e) => e.kind === 'dispatch');
+    assert.match(dEntry.intentLastError ?? '', /429/);
+  } finally { side.close(); }
+});
+
+test('生产入口：intent 工具 delegate 支持模型参数，requeue 把停稳的 delegated 工单退回重派', async (t) => {
+  const dir = createTempDir('mind-intent-requeue-');
+  const dbFile = join(dir, 'mind.db');
+  const postsDir = mkPostsDir([{ id: 'plugin-eng' }]);
+  const toolBatches = [];
+  const childAgents = new Map();
+  const toolsService = {
+    setRoot() {},
+    async execute(batch) {
+      toolBatches.push(batch);
+      return { results: batch.calls.map((c) => ({ callId: c.id, result: { isError: false, value: { kind: 'activation', name: 'a-1' } } })) };
+    },
+  };
+  const h = boot({
+    db: dbFile,
+    postsDir,
+    services: {
+      skills: { get: async () => undefined },
+      tools: toolsService,
+      agents: { get: (id) => childAgents.get(id), list: () => [...childAgents.values()] },
+    },
+  });
+  t.after(async () => {
+    for (const dispose of [...(h.effects ?? [])].reverse()) { try { await dispose?.(); } catch { /* 忽略重复清理 */ } }
+  });
+  const intent = h.tools.get('intent');
+  const exec = { ...ROOT_LEAD, signal: new AbortController().signal };
+  await h.tools.get('org').execute({ action: 'open', seat_id: 'dev-m', post_id: 'plugin-eng', project_id: 'pm' }, exec);
+  await h.tools.get('org').execute({ action: 'project_open', project_id: 'pm', goal: '模型参数验证', owner_seat_id: 'dev-m' }, exec);
+  const opened = await intent.execute({ action: 'open', title: '带模型任务', criteria: '完成', project_id: 'pm' }, exec);
+  assert.equal(opened.ok, true, opened.reason);
+  const d1 = await intent.execute({
+    action: 'delegate', id: opened.id, seat_id: 'dev-m', provider: 'prov-x', model: 'model-x', reasoning_effort: 'medium',
+  }, exec);
+  assert.equal(d1.ok, true, d1.reason);
+  assert.equal(JSON.parse(toolBatches[0].calls[0].arguments).model, 'model-x');
+  assert.equal(JSON.parse(toolBatches[0].calls[0].arguments).reasoning_effort, 'medium');
+
+  const db = new DatabaseSync(dbFile);
+  try {
+    // child_session_id 为 NULL 时拒绝重派
+    assert.equal((await intent.execute({ action: 'requeue', id: opened.id }, exec)).ok, false);
+    // 子会话在跑（status running）时拒绝重派
+    db.prepare("UPDATE b_intents SET child_session_id = 'child-run-1' WHERE id = ?").run(opened.id);
+    childAgents.set('child-run-1', { id: 'child-run-1', session: { id: 'child-run-1' }, status: 'running', inbox: { nextTurn: [], nextStep: [] } });
+    assert.equal((await intent.execute({ action: 'requeue', id: opened.id }, exec)).ok, false);
+
+    // 子会话已空闲且无待处理消息 → requeue 退回 open（默认不自动重派，保持和 reopen 一致的显式两步），再 delegate 换模型
+    childAgents.set('child-run-1', { id: 'child-run-1', session: { id: 'child-run-1' }, status: 'idle', inbox: { nextTurn: [], nextStep: [] } });
+    const rq = await intent.execute({ action: 'requeue', id: opened.id }, exec);
+    assert.equal(rq.ok, true, rq.reason);
+    assert.equal(rq.state, 'open');
+    const d2 = await intent.execute({
+      action: 'delegate', id: opened.id, seat_id: 'dev-m', provider: 'prov-y', model: 'model-y',
+    }, exec);
+    assert.equal(d2.ok, true, d2.reason);
+    assert.equal(JSON.parse(toolBatches[1].calls[0].arguments).model, 'model-y');
+  } finally { db.close(); }
 });
 
 test('生产入口：mind-board 命令经认证身份验收通过/打回/重开，坏 JSON 可读拒绝', async (t) => {

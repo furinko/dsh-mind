@@ -13,8 +13,8 @@
  * （`src/board.js`）。**不碰 `/api`**：那条通道被 `dsh-api-*` 那一批官方插件占着，
  * 一个通道只容一个拦截器，新插件挤不进去（2026-12-01 真机撞过的墙）。
  *
- * 写操作：讨论走 `mind-discussion`（经宿主认证的 `remote.commands.execute`），
- * 看板验收与档案/技能/记忆正文读取走宿主认证 POST `/mind-board/action`；不在无鉴权快照路由上加写或正文。
+ * 写操作与受保护读取（讨论读写、看板验收、档案/技能/记忆正文）都走宿主认证 POST `/mind-board/action`；
+ * 不经 `remote.commands.execute`（每次调用都会写 `command/run`+`command/done` 会话日志），不在无鉴权快照路由上加写或正文。
  *
  * 约束（来自宿主文档 practices.md「UI」一节）：
  * - 不 require 任何 `@deepseek-ai/dsh-client-ui-*` 包（会随版本变，且坏一个就空白整格）；
@@ -590,7 +590,14 @@ window.__ModuleLoader__.load({
               h('span', null, `${t.seat ?? '—'} · ${t.hours} 小时前活动`),
               t.project ? h('span', null, `· ${t.project}`) : null,
               t.blockedReason ? h(Badge, { tone: 'danger' }, `阻塞：${t.blockedReason}`) : null,
-              t.lastError ? h('span', { style: { color: T.danger } }, `最近错误：${t.lastError}`) : null))))),
+              t.lastError ? h('span', { style: { color: T.danger } }, `最近错误：${t.lastError}`) : null),
+            h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', marginTop: 2 } },
+              h(Button, {
+                variant: 'ghost', size: 'sm', icon: 'undo', 'data-mind-action': 'retry', 'data-intent-id': t.id,
+                disabled: Boolean(busy) || !sessionId,
+                onClick: () => act(t.id, { action: 'retry', id: t.id }, `已退回并重新派发 ${t.id}`),
+              }, busy === `retry:${t.id}` ? '处理中…' : '退回重派'),
+              h('span', { style: { fontSize: 11, color: T.text3 } }, '确认原执行已停稳后退回待派并重派，附现场核查说明')))))),
 
         h(Panel, { title: '项目', icon: 'folder', subtitle: projects.length > 0 ? `${projects.length} 个项目` : '尚未立项' },
           projects.length === 0
@@ -915,6 +922,13 @@ window.__ModuleLoader__.load({
           .sort((a, b) => a.seq - b.seq));
       }, []);
 
+      const acceptIfAbsent = React.useCallback((entry) => {
+        if (!entry || !Number.isSafeInteger(entry.seq) || entry.projectId !== currentContext.current.projectId) return;
+        setEntries((current) => current.some((item) => item.seq === entry.seq)
+          ? current
+          : [...current, entry].sort((a, b) => a.seq - b.seq));
+      }, []);
+
       const load = React.useCallback(async (reset = false) => {
         if (!projectId || !sessionId || typeof runDiscussion !== 'function') { setLoading(false); return; }
         // 单在途请求：手动/重复调用不淘汰慢响应；项目切换由 effect 显式换代。
@@ -1006,7 +1020,7 @@ window.__ModuleLoader__.load({
 
       async function requestReply(seq) {
         const targets = selectedSeatIds;
-        if (targets.length === 0 || busy || !canWrite) return;
+        if (targets.length === 0 || busy || !canReply) return;
         const context = { projectId, sessionId };
         const ticket = replyGeneration.current;
         const fail = message => {
@@ -1024,17 +1038,27 @@ window.__ModuleLoader__.load({
         setBusy(null);
         // replyMany 逐席位给出结果：成功的 dispatch 照常进时间线，失败的席位必须在 error 里点名。
         const results = Array.isArray(result?.results) ? result.results : null;
-        // 同一条讨论对同一席位的重复请求：服务端 returned existing=true / dispatched=false，
-        // 既不是新派发也不算失败，单独提示，避免被误判成派发失败。
-        // 两个派生集合都声明在 results 外，因为下面“幂等提示”判断要用 existing。
         const failed = results ? results.filter((row) => !row?.ok) : [];
         const existing = results ? results.filter((row) => row?.ok && row.existing && !row.dispatched) : [];
+        // 摘要行只作「不存在才插入」的即时预览，绝不覆盖本地已有的完整条目（existing 复用 seq 时尤其不能盖成空白卡）；
+        // 随后由 load(false) 用服务端完整投影覆盖补齐。
         if (results) {
-          for (const row of results) { if (row?.ok && row.dispatchSeq) accept({ ...row, kind: 'dispatch', seq: row.dispatchSeq, projectId }); }
+          for (const row of results) {
+            if (row?.ok && row.dispatchSeq) {
+              acceptIfAbsent({
+                projectId, seq: row.dispatchSeq, kind: 'dispatch', seatId: row.seatId,
+                body: `请求 ${row.seatId} 只读回复讨论 #${seq}`,
+                intentId: row.intentId ?? null, intentState: row.state ?? 'delegated', intentLastError: null,
+                inReplyToSeq: seq, attempt: row.attempt ?? 1, createdAt: Date.now(), attemptSubmittedAt: null,
+              });
+            }
+          }
           if (failed.length > 0) {
-            fail(t('discussion.partialFailure', {
+            const message = t('discussion.partialFailure', {
               failed: failed.map((row) => `${row.seatId}（${row.reason ?? '未知原因'}）`).join('、'),
-            }));
+            });
+            if (results.some((row) => row?.ok)) await load(false);
+            fail(message);
             return;
           }
         } else if (!result?.ok) {
@@ -1050,7 +1074,7 @@ window.__ModuleLoader__.load({
         await load(false);
       }
 
-      const kindLabel = (entry) => `${t(`discussion.${entry.kind}`)}${entry.seatId ? ` · ${entry.seatId}` : ''}${entry.intentState ? ` · ${entry.intentState}` : ''}`;
+      const kindLabel = (entry) => `${t(`discussion.${entry.kind}`)}${entry.seatId ? ` · ${entry.seatId}` : ''}${entry.kind !== 'dispatch' && entry.intentState ? ` · ${entry.intentState}` : ''}`;
       const statusText = busy ? (busy === 'post' ? t('discussion.sending') : t('discussion.replying')) : notice;
 
       return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 12, minWidth: 0 } },
@@ -1131,9 +1155,10 @@ window.__ModuleLoader__.load({
             h('span', { style: { marginLeft: 'auto' } }, ago(entry.createdAt))),
           h('div', { style: { fontSize: 13, lineHeight: 1.65, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', color: T.text } }, entry.body),
           entry.intentLastError ? h('div', { style: { fontSize: 11.5, marginTop: 2, color: T.danger, lineHeight: 1.5 } }, entry.intentLastError) : null,
+          entry.attemptNote ? h('div', { style: { fontSize: 11.5, marginTop: 2, color: T.warn, lineHeight: 1.5 } }, `验收意见：${entry.attemptNote}`) : null,
           entry.kind === 'discussion' ? h('div', { style: { display: 'flex', marginTop: 2 } }, h(Button, {
             variant: 'ghost', size: 'sm', icon: 'reply', 'data-mind-discussion-reply': entry.seq,
-            disabled: selectedSeatIds.length === 0 || !canWrite || Boolean(busy), onClick: () => requestReply(entry.seq),
+            disabled: selectedSeatIds.length === 0 || !canReply || Boolean(busy), onClick: () => requestReply(entry.seq),
           }, `${t('discussion.reply')}${selectedSeatIds.length ? ` · ${selectedSeatIds.join(', ')}` : ''}`)) : null);
         })),
 
@@ -1870,7 +1895,7 @@ window.__ModuleLoader__.load({
                       data, sessionId, runBoardAction: props.runBoardAction, ui: skillsUi, setUi: setSkillsUi, onRefresh: load,
                     })) : null,
           tab !== 'docs' ? h('div', { style: { fontSize: 11, color: T.text3, marginTop: 'auto', paddingTop: 6, textAlign: 'center', lineHeight: 1.6 } },
-            '看板读取本机 mind-data；讨论与验收经认证 Host 命令写入，回复由 intent submit 自动投影。') : null)));
+            '看板读取本机 mind-data；讨论与验收经认证看板接口写入，讨论回复由 intent submit 自动投影。') : null)));
     }
 
     /** 侧栏那个小图标：方块里三根横条。 */
@@ -1885,35 +1910,14 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ['slots', 'remote', 'remote:commands', 'locale'],
+      inject: ['slots', 'locale'],
       apply(ctx) {
         const locale = typeof ctx.get === 'function' ? ctx.get('locale') : undefined;
         if (typeof locale?.register === 'function') {
           ctx.effect(() => locale.register('mind', DISCUSSION_STRINGS), 'mind: locale');
         }
-        const runHostCommand = async (sessionId, command, input, label) => {
-          const remote = typeof ctx.get === 'function' ? ctx.get('remote') : undefined;
-          if (!sessionId || typeof remote?.commands?.execute !== 'function') {
-            return { ok: false, reason: '当前没有可执行 Host 命令的根会话' };
-          }
-          let response;
-          try {
-            response = await remote.commands.execute(sessionId, `/${command} ${JSON.stringify(input)}`, []);
-          } catch (e) {
-            return { ok: false, reason: String(e?.message ?? e) };
-          }
-          if (!response?.ok) return { ok: false, reason: response?.error?.message ?? 'Host 命令调用失败' };
-          const result = response.value?.result;
-          if (!result) return { ok: false, reason: `Host 没有执行 ${command} 命令` };
-          try {
-            return JSON.parse(result.text ?? '{}');
-          } catch {
-            return { ok: false, reason: result.kind === 'error' ? String(result.text) : `Host ${label}回执不是 JSON` };
-          }
-        };
-        const runDiscussion = (sessionId, input) => runHostCommand(sessionId, 'mind-discussion', input, '讨论');
-        // 看板读写不再走 slash command：commands.execute 会把每次 command/run+done 写进会话记录，
-        // 点一次文档/技能就在对话里留下 mind-board 回执。改走宿主认证 webServer 路由（auth:'required'）。
+        // 看板读写（含讨论）都走宿主认证 webServer 路由（auth:'required'），不走 commands.execute，
+        // 避免每次读取/操作都把 command/run+done（含完整 JSON 正文）写进根会话记录。
         const runBoardAction = async (sessionId, input) => {
           try {
             const res = await fetch(BOARD_ACTION_PATH, {
@@ -1930,6 +1934,9 @@ window.__ModuleLoader__.load({
             return { ok: false, reason: String(e?.message ?? e) };
           }
         };
+        const runDiscussion = (sessionId, input) => runBoardAction(sessionId, {
+          ...(input ?? {}), action: `discussion_${input?.action ?? ''}`, session_id: sessionId,
+        });
         ctx.slots.inject('sidebar.panellist', () => {
           const disposers = [
             ctx.slots.register({ name: 'sidebar.panellist', id: KEY, order: 60, label: () => '心智看板' }, BoardIcon),

@@ -6,7 +6,8 @@
  *
  * @module mind/board-actions
  */
-import { closeIntent, reopenIntent } from './intents.js';
+import { closeIntent, reopenIntent, retryDelegatedIntent } from './intents.js';
+import { executeDiscussion } from './discussions.js';
 import { callerIsRoot, callerSessionId } from './host/caller.js';
 import { writeDoc, updateDoc, getDoc, searchDocs, listDocs, listDocRevisions, getDocRevision, restoreDocRevision, deleteDoc } from './docs.js';
 import { saveSkillDraft, getSkillDraft, deleteSkillDraft, exportDraft, listDrafts, importSkillFile } from './skill-mine.js';
@@ -54,6 +55,42 @@ export function executeBoardAction(db, input = {}, args2 = {}, env = {}) {
           .catch(e => ({ ok: false, action, id, reason: e.message }));
       }
       return { action, ...reopenIntent(db, { id, ...caller }) };
+    }
+
+    // ── 讨论读写与卡死工单退回重派：与 agent 工具/命令共用同一领域函数，不复制 SQL 或权限 ──
+    if (action.startsWith('discussion_')) {
+      const sub = action.slice('discussion_'.length);
+      if (!['list', 'post', 'reply'].includes(sub)) {
+        return { ok: false, action, reason: `未知讨论动作：${sub}` };
+      }
+      return executeDiscussion(db, { ...input, action: sub }, env, args2);
+    }
+    if (action === 'retry') {
+      if (!caller.callerIsLead) return denied();
+      if (!id) return { ok: false, action, reason: 'retry 需要任务 id' };
+      if (typeof env.delivery !== 'function') {
+        return { ok: false, action, id, reason: '宿主适配器未提供 delivery 派活端口' };
+      }
+      const runRetry = async () => {
+        const readiness = env.get ? await liveReadiness(db, env, args2, { intentId: id }) : undefined;
+        const ports = env.delivery(args2);
+        return {
+          action,
+          ...await retryDelegatedIntent(db, {
+            id,
+            callerIsLead: true,
+            callerSession: caller.callerSessionId,
+            readiness,
+            provider: input.provider,
+            model: input.model,
+            reasoningEffort: input.reasoning_effort,
+            note: input.note,
+            childBusy: env.childBusy,
+            ...ports,
+          }),
+        };
+      };
+      return runRetry().catch((e) => ({ ok: false, action, id, reason: String(e?.message ?? e) }));
     }
 
     // ── 记忆正文详情（仅根 Lead；复用 recall 视角与投影，快照本身不带正文）──
