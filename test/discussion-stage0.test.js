@@ -12,6 +12,7 @@ import {
   DISPATCH_PENDING_NOTE, appendDiscussionInTx, withDiscussionTx, listDiscussionEntries,
 } from '../src/discussion-store.js';
 import { createRoomService } from '../src/room.js';
+import { createPersonaSettings } from '../src/persona-settings.js';
 import { discussionReadOnlyGuard } from '../src/discussion-readonly.js';
 import { invokeSubagent } from '../src/host/delegate.js';
 import { executeBoardAction } from '../src/board-actions.js';
@@ -202,15 +203,18 @@ function makeRoomWithFakeBridge(db, { modelForSeat } = {}) {
     async selectModel(childId, model) { calls.selectModel.push({ childId, model }); },
     interrupt() {},
   };
+  const personaSettings = createPersonaSettings(db);
+  personaSettings.saveUserCard({ id: 'test-ds', name: '测试鱼', stylePrompt: '测试鱼风格' });
+  personaSettings.saveUserCard({ id: 'test-claude', name: '测试狐', stylePrompt: '测试狐风格' });
+  personaSettings.saveMounts({
+    modelRules: [{ keyword: 'deepseek', personaId: 'test-ds' }, { keyword: 'claude', personaId: 'test-claude' }],
+  });
   const roomService = createRoomService({
     db, bridge,
     deps: {
       postNameFor: () => '插件工程',
       modelForSeat: modelForSeat ?? (() => ({ provider: 'prov-a', model: 'deepseek-v4' })),
-      personaCards: [
-        { id: 'test-ds', name: '测试鱼', match: ['deepseek'], stylePrompt: '测试鱼风格' },
-        { id: 'test-claude', name: '测试狐', match: ['claude'], stylePrompt: '测试狐风格' },
-      ],
+      personaSettings,
     },
   });
   roomService.attach();

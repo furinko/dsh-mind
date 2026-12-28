@@ -467,7 +467,7 @@ export function registerBoardRoute(db, opts = {}) {
         callAgent = liveAgent;
         signal = new AbortController().signal;
       }
-      const env = { withoutAgent: true, get: getService, ...(useLiveRoot ? (opts.discussionEnv ?? {}) : {}) };
+      const env = { withoutAgent: true, get: getService, ...(opts.extraEnv ?? {}), ...(useLiveRoot ? (opts.discussionEnv ?? {}) : {}) };
       if (sessionHint &&
         (useLiveRoot || input.action === 'reopen' || /^(post|seat)_skill_(mount|unmount)$/.test(input.action))) {
         try { env.boardSkillView = opts.skillViewFor?.(sessionHint); } catch { /* 无在线根视图：不借用其他窗口 */ }
@@ -481,4 +481,38 @@ export function registerBoardRoute(db, opts = {}) {
     },
   };
   return registerRoutes([route, actionRoute], 'mind-board-route');
+}
+
+/** 人设头像图片前缀路由（与看板双路由分开注册）：`GET /mind-avatar/<avatarId>` 返回图片二进制。 */
+export const AVATAR_ROUTE_PATH = '/mind-avatar';
+
+export function registerAvatarRoute(opts = {}) {
+  const { registerRoutes } = opts ?? {};
+  if (typeof registerRoutes !== 'function') return { registered: false, reason: '宿主无 webServer 服务' };
+  const route = {
+    kind: 'prefix',
+    path: AVATAR_ROUTE_PATH,
+    auth: 'required',
+    handler: async (req, res) => {
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        res.writeHead(405, { allow: 'GET, HEAD', 'content-type': 'text/plain; charset=utf-8' });
+        res.end('method not allowed');
+        return;
+      }
+      let id = '';
+      try {
+        const url = new URL(req.url ?? AVATAR_ROUTE_PATH, 'http://local');
+        id = decodeURIComponent(url.pathname.slice(AVATAR_ROUTE_PATH.length).replace(/^\/+/, ''));
+      } catch { id = ''; }
+      const asset = id && typeof opts.getAvatar === 'function' ? opts.getAvatar(id) : null;
+      if (!asset || !Buffer.isBuffer(asset.data)) {
+        res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' });
+        res.end('not found');
+        return;
+      }
+      res.writeHead(200, { 'content-type': asset.mime || 'image/webp', 'cache-control': 'public, max-age=3600' });
+      res.end(req.method === 'HEAD' ? undefined : asset.data);
+    },
+  };
+  return registerRoutes([route], 'mind-avatar-route');
 }

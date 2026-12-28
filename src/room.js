@@ -13,10 +13,8 @@ import {
   getRoomSettings, saveRoomSettings, listGroupMembers, getGroupMember,
   getGroupMemberBySession, saveGroupMember,
 } from './room-store.js';
-import {
-  PERSONAS, resolveMemberStyle, cleanPromptText, dedupeDisplayNames,
-  loadPrivatePersonas, buildPersonaMap, personaOptionsFrom,
-} from './personas.js';
+import { PERSONAS, resolveMemberStyle, cleanPromptText, dedupeDisplayNames } from './personas.js';
+import { resolvePersonaIdForSeat } from './persona-settings.js';
 import { buildRoomView } from './room-view.js';
 
 const MESSAGE_MAX = 8000;
@@ -99,18 +97,21 @@ export function createRoomService({ db, bridge, deps = {} }) {
   const postNameFor = deps.postNameFor ?? ((postId) => String(postId ?? ''));
   const modelForSeat = deps.modelForSeat ?? (() => bridge.defaultModel?.() ?? null);
 
-  // 人设卡来源：优先 deps.personaCards（数组或函数），其次私有 personasFile；都没有时只有内置中性 general（出厂不设人设）。
+  // 人设设置统一由 personaSettings 提供：未挂载任何规则/绑定且无成员手动锁时，所有席位落 general（岗位名、无风格）。
   function personaState() {
-    if (deps.personaCards !== undefined) {
-      const raw = typeof deps.personaCards === 'function' ? deps.personaCards() : deps.personaCards;
-      const map = buildPersonaMap(raw);
-      return { map, options: personaOptionsFrom(map) };
+    const ps = deps.personaSettings;
+    if (ps?.roomSnapshot) {
+      return {
+        ...ps.roomSnapshot(),
+        avatarUrlForCard: (card) => (card ? ps.avatarUrlFor(card.avatarId) : ''),
+        userAvatarUrl: () => ps.userAvatarUrl(),
+        options: () => ps.personaOptions(),
+      };
     }
-    if (deps.personasFile) {
-      const r = loadPrivatePersonas(deps.personasFile);
-      return { map: r.map, options: r.options };
-    }
-    return { map: PERSONAS, options: [] };
+    return {
+      map: PERSONAS, modelRules: [], seatBindings: {}, validIds: new Set(['general']),
+      avatarUrlForCard: () => '', userAvatarUrl: () => '', options: () => [],
+    };
   }
 
   const runtimes = new Map();
@@ -162,25 +163,32 @@ export function createRoomService({ db, bridge, deps = {} }) {
   function stylesForProject(projectId) {
     const room = settingsOf(projectId);
     const proj = projectRow(projectId);
-    const pMap = personaState().map;
+    const ps = personaState();
     const memberRows = new Map(listGroupMembers(db, projectId).map((m) => [m.seatId, m]));
     const raw = [];
     for (const seat of seatsOf(projectId)) {
       const m = memberRows.get(seat.seat_id);
       const modelObj = modelObjForSeat(seat.seat_id, projectId, m);
       const label = modelLabelOf(modelObj) || (m?.sessionId ? lastActualModel.get(m.sessionId) : '') || '';
+      const resolvedPersonaId = resolvePersonaIdForSeat({
+        manualOverride: m?.personaOverride ?? null, seatId: seat.seat_id,
+        model: modelObj ?? (label ? { model: label } : null),
+        modelRules: ps.modelRules, seatBindings: ps.seatBindings, validIds: ps.validIds,
+      });
       const style = resolveMemberStyle({
         model: modelObj ?? (label ? { model: label } : null),
-        personaOverride: m?.personaOverride ?? null,
+        personaOverride: resolvedPersonaId,
         displayNameOverride: m?.displayNameOverride ?? null,
         personaMode: room.personaMode,
         postLabel: postNameFor(seat.post_id) || seat.post_id,
         seatId: seat.seat_id,
         personaNote: m?.personaNote ?? null,
-        cards: pMap,
+        cards: ps.map,
       });
+      const avatarId = ps.map[style.personaId]?.avatarId ?? null;
       raw.push({
-        seat, style, postLabel: postNameFor(seat.post_id) || seat.post_id, modelLabel: label,
+        seat, style: { ...style, avatarUrl: ps.avatarUrlForCard({ avatarId }) },
+        postLabel: postNameFor(seat.post_id) || seat.post_id, modelLabel: label,
         isOwner: proj?.owner_seat_id === seat.seat_id, enabled: m?.enabled !== false,
         personaOverride: m?.personaOverride ?? null,
       });
@@ -268,6 +276,7 @@ export function createRoomService({ db, bridge, deps = {} }) {
   function styleMetaOf(styleSnap, modelLabel) {
     return {
       personaId: styleSnap.personaId, color: styleSnap.color, avatarKind: styleSnap.avatarKind,
+      avatarUrl: styleSnap.avatarUrl || '',
       postLabel: styleSnap.postLabel, modelLabel: modelLabel || styleSnap.modelLabel || '',
     };
   }
@@ -609,10 +618,12 @@ export function createRoomService({ db, bridge, deps = {} }) {
       if (existing) return { ok: true, action: 'post', projectId: projectIdStr, entry: existing, created: false, seatIds: [] };
     }
 
+    const userAvatarUrl = personaState().userAvatarUrl();
     const { entry } = insertRoomEntry({
       projectId: projectIdStr, kind: 'message', body, seatId: null, authorName: '你',
       actorSessionId: input.session_id ? String(input.session_id) : null,
-      inReplyToSeq: replyToSeq, dedupKey: clientDedup, now: input.now ?? now(),
+      inReplyToSeq: replyToSeq, dedupKey: clientDedup,
+      ...(userAvatarUrl ? { meta: { avatarUrl: userAvatarUrl } } : {}), now: input.now ?? now(),
     });
 
     const queued = [];
@@ -710,7 +721,7 @@ export function createRoomService({ db, bridge, deps = {} }) {
     if (!row || row.state !== 'active' || row.project_id !== projectId) {
       return { ok: false, reason: `席位 ${seatId} 不是本项目活跃席位` };
     }
-    if (patch.personaOverride != null && !personaState().map[patch.personaOverride]) {
+    if (patch.personaOverride != null && !personaState().validIds.has(patch.personaOverride)) {
       return { ok: false, reason: `未知人设：${patch.personaOverride}` };
     }
     try {
@@ -742,7 +753,7 @@ export function createRoomService({ db, bridge, deps = {} }) {
       return {
         seatId: s.seat_id, postId: s.post_id, postLabel: info.postLabel,
         displayName: info.displayName, color: info.color, avatarKind: info.avatarKind, personaId: info.personaId,
-        personaOverride: info.personaOverride ?? null,
+        avatarUrl: info.avatarUrl || '', personaOverride: info.personaOverride ?? null,
         modelLabel: info.modelLabel, isOwner: Boolean(info.isOwner), isAdmin: s.seat_id === adminSeatId,
         enabled: info.enabled, ready: st ? Boolean(st.ready) : false, state: st?.state ?? 'unknown',
         reasons: st?.reasons ?? [], busy: Boolean(runtimes.get(projectIdStr)?.active.has(s.seat_id)),
@@ -756,7 +767,7 @@ export function createRoomService({ db, bridge, deps = {} }) {
 
     const activeTurns = [...(runtimes.get(projectIdStr)?.active.values() ?? [])].map((a) => ({
       seatId: a.seatId, batchId: a.batchId, startedAt: a.startedAt, displayName: a.styleSnap.displayName,
-      color: a.styleSnap.color, avatarKind: a.styleSnap.avatarKind, postLabel: a.styleSnap.postLabel,
+      color: a.styleSnap.color, avatarKind: a.styleSnap.avatarKind, avatarUrl: a.styleSnap.avatarUrl || '', postLabel: a.styleSnap.postLabel,
       modelLabel: a.modelLabel, phaseText: '正在组织语言…',
     }));
 
@@ -767,7 +778,7 @@ export function createRoomService({ db, bridge, deps = {} }) {
     view.lastSeq = maxSeq;
     return {
       ok: true, action: 'list', projectId: projectIdStr, readOnly: proj.state !== 'active',
-      personaOptions: personaState().options, ...view,
+      personaOptions: personaState().options(), ...view,
     };
   }
 

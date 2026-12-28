@@ -68,6 +68,7 @@ function makeCurrentDb(file) {
       VALUES('project-1','seat-1','group-session-1',0,1,1);
       INSERT INTO b_group_rooms(project_id,admin_seat_id,reply_mode,max_hops,persona_mode,notice,write_mode,updated_at)
       VALUES('project-1','seat-1','admin',4,'medium','','readonly',1);
+      INSERT INTO b_mind_settings(key,value,updated_at) VALUES('persona.test','{}',1);
     `);
   } finally { db.close(); }
 }
@@ -132,11 +133,11 @@ test('权威表清单：v19–v23 的文档层、档案候选、负信号、访�
   assert.equal(AUTHORITY_TABLES.includes('b_docs_fts'), false);
 });
 
-test('权威表清单：Work Plan、授权复验与群聊两表在列且总数为 22，派生索引不在列', () => {
-  assert.equal(AUTHORITY_TABLES.length, 22);
+test('权威表清单：Work Plan、授权复验、群聊两表与用户设置表在列且总数为 23，派生索引不在列', () => {
+  assert.equal(AUTHORITY_TABLES.length, 23);
   for (const table of [
     'b_work_plans', 'b_work_slices', 'b_work_route_events', 'b_commissions', 'b_commission_jobs',
-    'b_group_members', 'b_group_rooms',
+    'b_group_members', 'b_group_rooms', 'b_mind_settings',
   ]) {
     assert.ok(AUTHORITY_TABLES.includes(table), `AUTHORITY_TABLES 缺少 ${table}`);
   }
@@ -151,7 +152,7 @@ test('失败：新表在源库与备份间行数或存在性不一致时必须�
   for (const table of [
     'b_docs', 'b_doc_candidates', 'b_not_applicable', 'b_access_log', 'b_skill_drafts',
     'b_work_plans', 'b_work_slices', 'b_work_route_events',
-    'b_commissions', 'b_commission_jobs', 'b_group_members', 'b_group_rooms',
+    'b_commissions', 'b_commission_jobs', 'b_group_members', 'b_group_rooms', 'b_mind_settings',
   ]) {
     // 源库有 1 行、备份 0 行
     assert.throws(

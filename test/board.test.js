@@ -313,7 +313,7 @@ test('浏览器半：讨论读写走认证 /mind-board/action 而非 remote.comm
     },
     effect: (fn) => fn(),
     slots: {
-      inject(slot, register) { assert.equal(slot, 'sidebar.panellist'); return register(); },
+      inject(slot, register) { assert.ok(slot === 'sidebar.panellist' || slot === 'conversation.session.header.actions', `未预期的插槽：${slot}`); return register(); },
       register(options, component) { registered.push([options, component]); return () => {}; },
     },
   };

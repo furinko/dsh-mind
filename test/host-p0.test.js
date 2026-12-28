@@ -215,12 +215,12 @@ test('P0 status：callerSession 仍等于夹具会话 id，且执行期不软取
   }
 });
 
-test('P0 prompts：三段 section 显式 interpolate:false，含 {{unknown}} / 孤立 {{ 的目录原文不被宿主插值', async () => {
+test('P0 prompts：四段 section 显式 interpolate:false，含 {{unknown}} / 孤立 {{ 的目录原文不被宿主插值', async () => {
   const b = isolatedBoot();
   try {
-    assert.equal(b.host.sections.length, 3, '应捕获三段 systemPrompt section 定义');
+    assert.equal(b.host.sections.length, 4, '应捕获四段 systemPrompt section 定义');
     const byName = new Map(b.host.sections.map((s) => [s.name, s]));
-    assert.deepEqual([...byName.keys()], ['mind:workflow', 'mind:catalog', 'mind:extract']);
+    assert.deepEqual([...byName.keys()], ['mind:workflow', 'mind:catalog', 'mind:lead-persona', 'mind:extract']);
     for (const [name, def] of byName) {
       assert.equal(def.interpolate, false, `${name} 必须显式声明 interpolate:false（宿主默认严格插值）`);
     }

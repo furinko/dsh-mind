@@ -279,7 +279,7 @@ test('生产入口：apply 同步执行看板注册，并把 disposer 交给 eff
       },
     },
   });
-  assert.equal(routes.length, 2, 'apply 返回前就必须注册快照路由与认证动作路由');
+  assert.equal(routes.length, 3, 'apply 返回前就必须注册快照、认证动作与认证头像路由');
   const snapRoute = routes.find((r) => r.path === '/mind-board/snapshot');
   const actionRoute = routes.find((r) => r.path === '/mind-board/action');
   assert.ok(snapRoute && actionRoute);
@@ -289,7 +289,7 @@ test('生产入口：apply 同步执行看板注册，并把 disposer 交给 eff
   assert.equal(typeof snapRoute.handler, 'function');
   assert.equal(typeof actionRoute.handler, 'function');
   for (const dispose of h.effects) { try { if (typeof dispose === 'function') dispose(); } catch { /* 其他 effect 清理 */ } }
-  assert.deepEqual(disposed.sort(), ['/mind-board/action', '/mind-board/snapshot'], '两条路由各自的 disposer 都已交给 effect 并在卸载时调用');
+  assert.deepEqual(disposed.sort(), ['/mind-avatar', '/mind-board/action', '/mind-board/snapshot'], '三条路由各自的 disposer 都已交给 effect 并在卸载时调用');
 });
 
 test('生产入口：discussion 工具与 mind-discussion 命令共用房间操作，且不新增无鉴权写路由', async t => {
@@ -372,8 +372,9 @@ test('生产入口：discussion 工具与 mind-discussion 命令共用房间操�
   assert.equal((await discussion.execute({ action: 'post', project_id: 'p', body: '越权' }, { agent: child })).ok, false);
   assert.equal((await invoke({ action: 'post', project_id: 'p', body: '越权' }, child)).value.ok, false);
   assert.deepEqual(routes.map((r) => [r.kind, r.path]), [
-    ['exact', '/mind-board/snapshot'], ['exact', '/mind-board/action'],
-  ], '讨论写入仍走认证命令与房间服务；看板动作走 auth:required 的 webServer 路由');
+    ['exact', '/mind-board/snapshot'], ['exact', '/mind-board/action'], ['prefix', '/mind-avatar'],
+  ], '讨论写入仍走认证命令与房间服务；看板动作与头像读取走 auth:required 的 webServer 路由');
+  assert.equal(routes.find((r) => r.path === '/mind-avatar')?.auth, 'required');
 });
 
 test('生产入口：讨论读写走认证 /mind-board/action（经 apply 走生产 roomService 与 subagents，不走 tools.execute）', async (t) => {
@@ -865,9 +866,9 @@ test('没有 skills 服务时不自作多情：一张都不注册，也不报错
 
 test('未 inject 的服务必须用 ctx.get() 软取 —— 硬访问会抛 cannot get property', () => {
   const h = boot();
-  // 有 systemPrompt 服务时，三段应被挂上（路由闸 + 数据段 + 记忆指令段）
-  assert.equal(h.sections.length, 3, 'systemPrompt 存在时应挂上工作流闸、目录段与记忆指令段');
-  assert.deepEqual(h.sections.map((s) => s.name), ['mind:workflow', 'mind:catalog', 'mind:extract']);
+  // 有 systemPrompt 服务时，四段应被挂上（路由闸 + 数据段 + Lead 人设段（默认空）+ 记忆指令段）
+  assert.equal(h.sections.length, 4, 'systemPrompt 存在时应挂上工作流闸、目录段、Lead 人设段与记忆指令段');
+  assert.deepEqual(h.sections.map((s) => s.name), ['mind:workflow', 'mind:catalog', 'mind:lead-persona', 'mind:extract']);
   // 段标识**只有 name 一个字段**：宿主认 name（目录层已在真机上下文里出现过，生产验证过）；
   // 不要"再给一个 id 更保险"——同一事实两处表达，正是这轮拆了十几次的东西。
   for (const s of h.sections) {

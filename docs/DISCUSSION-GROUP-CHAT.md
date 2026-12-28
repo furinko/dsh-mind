@@ -28,7 +28,7 @@ Updated: 2026-12-28
 | `[PASS]` | 落 `kind='pass'` 行，UI 居中浅灰「某某 没有补充」，不进他人上下文、不触发接力 | 阶段 1 已实现 |
 | 用户插话与停止 | 插话：**当前回合不打断让它说完**，未开始的旧自动队列作废，用户新消息批次优先入队（连续多条各自落库消息，按序在队首）。「停止」立即 `interrupt` 在途会话并清队列，落一条「已停止」事件，`aborted` 轮不写正文 | 阶段 1 已实现 |
 | 群公告 `notice` | `b_group_rooms.notice` 可读写；留空时显示项目 `goal`（不复制进设置表） | 阶段 1 已实现 |
-| 人设模式 `persona_mode` 与卡库 | **`medium`**（可切 `light` / `off`）；**出厂不设置人设**：公开代码不含二创人设卡，无私有卡时落 `general`（不注入风格、昵称用岗位名）。私有卡放 `<数据根>/private/personas.json`：`personaOverride=null` 跟随当前实际模型匹配带 `match` 的私有卡（含 `modelOverride` 顶班模型），也可手动锁定私有卡或 `'general'`；`off` 不注入风格与备注、显示名用岗位名 | 阶段 1 已实现 |
+| 人设模式 `persona_mode` 与挂载 | **`medium`**（可切 `light` / `off`）。**预设卡可出厂但默认零挂载**：出厂 `modelRules: []`、`seatBindings: {}`、Lead 人设关闭，全部成员落 `general`（昵称用岗位名、不注入风格）。用户在「心智空间 → 设置」自行挂到模型（按模型关键词规则）或挂到席位，或在群成员卡临时锁定卡 / `'general'`；`off` 不注入风格与备注 | 阶段 1 已实现 |
 | 成员模型顶班 `modelOverride` | 成员设置里可填 `{ provider, model }`（或 `null` 清除）：首回合经 `startActivation` `agentOptions` 传入，续聊前按需 `selectModel`（内存缓存已应用值，切换才调） | 阶段 1 已实现 |
 | 动手档位 `write_mode` | 列已建，阶段 1 **固定 `'readonly'`**（store 层只接受 `'readonly'`）；`confirm`（默认先问我再干）/ `direct` 留阶段 2 | 阶段 2（未实现） |
 | 执行单写者锁 / 负责人先自动验收 / 任务卡与「通过/打回」 | 任务卡只在群投影引用 `b_intents`/`b_attempts`；负责人先验（禁自审），返工上限 2 次，异常才问用户 | 阶段 2（未实现） |
@@ -36,7 +36,7 @@ Updated: 2026-12-28
 
 ## 3. 存储契约（schema v28）
 
-- `b_project_discussion`（主键 `(project_id, seq)` 不变）：新增 `author_name TEXT`、`meta TEXT`（JSON 展示快照 `{ personaId, color, avatarKind, postLabel, modelLabel }`，历史气泡用当时快照，改人设不回写）。
+- `b_project_discussion`（主键 `(project_id, seq)` 不变）：新增 `author_name TEXT`、`meta TEXT`（JSON 展示快照 `{ personaId, color, avatarKind, avatarUrl, postLabel, modelLabel }`，历史气泡用当时快照，改人设不回写）。
   - 新 `kind`：`'message'`（`body` 存发言原文；`seat_id` 为空为用户发言、`author_name='你'`，非空为成员发言）、`'pass'`（`body` 为 NULL）、`'event'`（`body` 为系统灰字提示）。
   - 旧 `discussion` 行在视图里兼容映射为用户气泡；旧 `dispatch`/`receipt` 行不在群聊渲染（历史账本仍可在总览/`b_attempts` 查）。
   - `dedup_key` 沿用部分唯一索引 `(project_id, kind, dedup_key)`：用户消息用 `['client', clientId]`，成员回合用 `['room-turn', sessionId, eventSeq]`（事件序号唯一，重放返回 `created:false` 直接忽略、不重复触发接力）。
@@ -59,21 +59,27 @@ Updated: 2026-12-28
 ## 5. 人设与防影响工作护栏
 
 - 三层解耦：岗位卡与只读 guard（最高优先）> 人设风格段（只写气质口吻）> 显示昵称。简报明确写「风格设定绝不改变岗位职责、权限与事实证据要求」与「只吸收同伴观点，不模仿口癖」。
-- **出厂不设置人设**：公开代码 `src/personas.js` 只内置中性 `general`（空 `match`、空风格段、昵称回落岗位名），不含任何具体二创人设卡；UI 人设下拉不写死角色名，固定提供「跟随模型」（`personaOverride=null`）与「通用（不设人设）」（`personaOverride='general'`），其余选项全部来自后端 `listView.personaOptions`（精简元数据 `{ id, name, color, avatarKind }`，不带 prompt 正文）。有源码级守护测试防止二创卡回流到公开源码或公开测试夹具。
-- **私有储备卡库文件**：位于数据根 `<indexPath 同级>/private/personas.json`（在公开仓库目录之外，不进 git、不随插件分发）。格式为 `{ "version": 1, "personas": [ ... ] }`（兼容顶层数组），每张卡字段：
-  - `id`（必填，字母数字 `_ . : -`，不可为 `general`）、`name`（群昵称，缺省用 `id`）、`aliases`（可选 `@` 别名数组，去重最多 12 个）、`color`（可选 `#RRGGBB`，非法回退中性灰蓝）、`avatarKind`（可选纯 SVG 几何枚举：`dot/fish/dragon/cat/leaf/crescent/flower/fox/fan/wave/star/prism`，非法回退 `dot`，不引外部图片）；
-  - `shortStyle`（`light` 浓度注入，缺省取 `stylePrompt` 首行）与 `stylePrompt`（`medium` 浓度注入；两者都为空则该卡只改昵称与头像、不改说话风格）；
-  - `match`（可选字符串或字符串数组）：**不写 `match` 的是手动储备卡**，不自动匹配、只供下拉锁定；**写 `match` 的参与模型自动匹配**，规则按字符串子串（不区分大小写）或 `/pattern/` 正则（固定只带 `i` 标志，防 `lastIndex` 状态残留）匹配 `${provider}/${model}`，匹配失败只忽略该条规则不影响其他卡。
-  - 占位示例（仅说明字段格式）：`{ "id": "my-card-1", "name": "示例昵称", "aliases": ["小示例"], "color": "#5B7C99", "avatarKind": "dot", "match": ["some-model-key"], "shortStyle": "一句短基调", "stylePrompt": "两三句说话风格与分寸说明。" }`。
-- **优先级、去重与热重读**：`displayNameOverride` > `personaOverride`（存在时）> 模型匹配第一张命中卡 > `general`；`general` 不可被私有卡覆盖，同 `id` 重复只保留第一张；`listView.members` 同时返回原始 `personaOverride` 供前端准确区分「跟随模型落到 general」与「锁定 general」。文件按 `mtimeMs + size` 自动热重读（改完保存即生效，无需重载插件）；文件不存在返回空私有卡；JSON 暂时写坏时沿用上一份好缓存并返回内部 `error`（不抛异常中断群聊，修好自动恢复）；成员 `personaOverride` 指向已删除卡时回退模型匹配。`loadPrivatePersonas` 不向外暴露文件路径或私有卡正文。
-- `modelOverride` 或模型切换后简报「本轮由模型 X 驱动、化身 Y 发言」与花名册同步更新，避免沿用旧化身口吻。执行轮（阶段 2）一律不注入人设风格段，并过 `off` vs `medium` A/B 对照评测闸（要点命中/证据完整率不掉、token 中位增幅 ≤10%、权限违规 0）。
+- **预设可出厂，默认不挂载**（`src/persona-presets.js`）：出厂内置 11 张 ZipZipPipe 立绘角色预设卡 + 4 张通用气质预设卡（含昵称、别名、`color`、`avatarKind`、`shortStyle`、`stylePrompt`、`suggestedMatch` 推荐模型词与出处说明），但 **`suggestedMatch` 仅供设置页「按推荐模型一键挂载」按钮使用，人设解析器从不读取它**。持久化默认（`src/persona-settings.js` 的 `DEFAULT_PERSONA_SETTINGS`）恒为 `modelRules: []`、`seatBindings: {}`、`leadPersona.enabled: false`、`userCards: []`。
+- **唯一设置服务与存储**（`src/persona-settings.js`，`b_mind_settings` KV 表持久化，内存快照缓存，schema v29，纳入 23 张权威表备份对账）：
+  - **群聊人设解析优先级**：群成员手动锁（`b_group_members.persona_override`，含 `'general'`）> **席位绑定**（`seatBindings[seatId]`：钉在具体席位上，换模型顶班也不变人设）> **模型规则**（`modelRules`：`[{ keyword, personaId }]`，按数组顺序对 `${provider}/${model}` 做大小写不敏感子串匹配，命中当前实际运行模型）> `'general'`。`resolveMemberStyle` 只负责按解析出的卡与浓度输出风格段。
+  - **用户自建卡与卡编辑**：设置页可新建/编辑/删除自建卡（持久化于 `userCards`，`id` 不能与内置预设或 `'general'` 冲突）、把内置预设「复制为我的卡」再改文案。删除自建卡会自动清理 `modelRules`、`seatBindings`、`leadPersona.personaId`、`cardAvatarOverrides` 以及 `b_group_members.persona_override` 中对它的全部引用。内置预设本身只读不可删改。支持设置页导入 JSON 卡包（数组 / `{ personas }` / 单卡对象）与导出 JSON 备份。
+  - **岗位卡 vs 人设卡冲突护栏**：
+    1. 身份与权限：岗位身份核心与 `rules` 写在简报最前并声明最高优先，人设昵称定义为「群内花名」（叫花名或岗位名都是叫你）；风格块外层明示「只影响口吻，绝不改变岗位职责、权限与事实证据要求」；
+    2. 输出格式与工具正文：Lead 人设段固定带豁免规则——工具调用、派发/修改工单（intent/commission/work_plan）、写代码与文档正文、验收裁决与 JSON 输出一律用规范写法，绝不夹带口癖或花名；群聊房间浓度 `off` 或成员锁 `'general'` 随时整段剥离；
+    3. 视觉身份不混：气泡上岗位徽章常驻、`modelLabel` 如实显示当前模型 id，花名与头像只是外观层；同名成员自动 ` 2` 序号去重。
+- **Lead 会话人设（默认关闭）**：设置项 `leadPersona: { enabled, mode: 'follow-model'|'fixed', personaId, personaMode: 'medium'|'light' }`。经 `systemPrompt.section` 动态段 `mind:lead-persona`（`interpolate: false`，`order: 55`）在每轮装配时现场读设置生成文本：`enabled=false` 或子会话（`callerIsRoot` 判定非根）一律返回空串，因此**改完设置下一轮对话立即生效，无需重载插件或新开窗口**，且子会话/工单执行代理永不受影响。`follow-model` 复用设置里的 `modelRules` 按当前轮模型（`context.modelSelection` 优先，回退 `agent.model.current()`）匹配卡；`fixed` 用指定卡。
+- **头像预设与上传**：
+  - 公开仓库 `assets/avatars/` 内置 10 款 CC 许可头像（均为 192×192 WebP 小图，共约 100KB；来源、作者与 `CC BY-NC-SA 4.0` / `CC BY-SA 4.0` 许可链接逐张记录在 `assets/avatars/CREDITS.md`）；仅收录许可明确允许非商业再分发的图，不收 `source-only` 图片。
+  - 用户上传头像走认证动作 `avatar_upload`（前端 canvas 居中裁 256×256 webp 后上传，后端按**真实文件头 magic bytes** 校验 PNG/JPEG/WebP、≤1.5MB 上限），存私有目录 `<数据根>/private/avatars/`（不进 git、不分发）。后端也可在本机私有目录已放好 `LOCAL_AVATAR_SEEDS` 文件时一次性注册为本机可选外观头像（只配头像覆盖、绝不触碰挂载规则，只 seed 一次）。
+  - 头像与卡解耦：`cardAvatarOverrides[personaId]`（不存在键用卡自带 `avatarId`，显式 `null` 回几何 SVG 头像）、`userAvatarId`（群聊里「你」的头像）。图片经认证路由 `GET /mind-avatar/<avatarId>`（`prefix`、`auth:'required'`、只允许 GET/HEAD）返回二进制，浏览器同源 `<img>` 直接加载；`avatarUrl` 随消息 `meta` 存入展示快照，UI `PersonAvatar` 有 `src` 显示圆图（人设色描边）、无 `src` 回退 12 种几何 SVG 头像。
+- **群聊临时指定**：群聊成员卡下拉 `personaOptions` 提供全部预设+自建卡（含 `avatarUrl`），`personaOverride=null` 表示「跟随挂载/规则」、`'general'` 表示强制无人设；`listView.members` 同时返回原始 `personaOverride` 供下拉准确回显。
 
 ## 6. 界面与通道（「心智空间」）
 
-- **命名**：侧栏与标题为「心智空间」；页签依次为 `近况`（原 总览）、`群聊`（原 讨论）、`记忆`、`成员`（原 组织）、`档案`、`技能`。群聊内不出现英文状态徽标或平铺 `dispatch` 卡；项目下拉与按钮用中文状态与自然文案（「叫谁/成员胶囊」「请他们说说」「刷新」「发送」「仅记录」等）。
+- **命名**：侧栏与标题为「心智空间」；页签依次为 `近况`、`群聊`、`记忆`、`成员`、`档案`、`技能`、`设置`（tab key 分别为 `now/discussion/memory/people/docs/skills/settings`；纯记忆模式仍只显示「记忆」）。**「设置」页**集中管理：Lead 会话人设开关/选卡/浓度与我的头像、模型规则挂载（推荐一键挂载/清空/逐条编辑保存）与席位绑定、预设与自建卡卡片墙（含挂载状态徽标、复制预设、换头像、头像库选择器与上传）、JSON 导入导出。此外宿主官方插槽 `conversation.session.header.actions` 挂载一枚「Lead 人设小头像徽章」（未开启时低调置灰图标，开启时显示当前人设头像与名字），点击弹浮层可快速开关/选卡/切浓度，不修改宿主消息气泡 DOM。群聊内不出现英文状态徽标或平铺 `dispatch` 卡。
 - **UI 组件 `DiscussionRoom`**（在单文件 `ui/client.js` 内，不引相对模块 import）：外壳与外层容器 `overflow:hidden` + flex 锁定，顶栏/输入区固定、时间线内部滚动不整页滚；顶部项目选择（页签选中态用品牌软底 `brandSoft` + 品牌色文字 `brand` 高亮）+ 成员胶囊条（点开成员卡：人设下拉由后端 `personaOptions` 动态提供、改模型覆盖、暂停参与）+ 房间设置（接话方式、跳数上限、人设浓度）+ 群公告与「停止」（成员发言时高亮）；用户右气泡、成员左气泡（人设色描边几何 SVG 头像 + 人设色点 + 主题正文色名字 + 岗位徽章 + 模型标签 + `RichText` 零 `innerHTML` 轻量富文本（粗体/行内代码/链接/标题/列表/引用/表格）与带复制按钮的代码块 + 消息复制）；引用回复与点击引用条跳转高亮；「再请 TA 说说」调用 `discussion_reply`（不重复发用户消息）；输入框支持快捷选中胶囊（传 `seat_ids`）与悬浮 `@` 候选浮层（↑↓ 键选、Enter 插入 `@名字 ` 由后端统一解析、组词 Enter 不发送），另有「仅记录」（`silent:true`）。
 - **滚动与选区保护**：房间 3 秒可见时轮询认证接口（页面隐藏跳过），返回视图 `JSON.stringify` 与上次相同则**完全不 setState**；React 按稳定 `key` 复用历史 `<li>` DOM，配合 `PendingBubble` 独立子组件自计时，正在输入/选中的历史气泡不被重绘；只在贴底或本人刚发消息时吸底，上滚时浮出「↓ 有新消息」按钮。消息容器内部纵向滚动、不撑出页面横向溢出。
-- **读写通道**：GUI 全部走认证 `POST /mind-board/action`（`auth:'required'` + owner `peer` 校验），动作 `discussion_list` / `discussion_post` / `discussion_reply` / `discussion_stop` / `discussion_settings` / `discussion_member`。`board.js` 按 `session_id` 解析在线根 `Agent`（校验非 subagent）并内部注入 `args2.boardOwner = true`（HTTP body 自报无效），`discussion_list` 也走此认证路由——讨论正文不进无鉴权 `/mind-board/snapshot`。`/mind-discussion` 命令与 `discussion` agent 工具保留，调同一个 `executeDiscussion`。
+- **读写通道**：GUI 全部走认证 `POST /mind-board/action`（`auth:'required'` + owner `peer` 校验），讨论动作 `discussion_list` / `discussion_post` / `discussion_reply` / `discussion_stop` / `discussion_settings` / `discussion_member`，人设设置与头像动作 `persona_config_get` / `persona_card_save` / `persona_card_delete` / `persona_mount_save` / `lead_persona_save` / `card_avatar_save` / `user_avatar_save` / `avatar_upload` / `avatar_delete` / `persona_import` / `lead_persona_badge`（同样 `callerIsLead` 校验，子代理拒绝）；头像图片读取走 `GET /mind-avatar/<avatarId>`（`auth:'required'`，仅 GET/HEAD）。`board.js` 按 `session_id` 解析在线根 `Agent`（校验非 subagent）并内部注入 `args2.boardOwner = true`（HTTP body 自报无效），`discussion_list` 也走此认证路由——讨论正文不进无鉴权 `/mind-board/snapshot`。`/mind-discussion` 命令与 `discussion` agent 工具保留，调同一个 `executeDiscussion`。
 
 ## 7. 分期与验收纪律
 

@@ -146,6 +146,10 @@ window.__ModuleLoader__.load({
       shield: ['M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z'],
       spark: ['M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z'],
       dot: ['M12 12h.01'],
+      settings: [
+        'M12 15.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7z',
+        'M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z',
+      ],
     };
 
     function Icon({ name, size = 16, strokeWidth = 1.7, style }) {
@@ -335,6 +339,7 @@ window.__ModuleLoader__.load({
       ['people', '成员', 'people'],
       ['docs', '档案', 'folder'],
       ['skills', '技能', 'shield'],
+      ['settings', '设置', 'settings'],
     ];
 
     const TAB_SUBTITLES = {
@@ -344,6 +349,7 @@ window.__ModuleLoader__.load({
       people: '岗位、席位与技能装载',
       docs: '方案与决策的长文归档',
       skills: '可复用的方法与岗位技能',
+      settings: '人设卡、头像与挂载规则',
     };
 
     const SEAT_STATE_BADGES = {
@@ -847,7 +853,17 @@ window.__ModuleLoader__.load({
     }
 
     /** 群聊成员小头像：纯 SVG 几何图形，人设色细描边圆环 + 主题浅底，深浅色下都清透。 */
-    function PersonAvatar({ kind, color, size = 34 }) {
+    function PersonAvatar({ kind, color, size = 34, src }) {
+      if (typeof src === 'string' && src.length > 0) {
+        return h('img', {
+          src, width: size, height: size, alt: '', 'data-mind-avatar-img': src,
+          style: {
+            width: size, height: size, borderRadius: '50%', objectFit: 'cover', objectPosition: 'center 20%',
+            display: 'block', flex: '0 0 auto', boxSizing: 'border-box',
+            border: '2px solid ' + (color || '#5B7C99'), background: T.bg,
+          },
+        });
+      }
       const c = color || '#5B7C99';
       const stroke = { fill: 'none', stroke: c, strokeWidth: 1.8, strokeLinecap: 'round', strokeLinejoin: 'round' };
       let shape;
@@ -1182,7 +1198,7 @@ window.__ModuleLoader__.load({
         'data-mind-pending': item.seatId,
         style: { display: 'flex', gap: 8, alignItems: 'flex-start', minWidth: 0 },
       },
-      h(PersonAvatar, { kind: item.avatarKind, color: color || item.color, size: 34 }),
+      h(PersonAvatar, { kind: item.avatarKind, color: color || item.color, size: 34, src: item.avatarUrl }),
       h('div', { style: { maxWidth: '80%', minWidth: 0, display: 'flex', flexDirection: 'column', gap: 4 } },
         h('div', { style: { display: 'flex', alignItems: 'baseline', gap: 6, flexWrap: 'wrap' } },
           h('span', { style: { color: item.color || color || T.text, fontWeight: 600, fontSize: 12.5 } }, item.authorName || item.seatId),
@@ -1212,7 +1228,7 @@ window.__ModuleLoader__.load({
     };
 
     /** 群聊房间：成员胶囊、房间设置、气泡时间线与底部输入区，读写统一走认证 runBoardAction。 */
-    function DiscussionRoom({ data, sessionId, runBoardAction, t }) {
+    function DiscussionRoom({ data, sessionId, runBoardAction, t, onOpenSettings }) {
       const translate = typeof t === 'function' ? t : fallback;
       const projects = data?.now?.projects ?? [];
       const orderedProjects = activeFirst(projects);
@@ -1614,7 +1630,11 @@ window.__ModuleLoader__.load({
             }, item.text));
         }
         if (item.kind === 'user') {
-          return h('li', { ...liBase, 'data-highlighted': highlightSeq === item.seq ? 'true' : undefined, style: { display: 'flex', justifyContent: 'flex-end' } },
+          const hasUserAvatar = typeof item.avatarUrl === 'string' && item.avatarUrl.length > 0;
+          return h('li', {
+            ...liBase, 'data-highlighted': highlightSeq === item.seq ? 'true' : undefined,
+            style: { display: 'flex', justifyContent: 'flex-end', ...(hasUserAvatar ? { alignItems: 'flex-start', gap: 8 } : {}) },
+          },
             h('div', {
               'data-mind-bubble': 'user',
               style: {
@@ -1633,11 +1653,13 @@ window.__ModuleLoader__.load({
               h('button', {
                 type: 'button', 'data-mind-quote': item.seq, style: QUOTE_BTN_STYLE,
                 onClick: () => setQuoteDraft({ seq: item.seq, authorName: item.authorName || '你', excerpt: quoteExcerptOf(item) }),
-              }, '引用'))));
+              }, '引用'))),
+            hasUserAvatar ? h('div', { style: { paddingTop: 1 } },
+              h(PersonAvatar, { src: item.avatarUrl, kind: 'dot', size: 32 })) : null);
         }
         return h('li', { ...liBase, 'data-highlighted': highlightSeq === item.seq ? 'true' : undefined, style: { display: 'flex', gap: 10, alignItems: 'flex-start' } },
           h('div', { style: { paddingTop: 1, flex: '0 0 auto' } },
-            h(PersonAvatar, { kind: item.avatarKind, color: item.color, size: 36 })),
+            h(PersonAvatar, { kind: item.avatarKind, color: item.color, size: 36, src: item.avatarUrl })),
           h('div', { style: { maxWidth: '80%', minWidth: 0, display: 'flex', flexDirection: 'column', gap: 4 } },
             h('div', { style: { display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap', minHeight: 18 } },
               h('span', { style: { width: 6, height: 6, borderRadius: 3, background: item.color || T.brand, flex: '0 0 auto' } }),
@@ -1760,7 +1782,7 @@ window.__ModuleLoader__.load({
             color: T.text, opacity: m.enabled === false ? 0.5 : 1, maxWidth: '100%', transition: 'background 120ms ease',
           },
         },
-        h(PersonAvatar, { kind: m.avatarKind, color: m.color, size: 24 }),
+        h(PersonAvatar, { kind: m.avatarKind, color: m.color, size: 24, src: m.avatarUrl }),
         h('span', { style: { fontWeight: 600 } }, m.displayName),
         m.postLabel ? h('span', { style: { fontSize: 11, color: T.text3 } }, m.postLabel) : null,
         m.isAdmin ? h('span', { style: { fontSize: 10.5, color: T.brand, background: T.brandSoft, borderRadius: 4, padding: '0 4px' } }, '接话') : null,
@@ -1782,10 +1804,15 @@ window.__ModuleLoader__.load({
         },
       },
       h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 11.5, color: T.text2 } },
-        h(PersonAvatar, { kind: openMember.avatarKind, color: openMember.color, size: 26 }),
+        h(PersonAvatar, { kind: openMember.avatarKind, color: openMember.color, size: 26, src: openMember.avatarUrl }),
         h('span', { style: { color: T.text, fontWeight: 650, fontSize: 12.5 } }, openMember.displayName),
         h('span', { style: { fontFamily: T.mono, color: T.text3, fontSize: 11 } }, openMember.seatId),
         h('span', null, `状态：${statusLabelMap[openMember.state] || openMember.state || '未知'}（${openMember.state || 'unknown'}）${openMember.ready === false ? ' · 未就绪' : ''}`),
+        typeof onOpenSettings === 'function' ? h(Button, {
+          variant: 'ghost', size: 'sm', 'data-mind-go-persona-settings': true,
+          onClick: () => onOpenSettings(), title: '去设置页配头像、建人设卡',
+          style: { fontSize: 11.5, padding: '2px 8px' },
+        }, '去设置页配头像/建卡') : null,
         h('button', {
           type: 'button', 'aria-label': '收起成员设置', 'data-mind-member-close': true,
           onClick: () => setOpenMemberId(null),
@@ -1940,7 +1967,7 @@ window.__ModuleLoader__.load({
           color: T.text, fontSize: 12.5, cursor: 'pointer', fontFamily: T.font,
         },
       },
-      h(PersonAvatar, { kind: m.avatarKind, color: m.color, size: 22 }),
+      h(PersonAvatar, { kind: m.avatarKind, color: m.color, size: 22, src: m.avatarUrl }),
       h('span', { style: { color: T.text, fontWeight: 600 } }, `@${m.displayName}`),
       m.postLabel ? h('span', { style: { fontSize: 11, color: T.text3 } }, m.postLabel) : null,
       m.isAdmin ? h('span', { style: { marginLeft: 'auto', fontSize: 10.5, color: T.brand } }, '接话') : null))) : null,
@@ -2542,6 +2569,1117 @@ window.__ModuleLoader__.load({
             }, `恢复继承 ${o.name}`)))))));
     }
 
+    const AVATAR_FILE_ACCEPT = 'image/png,image/jpeg,image/webp';
+    const GEOMETRY_AVATAR_OPTIONS = [
+      ['dot', '圆点'], ['fish', '小鱼'], ['dragon', '小龙'], ['cat', '小猫'],
+      ['leaf', '叶片'], ['crescent', '弯月'], ['flower', '花'], ['fox', '狐耳'],
+      ['fan', '折扇'], ['wave', '声波'], ['star', '星芒'], ['prism', '棱镜'],
+    ];
+
+    function normalizeLeadPersona(v) {
+      const raw = v && typeof v === 'object' ? v : {};
+      return {
+        enabled: Boolean(raw.enabled),
+        mode: raw.mode === 'fixed' ? 'fixed' : 'follow-model',
+        personaId: raw.personaId ?? null,
+        personaMode: raw.personaMode === 'light' ? 'light' : 'medium',
+      };
+    }
+
+    /** 选图后居中裁成正方形并缩到 256×256，优先 webp 0.86，不支持时回退 png；无浏览器 API 环境抛出可读错误。 */
+    async function defaultProcessAvatarFile(file) {
+      if (typeof FileReader === 'undefined' || typeof Image === 'undefined' || typeof document === 'undefined') {
+        throw new Error('当前环境不支持本地上传头像');
+      }
+      if (!file) throw new Error('请先选择要上传的图片');
+      const dataUrl = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onerror = () => reject(new Error('读取图片文件失败'));
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.readAsDataURL(file);
+      });
+      const img = await new Promise((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error('图片加载失败，请换一张 PNG/JPEG/WebP 图片'));
+        el.src = dataUrl;
+      });
+      const w = Number(img.naturalWidth || img.width) || 0;
+      const hgt = Number(img.naturalHeight || img.height) || 0;
+      if (w <= 0 || hgt <= 0) throw new Error('图片尺寸无效');
+      const canvas = document.createElement('canvas');
+      canvas.width = 256;
+      canvas.height = 256;
+      const ctx2d = typeof canvas.getContext === 'function' ? canvas.getContext('2d') : null;
+      if (!ctx2d || typeof canvas.toDataURL !== 'function') throw new Error('当前环境不支持本地上传头像');
+      const side = Math.min(w, hgt);
+      const sx = Math.floor((w - side) / 2);
+      const sy = Math.floor((hgt - side) / 2);
+      ctx2d.clearRect(0, 0, 256, 256);
+      ctx2d.drawImage(img, sx, sy, side, side, 0, 0, 256, 256);
+      let out = canvas.toDataURL('image/webp', 0.86);
+      let mime = 'image/webp';
+      if (typeof out !== 'string' || !out.startsWith('data:image/webp')) {
+        out = canvas.toDataURL('image/png');
+        mime = 'image/png';
+      }
+      const comma = typeof out === 'string' ? out.indexOf(',') : -1;
+      const dataBase64 = comma >= 0 ? out.slice(comma + 1) : '';
+      if (!dataBase64) throw new Error('图片编码失败，请换一张图片重试');
+      return { data_base64: dataBase64, mime };
+    }
+
+    function effectiveCardAvatarUrl(card, config) {
+      if (!card) return '';
+      const overrides = config?.cardAvatarOverrides && typeof config.cardAvatarOverrides === 'object' ? config.cardAvatarOverrides : {};
+      if (Object.prototype.hasOwnProperty.call(overrides, card.id)) {
+        const avId = overrides[card.id];
+        if (!avId) return '';
+        const found = (config?.avatars || []).find((a) => a && a.id === avId);
+        return found?.url || `/mind-avatar/${encodeURIComponent(avId)}`;
+      }
+      return typeof card.avatarUrl === 'string' ? card.avatarUrl : '';
+    }
+
+    function suggestedKeywordsOf(card) {
+      const raw = card?.suggestedMatch;
+      const list = Array.isArray(raw) ? raw : (raw == null ? [] : [raw]);
+      return list.map((k) => String(k ?? '').trim()).filter(Boolean);
+    }
+
+    let fallbackIdCounter = 0;
+    function newUserCardId(existingIds = [], prefix = 'u-') {
+      const taken = new Set(existingIds.map((x) => String(x)));
+      for (let attempt = 0; attempt < 50; attempt += 1) {
+        fallbackIdCounter += 1;
+        const rand = Math.random().toString(36).slice(2, 8).replace(/[^a-z0-9]/g, '') || 'card';
+        const candidate = `${prefix}${rand}${fallbackIdCounter.toString(36)}`;
+        if (!taken.has(candidate)) return candidate;
+      }
+      return `${prefix}${Date.now().toString(36)}${fallbackIdCounter}`;
+    }
+
+    function allPersonaCards(config) {
+      return [
+        ...(Array.isArray(config?.presets) ? config.presets : []),
+        ...(Array.isArray(config?.userCards) ? config.userCards : []),
+      ].filter((c) => c && c.id);
+    }
+
+    async function callPersonaAction(runBoardAction, sessionId, input) {
+      const sid = sessionId ?? null;
+      const payload = { ...(input ?? {}), session_id: input && input.session_id !== undefined ? input.session_id : sid };
+      if (typeof runBoardAction === 'function') {
+        try {
+          const res = await runBoardAction(sid, payload);
+          return res && typeof res === 'object' ? res : { ok: false, reason: '接口没有返回结果' };
+        } catch (e) {
+          return { ok: false, reason: String(e?.message ?? e) };
+        }
+      }
+      if (typeof fetch !== 'function') return { ok: false, reason: '当前环境没有可用的请求通道' };
+      try {
+        const res = await fetch(BOARD_ACTION_PATH, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', accept: 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        let data = null;
+        try { data = await res.json(); } catch { data = null; }
+        if (!res.ok) return { ok: false, reason: (data && (data.reason || data.error)) || `接口返回 HTTP ${res.status}` };
+        return data && typeof data === 'object' ? data : { ok: false, reason: '接口返回的不是 JSON 对象' };
+      } catch (e) {
+        return { ok: false, reason: String(e?.message ?? e) };
+      }
+    }
+
+    const SETTINGS_INPUT_STYLE = {
+      color: T.text, background: T.bg, border: `1px solid ${T.border2}`, borderRadius: T.radiusSm,
+      padding: '5px 8px', fontFamily: T.font, fontSize: 12, lineHeight: '20px', boxSizing: 'border-box', minWidth: 0,
+    };
+
+    function AvatarPickerPanel({ ctx, target }) {
+      const { config, setError } = ctx;
+      const [uploading, setUploading] = React.useState(false);
+      const avatars = Array.isArray(config?.avatars) ? config.avatars : [];
+      const targetLabel = target?.label || (target?.kind === 'myAvatar' ? '我的头像' : '人设卡头像');
+      const canClear = target && (target.kind === 'card' || target.kind === 'editor' || target.kind === 'myAvatar');
+
+      const handleFileChange = async (e) => {
+        const file = e.target?.files?.[0];
+        if (!file || uploading) return;
+        setUploading(true);
+        try {
+          await ctx.uploadFile(file, target);
+        } finally {
+          setUploading(false);
+          try { e.target.value = ''; } catch { /* 某些环境不允许清空 file input */ }
+        }
+      };
+
+      return h('div', {
+        'data-mind-avatar-picker': true,
+        style: {
+          display: 'flex', flexDirection: 'column', gap: 10, padding: '12px 14px',
+          borderRadius: T.radius, background: T.bg, border: `1px solid ${T.brand}`, boxShadow: T.shadow, minWidth: 0,
+        },
+      },
+      h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0 } },
+        h('span', { style: { fontSize: 13, fontWeight: 600, color: T.text } }, `头像库 · 正在为「${targetLabel}」选择头像`),
+        h('div', { style: { marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' } },
+          canClear ? h(Button, {
+            variant: 'secondary', size: 'sm', 'data-mind-avatar-clear': true,
+            onClick: () => ctx.clearTargetAvatar(target),
+          }, '清除图片头像（用几何头像）') : null,
+          h(Button, { variant: 'ghost', size: 'sm', icon: 'x', 'data-mind-avatar-picker-close': true, onClick: () => ctx.closePicker() }, '关闭头像库'))),
+      h('div', {
+        style: {
+          display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', padding: '8px 10px',
+          borderRadius: T.radiusSm, background: T.layer1, border: `1px dashed ${T.border2}`, fontSize: 11.5, color: T.text2,
+        },
+      },
+      h('span', null, '+ 上传新头像（本地图片自动居中裁成 256×256 方图）：'),
+      h('input', {
+        type: 'file', accept: AVATAR_FILE_ACCEPT, 'data-mind-avatar-upload-input': true,
+        'aria-label': '上传新头像文件', disabled: uploading, onChange: handleFileChange,
+        style: { fontSize: 11.5, color: T.text2, maxWidth: '100%' },
+      }),
+      uploading ? h('span', { style: { color: T.brand, fontSize: 11.5 } }, '正在处理并上传…') : null),
+      avatars.length === 0
+        ? h(Empty, { icon: 'spark' }, '头像库暂无预设头像，可先上传一张本地图片。')
+        : h('div', {
+          style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(116px, 1fr))', gap: 8 },
+        }, avatars.map((av) => {
+          const credit = av.author ? `${av.author}${av.license ? ` · ${av.license}` : ''}` : (av.custom ? '本地上传' : (av.license || ''));
+          return h('div', {
+            key: av.id, 'data-mind-avatar-cell': av.id,
+            style: { display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 3, padding: '8px 6px', borderRadius: T.radiusSm, background: T.layer1, border: `1px solid ${T.border}`, minWidth: 0 },
+          },
+          h('button', {
+            type: 'button', 'data-mind-avatar-option': av.id, title: credit || av.label || av.id,
+            onClick: () => { setError(null); ctx.pickTargetAvatar(target, av.id); },
+            style: {
+              display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 4, width: '100%',
+              background: 'transparent', border: 'none', padding: 0, cursor: 'pointer', fontFamily: T.font, color: T.text,
+            },
+          },
+          h('img', {
+            src: av.url, width: 64, height: 64, alt: av.label || av.id,
+            style: { width: 64, height: 64, borderRadius: '50%', objectFit: 'cover', display: 'block', border: `2px solid ${T.border2}`, background: T.bg },
+          }),
+          h('span', { style: { fontSize: 11.5, fontWeight: 600, color: T.text, maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, av.label || av.id),
+          credit ? h('span', { style: { fontSize: 10, color: T.text3, maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, credit) : null),
+          av.custom ? h(Button, {
+            variant: 'ghost', size: 'sm', 'data-mind-avatar-delete': av.id,
+            style: { fontSize: 11, padding: '2px 6px', color: T.danger },
+            onClick: () => ctx.deleteUploadedAvatar(av.id),
+          }, '删除头像') : null);
+        })));
+    }
+
+    function LeadSettingsSection({ ctx, pickerNode }) {
+      const { config, call, refresh, setError, setNotice, openPicker, uploadFile, mutate } = ctx;
+      const leadJson = JSON.stringify(normalizeLeadPersona(config.leadPersona));
+      const [lead, setLead] = React.useState(() => normalizeLeadPersona(config.leadPersona));
+      const [saving, setSaving] = React.useState(false);
+      React.useEffect(() => {
+        setLead((cur) => (JSON.stringify(cur) === leadJson ? cur : JSON.parse(leadJson)));
+      }, [leadJson]);
+
+      const allCards = allPersonaCards(config);
+      const leadMode = lead.mode === 'fixed' ? 'fixed' : 'follow-model';
+      const leadSelectPersona = lead.personaId || 'general';
+
+      const saveLead = async (patch) => {
+        const prev = lead;
+        const next = normalizeLeadPersona({ ...prev, ...patch });
+        setLead(next);
+        setError(null);
+        setSaving(true);
+        const res = await call({ action: 'lead_persona_save', lead_persona: next });
+        setSaving(false);
+        if (!res || res.ok !== true) {
+          setLead(prev);
+          setError(String(res?.reason || 'Lead 人设保存失败'));
+          return;
+        }
+        if (res.leadPersona) setLead(normalizeLeadPersona(res.leadPersona));
+        setNotice('Lead 会话人设已保存');
+        await refresh(true);
+      };
+
+      const userAvatarId = config.userAvatarId ?? null;
+      const myAvatarObj = userAvatarId ? (config.avatars || []).find((a) => a && a.id === userAvatarId) : null;
+      const myAvatarUrl = myAvatarObj?.url || (userAvatarId ? `/mind-avatar/${encodeURIComponent(userAvatarId)}` : '');
+
+      return h(Card, { 'data-mind-set-lead': true, style: { display: 'flex', flexDirection: 'column', gap: 11 } },
+        h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' } },
+          h('div', { style: { fontSize: 13.5, fontWeight: 650, color: T.text } }, 'Lead 会话人设（私聊陪伴）'),
+          saving ? h(Badge, { tone: 'brand' }, '保存中…') : null),
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' } },
+          h(Button, {
+            variant: lead.enabled ? 'primary' : 'secondary', size: 'sm',
+            'data-mind-lead-enabled': true, 'aria-pressed': lead.enabled ? 'true' : 'false',
+            onClick: () => saveLead({ enabled: !lead.enabled }),
+          }, lead.enabled ? '已开启' : '未开启（默认关闭）'),
+          h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, color: T.text2 } },
+            '方式',
+            h('select', {
+              'data-mind-lead-mode': true, 'aria-label': 'Lead 人设方式', value: leadMode,
+              onChange: (e) => saveLead({ mode: e.target.value }), style: SETTINGS_INPUT_STYLE,
+            },
+            h('option', { value: 'follow-model' }, '跟随下方模型挂载规则（换模型自动换人）'),
+            h('option', { value: 'fixed' }, '固定使用一张卡'))),
+          leadMode === 'fixed' ? h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, color: T.text2 } },
+            '人设卡',
+            h('select', {
+              'data-mind-lead-persona': true, 'aria-label': 'Lead 固定人设卡', value: String(leadSelectPersona),
+              onChange: (e) => saveLead({ personaId: e.target.value }), style: SETTINGS_INPUT_STYLE,
+            },
+            h('option', { value: 'general' }, '通用（不设人设）'),
+            allCards.map((c) => h('option', { key: c.id, value: c.id }, c.name || c.id)))) : null,
+          h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, color: T.text2 } },
+            '浓度',
+            h('select', {
+              'data-mind-lead-persona-mode': true, 'aria-label': 'Lead 人设浓度', value: lead.personaMode,
+              onChange: (e) => saveLead({ personaMode: e.target.value }), style: SETTINGS_INPUT_STYLE,
+            },
+            h('option', { value: 'medium' }, '适中'),
+            h('option', { value: 'light' }, '淡')))),
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', padding: '8px 10px', borderRadius: T.radiusSm, background: T.bg, border: `1px solid ${T.border}` } },
+          h('span', { style: { fontSize: 12, color: T.text2, fontWeight: 500 } }, '我的头像（群聊里显示给你的头像）'),
+          h(PersonAvatar, { src: myAvatarUrl, kind: 'dot', color: T.brand, size: 36 }),
+          h(Button, {
+            variant: 'secondary', size: 'sm', 'data-mind-my-avatar-pick': true,
+            onClick: () => openPicker({ kind: 'myAvatar', label: '我的头像' }),
+          }, '选择头像'),
+          h(Button, {
+            variant: 'ghost', size: 'sm', 'data-mind-my-avatar-clear': true, disabled: !userAvatarId,
+            onClick: () => mutate({ action: 'user_avatar_save', avatar_id: null }, '已清除我的头像，回到默认头像'),
+          }, '清除我的头像'),
+          h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 11.5, color: T.text2 } },
+            '上传图片',
+            h('input', {
+              type: 'file', accept: AVATAR_FILE_ACCEPT, 'data-mind-my-avatar-upload': true,
+              'aria-label': '上传我的头像图片',
+              onChange: (e) => {
+                const file = e.target?.files?.[0];
+                if (file) void uploadFile(file, { kind: 'myAvatar', label: '我的头像' });
+                try { e.target.value = ''; } catch { /* 忽略 */ }
+              },
+              style: { fontSize: 11.5, color: T.text2, maxWidth: 200 },
+            }))),
+        pickerNode || null,
+        h('div', { style: { fontSize: 11.5, color: T.text3, lineHeight: 1.6 } },
+          '只对主会话日常聊天口吻生效，改完下一轮即生效；派工单、写代码正文、工具参数和 JSON 输出仍按规范执行，岗位/路由规则优先。'));
+    }
+
+    function MountsSettingsSection({ ctx }) {
+      const { config, mutate, setNotice } = ctx;
+      const presets = Array.isArray(config.presets) ? config.presets : [];
+      const allCards = allPersonaCards(config);
+      const seats = Array.isArray(config.seats) ? config.seats : [];
+      const defaultCardId = allCards[0]?.id || '';
+
+      const modelRules = (Array.isArray(config.modelRules) ? config.modelRules : [])
+        .map((r) => ({ keyword: String(r?.keyword ?? ''), personaId: String(r?.personaId ?? '') }));
+      const rulesJson = JSON.stringify(modelRules);
+      const [rulesDraft, setRulesDraft] = React.useState(() => modelRules.map((r) => ({ ...r })));
+      React.useEffect(() => {
+        setRulesDraft((cur) => (JSON.stringify(cur) === rulesJson ? cur : JSON.parse(rulesJson)));
+      }, [rulesJson]);
+
+      const seatBindingsObj = config.seatBindings && typeof config.seatBindings === 'object' ? config.seatBindings : {};
+      const bindings = Object.entries(seatBindingsObj).map(([seatId, personaId]) => ({ seatId: String(seatId), personaId: String(personaId ?? '') }));
+      const bindingsJson = JSON.stringify(bindings);
+      const [bindingsDraft, setBindingsDraft] = React.useState(() => bindings.map((b) => ({ ...b })));
+      React.useEffect(() => {
+        setBindingsDraft((cur) => (JSON.stringify(cur) === bindingsJson ? cur : JSON.parse(bindingsJson)));
+      }, [bindingsJson]);
+
+      const mountRecommended = async () => {
+        const seen = new Set();
+        const merged = [];
+        for (const r of modelRules) {
+          const kw = r.keyword.trim();
+          if (!kw || !r.personaId) continue;
+          const key = `${kw}\n${r.personaId}`;
+          if (!seen.has(key)) { seen.add(key); merged.push({ keyword: kw, personaId: r.personaId }); }
+        }
+        for (const p of presets) {
+          for (const kw of suggestedKeywordsOf(p)) {
+            const key = `${kw}\n${p.id}`;
+            if (!seen.has(key)) { seen.add(key); merged.push({ keyword: kw, personaId: p.id }); }
+          }
+        }
+        await mutate({ action: 'persona_mount_save', model_rules: merged }, '已按推荐模型一键挂载');
+      };
+
+      const patchRule = (idx, patch) => setRulesDraft((cur) => cur.map((r, i) => (i === idx ? { ...r, ...patch } : r)));
+      const saveRules = async () => {
+        const cleaned = rulesDraft
+          .map((r) => ({ keyword: String(r.keyword || '').trim(), personaId: String(r.personaId || '').trim() }))
+          .filter((r) => r.keyword.length > 0);
+        const res = await mutate({ action: 'persona_mount_save', model_rules: cleaned }, '模型规则已保存');
+        if (res) setRulesDraft(cleaned.map((r) => ({ ...r })));
+      };
+
+      const patchBinding = (idx, patch) => setBindingsDraft((cur) => cur.map((b, i) => (i === idx ? { ...b, ...patch } : b)));
+      const saveBindings = async () => {
+        const obj = {};
+        for (const b of bindingsDraft) {
+          const sid = String(b.seatId || '').trim();
+          const pid = String(b.personaId || '').trim();
+          if (sid && pid) obj[sid] = pid;
+        }
+        await mutate({ action: 'persona_mount_save', seat_bindings: obj }, '席位绑定已保存');
+      };
+
+      const cardSelect = (dataAttr, value, onChange) => h('select', {
+        [dataAttr]: true, value: String(value ?? ''), onChange, style: { ...SETTINGS_INPUT_STYLE, flex: '1 1 150px' },
+      }, allCards.map((c) => h('option', { key: c.id, value: c.id }, `${c.name || c.id}${c.origin === 'user' ? '（我的）' : ''}`)));
+
+      return h(Card, { 'data-mind-set-mounts': true, style: { display: 'flex', flexDirection: 'column', gap: 12 } },
+        h('div', { style: { display: 'flex', flexDirection: 'column', gap: 4 } },
+          h('div', { style: { fontSize: 13.5, fontWeight: 650, color: T.text } }, '群聊人设挂载（默认不挂载）'),
+          h('div', { style: { fontSize: 12, color: T.text3, lineHeight: 1.6 } },
+            '出厂预设不会自动挂到任何人或模型上。挂载后，群聊里对应成员在房间人设浓度非「关闭」时才套用该人设。')),
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+          h(Button, { variant: 'primary', size: 'sm', icon: 'spark', 'data-mind-mount-recommended': true, onClick: mountRecommended }, '按推荐模型一键挂载'),
+          h(Button, {
+            variant: 'secondary', size: 'sm', 'data-mind-mount-clear': true,
+            onClick: () => mutate({ action: 'persona_mount_save', model_rules: [], seat_bindings: {} }, '已清空全部自动挂载，可随时点「按推荐模型一键挂载」恢复'),
+          }, '清空全部自动挂载'),
+          h(Button, {
+            variant: 'ghost', size: 'sm', 'data-mind-mount-clear-rules': true,
+            onClick: () => mutate({ action: 'persona_mount_save', model_rules: [] }, '已清空模型规则'),
+          }, '只清模型规则'),
+          h(Button, {
+            variant: 'ghost', size: 'sm', 'data-mind-mount-clear-seats': true,
+            onClick: () => mutate({ action: 'persona_mount_save', seat_bindings: {} }, '已清空席位绑定'),
+          }, '只清席位绑定')),
+
+        h('div', {
+          'data-mind-model-rules': true,
+          style: { display: 'flex', flexDirection: 'column', gap: 8, padding: '10px 12px', borderRadius: T.radiusSm, background: T.bg, border: `1px solid ${T.border}` },
+        },
+        h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' } },
+          h('span', { style: { fontSize: 12.5, fontWeight: 600, color: T.text } }, `模型挂载规则（${rulesDraft.length} 条${rulesJson !== JSON.stringify(rulesDraft) ? ' · 有未保存修改' : ''}）`),
+          h('div', { style: { display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' } },
+            h(Button, {
+              variant: 'secondary', size: 'sm', 'data-mind-rule-add': true,
+              onClick: () => setRulesDraft((cur) => [...cur, { keyword: '', personaId: defaultCardId }]),
+            }, '+ 添加模型规则'),
+            h(Button, { variant: 'primary', size: 'sm', icon: 'check', 'data-mind-rules-save': true, onClick: saveRules }, '保存模型规则'))),
+        modelRules.length === 0 && rulesDraft.length === 0
+          ? h('div', { 'data-mind-model-rules-empty': true, style: { fontSize: 11.5, color: T.text3 } }, '当前没有模型挂载规则（默认不挂载，按模型名自动匹配人设卡）。') : null,
+        rulesDraft.map((row, idx) => h('div', {
+          key: idx, 'data-mind-model-rule': String(idx),
+          style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0 },
+        },
+        h('input', {
+          type: 'text', 'data-mind-rule-keyword': true, placeholder: '模型关键词，如 deepseek',
+          value: row.keyword, onChange: (e) => patchRule(idx, { keyword: e.target.value }),
+          style: { ...SETTINGS_INPUT_STYLE, flex: '1 1 200px' },
+        }),
+        cardSelect('data-mind-rule-persona', row.personaId, (e) => patchRule(idx, { personaId: e.target.value })),
+        h(Button, {
+          variant: 'ghost', size: 'sm', 'data-mind-rule-remove': true,
+          onClick: () => setRulesDraft((cur) => cur.filter((_, i) => i !== idx)),
+        }, '删除')))),
+
+        h('div', {
+          'data-mind-seat-bindings': true,
+          style: { display: 'flex', flexDirection: 'column', gap: 8, padding: '10px 12px', borderRadius: T.radiusSm, background: T.bg, border: `1px solid ${T.border}` },
+        },
+        h('div', { style: { display: 'flex', flexDirection: 'column', gap: 2 } },
+          h('span', { style: { fontSize: 12.5, fontWeight: 600, color: T.text } }, '席位绑定'),
+          h('span', { style: { fontSize: 11.5, color: T.text3, lineHeight: 1.5 } }, '绑定到具体席位：该席位不管换什么模型顶班都用这张卡（优先级高于模型规则）')),
+        bindings.length === 0 && bindingsDraft.length === 0
+          ? h('div', { 'data-mind-seat-bindings-empty': true, style: { fontSize: 11.5, color: T.text3 } }, '当前没有席位绑定（默认不绑定）') : null,
+        bindingsDraft.map((row, idx) => {
+          const seatOptions = [...seats];
+          if (row.seatId && !seatOptions.some((s) => s.seatId === row.seatId)) {
+            seatOptions.push({ seatId: row.seatId, projectId: '未在活跃列表' });
+          }
+          return h('div', {
+            key: idx, 'data-mind-seat-binding': String(idx),
+            style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0 },
+          },
+          h('select', {
+            'data-mind-binding-seat': true, value: String(row.seatId || ''), onChange: (e) => patchBinding(idx, { seatId: e.target.value }),
+            style: { ...SETTINGS_INPUT_STYLE, flex: '1 1 180px' },
+          }, h('option', { value: '' }, '选择席位'), seatOptions.map((s) => h('option', { key: s.seatId, value: s.seatId }, `${s.seatId}（${s.projectId}）`))),
+          cardSelect('data-mind-binding-persona', row.personaId, (e) => patchBinding(idx, { personaId: e.target.value })),
+          h(Button, {
+            variant: 'ghost', size: 'sm', 'data-mind-binding-remove': true,
+            onClick: () => setBindingsDraft((cur) => cur.filter((_, i) => i !== idx)),
+          }, '删除'));
+        }),
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+          h(Button, {
+            variant: 'secondary', size: 'sm', 'data-mind-binding-add': true,
+            onClick: () => {
+              const used = new Set(bindingsDraft.map((b) => b.seatId));
+              const firstFree = seats.find((s) => !used.has(s.seatId)) || seats[0];
+              setBindingsDraft((cur) => [...cur, { seatId: firstFree?.seatId || '', personaId: defaultCardId }]);
+            },
+          }, '+ 添加席位绑定'),
+          h(Button, { variant: 'primary', size: 'sm', icon: 'check', 'data-mind-bindings-save': true, onClick: saveBindings }, '保存席位绑定'))));
+    }
+
+    function PersonaLibrarySection({ ctx }) {
+      const { config, call, mutate, refresh, setError, setNotice, openPicker, uploadFile } = ctx;
+      const presets = Array.isArray(config.presets) ? config.presets : [];
+      const userCards = Array.isArray(config.userCards) ? config.userCards : [];
+      const allCards = allPersonaCards(config);
+      const modelRules = Array.isArray(config.modelRules) ? config.modelRules : [];
+      const seatBindings = config.seatBindings && typeof config.seatBindings === 'object' ? config.seatBindings : {};
+      const cardAvatarOverrides = config.cardAvatarOverrides || {};
+
+      const [editor, setEditor] = React.useState(null);
+      const [confirmDeleteId, setConfirmDeleteId] = React.useState(null);
+
+      const openNewEditor = () => {
+        setConfirmDeleteId(null);
+        setEditor({
+          isNew: true, originalId: null, id: '', name: '', aliasesText: '', color: '#5B7C99',
+          avatarKind: 'dot', shortStyle: '', stylePrompt: '', avatarId: undefined,
+        });
+      };
+
+      const openEditEditor = (card) => {
+        setConfirmDeleteId(null);
+        setEditor({
+          isNew: false, originalId: card.id, id: card.id, name: String(card.name ?? ''),
+          aliasesText: Array.isArray(card.aliases) ? card.aliases.join(', ') : String(card.aliases ?? ''),
+          color: card.color || '#5B7C99', avatarKind: card.avatarKind || 'dot',
+          shortStyle: String(card.shortStyle ?? ''), stylePrompt: String(card.stylePrompt ?? ''), avatarId: undefined,
+        });
+      };
+
+      const patchEditor = (patch) => setEditor((cur) => (cur ? { ...cur, ...patch } : cur));
+
+      const clonePreset = async (card) => {
+        const takenIds = allCards.map((c) => c.id);
+        let newId = `my-${card.id}`;
+        if (takenIds.includes(newId)) newId = newUserCardId(takenIds, 'u-');
+        const cardPayload = {
+          id: newId, name: String(card.name || card.id),
+          aliases: Array.isArray(card.aliases) ? card.aliases.map(String) : [],
+          color: card.color || '#5B7C99', avatarKind: card.avatarKind || 'dot',
+          shortStyle: String(card.shortStyle || ''), stylePrompt: String(card.stylePrompt || ''),
+        };
+        const res = await mutate({ action: 'persona_card_save', card: cardPayload }, '已复制为我的卡');
+        if (!res) return;
+        const inheritedAvatar = cardAvatarOverrides[card.id];
+        if (inheritedAvatar) {
+          await call({ action: 'card_avatar_save', persona_id: newId, avatar_id: inheritedAvatar });
+          await refresh(true);
+        }
+        openEditEditor({ ...cardPayload, ...(res.card && typeof res.card === 'object' ? res.card : {}), id: newId });
+      };
+
+      const saveEditor = async () => {
+        if (!editor) return;
+        const name = String(editor.name || '').trim();
+        if (!name) { setError('请填写人设卡昵称'); return; }
+        const takenIds = allCards.map((c) => c.id);
+        let id = editor.isNew ? String(editor.id || '').trim() : String(editor.originalId || editor.id || '').trim();
+        if (!id) id = newUserCardId(takenIds, 'u-');
+        if (editor.isNew && presets.some((p) => p.id === id)) {
+          setError('该 id 与内置预设卡冲突，请换一个 id 或留空自动生成');
+          return;
+        }
+        const aliases = [...new Set(String(editor.aliasesText || '').split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean))];
+        const cardPayload = {
+          id, name, aliases,
+          color: editor.color || '#5B7C99', avatarKind: editor.avatarKind || 'dot',
+          shortStyle: String(editor.shortStyle || '').trim(), stylePrompt: String(editor.stylePrompt || '').trim(),
+        };
+        const res = await mutate({ action: 'persona_card_save', card: cardPayload }, null, { refresh: false });
+        if (!res) return;
+        if (editor.avatarId !== undefined) {
+          const ar = await call({ action: 'card_avatar_save', persona_id: id, avatar_id: editor.avatarId });
+          if (!ar || ar.ok !== true) {
+            setError(String(ar?.reason || '头像覆盖保存失败'));
+            await refresh(true);
+            return;
+          }
+        }
+        await refresh(true);
+        setEditor(null);
+        setNotice('人设卡已保存');
+      };
+
+      const quickMount = async (card) => {
+        const kws = suggestedKeywordsOf(card);
+        if (kws.length === 0) {
+          setNotice('请先点编辑填写推荐关键词或去上方模型规则添加');
+          return;
+        }
+        const existing = modelRules.map((r) => ({ keyword: String(r.keyword || '').trim(), personaId: String(r.personaId || '').trim() })).filter((r) => r.keyword);
+        const seen = new Set(existing.map((r) => `${r.keyword}\n${r.personaId}`));
+        const merged = [...existing];
+        for (const kw of kws) {
+          const key = `${kw}\n${card.id}`;
+          if (!seen.has(key)) { seen.add(key); merged.push({ keyword: kw, personaId: card.id }); }
+        }
+        await mutate({ action: 'persona_mount_save', model_rules: merged }, `已挂载 ${card.name || card.id} 到模型关键词：${kws.join('、')}`);
+      };
+
+      const mountBadgesOf = (card) => {
+        const badges = [];
+        const matchedKws = [...new Set(modelRules.filter((r) => r && r.personaId === card.id).map((r) => String(r.keyword || '')).filter(Boolean))];
+        if (matchedKws.length > 0) badges.push({ key: 'm', tone: 'brand', text: `已挂模型：${matchedKws.join('、')}` });
+        const boundSeats = Object.entries(seatBindings).filter(([, pid]) => pid === card.id).map(([sid]) => sid);
+        if (boundSeats.length > 0) badges.push({ key: 's', tone: 'success', text: `已绑 ${boundSeats.length} 个席位` });
+        const lead = normalizeLeadPersona(config.leadPersona);
+        if (lead.enabled && lead.mode === 'fixed' && (lead.personaId === card.id || (card.id === 'general' && lead.personaId === 'general'))) {
+          badges.push({ key: 'l', tone: 'warn', text: 'Lead 使用中' });
+        }
+        if (badges.length === 0) badges.push({ key: 'none', tone: 'neutral', text: '未挂载' });
+        return badges;
+      };
+
+      const renderCardItem = (card, builtIn) => {
+        const avatarSrc = effectiveCardAvatarUrl(card, config);
+        const aliases = Array.isArray(card.aliases) ? card.aliases.filter(Boolean).join(' / ') : String(card.aliases || '');
+        const summary = String(card.shortStyle || card.stylePrompt || '').slice(0, 50);
+        const confirming = confirmDeleteId === card.id && !builtIn;
+        return h('div', {
+          key: `${builtIn ? 'p' : 'u'}:${card.id}`, 'data-mind-persona-card': card.id,
+          style: { display: 'flex', flexDirection: 'column', gap: 8, padding: '11px 12px', borderRadius: T.radiusSm, background: T.bg, border: `1px solid ${T.border}`, minWidth: 0 },
+        },
+        h('div', { style: { display: 'flex', alignItems: 'flex-start', gap: 9, minWidth: 0 } },
+          h(PersonAvatar, { kind: card.avatarKind, color: card.color, size: 36, src: avatarSrc }),
+          h('div', { style: { display: 'flex', flexDirection: 'column', gap: 3, minWidth: 0, flex: '1 1 auto' } },
+            h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' } },
+              h('span', { style: { fontSize: 13, fontWeight: 650, color: T.text, overflowWrap: 'anywhere' } }, card.name || card.id),
+              builtIn ? h(Badge, { tone: 'neutral' }, '内置预设') : h(Badge, { tone: 'brand' }, '我的卡')),
+            aliases ? h('div', { style: { fontSize: 11, color: T.text3, overflowWrap: 'anywhere' } }, `别名：${aliases}`) : null)),
+        summary ? h('div', { style: { fontSize: 12, color: T.text2, lineHeight: 1.55, overflowWrap: 'anywhere' } }, summary) : null,
+        h('div', { style: { display: 'flex', gap: 5, flexWrap: 'wrap' } },
+          mountBadgesOf(card).map((b) => h(Badge, { key: b.key, tone: b.tone }, b.text))),
+        h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 'auto', paddingTop: 2 } },
+          h(Button, { variant: 'secondary', size: 'sm', 'data-mind-card-quick-mount': card.id, onClick: () => quickMount(card) }, '挂载模型'),
+          h(Button, { variant: 'secondary', size: 'sm', 'data-mind-card-pick-avatar': card.id, onClick: () => ctx.openPicker({ kind: 'card', personaId: card.id, label: `${card.name || card.id} 的头像` }) }, '换头像'),
+          builtIn
+            ? h(Button, { variant: 'ghost', size: 'sm', 'data-mind-card-clone': card.id, onClick: () => clonePreset(card) }, '复制为我的卡')
+            : h(Button, { variant: 'ghost', size: 'sm', 'data-mind-card-edit': card.id, onClick: () => openEditEditor(card) }, '编辑'),
+          !builtIn ? h(Button, {
+            variant: 'ghost', size: 'sm', 'data-mind-card-delete': card.id,
+            style: { color: T.danger },
+            onClick: () => { setConfirmDeleteId(confirming ? null : card.id); setError(null); },
+          }, '删除') : null),
+        confirming ? h('div', {
+          'data-mind-card-delete-confirm-box': card.id,
+          style: { display: 'flex', flexDirection: 'column', gap: 6, padding: '8px 10px', borderRadius: T.radiusSm, background: T.dangerSoft, border: `1px solid ${T.danger}` },
+        },
+        h('div', { style: { fontSize: 11.5, color: T.text, lineHeight: 1.5 } }, `确认删除「${card.name || card.id}」？引用它的模型规则、席位绑定和 Lead 固定配置会一并清理。`),
+        h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } },
+          h(Button, {
+            variant: 'danger', size: 'sm', 'data-mind-card-delete-confirm': card.id,
+            onClick: async () => {
+              const res = await mutate({ action: 'persona_card_delete', persona_id: card.id }, `已删除人设卡「${card.name || card.id}」`);
+              if (res) {
+                setConfirmDeleteId(null);
+                setEditor((cur) => (cur && cur.originalId === card.id ? null : cur));
+              }
+            },
+          }, '确认删除'),
+          h(Button, { variant: 'ghost', size: 'sm', 'data-mind-card-delete-cancel': card.id, onClick: () => setConfirmDeleteId(null) }, '取消'))) : null);
+      };
+
+      const editorOriginalCard = editor && !editor.isNew ? allCards.find((c) => c.id === editor.originalId) : null;
+      const editorAvatarSrc = editor
+        ? (editor.avatarId !== undefined
+          ? (editor.avatarId
+            ? ((config.avatars || []).find((a) => a && a.id === editor.avatarId)?.url || `/mind-avatar/${encodeURIComponent(editor.avatarId)}`)
+            : '')
+          : effectiveCardAvatarUrl(editorOriginalCard, config))
+        : '';
+      const editorPickerTarget = () => ({
+        kind: 'editor',
+        label: editor?.name ? `「${editor.name}」头像` : '新卡头像',
+        onPick: (avId) => patchEditor({ avatarId: avId }),
+      });
+
+      return h(Card, { 'data-mind-set-cards': true, style: { display: 'flex', flexDirection: 'column', gap: 11 } },
+        h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' } },
+          h('div', { style: { display: 'flex', flexDirection: 'column', gap: 2 } },
+            h('span', { style: { fontSize: 13.5, fontWeight: 650, color: T.text } }, '人设卡库（内置预设与我的卡）'),
+            h('span', { style: { fontSize: 11.5, color: T.text3 } }, `内置预设 ${presets.length} 张（只读，可复制为我的卡后改文案）· 我的卡 ${userCards.length} 张`)),
+          h(Button, { variant: 'primary', size: 'sm', icon: 'spark', 'data-mind-new-card': true, onClick: openNewEditor }, '+ 新建人设卡')),
+
+        h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(240px, 1fr))', gap: 10 } },
+          [
+            ...presets.map((c) => renderCardItem(c, true)),
+            ...userCards.map((c) => renderCardItem(c, false)),
+          ]),
+
+        editor ? h('div', {
+          'data-mind-card-editor': true,
+          style: { display: 'flex', flexDirection: 'column', gap: 10, padding: '12px 14px', borderRadius: T.radiusSm, background: T.bg, border: `1px solid ${T.brand}` },
+        },
+        h('div', { style: { fontSize: 13, fontWeight: 650, color: T.text } }, editor.isNew ? '新建人设卡' : `编辑我的卡：${editor.originalId}`),
+        h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: 9 } },
+          h('label', { style: { display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: T.text2 } }, '昵称（必填）',
+            h('input', {
+              type: 'text', 'data-mind-editor-name': true, value: editor.name, placeholder: '给这张卡起个昵称',
+              onChange: (e) => patchEditor({ name: e.target.value }), style: SETTINGS_INPUT_STYLE,
+            })),
+          h('label', { style: { display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: T.text2 } }, editor.isNew ? '卡 id（留空自动生成 u- 开头）' : '卡 id（不可改）',
+            h('input', {
+              type: 'text', 'data-mind-editor-id': true, value: editor.id, disabled: !editor.isNew, readOnly: !editor.isNew,
+              placeholder: '留空自动生成', onChange: (e) => patchEditor({ id: e.target.value }),
+              style: { ...SETTINGS_INPUT_STYLE, fontFamily: T.mono, opacity: editor.isNew ? 1 : 0.7 },
+            })),
+          h('label', { style: { display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: T.text2 } }, '别名（逗号或空格分隔）',
+            h('input', {
+              type: 'text', 'data-mind-editor-aliases': true, value: editor.aliasesText, placeholder: '如：阿鱼, 小鱼 deepseek',
+              onChange: (e) => patchEditor({ aliasesText: e.target.value }), style: SETTINGS_INPUT_STYLE,
+            })),
+          h('div', { style: { display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'flex-end' } },
+            h('label', { style: { display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: T.text2 } }, '主色',
+              h('input', {
+                type: 'color', 'data-mind-editor-color': true, value: editor.color || '#5B7C99',
+                onChange: (e) => patchEditor({ color: e.target.value }),
+                style: { width: 44, height: 30, padding: 2, border: `1px solid ${T.border2}`, borderRadius: 6, background: T.bg },
+              })),
+            h('label', { style: { display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: T.text2 } }, '保持几何头像',
+              h('select', {
+                'data-mind-editor-avatar-kind': true, 'aria-label': '几何头像图形', value: editor.avatarKind || 'dot',
+                onChange: (e) => patchEditor({ avatarKind: e.target.value }), style: SETTINGS_INPUT_STYLE,
+              }, GEOMETRY_AVATAR_OPTIONS.map(([k, label]) => h('option', { key: k, value: k }, label)))))),
+        h('label', { style: { display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: T.text2 } }, '风格短句（light 淡浓度）',
+          h('textarea', {
+            'data-mind-editor-short': true, rows: 2, value: editor.shortStyle,
+            placeholder: '一句话概括口吻，如：说话清亮简短，先给结论。',
+            onChange: (e) => patchEditor({ shortStyle: e.target.value }),
+            style: { ...SETTINGS_INPUT_STYLE, resize: 'vertical', width: '100%', lineHeight: 1.6 },
+          })),
+        h('label', { style: { display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: T.text2 } }, '完整风格（medium 适中浓度）',
+          h('textarea', {
+            'data-mind-editor-style': true, rows: 4, value: editor.stylePrompt,
+            placeholder: '写语气与分寸（建议 100–200 字）。不要写岗位职责；岗位卡规则与输出格式始终优先于这里。',
+            onChange: (e) => patchEditor({ stylePrompt: e.target.value }),
+            style: { ...SETTINGS_INPUT_STYLE, resize: 'vertical', width: '100%', lineHeight: 1.6 },
+          })),
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', padding: '8px 10px', borderRadius: T.radiusSm, background: T.layer1, border: `1px solid ${T.border}` } },
+          h('span', { style: { fontSize: 11.5, color: T.text2 } }, '当前头像预览'),
+          h(PersonAvatar, { kind: editor.avatarKind, color: editor.color, size: 36, src: editorAvatarSrc }),
+          h(Button, {
+            variant: 'secondary', size: 'sm', 'data-mind-editor-pick-avatar': true,
+            onClick: () => openPicker(editorPickerTarget()),
+          }, '打开头像库选择'),
+          h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 11.5, color: T.text2 } },
+            '上传头像',
+            h('input', {
+              type: 'file', accept: AVATAR_FILE_ACCEPT, 'data-mind-editor-upload-avatar': true,
+              'aria-label': '为当前卡上传头像',
+              onChange: (e) => {
+                const file = e.target?.files?.[0];
+                if (file) void uploadFile(file, editorPickerTarget());
+                try { e.target.value = ''; } catch { /* 忽略 */ }
+              },
+              style: { fontSize: 11.5, color: T.text2, maxWidth: 200 },
+            })),
+          editor.avatarId !== undefined ? h(Badge, { tone: 'brand' }, editor.avatarId ? '已选新头像（保存生效）' : '将清除图片头像（保存生效）') : null),
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+          h(Button, { variant: 'primary', size: 'sm', icon: 'check', 'data-mind-editor-save': true, onClick: saveEditor }, '保存人设卡'),
+          h(Button, { variant: 'ghost', size: 'sm', 'data-mind-editor-cancel': true, onClick: () => setEditor(null) }, '取消'))) : null);
+    }
+
+    function IoSettingsSection({ ctx }) {
+      const { config, mutate, setNotice } = ctx;
+      const [open, setOpen] = React.useState(false);
+      const [text, setText] = React.useState('');
+
+      const exportJson = () => {
+        const userCards = Array.isArray(config.userCards) ? config.userCards : [];
+        const personas = userCards.map((c) => {
+          const { avatarUrl, ...rest } = c || {};
+          return rest;
+        });
+        const payload = {
+          version: 1,
+          personas,
+          modelRules: Array.isArray(config.modelRules) ? config.modelRules : [],
+          seatBindings: config.seatBindings || {},
+          leadPersona: config.leadPersona || null,
+          cardAvatarOverrides: config.cardAvatarOverrides || {},
+        };
+        const str = JSON.stringify(payload, null, 2);
+        setText(str);
+        setNotice('已生成导出 JSON，可在文本框全选复制，或点「复制文本」');
+      };
+
+      return h(Card, { 'data-mind-io': true, style: { display: 'flex', flexDirection: 'column', gap: 10 } },
+        h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' } },
+          h('div', { style: { display: 'flex', flexDirection: 'column', gap: 2 } },
+            h('span', { style: { fontSize: 13.5, fontWeight: 650, color: T.text } }, '导入 / 导出卡包'),
+            h('span', { style: { fontSize: 11.5, color: T.text3 } }, '支持单张卡对象、{ personas: [...] } 或数组 JSON；导入后成为「我的卡」，不覆盖内置预设。')),
+          h(Button, {
+            variant: 'secondary', size: 'sm', 'data-mind-io-toggle': true,
+            'aria-expanded': open ? 'true' : 'false', onClick: () => setOpen((v) => !v),
+          }, open ? '收起导入/导出' : '展开导入/导出')),
+        open ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
+          h('textarea', {
+            'data-mind-io-text': true, rows: 8, value: text,
+            placeholder: '在这里粘贴人设卡 JSON 后点「导入为我的卡」，或点下方「导出我的卡与挂载配置」生成 JSON。',
+            onChange: (e) => setText(e.target.value),
+            style: { ...SETTINGS_INPUT_STYLE, fontFamily: T.mono, fontSize: 11.5, width: '100%', resize: 'vertical', lineHeight: 1.55 },
+          }),
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+            h(Button, {
+              variant: 'primary', size: 'sm', 'data-mind-io-import': true,
+              onClick: async () => {
+                if (!text.trim()) { ctx.setError('请先粘贴要导入的卡包 JSON'); return; }
+                await mutate({ action: 'persona_import', json_text: text }, (res) => `已导入 ${res.importedCount ?? 0} 张人设卡到「我的卡」`);
+              },
+            }, '导入为我的卡'),
+            h(Button, { variant: 'secondary', size: 'sm', 'data-mind-io-export': true, onClick: exportJson }, '导出我的卡与挂载配置'),
+            h(Button, {
+              variant: 'ghost', size: 'sm', 'data-mind-io-copy': true,
+              onClick: async () => {
+                const ok = await writeClipboard(text);
+                setNotice(ok ? '已复制到剪贴板' : '当前环境无法写入剪贴板，请手动全选文本框复制');
+              },
+            }, '复制文本'))) : null);
+    }
+
+    function SettingsTab(props) {
+      const { sessionId, runBoardAction } = props;
+      const [config, setConfig] = React.useState(null);
+      const [loading, setLoading] = React.useState(true);
+      const [error, setError] = React.useState(null);
+      const [notice, setNotice] = React.useState(null);
+      const [pickerTarget, setPickerTarget] = React.useState(null);
+      const configRef = React.useRef(null);
+
+      const refresh = React.useCallback(async (quiet = false) => {
+        if (!quiet) setLoading(true);
+        const res = await callPersonaAction(runBoardAction, sessionId, { action: 'persona_config_get' });
+        if (!quiet) setLoading(false);
+        if (res && res.ok === true) {
+          const next = {
+            ...res,
+            presets: Array.isArray(res.presets) ? res.presets : [],
+            userCards: Array.isArray(res.userCards) ? res.userCards : [],
+            modelRules: Array.isArray(res.modelRules) ? res.modelRules : [],
+            seatBindings: res.seatBindings && typeof res.seatBindings === 'object' ? res.seatBindings : {},
+            leadPersona: normalizeLeadPersona(res.leadPersona),
+            cardAvatarOverrides: res.cardAvatarOverrides && typeof res.cardAvatarOverrides === 'object' ? res.cardAvatarOverrides : {},
+            seats: Array.isArray(res.seats) ? res.seats : [],
+            avatars: Array.isArray(res.avatars) ? res.avatars : [],
+          };
+          configRef.current = next;
+          setConfig(next);
+          return next;
+        }
+        if (!quiet) setError(String(res?.reason || '读取人设配置失败'));
+        return null;
+      }, [sessionId, runBoardAction]);
+
+      React.useEffect(() => {
+        void refresh(false);
+      }, [refresh]);
+
+      const call = React.useCallback((input) => callPersonaAction(runBoardAction, sessionId, input), [runBoardAction, sessionId]);
+
+      const mutate = React.useCallback(async (input, okMessage, opts = {}) => {
+        setError(null);
+        setNotice(null);
+        const res = await call(input);
+        if (!res || res.ok !== true) {
+          setError(String(res?.reason || '操作失败'));
+          return null;
+        }
+        if (okMessage) setNotice(typeof okMessage === 'function' ? okMessage(res) : okMessage);
+        if (opts.refresh !== false) await refresh(true);
+        return res;
+      }, [call, refresh]);
+
+      const uploadFile = React.useCallback(async (file, target) => {
+        if (!file) return { ok: false };
+        setError(null);
+        let processed;
+        try {
+          const injected = props.processAvatarFile || (typeof SettingsTab.__processAvatarFile === 'function' ? SettingsTab.__processAvatarFile : null);
+          const fn = injected || defaultProcessAvatarFile;
+          processed = await fn(file);
+        } catch (e) {
+          setError(String(e?.message || '当前环境不支持本地上传头像'));
+          return { ok: false };
+        }
+        if (!processed || typeof processed.data_base64 !== 'string' || !processed.data_base64) {
+          setError('头像压缩结果为空，请换一张图片');
+          return { ok: false };
+        }
+        const rawName = typeof file.name === 'string' ? file.name : '';
+        const label = rawName.replace(/\.[^.]+$/, '').trim() || '上传头像';
+        const res = await call({ action: 'avatar_upload', label, data_base64: processed.data_base64, mime: processed.mime || 'image/webp' });
+        if (!res || res.ok !== true || !res.avatar) {
+          setError(String(res?.reason || '头像上传失败'));
+          return { ok: false };
+        }
+        const av = res.avatar;
+        if (target?.kind === 'myAvatar') {
+          await call({ action: 'user_avatar_save', avatar_id: av.id });
+        } else if (target?.kind === 'card' && target.personaId) {
+          await call({ action: 'card_avatar_save', persona_id: target.personaId, avatar_id: av.id });
+        } else if (target?.kind === 'editor' && typeof target.onPick === 'function') {
+          target.onPick(av.id);
+        }
+        await refresh(true);
+        setNotice('头像已上传');
+        return { ok: true, avatar: av };
+      }, [props.processAvatarFile, call, refresh]);
+
+      const pickTargetAvatar = React.useCallback(async (target, avId) => {
+        if (!target) return;
+        if (target.kind === 'myAvatar') {
+          await mutate({ action: 'user_avatar_save', avatar_id: avId }, '我的头像已更新');
+        } else if (target.kind === 'card' && target.personaId) {
+          await mutate({ action: 'card_avatar_save', persona_id: target.personaId, avatar_id: avId }, '卡片头像已更换');
+        } else if (target.kind === 'editor' && typeof target.onPick === 'function') {
+          target.onPick(avId);
+          setNotice('已选好头像，点「保存人设卡」后生效');
+        }
+      }, [mutate]);
+
+      const clearTargetAvatar = React.useCallback(async (target) => {
+        if (!target) return;
+        if (target.kind === 'myAvatar') {
+          await mutate({ action: 'user_avatar_save', avatar_id: null }, '已清除我的头像');
+        } else if (target.kind === 'card' && target.personaId) {
+          await mutate({ action: 'card_avatar_save', persona_id: target.personaId, avatar_id: null }, '已清除图片头像，恢复几何头像');
+        } else if (target.kind === 'editor' && typeof target.onPick === 'function') {
+          target.onPick(null);
+          setNotice('已设为几何头像，点「保存人设卡」后生效');
+        }
+      }, [mutate]);
+
+      const deleteUploadedAvatar = React.useCallback(async (avId) => {
+        await mutate({ action: 'avatar_delete', avatar_id: avId }, '已删除该上传头像');
+      }, [mutate]);
+
+      const openPicker = React.useCallback((target) => setPickerTarget(target), []);
+      const closePicker = React.useCallback(() => setPickerTarget(null), []);
+
+      const ctx = {
+        sessionId, runBoardAction, config, call, refresh, mutate, uploadFile,
+        pickTargetAvatar, clearTargetAvatar, deleteUploadedAvatar, openPicker, closePicker,
+        setError, setNotice, getLatestConfig: () => configRef.current,
+      };
+
+      const myAvatarPickerNode = pickerTarget && pickerTarget.kind === 'myAvatar'
+        ? h(AvatarPickerPanel, { ctx, target: pickerTarget }) : null;
+      const otherPickerNode = pickerTarget && pickerTarget.kind !== 'myAvatar'
+        ? h(AvatarPickerPanel, { key: 'picker', ctx, target: pickerTarget }) : null;
+
+      return h('div', {
+        'data-mind-settings-root': true,
+        style: { display: 'flex', flexDirection: 'column', gap: 14, minWidth: 0 },
+      },
+      h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' } },
+        h('div', { style: { fontSize: 12, color: T.text3 } }, '人设与头像设置即时写入本机 mind-data；模型规则与席位绑定可先在本地草稿编辑再保存。'),
+        typeof props.onGoRoom === 'function' ? h(Button, { variant: 'ghost', size: 'sm', 'data-mind-settings-go-room': true, onClick: () => props.onGoRoom() }, '去群聊看看') : null),
+      error ? h(Banner, { tone: 'danger', role: 'alert' }, error) : null,
+      notice ? h(Banner, { tone: 'success', role: 'status' }, notice) : null,
+      !config
+        ? (loading
+          ? h(Empty, { icon: 'clock' }, '正在读取人设与头像配置…')
+          : h(Card, { style: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' } },
+            h('span', { style: { fontSize: 12.5, color: T.text2 } }, '尚未读到人设配置。'),
+            h(Button, { variant: 'secondary', size: 'sm', 'data-mind-settings-retry': true, onClick: () => refresh(false) }, '重新读取')))
+        : [
+          h(LeadSettingsSection, { key: 'lead', ctx, pickerNode: myAvatarPickerNode }),
+          otherPickerNode,
+          h(MountsSettingsSection, { key: 'mounts', ctx }),
+          h(PersonaLibrarySection, { key: 'cards', ctx }),
+          h(IoSettingsSection, { key: 'io', ctx }),
+        ]);
+    }
+    SettingsTab.__processAvatarFile = defaultProcessAvatarFile;
+
+    /** 会话头部 Lead 人设徽章：10 秒轮询（隐藏时跳过），点开浮层即改即存，选卡列表首次展开才拉取并缓存。 */
+    function LeadPersonaBadge(props) {
+      const sessionId = props?.sessionId || null;
+      const runBoardAction = props?.runBoardAction;
+      const [badge, setBadge] = React.useState(null);
+      const [open, setOpen] = React.useState(false);
+      const [cards, setCards] = React.useState(null);
+      const [error, setError] = React.useState(null);
+      const [busy, setBusy] = React.useState(false);
+      const cardsRequestedRef = React.useRef(false);
+
+      const runAction = React.useCallback((input) => callPersonaAction(runBoardAction, sessionId, input), [runBoardAction, sessionId]);
+
+      React.useEffect(() => {
+        let alive = true;
+        const pull = async () => {
+          const r = await runAction({ action: 'lead_persona_badge', session_id: sessionId });
+          if (alive && r && r.ok === true) setBadge(r);
+        };
+        void pull();
+        const timer = setInterval(() => {
+          if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+          void pull();
+        }, 10000);
+        return () => { alive = false; clearInterval(timer); };
+      }, [runAction, sessionId]);
+
+      React.useEffect(() => {
+        if (!open || typeof document === 'undefined' || typeof document.addEventListener !== 'function') return undefined;
+        const onKeyDown = (e) => { if (e?.key === 'Escape') setOpen(false); };
+        document.addEventListener('keydown', onKeyDown);
+        return () => { try { document.removeEventListener('keydown', onKeyDown); } catch { /* 忽略 */ } };
+      }, [open]);
+
+      const loadCardsOnce = async () => {
+        if (cardsRequestedRef.current) return;
+        cardsRequestedRef.current = true;
+        const r = await runAction({ action: 'persona_config_get', session_id: sessionId });
+        if (r && r.ok === true) setCards(r);
+        else cardsRequestedRef.current = false;
+      };
+
+      const toggleOpen = () => {
+        const next = !open;
+        setOpen(next);
+        setError(null);
+        if (next) void loadCardsOnce();
+      };
+
+      const saveLead = async (patch) => {
+        const prev = badge;
+        const next = {
+          enabled: Boolean(badge?.enabled),
+          mode: badge?.mode === 'fixed' ? 'fixed' : 'follow-model',
+          personaId: badge?.personaId ?? null,
+          personaMode: badge?.personaMode === 'light' ? 'light' : 'medium',
+          ...patch,
+        };
+        setBadge((cur) => ({ ...(cur || {}), ...next }));
+        setError(null);
+        setBusy(true);
+        const res = await runAction({ action: 'lead_persona_save', lead_persona: next, session_id: sessionId });
+        if (!res || res.ok !== true) {
+          setBadge(prev);
+          setBusy(false);
+          setError(String(res?.reason || '保存失败'));
+          return;
+        }
+        if (res.leadPersona) setBadge((cur) => ({ ...(cur || {}), ...res.leadPersona }));
+        const fresh = await runAction({ action: 'lead_persona_badge', session_id: sessionId });
+        if (fresh && fresh.ok === true) setBadge(fresh);
+        setBusy(false);
+      };
+
+      const enabled = Boolean(badge?.enabled);
+      const avatarUrl = typeof badge?.avatarUrl === 'string' ? badge.avatarUrl : '';
+      const nameLabel = badge?.name || badge?.modelLabel || 'Lead';
+      const cardOptions = allPersonaCards(cards);
+      const mode = badge?.mode === 'fixed' ? 'fixed' : 'follow-model';
+      const personaMode = badge?.personaMode === 'light' ? 'light' : 'medium';
+
+      const popoverSelectStyle = {
+        ...SETTINGS_INPUT_STYLE, width: '100%', fontSize: 11.5, padding: '4px 7px',
+      };
+
+      return h('span', {
+        style: { position: 'relative', display: 'inline-flex', alignItems: 'center', gap: 6 },
+      },
+      enabled
+        ? h('button', {
+          type: 'button', 'data-mind-lead-badge': 'on', 'aria-label': `Lead 人设：${nameLabel}`, title: 'Lead 会话人设已开启（点击设置）',
+          onClick: toggleOpen,
+          style: {
+            display: 'inline-flex', alignItems: 'center', gap: 6, padding: '1px 4px 1px 1px',
+            borderRadius: 999, background: open ? T.brandSoft : 'transparent', border: '1px solid transparent',
+            cursor: 'pointer', fontFamily: T.font, minWidth: 0,
+          },
+        },
+        avatarUrl
+          ? h('img', {
+            src: avatarUrl, width: 28, height: 28, alt: '',
+            style: { width: 28, height: 28, borderRadius: '50%', objectFit: 'cover', display: 'block', border: '1.5px solid ' + T.brand },
+          })
+          : h('span', { style: { display: 'inline-flex', border: '1.5px solid ' + T.brand, borderRadius: '50%' } },
+            h(PersonAvatar, { kind: 'dot', color: T.brand, size: 28 })),
+        h('span', { style: { fontSize: 11.5, color: T.text2, maxWidth: 120, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, nameLabel))
+        : h('button', {
+          type: 'button', 'data-mind-lead-badge': 'off', 'aria-label': 'Lead 人设未开启', title: 'Lead 人设未开启（点击开启/设置）',
+          onClick: toggleOpen,
+          style: {
+            width: 30, height: 30, borderRadius: '50%', padding: 0, display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+            background: T.layer1, border: `1px solid ${T.border}`, cursor: 'pointer', flex: '0 0 auto', overflow: 'hidden',
+          },
+        },
+        avatarUrl
+          ? h('img', {
+            src: avatarUrl, width: 28, height: 28, alt: '',
+            style: { width: '100%', height: '100%', borderRadius: '50%', objectFit: 'cover', display: 'block', opacity: 0.55, filter: 'grayscale(0.7)' },
+          })
+          : h('svg', {
+            width: 17, height: 17, viewBox: '0 0 24 24', fill: 'none', stroke: T.text3, strokeWidth: 1.7,
+            strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true, style: { opacity: 0.85 },
+          },
+          h('circle', { cx: 12, cy: 8, r: 3.6 }),
+          h('path', { d: 'M4.5 20a7.5 7.5 0 0 1 15 0' }))),
+
+      open ? h('div', {
+        'data-mind-lead-popover': true, role: 'dialog', 'aria-label': 'Lead 会话人设设置',
+        onKeyDown: (e) => { if (e.key === 'Escape') { e.preventDefault?.(); setOpen(false); } },
+        style: {
+          position: 'absolute', top: 'calc(100% + 6px)', right: 0, zIndex: 60, width: 240,
+          background: T.bg, border: `1px solid ${T.border2}`, boxShadow: T.shadow, borderRadius: T.radius,
+          padding: '10px 12px', display: 'flex', flexDirection: 'column', gap: 8, boxSizing: 'border-box', color: T.text, fontFamily: T.font,
+        },
+      },
+      h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 } },
+        h('span', { style: { fontSize: 12.5, fontWeight: 650, color: T.text } }, 'Lead 会话人设'),
+        h('button', {
+          type: 'button', 'data-mind-lead-popover-close': true, 'aria-label': '关闭', onClick: () => setOpen(false),
+          style: { background: 'transparent', border: 'none', color: T.text2, fontSize: 15, lineHeight: 1, cursor: 'pointer', padding: '2px 4px' },
+        }, '×')),
+      h('button', {
+        type: 'button', 'data-mind-lead-popover-enabled': true, 'aria-pressed': enabled ? 'true' : 'false',
+        disabled: busy, onClick: () => saveLead({ enabled: !enabled }),
+        style: {
+          padding: '5px 10px', borderRadius: T.radiusSm, fontSize: 12, fontWeight: 600, cursor: 'pointer', fontFamily: T.font,
+          background: enabled ? T.brandSoft : T.primary, color: enabled ? T.brand : T.primaryFg,
+          border: enabled ? `1px solid ${T.brand}` : '1px solid transparent',
+        },
+      }, enabled ? '已开启 · 点击关闭会话人设' : '开启会话人设'),
+      h('label', { style: { display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11, color: T.text3 } }, '方式',
+        h('select', {
+          'data-mind-lead-popover-mode': true, value: mode, disabled: busy,
+          onChange: (e) => saveLead({ mode: e.target.value }), style: popoverSelectStyle,
+        },
+        h('option', { value: 'follow-model' }, '跟随模型挂载'),
+        h('option', { value: 'fixed' }, '固定一张卡'))),
+      mode === 'fixed' ? h('label', { style: { display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11, color: T.text3 } }, '固定人设卡',
+        h('select', {
+          'data-mind-lead-popover-persona': true, value: String(badge?.personaId || 'general'), disabled: busy,
+          onChange: (e) => saveLead({ personaId: e.target.value }), style: popoverSelectStyle,
+        },
+        h('option', { value: 'general' }, cards ? '通用（不设人设）' : '正在加载人设卡…'),
+        cardOptions.map((c) => h('option', { key: c.id, value: c.id }, c.name || c.id)))) : null,
+      h('label', { style: { display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11, color: T.text3 } }, '浓度',
+        h('select', {
+          'data-mind-lead-popover-persona-mode': true, value: personaMode, disabled: busy,
+          onChange: (e) => saveLead({ personaMode: e.target.value }), style: popoverSelectStyle,
+        },
+        h('option', { value: 'medium' }, '适中'),
+        h('option', { value: 'light' }, '淡'))),
+      error ? h('div', { role: 'alert', style: { fontSize: 11, color: T.danger, lineHeight: 1.5 } }, error) : null,
+      h('div', { style: { fontSize: 10.5, color: T.text3, lineHeight: 1.5, borderTop: `1px solid ${T.border}`, paddingTop: 6 } },
+        '在 心智空间 → 设置 里配置模型/席位绑定与头像')) : null);
+    }
+
     /** 主面板：打开读一次，之后定时刷新。 */
     function BoardView(props) {
       const [state, setState] = React.useState({ status: 'idle', data: null, error: null });
@@ -2626,6 +3764,7 @@ window.__ModuleLoader__.load({
         if (key === 'people') return data.people ? data.people.seats.length : null;
         if (key === 'docs') return data.docs ? data.docs.total : null;
         if (key === 'skills') return data.skills ? data.skills.drafts.filter((d) => d.status === 'draft').length : null;
+        if (key === 'settings') return null;
         return null;
       };
 
@@ -2696,7 +3835,7 @@ window.__ModuleLoader__.load({
             ? { maxWidth: 1560, width: '100%', height: '100%', minHeight: 0, margin: '0 auto', display: 'flex', flexDirection: 'column', boxSizing: 'border-box' }
             : tab === 'discussion'
               ? { maxWidth: 1180, width: '100%', height: '100%', minHeight: 0, margin: '0 auto', display: 'flex', flexDirection: 'column', boxSizing: 'border-box' }
-              : { maxWidth: 1560, width: '100%', minWidth: 0, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 14 },
+              : { maxWidth: tab === 'settings' ? 1180 : 1560, width: '100%', minWidth: 0, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 14 },
         },
           !data && state.status !== 'error' ? empty('打开后正在读取本机 mind-data…') : null,
           data ? (tab === 'now' ? h(NowTab, {
@@ -2708,6 +3847,7 @@ window.__ModuleLoader__.load({
           })
             : tab === 'discussion' ? h(DiscussionRoom, {
               data, sessionId, runBoardAction: props.runBoardAction, t: translate, onRefresh: load,
+              onOpenSettings: () => setTab('settings'),
             })
               : tab === 'memory' ? h(MemoryTab, {
                 data, query, onSearch: setQuery,
@@ -2719,12 +3859,19 @@ window.__ModuleLoader__.load({
                   : tab === 'docs' ? h(DocsTab, {
                     data, sessionId, runBoardAction: props.runBoardAction, ui: docsUi, setUi: setDocsUi, onRefresh: load, refreshId,
                   })
-                    : h(SkillsTab, {
-                      data, sessionId, runBoardAction: props.runBoardAction, ui: skillsUi, setUi: setSkillsUi, onRefresh: load,
-                    })) : null,
-          tab !== 'docs' && tab !== 'discussion' ? h('div', { style: { fontSize: 11, color: T.text3, marginTop: 'auto', paddingTop: 8, textAlign: 'center', lineHeight: 1.6 } },
+                    : tab === 'settings' ? h(SettingsTab, {
+                      sessionId, runBoardAction: props.runBoardAction, onGoRoom: () => setTab('discussion'),
+                      processAvatarFile: props.processAvatarFile,
+                    })
+                      : h(SkillsTab, {
+                        data, sessionId, runBoardAction: props.runBoardAction, ui: skillsUi, setUi: setSkillsUi, onRefresh: load,
+                      })) : null,
+          tab !== 'docs' && tab !== 'discussion' && tab !== 'settings' ? h('div', { style: { fontSize: 11, color: T.text3, marginTop: 'auto', paddingTop: 8, textAlign: 'center', lineHeight: 1.6 } },
             '数据保存在本机 mind-data · 读写经认证接口完成') : null)));
     }
+    BoardView.__LeadPersonaBadge = LeadPersonaBadge;
+    BoardView.__SettingsTab = SettingsTab;
+    BoardView.__PersonAvatar = PersonAvatar;
 
     /** 侧栏那个小图标：方块里三根横条。 */
     function BoardIcon(props) {
@@ -2777,6 +3924,12 @@ window.__ModuleLoader__.load({
               try { dispose(); } catch { /* 已释放 */ }
             }
           };
+        });
+        ctx.slots.inject('conversation.session.header.actions', () => {
+          const dispose = ctx.slots.register({
+            name: 'conversation.session.header.actions', id: 'mind-lead-persona', order: 50,
+          }, LeadPersonaBadge);
+          return dispose;
         });
       },
     };

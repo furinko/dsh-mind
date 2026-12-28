@@ -1,13 +1,11 @@
 /**
- * 群聊人设机制（不含任何出厂角色卡）：只描述「怎么说话」的气质解析与私有卡加载，绝不规定岗位职责、权限或工具分工。
+ * 人设卡字段规整与说话风格解析（纯函数，不含存储与模型匹配策略）。
  *
- * 边界：
- * - 出厂代码只内置中性兜底 `general`（无风格段、昵称回落岗位名），不预置任何具体二创人设；
- * - 具体人设卡由使用者在私有文件（默认 `<数据根>/private/personas.json`，不随公开包分发）自行配置；
+ * 职责边界：
+ * - 模型规则、席位绑定、用户开关与持久化统一在 `src/persona-settings.js`；
+ * - 本模块只负责把一张卡规整为安全字段，并按 medium/light/off 解析出昵称、配色、头像与风格段；
  * - 三层优先级由调用方与本模块共同保证：岗位卡与权限 guard > 人设风格 > 显示昵称。
  */
-import { readFileSync, statSync } from 'node:fs';
-
 export const DEFAULT_PERSONA_ID = 'general';
 
 export const AVATAR_KINDS = Object.freeze([
@@ -21,7 +19,6 @@ const ID_MAX = 64;
 const NAME_MAX = 40;
 const ALIAS_MAX = 12;
 const ALIAS_NAME_MAX = 40;
-const MATCH_RULE_MAX = 12;
 const SHORT_STYLE_MAX = 400;
 const STYLE_PROMPT_MAX = 2000;
 
@@ -32,7 +29,6 @@ export const PERSONAS = Object.freeze({
     color: DEFAULT_COLOR,
     avatarKind: 'dot',
     aliases: Object.freeze([]),
-    match: Object.freeze([]),
     shortStyle: '',
     stylePrompt: '',
   }),
@@ -52,7 +48,7 @@ export function cleanPromptText(value, maxLen = 4000) {
   return text;
 }
 
-/** 规范化一张私有卡；不合法（缺 id、保留 id=general、格式错）返回 null。 */
+/** 规范化一张人设卡基础字段；不合法（缺 id、保留 id=general、格式错）返回 null。 */
 export function normalizePersonaCard(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const id = String(raw.id ?? '').trim();
@@ -69,92 +65,39 @@ export function normalizePersonaCard(raw) {
       if (aliases.length >= ALIAS_MAX) break;
     }
   }
-
-  const match = [];
-  const rawMatch = Array.isArray(raw.match) ? raw.match : (raw.match != null ? [raw.match] : []);
-  for (const item of rawMatch) {
-    if (typeof item !== 'string') continue;
-    const s = item.trim();
-    if (!s || s.length > 120) continue;
-    if (s.startsWith('/')) {
-      const endSlash = s.lastIndexOf('/');
-      if (endSlash <= 0) continue;
-      const flags = s.slice(endSlash + 1).replace(/[^i]/g, '');
-      try {
-        // 校验正则合法性；编译失败跳过这一条规则，不影响整卡与其他规则。
-        // eslint-disable-next-line no-new
-        new RegExp(s.slice(1, endSlash), flags);
-        const normalized = `/${s.slice(1, endSlash)}/${flags}`;
-        if (!match.includes(normalized)) match.push(normalized);
-      } catch { /* 非法正则忽略该条 */ }
-    } else {
-      const low = s.toLowerCase();
-      if (!match.includes(low)) match.push(low);
-    }
-    if (match.length >= MATCH_RULE_MAX) break;
-  }
-
-  const shortStyle = cleanPromptText(raw.shortStyle, SHORT_STYLE_MAX);
-  const stylePrompt = cleanPromptText(raw.stylePrompt, STYLE_PROMPT_MAX);
-  return { id, name, color, avatarKind, aliases, match, shortStyle, stylePrompt };
+  return {
+    id,
+    name,
+    color,
+    avatarKind,
+    aliases,
+    shortStyle: cleanPromptText(raw.shortStyle, SHORT_STYLE_MAX),
+    stylePrompt: cleanPromptText(raw.stylePrompt, STYLE_PROMPT_MAX),
+  };
 }
 
-/** 由私有卡数组（或已构建的 map）构造目录 map：始终含 general，私有卡不可覆盖 general，同 id 保留第一张。 */
-export function buildPersonaMap(cardsOrMap) {
+/** 由卡数组或已构建 map 构造 { general, ...cards } 目录：general 固定为中性兜底且不可被覆盖。 */
+export function buildPersonaMap(cardsOrMap = []) {
+  const map = { [DEFAULT_PERSONA_ID]: PERSONAS[DEFAULT_PERSONA_ID] };
   if (cardsOrMap && typeof cardsOrMap === 'object' && !Array.isArray(cardsOrMap)) {
-    if (cardsOrMap[DEFAULT_PERSONA_ID]) return cardsOrMap;
-    const out = { [DEFAULT_PERSONA_ID]: PERSONAS[DEFAULT_PERSONA_ID] };
-    for (const [k, v] of Object.entries(cardsOrMap)) if (k !== DEFAULT_PERSONA_ID && v) out[k] = v;
-    return out;
+    for (const [k, card] of Object.entries(cardsOrMap)) {
+      if (k !== DEFAULT_PERSONA_ID && card) map[k] = card;
+    }
+    return map;
   }
-  const out = { [DEFAULT_PERSONA_ID]: PERSONAS[DEFAULT_PERSONA_ID] };
-  const list = Array.isArray(cardsOrMap) ? cardsOrMap : [];
-  for (const raw of list) {
-    const card = raw && raw.match && Array.isArray(raw.match) && raw.aliases && Array.isArray(raw.aliases)
-      ? raw
-      : normalizePersonaCard(raw);
-    if (!card || card.id === DEFAULT_PERSONA_ID || out[card.id]) continue;
-    out[card.id] = card;
+  for (const card of Array.isArray(cardsOrMap) ? cardsOrMap : []) {
+    if (!card || card.id === DEFAULT_PERSONA_ID || map[card.id]) continue;
+    map[card.id] = card;
   }
-  return out;
-}
-
-/** 给 UI 下拉框用的精简目录（不含 stylePrompt 正文），不含 general（由前端固定提供「跟随模型/通用」项）。 */
-export function personaOptionsFrom(cardsOrMap) {
-  const map = buildPersonaMap(cardsOrMap);
-  return Object.values(map)
-    .filter((p) => p.id !== DEFAULT_PERSONA_ID)
-    .map((p) => ({ id: p.id, name: p.name, color: p.color, avatarKind: p.avatarKind }));
-}
-
-function ruleMatches(rule, haystackLower) {
-  if (rule.startsWith('/')) {
-    const last = rule.lastIndexOf('/');
-    try { return new RegExp(rule.slice(1, last), 'i').test(haystackLower); } catch { return false; }
-  }
-  return haystackLower.includes(rule);
-}
-
-export function matchPersonaId(model, cardsOrMap = PERSONAS) {
-  const raw = typeof model === 'string'
-    ? model
-    : `${model?.provider ?? ''}/${model?.model ?? ''}`;
-  const s = String(raw ?? '').trim().toLowerCase();
-  if (!s) return DEFAULT_PERSONA_ID;
-  const map = buildPersonaMap(cardsOrMap);
-  for (const card of Object.values(map)) {
-    if (card.id === DEFAULT_PERSONA_ID) continue;
-    if (Array.isArray(card.match) && card.match.some((rule) => ruleMatches(rule, s))) return card.id;
-  }
-  return DEFAULT_PERSONA_ID;
+  return map;
 }
 
 /**
- * 由当前运行模型与覆盖项解析展示身份与风格段。
- * personaMode: 'medium'（完整风格）| 'light'（一句基调）| 'off'（纯岗位简报，不注入风格或备注，显示名用岗位名）。
+ * 按给定 personaOverride（调用方已解析出的目标卡 id，含 general）与浓度解析显示名与风格段。
+ * - personaOverride 指向不存在的卡时回退 general（不擅自套用任何默认角色）；
+ * - medium 用 stylePrompt；light 用 shortStyle（缺省取 stylePrompt 首行）；off 不注入风格与 personaNote、昵称用岗位名。
  */
 export function resolveMemberStyle({
-  model,
   personaOverride = null,
   displayNameOverride = null,
   personaMode = 'medium',
@@ -164,9 +107,7 @@ export function resolveMemberStyle({
   cards = null,
 } = {}) {
   const map = buildPersonaMap(cards);
-  const baseId = personaOverride && map[personaOverride]
-    ? personaOverride
-    : matchPersonaId(model, map);
+  const baseId = personaOverride && map[personaOverride] ? personaOverride : DEFAULT_PERSONA_ID;
   const base = map[baseId] ?? PERSONAS[DEFAULT_PERSONA_ID];
   const overrideName = typeof displayNameOverride === 'string' ? displayNameOverride.trim() : '';
   const displayName = overrideName
@@ -206,44 +147,4 @@ export function dedupeDisplayNames(items = []) {
     out[seatId] = candidate;
   }
   return out;
-}
-
-const privateFileCache = new Map(); // filePath -> { mtimeMs, size, result }
-
-function parsePersonasFileText(text) {
-  const parsed = JSON.parse(text);
-  const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.personas) ? parsed.personas : null;
-  if (!list) throw new Error('personas.json 顶层必须是数组或 { "personas": [...] }');
-  const cards = [];
-  const seen = new Set();
-  for (const raw of list) {
-    const card = normalizePersonaCard(raw);
-    if (!card || seen.has(card.id)) continue;
-    seen.add(card.id);
-    cards.push(card);
-  }
-  return { cards, map: buildPersonaMap(cards), options: personaOptionsFrom(cards) };
-}
-
-/**
- * 读取私有 persona JSON 文件（格式 { version, personas: [...] } 或直接数组）。
- * - 不存在时返回空私有卡（只剩内置 general），不报错；
- * - mtimeMs 与 size 未变直接复用内存缓存；文件内容暂时写坏时回退上一份好缓存（下次再重试），不让群聊裸奔或中断。
- */
-export function loadPrivatePersonas(filePath) {
-  const empty = { cards: [], map: PERSONAS, options: [] };
-  const p = typeof filePath === 'string' ? filePath.trim() : '';
-  if (!p) return empty;
-  let st;
-  try { st = statSync(p); } catch { return empty; }
-  const cached = privateFileCache.get(p);
-  if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) return cached.result;
-  try {
-    const result = parsePersonasFileText(readFileSync(p, 'utf8'));
-    privateFileCache.set(p, { mtimeMs: st.mtimeMs, size: st.size, result });
-    return result;
-  } catch (error) {
-    const fallback = cached?.result ?? empty;
-    return { ...fallback, error: String(error?.message ?? error) };
-  }
 }

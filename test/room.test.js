@@ -6,6 +6,7 @@ import { openSeat } from '../src/org.js';
 import { openProject } from '../src/projects.js';
 import { getGroupMember, saveGroupMember } from '../src/room-store.js';
 import { createRoomService, parseMentions, roomReadOnlyGuard } from '../src/room.js';
+import { createPersonaSettings } from '../src/persona-settings.js';
 
 function setupProject(db, id = 'p', seats = ['owner', 'b', 'c']) {
   for (const sid of seats) openSeat(db, { seat_id: sid, post_id: 'plugin-eng', project_id: id });
@@ -52,19 +53,28 @@ async function settleDispatch(svc, projectId) {
 }
 
 const TEST_PERSONA_CARDS = [
-  { id: 'test-fish', name: '测试鱼', color: '#2F6FDB', avatarKind: 'fish', aliases: ['阿鱼'], match: ['deepseek'], shortStyle: '测试短风格', stylePrompt: '测试完整说话风格设定' },
-  { id: 'test-dragon', name: '测试龙', aliases: ['阿龙'], match: ['gpt'], shortStyle: '测试龙短风格', stylePrompt: '测试龙完整风格' },
+  { id: 'test-fish', name: '测试鱼', color: '#2F6FDB', avatarKind: 'fish', aliases: ['阿鱼'], shortStyle: '测试短风格', stylePrompt: '测试完整说话风格设定' },
+  { id: 'test-dragon', name: '测试龙', aliases: ['阿龙'], shortStyle: '测试龙短风格', stylePrompt: '测试龙完整风格' },
   { id: 'test-manual', name: '手选角色', shortStyle: '', stylePrompt: '手选储备卡风格' },
 ];
 
 function newSvc(db, fb, deps = {}) {
+  let personaSettings = deps.personaSettings;
+  if (!personaSettings) {
+    personaSettings = createPersonaSettings(db);
+    for (const c of TEST_PERSONA_CARDS) personaSettings.saveUserCard(c);
+    personaSettings.saveMounts({
+      modelRules: [{ keyword: 'deepseek', personaId: 'test-fish' }, { keyword: 'gpt', personaId: 'test-dragon' }],
+    });
+  }
+  const { personaSettings: _omit, ...restDeps } = deps;
   const svc = createRoomService({
     db, bridge: fb.bridge,
     deps: {
       postNameFor: () => '插件工程',
       modelForSeat: (seatId) => ({ provider: 'prov-ds', model: seatId === 'owner' ? 'deepseek-v4' : 'gpt-5' }),
-      personaCards: TEST_PERSONA_CARDS,
-      ...deps,
+      ...restDeps,
+      personaSettings,
     },
   });
   svc.attach();
@@ -509,69 +519,55 @@ test('用户一次显式点名超过 maxHops 的人数仍全部叫到（maxHops 
   } finally { db.close(); }
 });
 
-test('出厂默认（无私有卡来源）：列表无人设昵称与风格、personaOptions 为空；注入 personasFile 后热读私有卡且校验 override', async () => {
-  const { createTempDir } = await import('./helpers/temp-dir.js');
-  const { mkdirSync, writeFileSync } = await import('node:fs');
-  const { join } = await import('node:path');
-
-  const plainDb = openIndex(':memory:');
-  try {
-    setupProject(plainDb, 'p', ['owner']);
-    const fb = fakeBridge();
-    const plain = newSvc(plainDb, fb, { personaCards: undefined });
-    const view = plain.listView('p');
-    assert.equal(view.members[0].displayName, '插件工程', '无私有人设卡时昵称用岗位名');
-    assert.equal(view.members[0].personaId, 'general');
-    assert.equal(view.members[0].personaOverride, null);
-    assert.deepEqual(view.personaOptions, []);
-    plain.dispose();
-  } finally { plainDb.close(); }
-
-  const dir = createTempDir('mind-room-personas-');
-  mkdirSync(join(dir, 'private'), { recursive: true });
-  const file = join(dir, 'private', 'personas.json');
-  writeFileSync(file, JSON.stringify({
-    personas: [
-      { id: 'file-card-a', name: '私有卡甲', match: ['deepseek'], aliases: ['小甲'], stylePrompt: '私有卡甲风格', color: '#123456', avatarKind: 'fox' },
-      { id: 'file-card-b', name: '私有卡乙', stylePrompt: '私有卡乙风格' },
-    ],
-  }), 'utf8');
-
+test('出厂默认零挂载：预设卡可选但默认全部落 general 岗位名；模型规则、席位绑定与手动锁按优先级解析', () => {
   const db = openIndex(':memory:');
   try {
     setupProject(db, 'p', ['owner']);
+    const ps = createPersonaSettings(db);
     const fb = fakeBridge();
-    const svc = newSvc(db, fb, { personaCards: undefined, personasFile: file });
+    const svc = newSvc(db, fb, { personaSettings: ps, modelForSeat: () => ({ provider: 'prov-ds', model: 'deepseek-v4' }) });
+
+    // 出厂默认：预设卡躺在 personaOptions 供手动选，但没有任何自动挂载，成员显示岗位名、不注入风格段
     let view = svc.listView('p');
-    assert.equal(view.members[0].displayName, '私有卡甲');
+    assert.equal(view.members[0].displayName, '插件工程', '默认零挂载时昵称用岗位名');
+    assert.equal(view.members[0].personaId, 'general');
     assert.equal(view.members[0].personaOverride, null);
-    assert.deepEqual(view.personaOptions.map((o) => o.id), ['file-card-a', 'file-card-b']);
+    assert.equal(view.members[0].avatarUrl, '');
+    assert.ok(view.personaOptions.length >= 15, '预设卡目录可供手动选用');
+    assert.ok(view.personaOptions.every((o) => typeof o.avatarUrl === 'string'), 'personaOptions 含 avatarUrl 字段');
+    assert.deepEqual(ps.getConfigPayload().modelRules, []);
+    assert.deepEqual(ps.getConfigPayload().seatBindings, {});
+    assert.equal(ps.getConfigPayload().leadPersona.enabled, false);
 
-    const bad = svc.updateMember('p', 'owner', { personaOverride: 'not-in-file' });
-    assert.equal(bad.ok, false, '不存在的卡 id 拒绝写入');
-    assert.equal(bad.reason.includes('未知人设'), true);
+    // 写入模型规则：deepseek 关键词挂一张卡
+    const cardA = ps.saveUserCard({ id: 'room-card-a', name: '房间卡甲', stylePrompt: '卡甲风格' });
+    assert.equal(cardA.ok, true);
+    ps.saveUserCard({ id: 'room-card-b', name: '房间卡乙', stylePrompt: '卡乙风格' });
+    assert.equal(ps.saveMounts({ modelRules: [{ keyword: 'deepseek', personaId: 'room-card-a' }] }).ok, true);
+    view = svc.listView('p');
+    assert.equal(view.members[0].displayName, '房间卡甲', '模型规则命中后使用规则卡');
 
+    // 席位绑定优先于模型规则（即便模型仍是 deepseek，也改用席位绑定的卡乙）
+    assert.equal(ps.saveMounts({ seatBindings: { owner: 'room-card-b' } }).ok, true);
+    assert.equal(svc.listView('p').members[0].displayName, '房间卡乙', '席位绑定优先于模型规则');
+
+    // 成员手动锁 general 优先于席位绑定（强制不设人设）
     const lockGeneral = svc.updateMember('p', 'owner', { personaOverride: 'general' });
-    assert.equal(lockGeneral.ok, true, '允许显式锁定 general（通用不设人设）');
+    assert.equal(lockGeneral.ok, true);
     view = svc.listView('p');
     assert.equal(view.members[0].personaOverride, 'general');
     assert.equal(view.members[0].personaId, 'general');
-    assert.equal(view.members[0].displayName, '插件工程');
+    assert.equal(view.members[0].displayName, '插件工程', '手动锁 general 优先于席位绑定');
 
-    const lockManual = svc.updateMember('p', 'owner', { personaOverride: 'file-card-b' });
-    assert.equal(lockManual.ok, true, '无 match 的私有储备卡可被手动锁定');
-    assert.equal(svc.listView('p').members[0].displayName, '私有卡乙');
+    // 手动锁其他卡优先于席位绑定；未知卡 id 拒绝
+    assert.equal(svc.updateMember('p', 'owner', { personaOverride: 'not-exist-card' }).ok, false);
+    assert.equal(svc.updateMember('p', 'owner', { personaOverride: 'room-card-a' }).ok, true);
+    assert.equal(svc.listView('p').members[0].displayName, '房间卡甲');
 
-    // 私有文件新增一张卡：不改 roomService 配置也能被热重读识别为合法 override
-    writeFileSync(file, JSON.stringify({
-      personas: [{ id: 'file-card-new', name: '私有新卡', stylePrompt: '新卡风格' }],
-    }), 'utf8');
-    const { utimesSync } = await import('node:fs');
-    utimesSync(file, new Date(Date.now() + 3000), new Date(Date.now() + 3000));
-    const lockNew = svc.updateMember('p', 'owner', { personaOverride: 'file-card-new' });
-    assert.equal(lockNew.ok, true, '私有文件热重读后的新卡立即可选');
-    assert.equal(svc.listView('p').members[0].displayName, '私有新卡');
-    assert.deepEqual(svc.listView('p').personaOptions.map((o) => o.id), ['file-card-new']);
+    // 删除卡 A 自动清理引用（含群成员 override）
+    assert.equal(ps.deleteUserCard('room-card-a').ok, true);
+    assert.equal(svc.listView('p').members[0].personaOverride, null, '删卡后成员手动锁引用被清为 null');
+    assert.equal(svc.listView('p').members[0].displayName, '房间卡乙', '引用清理后回落到席位绑定卡乙');
     svc.dispose();
   } finally { db.close(); }
 });

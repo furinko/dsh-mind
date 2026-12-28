@@ -37,14 +37,13 @@ CREATE UNIQUE INDEX b_project_discussion_intent_attempt
   WHERE intent_id IS NOT NULL AND attempt IS NOT NULL;
 `;
 
-function assertV28Structure(db) {
-  assert.equal(SCHEMA_VERSION, 28);
-  assert.equal(Number(db.prepare('PRAGMA user_version').get().user_version), 28);
+function assertCurrentStructure(db) {
+  assert.equal(Number(db.prepare('PRAGMA user_version').get().user_version), SCHEMA_VERSION);
   const present = new Set(
     db.prepare("SELECT type, name FROM sqlite_master WHERE name NOT LIKE 'sqlite!_%' ESCAPE '!'")
       .all().map((r) => `${r.type}:${r.name}`),
   );
-  for (const key of ['table:b_group_members', 'table:b_group_rooms', 'index:b_group_members_session']) {
+  for (const key of ['table:b_group_members', 'table:b_group_rooms', 'index:b_group_members_session', 'table:b_mind_settings']) {
     assert.ok(present.has(key), `缺结构 ${key}`);
     assert.ok(REQUIRED_SCHEMA_OBJECTS.includes(key), `REQUIRED_SCHEMA_OBJECTS 未收录 ${key}`);
   }
@@ -64,31 +63,31 @@ const assertBadInput = (fn) => assert.throws(fn, (err) => {
 test('新库 openIndex 直接是 v28：两新表、索引与讨论新列齐备，内存库重复 ensure 与文件库重开均幂等', () => {
   const mem = openIndex(':memory:');
   try {
-    assertV28Structure(mem);
+    assertCurrentStructure(mem);
     ensureRoomTables(mem);
     ensureRoomTables(mem);
-    assertV28Structure(mem);
+    assertCurrentStructure(mem);
   } finally { mem.close(); }
 
   const dir = createTempDir('mind-room-fresh-');
   const file = join(dir, 'idx.db');
   let db = openIndex(file);
   try {
-    assertV28Structure(db);
+    assertCurrentStructure(db);
     saveRoomSettings(db, 'p', { notice: '首轮' }, 10);
     saveGroupMember(db, 'p', 'seat-a', { sessionId: 'sess-a' }, 10);
   } finally { db.close(); }
 
   db = openIndex(file);
   try {
-    assertV28Structure(db);
+    assertCurrentStructure(db);
     assert.equal(getRoomSettings(db, 'p').notice, '首轮');
     assert.equal(getGroupMember(db, 'p', 'seat-a').sessionId, 'sess-a');
   } finally { db.close(); }
 
   db = openIndex(file);
   try {
-    assertV28Structure(db);
+    assertCurrentStructure(db);
     assert.equal(listGroupMembers(db, 'p').length, 1);
   } finally { db.close(); }
 });
@@ -117,7 +116,7 @@ test('v27 库升到 v28：补两新表与讨论两新列、旧讨论和记忆不
   for (let round = 0; round < 2; round += 1) {
     db = openIndex(file);
     try {
-      assertV28Structure(db);
+      assertCurrentStructure(db);
       const entry = readDiscussionEntry(db, 'p', 1);
       assert.equal(entry.body, 'v27 旧讨论');
       assert.equal(entry.authorName, null);
@@ -153,7 +152,7 @@ test('v15/v16 形状讨论表走 ensureDiscussionSchema 或迁移梯子后均补
 
     db = openIndex(file);
     try {
-      assertV28Structure(db);
+      assertCurrentStructure(db);
       assert.equal(readDiscussionEntry(db, 'p', 1).body, '历史正文', `case ${i}`);
       assert.equal(readDiscussionEntry(db, 'p', 1).authorName, null, `case ${i}`);
       const legacy = db.prepare(
@@ -371,4 +370,27 @@ test('群成员 modelOverride 存对象或 null 并校验 provider/model 必填'
     assert.equal(getGroupMember(db, 'p', 's').modelOverride, null);
     assert.throws(() => saveGroupMember(db, 'p', 's', { modelOverride: { provider: 'p' } }), /modelOverride/);
   } finally { db.close(); }
+});
+
+
+test('v28 → v29 迁移：只新增 b_mind_settings 空表、user_version 推到当前版本，其余数据原样保留', () => {
+  const dir = createTempDir('mind-room-v28-');
+  const file = join(dir, 'idx.db');
+  let db = openIndex(file);
+  try {
+    db.exec(`INSERT INTO b_mind_settings(key,value,updated_at) VALUES('probe','{}',1)`);
+    db.exec(`DROP TABLE b_mind_settings`);
+    db.exec(`PRAGMA user_version = 28`);
+    db.exec(`INSERT INTO b_group_rooms(project_id,admin_seat_id,reply_mode,max_hops,persona_mode,notice,write_mode,updated_at)
+      VALUES('p','s','admin',4,'medium','','readonly',1)`);
+  } finally { db.close(); }
+
+  for (let round = 0; round < 2; round += 1) {
+    db = openIndex(file);
+    try {
+      assertCurrentStructure(db);
+      assert.equal(Number(db.prepare("SELECT COUNT(*) AS n FROM b_mind_settings").get().n), 0, '新设置表从空表起步，不带任何默认挂载');
+      assert.equal(Number(db.prepare("SELECT COUNT(*) AS n FROM b_group_rooms").get().n), 1);
+    } finally { db.close(); }
+  }
 });

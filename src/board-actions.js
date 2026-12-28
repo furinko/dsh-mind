@@ -20,6 +20,12 @@ import { skillView } from './host/skill-view.js';
 
 const rootDocViewer = { lead: true };
 
+const PERSONA_SETTINGS_ACTIONS = new Set([
+  'persona_config_get', 'persona_card_save', 'persona_card_delete', 'persona_mount_save',
+  'lead_persona_save', 'card_avatar_save', 'user_avatar_save',
+  'avatar_upload', 'avatar_delete', 'persona_import', 'lead_persona_badge',
+]);
+
 /**
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {object} input 看板动作 JSON
@@ -91,6 +97,27 @@ export function executeBoardAction(db, input = {}, args2 = {}, env = {}) {
         };
       };
       return runRetry().catch((e) => ({ ok: false, action, id, reason: String(e?.message ?? e) }));
+    }
+
+    // ── 人设与头像用户设置（仅根 Lead/认证看板 owner；业务校验全在 personaSettings）──
+    if (PERSONA_SETTINGS_ACTIONS.has(action)) {
+      if (!caller.callerIsLead && args2?.boardOwner !== true) return denied();
+      const ps = env.personaSettings;
+      if (!ps) return { ok: false, action, reason: '人设设置服务未挂载（纯记忆模式下不可用）' };
+      switch (action) {
+        case 'persona_config_get': return ps.getConfigPayload();
+        case 'persona_card_save': return ps.saveUserCard(input.card);
+        case 'persona_card_delete': return ps.deleteUserCard(input.persona_id);
+        case 'persona_mount_save': return ps.saveMounts({ modelRules: input.model_rules, seatBindings: input.seat_bindings });
+        case 'lead_persona_save': return ps.saveLeadPersona(input.lead_persona ?? input.patch);
+        case 'card_avatar_save': return ps.saveCardAvatar(input.persona_id, input.avatar_id ?? null);
+        case 'user_avatar_save': return ps.saveUserAvatar(input.avatar_id ?? null);
+        case 'avatar_upload': return ps.uploadAvatar(input);
+        case 'avatar_delete': return ps.deleteAvatar(input.avatar_id);
+        case 'persona_import': return ps.importCardsJson(input.json_text);
+        case 'lead_persona_badge': return ps.badgePayload({ sessionId: input.session_id ?? caller.callerSessionId });
+        default: return { ok: false, action, reason: `未支持的人设设置动作：${action}` };
+      }
     }
 
     // ── 记忆正文详情（仅根 Lead；复用 recall 视角与投影，快照本身不带正文）──

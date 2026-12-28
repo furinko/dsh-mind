@@ -26,7 +26,7 @@ import { ensureRoomTables } from './room-store.js';
  * 讨论时间线的 v16 库可能已有讨论表却没有 embedding 列。
  * 若把 embedding 迁移留在 v15，这类库会跳过它，缺失两列。
  */
-export const SCHEMA_VERSION = 28;
+export const SCHEMA_VERSION = 29;
 
 /**
  * 文档层（v19）：长文知识，与 `b_items` 分开存。
@@ -278,6 +278,15 @@ CREATE TABLE IF NOT EXISTS b_commission_jobs (
  * DDL）；但它们**不能在"空库判据"之前建**——那会让 `current === 0` 的库被误判成
  * "版本是 0 却已有表"，从而拒绝打开。所以只在"确定要写版本号"与"版本号已匹配"两处调用。
  */
+/** v29：用户级 KV 设置（人设卡挂载/Lead 人设/自建卡与自定义头像元数据等 JSON 值）。 */
+export const DDL_MIND_SETTINGS = `
+CREATE TABLE IF NOT EXISTS b_mind_settings (
+  key        TEXT PRIMARY KEY,
+  value      TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+`;
+
 function ensureExtraTables(db) {
   db.exec(DDL_DOCS);
   db.exec(DDL_DOC_CANDIDATES);
@@ -292,6 +301,7 @@ function ensureExtraTables(db) {
   db.exec(DDL_REPLAY_PENDING);
   db.exec(DDL_COMMISSIONS);
   ensureRoomTables(db);
+  db.exec(DDL_MIND_SETTINGS);
 }
 
 /** scope 的种类。`org` 全局；`project` 项目内；`seat` 席位私有；`post` 岗位级（跨项目）。 */
@@ -653,6 +663,8 @@ const ALL_TABLES = [
   'b_commissions', 'b_commission_jobs',
   // v28：群聊房间设置与群成员
   'b_group_members', 'b_group_rooms',
+  // v29：用户级 KV 设置
+  'b_mind_settings',
 ];
 
 /**
@@ -875,7 +887,7 @@ export const REQUIRED_SCHEMA_OBJECTS = [
   'table:b_doc_revisions', 'table:b_seat_skill_overrides',
   // v26 Work Plan 路由账本
   'table:b_work_plans', 'table:b_work_slices', 'table:b_work_route_events',
-  'table:b_group_members', 'table:b_group_rooms',
+  'table:b_group_members', 'table:b_group_rooms', 'table:b_mind_settings',
   // 索引（`b_items_live` 被 `catalog()` 的 INDEXED BY 点名，缺了必炸）
   'index:b_items_scope', 'index:b_items_live', 'index:b_items_pinned', 'index:b_items_cold',
   'index:b_edges_to', 'index:b_intents_state', 'index:b_intents_project',
@@ -1037,6 +1049,9 @@ function ensureSchema(db) {
   if (current === 27) {
     migrateFrom27(db);                 // v28：群聊两表与讨论 author_name/meta（幂等）
     current = 28;
+  }
+  if (current === 28) {
+    current = 29;                      // v29 的 b_mind_settings 由下面的 ensureExtraTables 幂等建表
   }
   if (current === SCHEMA_VERSION) {
     // 版本号**只在梯子走完之后写一次**，各级迁移自己不写：

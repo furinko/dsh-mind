@@ -572,6 +572,193 @@ function createRoomServer(init = {}) {
   return server;
 }
 
+const cloneJson = (v) => JSON.parse(JSON.stringify(v));
+
+function isPersonaAction(action) {
+  const a = String(action ?? '');
+  return a.startsWith('persona_') || a.startsWith('avatar_')
+    || a === 'lead_persona_save' || a === 'lead_persona_badge'
+    || a === 'card_avatar_save' || a === 'user_avatar_save';
+}
+
+/** 内存版人设与头像配置服务端：完整实现约定动作，深拷贝返回模拟 HTTP JSON 边界。 */
+function createPersonaSettingsServer(init = {}) {
+  const defaultPresets = [
+    { id: 'deepseek-fish', name: '大肥鱼', aliases: ['肥鱼', 'DS'], color: '#3D7AAD', avatarKind: 'fish', avatarId: 'preset-fish', suggestedMatch: 'deepseek', shortStyle: '清亮直接，先给结论', stylePrompt: '说话清亮直接，先给结论再讲依据，不绕弯子。', origin: 'builtin', avatarUrl: '/mind-avatar/preset-fish' },
+    { id: 'gemini-cat', name: '猫猫', aliases: ['猫娘'], color: '#B56576', avatarKind: 'cat', avatarId: 'preset-cat', suggestedMatch: ['gemini', 'google'], shortStyle: '灵巧敏锐，带点俏皮', stylePrompt: '灵巧敏锐，观察细节，语气轻快但有分寸。', origin: 'builtin', avatarUrl: '/mind-avatar/preset-cat' },
+    { id: 'claude-leaf', name: '叶子', aliases: [], color: '#4E8D6E', avatarKind: 'leaf', avatarId: null, suggestedMatch: null, shortStyle: '温和细致，耐心倾听', stylePrompt: '温和细致，把复杂的事讲得清楚有层次。', origin: 'builtin', avatarUrl: '' },
+  ];
+  const defaultAvatars = [
+    { id: 'preset-fish', label: '小鱼头像', group: 'builtin', author: 'mind', license: 'CC0', sourceUrl: '', custom: false, url: '/mind-avatar/preset-fish' },
+    { id: 'preset-cat', label: '小猫头像', group: 'builtin', author: 'mind', license: 'CC0', sourceUrl: '', custom: false, url: '/mind-avatar/preset-cat' },
+    { id: 'preset-star', label: '星芒头像', group: 'builtin', author: 'mind', license: 'CC0', sourceUrl: '', custom: false, url: '/mind-avatar/preset-star' },
+  ];
+  const state = {
+    presets: cloneJson(init.presets ?? defaultPresets),
+    userCards: cloneJson(init.userCards ?? []),
+    modelRules: cloneJson(init.modelRules ?? []),
+    seatBindings: cloneJson(init.seatBindings ?? {}),
+    leadPersona: { enabled: false, mode: 'follow-model', personaId: null, personaMode: 'medium', ...(init.leadPersona || {}) },
+    cardAvatarOverrides: cloneJson(init.cardAvatarOverrides ?? {}),
+    userAvatarId: init.userAvatarId ?? null,
+    seats: cloneJson(init.seats ?? [
+      { seatId: 'art-p1', projectId: 'repos', postId: 'plugin-eng', state: 'ready' },
+      { seatId: 'dev-p1', projectId: 'repos', postId: 'plugin-eng', state: 'ready' },
+    ]),
+    avatars: cloneJson(init.avatars ?? defaultAvatars),
+  };
+  const server = {
+    state, calls: [], beforeCall: null, nextCardSeq: 1, nextAvatarSeq: 1,
+  };
+
+  const avatarUrlOfId = (avId) => {
+    if (!avId) return '';
+    const av = state.avatars.find((a) => a.id === avId);
+    return av?.url || `/mind-avatar/${encodeURIComponent(avId)}`;
+  };
+  const effectiveAvatarOf = (card) => {
+    if (Object.prototype.hasOwnProperty.call(state.cardAvatarOverrides, card.id)) {
+      return avatarUrlOfId(state.cardAvatarOverrides[card.id]);
+    }
+    return card.avatarUrl || avatarUrlOfId(card.avatarId);
+  };
+  const withAvatarUrl = (card) => ({ ...cloneJson(card), avatarUrl: effectiveAvatarOf(card) });
+  const findAnyCard = (id) => state.userCards.find((c) => c.id === id) || state.presets.find((c) => c.id === id) || null;
+  const configPayload = () => ({
+    ok: true,
+    presets: state.presets.map(withAvatarUrl),
+    userCards: state.userCards.map(withAvatarUrl),
+    modelRules: cloneJson(state.modelRules),
+    seatBindings: cloneJson(state.seatBindings),
+    leadPersona: cloneJson(state.leadPersona),
+    cardAvatarOverrides: cloneJson(state.cardAvatarOverrides),
+    userAvatarId: state.userAvatarId,
+    seats: cloneJson(state.seats),
+    avatars: cloneJson(state.avatars),
+  });
+
+  server.call = async (sessionId, input) => {
+    server.calls.push({ sessionId, input: cloneJson(input) });
+    if (server.beforeCall) {
+      const custom = await server.beforeCall(input, sessionId, server);
+      if (custom !== undefined) return custom;
+    }
+    switch (input?.action) {
+      case 'persona_config_get':
+        return configPayload();
+      case 'persona_card_save': {
+        const raw = input.card || {};
+        const name = String(raw.name ?? '').trim();
+        if (!name) return { ok: false, reason: '昵称不能为空' };
+        let id = String(raw.id ?? '').trim();
+        if (!id) id = `u-mock${server.nextCardSeq++}`;
+        if (state.presets.some((p) => p.id === id) && !state.userCards.some((c) => c.id === id)) {
+          return { ok: false, reason: `id ${id} 与内置预设冲突` };
+        }
+        const card = {
+          id, name,
+          aliases: Array.isArray(raw.aliases) ? raw.aliases.map(String).filter(Boolean) : [],
+          color: String(raw.color || '#5B7C99'),
+          avatarKind: String(raw.avatarKind || 'dot'),
+          avatarId: null,
+          shortStyle: String(raw.shortStyle ?? '').trim(),
+          stylePrompt: String(raw.stylePrompt ?? '').trim(),
+          origin: 'user',
+          avatarUrl: '',
+        };
+        const idx = state.userCards.findIndex((c) => c.id === id);
+        if (idx >= 0) {
+          card.avatarId = state.userCards[idx].avatarId ?? null;
+          state.userCards[idx] = card;
+        } else state.userCards.push(card);
+        return { ok: true, card: withAvatarUrl(card) };
+      }
+      case 'persona_card_delete': {
+        const pid = input.persona_id;
+        state.userCards = state.userCards.filter((c) => c.id !== pid);
+        state.modelRules = state.modelRules.filter((r) => r.personaId !== pid);
+        for (const [k, v] of Object.entries(state.seatBindings)) if (v === pid) delete state.seatBindings[k];
+        if (state.leadPersona.personaId === pid) state.leadPersona.personaId = null;
+        delete state.cardAvatarOverrides[pid];
+        return { ok: true };
+      }
+      case 'persona_mount_save':
+        if (input.model_rules !== undefined) state.modelRules = cloneJson(input.model_rules);
+        if (input.seat_bindings !== undefined) state.seatBindings = cloneJson(input.seat_bindings);
+        return { ok: true, modelRules: cloneJson(state.modelRules), seatBindings: cloneJson(state.seatBindings) };
+      case 'lead_persona_save':
+        state.leadPersona = { ...state.leadPersona, ...cloneJson(input.lead_persona || {}) };
+        return { ok: true, leadPersona: cloneJson(state.leadPersona) };
+      case 'card_avatar_save':
+        state.cardAvatarOverrides[String(input.persona_id)] = input.avatar_id ?? null;
+        return { ok: true, cardAvatarOverrides: cloneJson(state.cardAvatarOverrides) };
+      case 'user_avatar_save':
+        state.userAvatarId = input.avatar_id ?? null;
+        return { ok: true, userAvatarId: state.userAvatarId };
+      case 'avatar_upload': {
+        if (!input.data_base64) return { ok: false, reason: '缺少图片数据' };
+        const n = server.nextAvatarSeq++;
+        const av = {
+          id: `av-custom-${n}`, label: String(input.label || `上传头像 ${n}`), group: 'custom',
+          author: '本机用户', license: '自有图片', sourceUrl: '', custom: true,
+          url: `/mind-avatar/av-custom-${n}`,
+        };
+        state.avatars.push(av);
+        return { ok: true, avatar: cloneJson(av) };
+      }
+      case 'avatar_delete':
+        state.avatars = state.avatars.filter((a) => !(a.id === input.avatar_id && a.custom));
+        return { ok: true };
+      case 'persona_import': {
+        let parsed;
+        try { parsed = JSON.parse(String(input.json_text || '')); } catch { return { ok: false, reason: 'JSON 解析失败' }; }
+        let list = [];
+        if (Array.isArray(parsed)) list = parsed;
+        else if (parsed && Array.isArray(parsed.personas)) list = parsed.personas;
+        else if (parsed && typeof parsed === 'object') list = [parsed];
+        if (list.length === 0) return { ok: false, reason: '没有找到可导入的人设卡' };
+        let count = 0;
+        for (const item of list) {
+          if (!item || typeof item !== 'object' || !String(item.name || '').trim()) continue;
+          let id = String(item.id || '').trim();
+          if (!id || state.presets.some((p) => p.id === id) || state.userCards.some((c) => c.id === id)) {
+            id = `u-imp${server.nextCardSeq++}`;
+          }
+          const card = {
+            id, name: String(item.name).trim(),
+            aliases: Array.isArray(item.aliases) ? item.aliases.map(String) : [],
+            color: item.color || '#5B7C99', avatarKind: item.avatarKind || 'dot', avatarId: null,
+            shortStyle: String(item.shortStyle || ''), stylePrompt: String(item.stylePrompt || ''),
+            origin: 'user', avatarUrl: '',
+          };
+          state.userCards.push(card);
+          count += 1;
+        }
+        return { ok: true, importedCount: count, userCards: state.userCards.map(withAvatarUrl) };
+      }
+      case 'lead_persona_badge': {
+        const lp = state.leadPersona;
+        const targetId = lp.mode === 'fixed' && lp.personaId ? lp.personaId : 'deepseek-fish';
+        const card = findAnyCard(targetId);
+        return {
+          ok: true,
+          enabled: Boolean(lp.enabled),
+          mode: lp.mode || 'follow-model',
+          personaId: lp.personaId ?? null,
+          personaMode: lp.personaMode || 'medium',
+          effectivePersonaId: lp.enabled ? (card?.id ?? null) : null,
+          name: card?.name || '',
+          avatarUrl: card ? effectiveAvatarOf(card) : '',
+          modelLabel: 'deepseek/deepseek-chat',
+        };
+      }
+      default:
+        return undefined;
+    }
+  };
+  return server;
+}
+
 function makeRun(handler) {
   const calls = [];
   const run = (sessionId, input) => {
@@ -621,10 +808,15 @@ function mountBoard(opts = {}) {
   const host = document.getElementById('host');
   const run = makeRun(opts.handler ?? (() => ({ ok: false, reason: 'runDiscussion 不应被群聊调用' })));
   const roomServer = createRoomServer(opts.room ?? {});
+  const personaServer = createPersonaSettingsServer(opts.persona ?? {});
   const actionCalls = [];
   const baseBoardAction = opts.boardAction ?? roomServer.call;
   const activeBoardAction = async (sessionId, input) => {
     actionCalls.push({ sessionId, input });
+    if (isPersonaAction(input?.action)) {
+      const r = await personaServer.call(sessionId, input);
+      if (r !== undefined) return r;
+    }
     return baseBoardAction(sessionId, input);
   };
   const localT = (key) => key; // 宿主未收录 key 时原样返回，触发 client.js 内 fallback 本地字典
@@ -636,9 +828,10 @@ function mountBoard(opts = {}) {
     runBoardAction: activeBoardAction,
     t: opts.t ?? localT,
     useSessions: (selector) => selector(sessionSnapshot),
+    ...(opts.processAvatarFile ? { processAvatarFile: opts.processAvatarFile } : {}),
   }, host);
   return {
-    document, window, host, run, timers, renderCounts, roomServer, actionCalls, locales, fetchLog, sidebar, snap,
+    document, window, host, run, timers, renderCounts, roomServer, personaServer, actionCalls, locales, fetchLog, sidebar, snap, mini, main,
     handle,
     rerender() { handle.flush(); },
     unmount() { handle.unmount(); },
@@ -691,7 +884,7 @@ async function openDiscussion(opts = {}) {
 
 // ───────────────────────── 群聊与命名回归 ─────────────────────────
 
-test('命名焕新：侧栏/标题/aria-label 为「心智空间」，六个页签顺序正确，词条已收敛且群聊无旧徽标', async () => {
+test('命名焕新：侧栏/标题/aria-label 为「心智空间」，七个页签顺序正确，词条已收敛且群聊无旧徽标', async () => {
   assert.equal(CLIENT.includes('心智看板'), false, 'ui/client.js 不再出现旧界面名「心智看板」');
   const projects = [
     { projectId: 'repos', state: 'active', goal: 'g' },
@@ -704,7 +897,7 @@ test('命名焕新：侧栏/标题/aria-label 为「心智空间」，六个页�
   assert.equal(q(board.host, 'h1')?.textContent, '心智空间');
   assert.equal(q(board.host, 'nav')?.getAttribute('aria-label'), '心智空间');
   const labels = qa(board.host, 'nav button').map((b) => (b.textContent ?? '').replace(/\d+$/, ''));
-  assert.deepEqual(labels, ['近况', '群聊', '记忆', '成员', '档案', '技能']);
+  assert.deepEqual(labels, ['近况', '群聊', '记忆', '成员', '档案', '技能', '设置']);
 
   assert.equal(board.locales.zh['discussion.tab'], '群聊');
   assert.equal(board.locales.en['discussion.tab'], 'Chat');
@@ -2195,4 +2388,735 @@ test('新增几何头像类型：flower / fox / fan / wave / star / prism 均渲
     assert.ok(qa(row, 'svg').some((svg) => svg.childNodes.length > 1), `${k} 头像内有几何图形子节点`);
   }
   board.unmount();
+});
+
+
+// ───────────────────────── 设置页、图片头像与 Lead 徽章回归 ─────────────────────────
+
+async function openSettings(opts = {}) {
+  const board = mountBoard(opts);
+  await tick();
+  const tab = tabButton(board.host, '设置');
+  assert.ok(tab, '必须有第 7 个「设置」页签');
+  tab.click();
+  await tick(12);
+  return board;
+}
+
+const boardActionCalls = (board, action) => board.actionCalls.filter((c) => c.input.action === action);
+const lastBoardActionCall = (board, action) => boardActionCalls(board, action).at(-1);
+
+async function dispatchFileChange(board, input, file) {
+  input.files = [file];
+  input.dispatchEvent(new board.window.Event('change', { bubbles: true }));
+  await tick(15);
+}
+
+function mountStandaloneComponent(Component, props) {
+  const { window, document } = parseHTML('<!doctype html><html><body><div id="host"></div></body></html>');
+  const mini = makeMiniReact(document);
+  const host = document.getElementById('host');
+  const handle = mini.mountRoot(Component, props, host);
+  return { host, document, window, unmount: () => handle.unmount() };
+}
+
+test('设置页（1）：第 7 页签「设置」发 persona_config_get 并渲染四分区，出厂默认未开启/不挂载如实显示', async () => {
+  const board = await openSettings();
+  const { host } = board;
+  const gets = boardActionCalls(board, 'persona_config_get');
+  assert.ok(gets.length >= 1, '进入设置页发出 persona_config_get');
+  assert.equal(gets[0].sessionId, 's1');
+  assert.equal(gets[0].input.session_id, 's1');
+
+  for (const sel of ['[data-mind-set-lead]', '[data-mind-set-mounts]', '[data-mind-set-cards]', '[data-mind-io]']) {
+    assert.ok(q(host, sel), `渲染分区 ${sel}`);
+  }
+  assert.match(q(host, '[data-mind-set-lead]').textContent, /Lead 会话人设（私聊陪伴）/);
+  assert.match(q(host, '[data-mind-set-mounts]').textContent, /群聊人设挂载（默认不挂载）/);
+  assert.match(q(host, '[data-mind-set-cards]').textContent, /人设卡库（内置预设与我的卡）/);
+  assert.match(q(host, '[data-mind-io]').textContent, /导入 \/ 导出卡包/);
+
+  const enabledBtn = q(host, '[data-mind-lead-enabled]');
+  assert.equal(enabledBtn.getAttribute('aria-pressed'), 'false');
+  assert.match(enabledBtn.textContent, /未开启（默认关闭）/);
+  assert.equal(qa(host, '[data-mind-model-rule]').length, 0, '默认 modelRules 为空');
+  assert.match(q(host, '[data-mind-model-rules]').textContent, /默认不挂载/);
+  assert.equal(qa(host, '[data-mind-seat-binding]').length, 0, '默认 seatBindings 为空');
+  assert.match(q(host, '[data-mind-seat-bindings]').textContent, /默认不绑定/);
+  assert.match(q(host, '[data-mind-set-mounts]').textContent, /出厂预设不会自动挂到任何人或模型上。挂载后，群聊里对应成员在房间人设浓度非「关闭」时才套用该人设。/);
+
+  const fishCard = q(host, '[data-mind-persona-card="deepseek-fish"]');
+  const leafCard = q(host, '[data-mind-persona-card="claude-leaf"]');
+  assert.ok(q(fishCard, 'img[data-mind-avatar-img]'), '有 avatarUrl 的卡渲染图片头像');
+  assert.equal(q(leafCard, 'img[data-mind-avatar-img]'), null, 'avatarUrl 为空串的卡回退几何 SVG');
+  assert.ok(q(leafCard, 'svg'));
+  assert.match(leafCard.textContent, /未挂载/);
+
+  assert.doesNotMatch(host.textContent, /数据保存在本机 mind-data · 读写经认证接口完成/, '设置页不显示普通页脚小字');
+  assert.doesNotMatch(host.textContent, /\b(?:done|submitted|dispatch|receipt)\b/, '设置页不冒英文流程徽标');
+  for (const img of qa(host, 'img')) {
+    assert.match(img.getAttribute('src') || '', /^\/mind-avatar\//, '图片只用同源 /mind-avatar/ 路径');
+  }
+  board.unmount();
+});
+
+test('设置页（2）：Lead 人设开关/方式/选卡/浓度即改即存 lead_persona_save，失败乐观回滚并提示', async () => {
+  const board = await openSettings();
+  const { host } = board;
+
+  q(host, '[data-mind-lead-enabled]').click();
+  await tick(12);
+  let saves = boardActionCalls(board, 'lead_persona_save');
+  assert.equal(saves.length, 1);
+  assert.equal(saves[0].sessionId, 's1');
+  assert.equal(saves[0].input.session_id, 's1');
+  assert.equal(saves[0].input.lead_persona.enabled, true);
+  assert.equal(q(host, '[data-mind-lead-enabled]').getAttribute('aria-pressed'), 'true');
+  assert.match(q(host, '[data-mind-lead-enabled]').textContent, /已开启/);
+
+  await selectOption(board, q(host, '[data-mind-lead-mode]'), 'fixed');
+  await tick(12);
+  saves = boardActionCalls(board, 'lead_persona_save');
+  assert.equal(saves.at(-1).input.lead_persona.mode, 'fixed');
+  assert.ok(q(host, '[data-mind-lead-persona]'), 'fixed 方式显示选卡下拉');
+
+  await selectOption(board, q(host, '[data-mind-lead-persona]'), 'gemini-cat');
+  await tick(12);
+  saves = boardActionCalls(board, 'lead_persona_save');
+  assert.equal(saves.at(-1).input.lead_persona.personaId, 'gemini-cat');
+
+  await selectOption(board, q(host, '[data-mind-lead-persona-mode]'), 'light');
+  await tick(12);
+  saves = boardActionCalls(board, 'lead_persona_save');
+  assert.equal(saves.at(-1).input.lead_persona.personaMode, 'light');
+  assert.equal(q(host, '[data-mind-lead-persona-mode]').value, 'light');
+  assert.equal(board.personaServer.state.leadPersona.personaMode, 'light');
+
+  board.personaServer.beforeCall = (input) => (input.action === 'lead_persona_save' ? { ok: false, reason: '模拟服务端拒绝保存' } : undefined);
+  q(host, '[data-mind-lead-enabled]').click();
+  await tick(12);
+  assert.match(alertText(host), /模拟服务端拒绝保存/);
+  assert.equal(q(host, '[data-mind-lead-enabled]').getAttribute('aria-pressed'), 'true', '保存失败乐观状态回滚到开启');
+  board.unmount();
+});
+
+test('设置页（3）：按推荐模型一键挂载生成去重 model_rules，清空全部自动挂载同时清空规则与席位', async () => {
+  const board = await openSettings({ persona: { seatBindings: { 'art-p1': 'gemini-cat' } } });
+  const { host } = board;
+
+  q(host, '[data-mind-mount-recommended]').click();
+  await tick(12);
+  const expectedRules = [
+    { keyword: 'deepseek', personaId: 'deepseek-fish' },
+    { keyword: 'gemini', personaId: 'gemini-cat' },
+    { keyword: 'google', personaId: 'gemini-cat' },
+  ];
+  const recSave = lastBoardActionCall(board, 'persona_mount_save');
+  assert.ok(recSave, '一键挂载发出 persona_mount_save');
+  assert.deepEqual(cloneJson(recSave.input.model_rules), expectedRules, '字符串与数组 suggestedMatch 都展开成规则，跳过空推荐');
+  assert.deepEqual(board.personaServer.state.modelRules, expectedRules);
+  assert.equal(qa(host, '[data-mind-model-rule]').length, 3, '界面同步显示 3 条规则');
+
+  q(host, '[data-mind-mount-clear]').click();
+  await tick(12);
+  const clearSave = lastBoardActionCall(board, 'persona_mount_save');
+  assert.deepEqual(cloneJson(clearSave.input.model_rules), []);
+  assert.deepEqual(cloneJson(clearSave.input.seat_bindings), {});
+  assert.deepEqual(board.personaServer.state.modelRules, []);
+  assert.deepEqual(board.personaServer.state.seatBindings, {});
+  assert.equal(qa(host, '[data-mind-model-rule]').length, 0);
+  assert.equal(qa(host, '[data-mind-seat-binding]').length, 0);
+  assert.match(q(host, '[role="status"]').textContent, /已清空/);
+  board.unmount();
+});
+
+test('设置页（4）：模型规则本地增改删未保存前不发请求，保存过滤空 keyword 并同步状态', async () => {
+  const board = await openSettings();
+  const { host } = board;
+  const mountSaveCount = () => boardActionCalls(board, 'persona_mount_save').length;
+
+  q(host, '[data-mind-rule-add]').click();
+  await tick();
+  assert.equal(qa(host, '[data-mind-model-rule]').length, 1, '添加一行本地草稿');
+  assert.equal(mountSaveCount(), 0, '添加本地草稿不发请求');
+
+  let rows = qa(host, '[data-mind-model-rule]');
+  await setValue(board, q(rows[0], '[data-mind-rule-keyword]'), ' deepseek-chat ');
+  await selectOption(board, q(rows[0], '[data-mind-rule-persona]'), 'gemini-cat');
+  assert.equal(mountSaveCount(), 0, '编辑 keyword 与选卡不发请求');
+
+  q(host, '[data-mind-rule-add]').click();
+  await tick();
+  q(host, '[data-mind-rule-add]').click();
+  await tick();
+  rows = qa(host, '[data-mind-model-rule]');
+  assert.equal(rows.length, 3);
+  assert.equal(q(rows[1], '[data-mind-rule-persona]').value, 'deepseek-fish', '新行默认选第一张卡');
+  await setValue(board, q(rows[1], '[data-mind-rule-keyword]'), 'temp-remove');
+  await setValue(board, q(rows[2], '[data-mind-rule-keyword]'), '   ');
+
+  q(rows[1], '[data-mind-rule-remove]').click();
+  await tick();
+  assert.equal(qa(host, '[data-mind-model-rule]').length, 2, '本地删除行立即生效');
+  assert.equal(mountSaveCount(), 0, '本地删除未保存前仍不发请求');
+
+  q(host, '[data-mind-rules-save]').click();
+  await tick(12);
+  assert.equal(mountSaveCount(), 1, '点保存发出一次 persona_mount_save');
+  const save = lastBoardActionCall(board, 'persona_mount_save');
+  assert.deepEqual(cloneJson(save.input.model_rules), [{ keyword: 'deepseek-chat', personaId: 'gemini-cat' }], 'keyword trim 后过滤空行');
+  assert.match(q(host, '[role="status"]').textContent, /模型规则已保存/);
+  assert.deepEqual(board.personaServer.state.modelRules, [{ keyword: 'deepseek-chat', personaId: 'gemini-cat' }]);
+  assert.equal(qa(host, '[data-mind-model-rule]').length, 1);
+  assert.equal(q(qa(host, '[data-mind-model-rule]')[0], '[data-mind-rule-keyword]').value, 'deepseek-chat');
+  board.unmount();
+});
+
+test('设置页（5）：席位绑定添加/选席位/选卡本地草稿，保存传 seat_bindings 对象', async () => {
+  const board = await openSettings({ persona: { seatBindings: { 'art-p1': 'deepseek-fish' } } });
+  const { host } = board;
+
+  assert.equal(qa(host, '[data-mind-seat-binding]').length, 1);
+  q(host, '[data-mind-binding-add]').click();
+  await tick();
+  const rows = qa(host, '[data-mind-seat-binding]');
+  assert.equal(rows.length, 2);
+  assert.equal(boardActionCalls(board, 'persona_mount_save').length, 0, '本地添加席位绑定不发请求');
+
+  const seatSel = q(rows[1], '[data-mind-binding-seat]');
+  const optTexts = qa(seatSel, 'option').map((o) => o.textContent);
+  assert.ok(optTexts.includes('dev-p1（repos）'), `席位下拉文本为 seatId（projectId）：${JSON.stringify(optTexts)}`);
+  await selectOption(board, seatSel, 'dev-p1');
+  await selectOption(board, q(rows[1], '[data-mind-binding-persona]'), 'gemini-cat');
+  assert.equal(boardActionCalls(board, 'persona_mount_save').length, 0);
+
+  q(host, '[data-mind-bindings-save]').click();
+  await tick(12);
+  const saves = boardActionCalls(board, 'persona_mount_save');
+  assert.equal(saves.length, 1);
+  assert.deepEqual(cloneJson(saves[0].input.seat_bindings), { 'art-p1': 'deepseek-fish', 'dev-p1': 'gemini-cat' });
+  assert.match(q(host, '[role="status"]').textContent, /席位绑定已保存/);
+  board.unmount();
+});
+
+test('设置页（6）：新建卡清洗字段并生成非空 id；二次确认删除；预设不可直接删且可复制为我的卡', async () => {
+  const board = await openSettings();
+  const { host } = board;
+
+  assert.equal(q(host, '[data-mind-card-delete="deepseek-fish"]'), null, '内置预设卡没有直接删除按钮');
+  assert.equal(q(q(host, '[data-mind-persona-card="deepseek-fish"]'), '[data-mind-card-delete]'), null);
+
+  q(host, '[data-mind-new-card]').click();
+  await tick();
+  assert.ok(q(host, '[data-mind-card-editor]'), '打开内联卡编辑器');
+  assert.equal(q(host, '[data-mind-editor-id]').disabled, false, '新建时 id 可编辑或留空');
+  assert.equal(qa(q(host, '[data-mind-editor-avatar-kind]'), 'option').length, 12, '几何头像下拉含 12 种 kind');
+  assert.match(q(host, '[data-mind-editor-style]').getAttribute('placeholder'), /岗位卡规则与输出格式始终优先/);
+
+  await setValue(board, q(host, '[data-mind-editor-name]'), '  夜莺  ');
+  await setValue(board, q(host, '[data-mind-editor-aliases]'), ' 夜莺, 夜之歌手 夜莺 ');
+  await setValue(board, q(host, '[data-mind-editor-color]'), '#336699');
+  await setValue(board, q(host, '[data-mind-editor-short]'), '  轻声细语，像月光  ');
+  await setValue(board, q(host, '[data-mind-editor-style]'), '  温柔但有主见，回答简洁有韵律。  ');
+  await selectOption(board, q(host, '[data-mind-editor-avatar-kind]'), 'crescent');
+
+  q(host, '[data-mind-editor-save]').click();
+  await tick(12);
+  const cardSaves = boardActionCalls(board, 'persona_card_save');
+  assert.equal(cardSaves.length, 1);
+  const sentCard = cloneJson(cardSaves[0].input.card);
+  assert.ok(typeof sentCard.id === 'string' && sentCard.id.length > 0, '自动生成非空 id');
+  assert.deepEqual(Object.keys(sentCard).sort(), ['aliases', 'avatarKind', 'color', 'id', 'name', 'shortStyle', 'stylePrompt'], 'card 字段严格为契约七项');
+  assert.equal(sentCard.name, '夜莺');
+  assert.deepEqual(sentCard.aliases, ['夜莺', '夜之歌手']);
+  assert.equal(sentCard.color, '#336699');
+  assert.equal(sentCard.avatarKind, 'crescent');
+  assert.equal(sentCard.shortStyle, '轻声细语，像月光');
+  assert.equal(sentCard.stylePrompt, '温柔但有主见，回答简洁有韵律。');
+
+  const newId = sentCard.id;
+  assert.equal(q(host, '[data-mind-card-editor]'), null, '保存成功后编辑器收起');
+  const newCardEl = q(host, `[data-mind-persona-card="${newId}"]`);
+  assert.ok(newCardEl, '新卡出现在卡库');
+  assert.match(newCardEl.textContent, /我的卡/);
+  assert.match(newCardEl.textContent, /夜莺/);
+
+  // 编辑已有自建卡并在编辑器里选头像 → 保存卡 + card_avatar_save
+  q(host, `[data-mind-card-edit="${newId}"]`).click();
+  await tick();
+  assert.equal(q(host, '[data-mind-editor-id]').value, newId);
+  assert.equal(q(host, '[data-mind-editor-id]').disabled, true, '编辑已有卡时 id 只读');
+  q(host, '[data-mind-editor-pick-avatar]').click();
+  await tick();
+  assert.ok(q(host, '[data-mind-avatar-picker]'), '编辑器内可打开头像库');
+  q(host, '[data-mind-avatar-option="preset-star"]').click();
+  await tick(12);
+  assert.equal(boardActionCalls(board, 'card_avatar_save').length, 0, '编辑器草稿选头像在保存卡片时一并提交');
+  q(host, '[data-mind-editor-save]').click();
+  await tick(12);
+  const avatarSaves = boardActionCalls(board, 'card_avatar_save');
+  assert.equal(avatarSaves.length, 1);
+  assert.equal(avatarSaves[0].input.persona_id, newId);
+  assert.equal(avatarSaves[0].input.avatar_id, 'preset-star');
+  assert.equal(boardActionCalls(board, 'persona_card_save').length, 2);
+
+  // 二次确认删除：先取消，再确认
+  q(host, `[data-mind-card-delete="${newId}"]`).click();
+  await tick();
+  assert.equal(boardActionCalls(board, 'persona_card_delete').length, 0, '点删除先弹确认不发请求');
+  assert.ok(q(host, `[data-mind-card-delete-confirm="${newId}"]`));
+  q(host, `[data-mind-card-delete-cancel="${newId}"]`).click();
+  await tick();
+  assert.equal(q(host, `[data-mind-card-delete-confirm="${newId}"]`), null, '取消关闭确认框');
+
+  q(host, `[data-mind-card-delete="${newId}"]`).click();
+  await tick();
+  q(host, `[data-mind-card-delete-confirm="${newId}"]`).click();
+  await tick(12);
+  const delCalls = boardActionCalls(board, 'persona_card_delete');
+  assert.equal(delCalls.length, 1);
+  assert.equal(delCalls[0].input.persona_id, newId);
+  assert.equal(q(host, `[data-mind-persona-card="${newId}"]`), null, '确认后卡片从列表移除');
+  assert.equal(board.personaServer.state.userCards.length, 0);
+
+  // 复制内置预设为我的卡：新 id、进入 userCards、自动打开编辑器
+  q(host, '[data-mind-card-clone="deepseek-fish"]').click();
+  await tick(12);
+  const cloneSave = boardActionCalls(board, 'persona_card_save').at(-1);
+  const clonedId = cloneSave.input.card.id;
+  assert.ok(clonedId && clonedId !== 'deepseek-fish', '复制生成不同于预设 id 的新 id');
+  assert.ok(board.personaServer.state.userCards.some((c) => c.id === clonedId), '副本进入 userCards');
+  assert.ok(q(host, `[data-mind-persona-card="${clonedId}"]`));
+  assert.ok(q(host, '[data-mind-card-editor]'), '复制后自动打开编辑器');
+  assert.equal(q(host, '[data-mind-editor-id]').value, clonedId);
+  board.unmount();
+});
+
+test('设置页（7）：卡头像库选择与清除发 card_avatar_save 并重拉配置；我的头像与删除自建头像同步生效', async () => {
+  const customAv = { id: 'av-mine-old', label: '我的旧头像', group: 'custom', author: '我', license: '自有', sourceUrl: '', custom: true, url: '/mind-avatar/av-mine-old' };
+  const defaultAvs = [
+    { id: 'preset-fish', label: '小鱼头像', group: 'builtin', author: 'mind', license: 'CC0', sourceUrl: '', custom: false, url: '/mind-avatar/preset-fish' },
+    { id: 'preset-cat', label: '小猫头像', group: 'builtin', author: 'mind', license: 'CC0', sourceUrl: '', custom: false, url: '/mind-avatar/preset-cat' },
+    { id: 'preset-star', label: '星芒头像', group: 'builtin', author: 'mind', license: 'CC0', sourceUrl: '', custom: false, url: '/mind-avatar/preset-star' },
+    customAv,
+  ];
+  const board = await openSettings({ persona: { avatars: defaultAvs } });
+  const { host } = board;
+
+  const fishCard = () => q(host, '[data-mind-persona-card="deepseek-fish"]');
+  assert.equal(q(fishCard(), 'img[data-mind-avatar-img]').getAttribute('src'), '/mind-avatar/preset-fish');
+
+  q(host, '[data-mind-card-pick-avatar="deepseek-fish"]').click();
+  await tick();
+  assert.ok(q(host, '[data-mind-avatar-picker]'), '点换头像展开头像库选择面板');
+  assert.equal(qa(host, '[data-mind-avatar-option]').length, 4);
+  assert.equal(q(host, '[data-mind-avatar-delete="preset-fish"]'), null, '非 custom 预设头像不显示删除按钮');
+
+  const getCountBefore = boardActionCalls(board, 'persona_config_get').length;
+  q(host, '[data-mind-avatar-option="preset-star"]').click();
+  await tick(12);
+  let avSaves = boardActionCalls(board, 'card_avatar_save');
+  assert.equal(avSaves.length, 1);
+  assert.equal(avSaves[0].input.persona_id, 'deepseek-fish');
+  assert.equal(avSaves[0].input.avatar_id, 'preset-star');
+  assert.equal(avSaves[0].input.session_id, 's1');
+  assert.equal(avSaves[0].sessionId, 's1');
+  assert.ok(boardActionCalls(board, 'persona_config_get').length > getCountBefore, '换完头像立即重拉 persona_config_get');
+  assert.equal(q(fishCard(), 'img[data-mind-avatar-img]').getAttribute('src'), '/mind-avatar/preset-star');
+
+  q(host, '[data-mind-avatar-clear]').click();
+  await tick(12);
+  avSaves = boardActionCalls(board, 'card_avatar_save');
+  assert.equal(avSaves.at(-1).input.avatar_id, null);
+  assert.equal(avSaves.at(-1).input.persona_id, 'deepseek-fish');
+  assert.equal(q(fishCard(), 'img[data-mind-avatar-img]'), null, '清除图片头像回退几何 SVG');
+
+  // 删除自建头像
+  q(host, '[data-mind-avatar-delete="av-mine-old"]').click();
+  await tick(12);
+  const delAv = boardActionCalls(board, 'avatar_delete');
+  assert.equal(delAv.length, 1);
+  assert.equal(delAv[0].input.avatar_id, 'av-mine-old');
+  assert.equal(q(host, '[data-mind-avatar-option="av-mine-old"]'), null, '删除后头像库移除该选项');
+
+  q(host, '[data-mind-avatar-picker-close]').click();
+  await tick();
+  assert.equal(q(host, '[data-mind-avatar-picker]'), null, '关闭头像库');
+
+  // 我的头像：选择 + 清除
+  q(host, '[data-mind-my-avatar-pick]').click();
+  await tick();
+  assert.ok(q(host, '[data-mind-set-lead] [data-mind-avatar-picker]'), '我的头像选择面板在 Lead 分区内展开');
+  q(host, '[data-mind-avatar-option="preset-cat"]').click();
+  await tick(12);
+  const uAvSaves = boardActionCalls(board, 'user_avatar_save');
+  assert.equal(uAvSaves.at(-1).input.avatar_id, 'preset-cat');
+  assert.equal(board.personaServer.state.userAvatarId, 'preset-cat');
+  assert.ok(q(host, '[data-mind-set-lead] img[data-mind-avatar-img="/mind-avatar/preset-cat"]'), '我的头像预览更新');
+
+  q(host, '[data-mind-my-avatar-clear]').click();
+  await tick(12);
+  assert.equal(boardActionCalls(board, 'user_avatar_save').at(-1).input.avatar_id, null);
+  assert.equal(board.personaServer.state.userAvatarId, null);
+  board.unmount();
+});
+
+test('设置页（8）：注入 processAvatarFile 走 avatar_upload 并刷新头像库；无 canvas 环境显示可读错误不崩溃', async () => {
+  let processedFileName = '';
+  const board = await openSettings({
+    processAvatarFile: async (file) => {
+      processedFileName = file.name;
+      return { data_base64: 'UERG', mime: 'image/webp' };
+    },
+  });
+  const { host } = board;
+
+  q(host, '[data-mind-card-pick-avatar="gemini-cat"]').click();
+  await tick();
+  const uploadInput = q(host, '[data-mind-avatar-upload-input]');
+  assert.ok(uploadInput);
+  assert.equal(uploadInput.getAttribute('accept'), 'image/png,image/jpeg,image/webp');
+
+  await dispatchFileChange(board, uploadInput, { name: 'my-face.png', type: 'image/png' });
+  assert.equal(processedFileName, 'my-face.png', '文件对象交给 processAvatarFile');
+  const uploads = boardActionCalls(board, 'avatar_upload');
+  assert.equal(uploads.length, 1);
+  assert.equal(uploads[0].input.data_base64, 'UERG');
+  assert.equal(uploads[0].input.mime, 'image/webp');
+  assert.equal(uploads[0].input.label, 'my-face');
+  assert.equal(uploads[0].input.session_id, 's1');
+
+  const newAv = board.personaServer.state.avatars.find((a) => a.custom);
+  assert.ok(newAv, '服务端头像库新增 custom 头像');
+  assert.ok(q(host, `[data-mind-avatar-option="${newAv.id}"]`), '头像库面板刷出新头像选项');
+  assert.ok(q(q(host, `[data-mind-avatar-option="${newAv.id}"]`), `img[src="${newAv.url}"]`), '新头像 option 内渲染同源 img');
+  assert.equal(board.personaServer.state.cardAvatarOverrides['gemini-cat'], newAv.id, '在卡头像库上传后自动应用到该卡');
+  assert.ok(q(q(host, '[data-mind-persona-card="gemini-cat"]'), `img[data-mind-avatar-img="${newAv.url}"]`));
+
+  // 我的头像行的上传 input 同样走统一上传流程
+  const myUpload = q(host, '[data-mind-my-avatar-upload]');
+  await dispatchFileChange(board, myUpload, { name: 'me.webp', type: 'image/webp' });
+  assert.equal(boardActionCalls(board, 'avatar_upload').length, 2, '我的头像上传 input 也发 avatar_upload');
+  assert.ok(board.personaServer.state.userAvatarId, '我的头像上传后设置为当前用户头像');
+  board.unmount();
+
+  // 未注入 processAvatarFile 且 VM 沙箱无 FileReader/Image：显示可读错误且不崩溃
+  const bare = await openSettings();
+  assert.equal(typeof bare.main[1].__SettingsTab.__processAvatarFile, 'function');
+  q(bare.host, '[data-mind-card-pick-avatar="deepseek-fish"]').click();
+  await tick();
+  await dispatchFileChange(bare, q(bare.host, '[data-mind-avatar-upload-input]'), { name: 'a.png', type: 'image/png' });
+  assert.match(alertText(bare.host), /当前环境不支持本地上传头像/);
+  assert.equal(boardActionCalls(bare, 'avatar_upload').length, 0, '环境不支持时不发 avatar_upload');
+  assert.ok(q(bare.host, '[data-mind-set-cards]'), '报错后设置页其余分区正常渲染');
+  bare.unmount();
+});
+
+test('头像（9）：PersonAvatar src 渲染圆形 img 否则 SVG；群聊四类头像显示与用户右侧头像不破坏布局，成员卡跳设置', async () => {
+  const board = await openDiscussion({
+    room: {
+      items: [
+        seatItem(1, '带头像发言', { avatarUrl: '/mind-avatar/seat-av-1' }),
+        userItem(2, '我的带头像消息', { avatarUrl: '/mind-avatar/me-av-1' }),
+        userItem(3, '无头像普通消息'),
+        { key: 'p-1', kind: 'pending', batchId: 'b1', seatId: 'dev-p1', authorName: '猫猫', color: '#B56576', avatarKind: 'cat', avatarUrl: '/mind-avatar/pending-cat', startedAt: Date.now(), phaseText: '思考中…' },
+      ],
+      members: makeMembers().map((m, i) => (i === 0 ? { ...m, avatarUrl: '/mind-avatar/member-fish' } : m)),
+    },
+  });
+  const { host } = board;
+
+  // 直接单测纯展示 PersonAvatar
+  const PA = board.main[1].__PersonAvatar;
+  assert.equal(PA.__plain, true, 'PersonAvatar 保持纯展示 __plain');
+  const directImg = mountStandaloneComponent(PA, { kind: 'fish', color: '#3D7AAD', size: 40, src: '/mind-avatar/direct-1' });
+  const imgEl = q(directImg.host, 'img');
+  assert.ok(imgEl);
+  assert.equal(imgEl.getAttribute('data-mind-avatar-img'), '/mind-avatar/direct-1');
+  assert.equal(imgEl.getAttribute('src'), '/mind-avatar/direct-1');
+  assert.match(imgEl.getAttribute('style'), /border-radius:50%/);
+  assert.match(imgEl.getAttribute('style'), /object-fit:cover/);
+  assert.match(imgEl.getAttribute('style'), /border:2px solid #3D7AAD/);
+  assert.equal(q(directImg.host, 'svg'), null);
+  directImg.unmount();
+
+  const directSvg = mountStandaloneComponent(PA, { kind: 'fox', color: '#3D7AAD', size: 34 });
+  assert.ok(q(directSvg.host, 'svg'), '不传 src 渲染几何 svg');
+  assert.equal(q(directSvg.host, 'img'), null);
+  directSvg.unmount();
+
+  assert.equal(q(q(host, '[data-seq="1"]'), 'img[data-mind-avatar-img="/mind-avatar/seat-av-1"]')?.getAttribute('src'), '/mind-avatar/seat-av-1');
+  assert.ok(q(q(host, '[data-mind-pending="dev-p1"]'), 'img[data-mind-avatar-img="/mind-avatar/pending-cat"]'), 'PendingBubble 使用 item.avatarUrl');
+  assert.ok(q(q(host, '[data-mind-room-member="art-p1"]'), 'img[data-mind-avatar-img="/mind-avatar/member-fish"]'), '成员胶囊使用 m.avatarUrl');
+
+  const u2 = q(host, '[data-seq="2"]');
+  assert.match(u2.getAttribute('style'), /justify-content:flex-end/);
+  const ub2 = q(u2, '[data-mind-bubble="user"]');
+  assert.match(ub2.getAttribute('style'), /max-width:78%/);
+  assert.match(ub2.textContent, /你/);
+  const u2Img = q(u2, 'img[data-mind-avatar-img="/mind-avatar/me-av-1"]');
+  assert.ok(u2Img, 'user item 带 avatarUrl 时右侧显示用户头像');
+  const lastEl = u2.childNodes[u2.childNodes.length - 1];
+  assert.ok(lastEl && (lastEl === u2Img || lastEl.contains?.(u2Img)), '用户头像在气泡右侧（li 末尾）');
+
+  const u3 = q(host, '[data-seq="3"]');
+  assert.equal(qa(u3, 'img').length, 0, 'avatarUrl 为空时用户气泡不额外加头像列');
+  assert.match(u3.getAttribute('style'), /justify-content:flex-end/);
+  assert.match(q(u3, '[data-mind-bubble="user"]').getAttribute('style'), /max-width:78%/);
+
+  // 成员设置卡头像与跳设置按钮
+  q(host, '[data-mind-room-member="art-p1"]').click();
+  await tick();
+  assert.ok(q(q(host, '[data-mind-member-card="art-p1"]'), 'img[data-mind-avatar-img="/mind-avatar/member-fish"]'));
+  const goBtn = q(host, '[data-mind-go-persona-settings]');
+  assert.ok(goBtn, '传 onOpenSettings 时成员卡显示跳转按钮');
+  goBtn.click();
+  await tick(12);
+  assert.ok(q(host, '[data-mind-set-lead]'), '点击跳转到看板设置页签');
+  assert.equal(q(host, '[data-mind-discussion-room]'), null, '离开群聊页卸载房间');
+  assert.equal(board.timers.countInterval(3000), 0, '离开群聊页清理 3000ms 轮询');
+  assert.equal(board.timers.countInterval(1000), 0, 'PendingBubble 计时器随房间卸载清理');
+
+  q(host, '[data-mind-settings-go-room]').click();
+  await tick(12);
+  assert.ok(q(host, '[data-mind-discussion-room]'), '设置页可返回群聊');
+  board.unmount();
+});
+
+test('人设导入导出（附加）：导出剥离 avatarUrl 且含挂载配置；复制 JSON；导入支持数组并回显数量', async () => {
+  const written = [];
+  const board = await openSettings({
+    navigator: { clipboard: { writeText: async (t) => { written.push(String(t)); } } },
+    persona: {
+      userCards: [{ id: 'u-seed', name: '种子卡', aliases: ['种子'], color: '#445566', avatarKind: 'star', avatarId: null, shortStyle: '短句', stylePrompt: '完整风格', avatarUrl: '/mind-avatar/seed' }],
+      modelRules: [{ keyword: 'deepseek', personaId: 'u-seed' }],
+      seatBindings: { 'art-p1': 'u-seed' },
+      leadPersona: { enabled: true, mode: 'fixed', personaId: 'u-seed', personaMode: 'light' },
+      cardAvatarOverrides: { 'u-seed': 'preset-star' },
+    },
+  });
+  const { host } = board;
+
+  assert.equal(q(host, '[data-mind-io-text]'), null, '导入导出默认折叠');
+  q(host, '[data-mind-io-toggle]').click();
+  await tick();
+  const ta = q(host, '[data-mind-io-text]');
+  assert.ok(ta);
+
+  q(host, '[data-mind-io-export]').click();
+  await tick();
+  const exported = JSON.parse(ta.value);
+  assert.equal(exported.version, 1);
+  assert.equal(exported.personas.length, 1);
+  assert.equal('avatarUrl' in exported.personas[0], false, '导出我的卡不含 avatarUrl 字段');
+  assert.equal(exported.personas[0].id, 'u-seed');
+  assert.deepEqual(exported.modelRules, [{ keyword: 'deepseek', personaId: 'u-seed' }]);
+  assert.deepEqual(exported.seatBindings, { 'art-p1': 'u-seed' });
+  assert.equal(exported.leadPersona.personaId, 'u-seed');
+  assert.deepEqual(exported.cardAvatarOverrides, { 'u-seed': 'preset-star' });
+
+  q(host, '[data-mind-io-copy]').click();
+  await tick();
+  assert.equal(written.at(-1), ta.value, '复制文本按钮写剪贴板');
+
+  const importText = JSON.stringify({ personas: [{ name: '导入猫', aliases: ['新猫'], color: '#222222', avatarKind: 'cat', shortStyle: '短', stylePrompt: '长正文' }] });
+  await setValue(board, ta, importText);
+  q(host, '[data-mind-io-import]').click();
+  await tick(12);
+  const imports = boardActionCalls(board, 'persona_import');
+  assert.equal(imports.length, 1);
+  assert.equal(imports[0].input.json_text, importText);
+  assert.equal(imports[0].input.session_id, 's1');
+  assert.match(q(host, '[role="status"]').textContent, /已导入 1 张/);
+  assert.equal(board.personaServer.state.userCards.length, 2);
+  assert.match(host.textContent, /导入猫/);
+  board.unmount();
+});
+
+function setupLeadBadgeEnv(opts = {}) {
+  const { window, document } = parseHTML('<!doctype html><html><body><div id="host"></div></body></html>');
+  const mini = makeMiniReact(document);
+  const timers = makeTimers();
+  const personaServer = createPersonaSettingsServer(opts.persona ?? {});
+  const fetchCalls = [];
+  let definition;
+  window.__ModuleLoader__ = { load(v) { definition = v; } };
+  window.AbortController = AbortController;
+  runInNewContext(CLIENT, {
+    window, document, AbortController, queueMicrotask, console, crypto: globalThis.crypto,
+    navigator: opts.navigator,
+    setInterval: timers.setInterval, clearInterval: timers.clearInterval,
+    setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout,
+    fetch: async (url, init) => {
+      fetchCalls.push({ url: String(url), init });
+      const body = init?.body ? JSON.parse(init.body) : {};
+      const r = (await personaServer.call(body.session_id, body)) ?? { ok: false, reason: '未知动作' };
+      return { ok: true, status: 200, json: async () => cloneJson(r) };
+    },
+  });
+  const plugin = definition.factory((name) => {
+    assert.equal(name, 'react');
+    return mini.React;
+  });
+  const injectedSlots = [];
+  const injectDisposers = [];
+  const registered = [];
+  const ctx = {
+    get: () => undefined,
+    effect: (fn) => fn(),
+    slots: {
+      inject(name, register) {
+        injectedSlots.push(name);
+        const dispose = register();
+        injectDisposers.push(dispose);
+        return dispose;
+      },
+      register(def, component) {
+        const entry = [def, component];
+        registered.push(entry);
+        return () => {
+          const i = registered.indexOf(entry);
+          if (i >= 0) registered.splice(i, 1);
+        };
+      },
+    },
+  };
+  plugin.apply(ctx);
+  const main = registered.find(([d]) => d.name === 'main');
+  const host = document.getElementById('host');
+  return {
+    window, document, mini, timers, personaServer, fetchCalls, injectedSlots, injectDisposers, registered, main, host,
+    mountBadge(props) {
+      const Comp = main[1].__LeadPersonaBadge;
+      const handle = mini.mountRoot(Comp, props, host);
+      return { handle, unmount: () => handle.unmount() };
+    },
+  };
+}
+
+test('LeadPersonaBadge（10）：插槽注册、默认 off/开启变 on、浮层懒加载缓存、Esc/×关闭与 10s 轮询清理及 fetch 兜底', async () => {
+  const env = setupLeadBadgeEnv();
+  assert.deepEqual(env.injectedSlots, ['sidebar.panellist', 'conversation.session.header.actions'], 'plugin.apply 注入侧栏与会话头部两处插槽');
+  assert.ok(env.registered.some(([d]) => d.name === 'sidebar.panellist'));
+  const badgeReg = env.registered.find(([d]) => d.name === 'conversation.session.header.actions');
+  assert.ok(badgeReg, '注册 conversation.session.header.actions 条目');
+  assert.equal(badgeReg[0].id, 'mind-lead-persona');
+  assert.equal(badgeReg[0].order, 50);
+  const LeadComp = env.main[1].__LeadPersonaBadge;
+  assert.equal(typeof LeadComp, 'function');
+  assert.equal(badgeReg[1], LeadComp, '插槽登记的正是暴露给测试的 LeadPersonaBadge');
+  assert.notEqual(LeadComp.__plain, true, 'LeadPersonaBadge 使用真实 hooks，不标 __plain');
+
+  // 统计 document keydown 监听增删，验证浮层关闭/卸载清理完整
+  const doc = env.document;
+  const origAdd = doc.addEventListener.bind(doc);
+  const origRemove = doc.removeEventListener.bind(doc);
+  let keydownAdds = 0;
+  let keydownRemoves = 0;
+  doc.addEventListener = (type, fn, opts) => { if (type === 'keydown') keydownAdds += 1; return origAdd(type, fn, opts); };
+  doc.removeEventListener = (type, fn, opts) => { if (type === 'keydown') keydownRemoves += 1; return origRemove(type, fn, opts); };
+
+  const badgeCalls = [];
+  const mockRun = async (sessionId, input) => {
+    badgeCalls.push({ sessionId, input: cloneJson(input) });
+    return env.personaServer.call(sessionId, input);
+  };
+
+  const { host } = env;
+  const mounted = env.mountBadge({ sessionId: 's-lead-1', runBoardAction: mockRun });
+  await tick(12);
+
+  const offBtn = q(host, '[data-mind-lead-badge="off"]');
+  assert.ok(offBtn, '默认未开启渲染 data-mind-lead-badge="off"');
+  assert.equal(offBtn.getAttribute('title'), 'Lead 人设未开启（点击开启/设置）');
+  assert.match(offBtn.getAttribute('style'), /width:30/);
+  assert.equal(badgeCalls.filter((c) => c.input.action === 'lead_persona_badge').length, 1, '挂载时拉一次 lead_persona_badge');
+  assert.equal(badgeCalls[0].input.session_id, 's-lead-1');
+  assert.equal(env.timers.countInterval(10000), 1, '挂载 10 秒轮询定时器');
+  assert.equal(badgeCalls.filter((c) => c.input.action === 'persona_config_get').length, 0, '未打开浮层前不拉全量 persona_config_get');
+
+  offBtn.click();
+  await tick(12);
+  assert.ok(q(host, '[data-mind-lead-popover]'), '点击徽章打开浮层');
+  assert.equal(keydownAdds, 1, '浮层打开注册 Escape 监听');
+  assert.equal(badgeCalls.filter((c) => c.input.action === 'persona_config_get').length, 1, '第一次点开浮层拉一次选卡配置');
+  assert.match(q(host, '[data-mind-lead-popover]').textContent, /在 心智空间 → 设置 里配置模型\/席位绑定与头像/);
+
+  q(host, '[data-mind-lead-popover-enabled]').click();
+  await tick(12);
+  const leadSaves = badgeCalls.filter((c) => c.input.action === 'lead_persona_save');
+  assert.equal(leadSaves.length, 1);
+  assert.equal(leadSaves[0].input.lead_persona.enabled, true);
+  const onBtn = q(host, '[data-mind-lead-badge="on"]');
+  assert.ok(onBtn, '开启后徽章变为 data-mind-lead-badge="on"');
+  assert.match(onBtn.textContent, /大肥鱼/, '开启后显示人设名标签');
+  const onImg = q(onBtn, 'img');
+  assert.ok(onImg, '开启时渲染圆形头像 img');
+  assert.match(onImg.getAttribute('style'), /border-radius:50%/);
+  assert.match(onImg.getAttribute('style'), /border:1\.5px solid/);
+
+  await selectOption({ window: env.window }, q(host, '[data-mind-lead-popover-mode]'), 'fixed');
+  await tick(12);
+  assert.equal(badgeCalls.filter((c) => c.input.action === 'lead_persona_save').at(-1).input.lead_persona.mode, 'fixed');
+  const personaSel = q(host, '[data-mind-lead-popover-persona]');
+  assert.ok(personaSel, 'fixed 方式出现选卡下拉');
+  await selectOption({ window: env.window }, personaSel, 'gemini-cat');
+  await tick(12);
+  assert.match(q(host, '[data-mind-lead-badge="on"]').textContent, /猫猫/, '选卡保存后徽章名字立即刷新');
+  assert.equal(badgeCalls.filter((c) => c.input.action === 'persona_config_get').length, 1, '选卡过程不重复拉全量配置');
+
+  // 浓度 light
+  await selectOption({ window: env.window }, q(host, '[data-mind-lead-popover-persona-mode]'), 'light');
+  await tick(12);
+  assert.equal(badgeCalls.filter((c) => c.input.action === 'lead_persona_save').at(-1).input.lead_persona.personaMode, 'light');
+
+  // 点「×」关闭 → 监听清理；再打开拉 Esc → 不重复拉 persona_config_get
+  q(host, '[data-mind-lead-popover-close]').click();
+  await tick();
+  assert.equal(q(host, '[data-mind-lead-popover]'), null, '点 × 关闭浮层');
+  assert.equal(keydownRemoves, 1, '关闭浮层移除 Escape 监听');
+
+  q(host, '[data-mind-lead-badge="on"]').click();
+  await tick();
+  assert.ok(q(host, '[data-mind-lead-popover]'), '再次点开浮层');
+  assert.equal(keydownAdds, 2);
+  assert.equal(badgeCalls.filter((c) => c.input.action === 'persona_config_get').length, 1, '再次打开复用缓存选卡配置');
+  const esc = new env.window.Event('keydown', { bubbles: true, cancelable: true });
+  esc.key = 'Escape';
+  doc.dispatchEvent(esc);
+  await tick();
+  assert.equal(q(host, '[data-mind-lead-popover]'), null, '按 Escape 关闭浮层');
+  assert.equal(keydownRemoves, 2, 'Esc 关闭同样清理监听');
+
+  // 10 秒轮询：隐藏时跳过，可见时拉取
+  const pollCount = () => badgeCalls.filter((c) => c.input.action === 'lead_persona_badge').length;
+  const beforeHidden = pollCount();
+  doc.visibilityState = 'hidden';
+  env.timers.fireInterval(10000);
+  await tick(12);
+  assert.equal(pollCount(), beforeHidden, 'visibilityState=hidden 时跳过轮询');
+  doc.visibilityState = 'visible';
+  env.timers.fireInterval(10000);
+  await tick(12);
+  assert.equal(pollCount(), beforeHidden + 1, '页面可见时 10 秒轮询拉取一次');
+
+  mounted.unmount();
+  assert.equal(env.timers.countInterval(10000), 0, '卸载后 10000ms interval 清零');
+  assert.equal(env.timers.intervals.size, 0, '卸载后无任何残留 interval');
+  for (const dispose of env.injectDisposers) if (typeof dispose === 'function') dispose();
+
+  // 不传 runBoardAction 时兜底 fetch('/mind-board/action', POST)
+  const env2 = setupLeadBadgeEnv();
+  const m2 = env2.mountBadge({ sessionId: 's-http' });
+  await tick(12);
+  assert.ok(env2.fetchCalls.length >= 1, '缺 runBoardAction 时走 fetch 兜底');
+  const req = env2.fetchCalls[0];
+  assert.equal(req.url, '/mind-board/action');
+  assert.equal(req.init.method, 'POST');
+  const body = JSON.parse(req.init.body);
+  assert.equal(body.action, 'lead_persona_badge');
+  assert.equal(body.session_id, 's-http');
+  assert.ok(q(env2.host, '[data-mind-lead-badge]'), 'fetch 兜底也能渲染徽章');
+  m2.unmount();
+  assert.equal(env2.timers.countInterval(10000), 0);
 });

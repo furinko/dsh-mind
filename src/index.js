@@ -13,7 +13,8 @@ import { openIndex, stats, catalog, scopeKey, parseScope, viewerScopes } from '.
 import { recall } from './recall.js';
 import { MATURITY_WEIGHT } from './maturity.js';
 import { REMEMBER_FIELDS, SKILLS, SKILL_SOURCE } from './skills.js';
-import { registerBoardRoute, BOARD_PATH } from './board.js';
+import { registerBoardRoute, registerAvatarRoute, BOARD_PATH, AVATAR_ROUTE_PATH } from './board.js';
+import { createPersonaSettings } from './persona-settings.js';
 import { ledgerList, workflowTool } from './workflow.js';
 import { executeBoardAction } from './board-actions.js';
 import { write, setState, supersede, KINDS, SOURCE_TYPES } from './memory.js';
@@ -1458,8 +1459,22 @@ function registerMind(host, db, indexPath, embeddingScheduler, mode, signal, lif
   };
   const commissions = collaboration ? createCommissions(db, env) : null;
   let roomService = null;
+  let personaSettings = null;
   if (collaboration) {
     const groupBridge = createGroupBridgeFromHost(host);
+    const getLeadModelInfo = (sessionId = null) => {
+      try {
+        const sid = sessionId || groupBridge.resolveRootSessionId(null);
+        const agent = sid ? groupBridge.rootAgent(sid) : null;
+        if (!agent) return groupBridge.defaultModel?.() ?? null;
+        const cur = agent.model?.current?.();
+        return cur?.model ? cur : (groupBridge.defaultModel?.() ?? null);
+      } catch { return groupBridge.defaultModel?.() ?? null; }
+    };
+    personaSettings = createPersonaSettings(db, {
+      customAvatarsDir: pathJoin(dirname(indexPath), 'private', 'avatars'),
+      getLeadModelInfo,
+    });
     // 岗位中文名 frontmatter 只带 60s 缓存读一次小文件，群聊轮询不做重复磁盘 IO。
     const postNameCache = new Map();
     const postNameFor = (postId) => {
@@ -1480,7 +1495,7 @@ function registerMind(host, db, indexPath, embeddingScheduler, mode, signal, lif
       bridge: groupBridge,
       deps: {
         postNameFor,
-        personasFile: pathJoin(dirname(indexPath), 'private', 'personas.json'),
+        personaSettings,
         seatReadyError: async (projectId, seatIds, exec) => {
           const rootAgent = groupBridge.rootAgent(exec?.sessionId) ?? groupBridge.pickIdleRootAgent();
           if (!rootAgent) return '当前没有在线根会话可用于核验席位技能';
@@ -1545,11 +1560,24 @@ function registerMind(host, db, indexPath, embeddingScheduler, mode, signal, lif
         roomService,
         log: env.log,
       },
+      extraEnv: { personaSettings },
     });
     if (r.registered) log.info(`[mind] 看板路由 ${BOARD_PATH}`);
     else if (r.reason) log.warn(`[mind] 看板未启用：${r.reason}`);
   } catch (e) {
     log.warn(`[mind] 看板路由注册失败：${e?.message ?? e}`);
+  }
+  if (personaSettings) {
+    try {
+      const ar = registerAvatarRoute({
+        registerRoutes: host.registerRoutes,
+        getAvatar: (id) => personaSettings.readAvatarById(id),
+      });
+      if (ar.registered) log.info(`[mind] 头像路由 ${AVATAR_ROUTE_PATH}`);
+      else if (ar.reason) log.warn(`[mind] 头像路由未启用：${ar.reason}`);
+    } catch (e) {
+      log.warn(`[mind] 头像路由注册失败：${e?.message ?? e}`);
+    }
   }
   host.registerPromptSections([
     ...(collaboration ? [{
@@ -1605,6 +1633,13 @@ function registerMind(host, db, indexPath, embeddingScheduler, mode, signal, lif
       },
     },
 
+    // Lead 会话交流人设（默认关闭；仅根会话注入，关闭/子会话一律空串）
+    ...(personaSettings ? [{
+      name: 'mind:lead-persona',
+      order: 55,
+      interpolate: false,
+      text: (context) => personaSettings.leadPromptForContext(context, callerIsRoot),
+    }] : []),
     // 目录层是每轮算出来的数据，这段是按根/子代理分支的固定指令；两者生命周期不同。
     // 根版含 report 节点汇报引导；子代理工具面不含 report（rootOnly），只保留召回与写记忆规则。
     {

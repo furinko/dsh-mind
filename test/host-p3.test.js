@@ -752,13 +752,16 @@ function bootProduction(t, options = {}) {
 
 test('host-p3 生产入口：apply 经适配层同步挂看板双路由；GET/HEAD/405/403/413/400/200 与卸载清理保持', async (t) => {
   const h = bootProduction(t, { webServer: true, commands: true });
-  assert.equal(h.routes.size, 2, 'apply 返回前两条路由都已挂上');
-  assert.deepEqual([...h.routes.keys()], ['/mind-board/snapshot', '/mind-board/action']);
+  assert.equal(h.routes.size, 3, 'apply 返回前快照、动作与头像三条路由都已挂上');
+  assert.deepEqual([...h.routes.keys()], ['/mind-board/snapshot', '/mind-board/action', '/mind-avatar']);
   const snapRoute = h.routes.get('/mind-board/snapshot');
   const actionRoute = h.routes.get('/mind-board/action');
+  const avatarRoute = h.routes.get('/mind-avatar');
   assert.equal(snapRoute.kind, 'exact');
   assert.equal(actionRoute.kind, 'exact');
+  assert.equal(avatarRoute.kind, 'prefix');
   assert.equal(actionRoute.auth, 'required', '动作路由必须要求宿主认证');
+  assert.equal(avatarRoute.auth, 'required', '头像路由要求宿主认证');
   assert.equal(typeof snapRoute.handler, 'function');
   assert.equal(typeof actionRoute.handler, 'function');
   assert.deepEqual(h.sequence, [
@@ -769,6 +772,7 @@ test('host-p3 生产入口：apply 经适配层同步挂看板双路由；GET/HE
     { kind: 'effect', label: 'mind-discussion-command' },
     { kind: 'effect', label: 'mind-board-command' },
     { kind: 'effect', label: 'mind-board-route' },
+    { kind: 'effect', label: 'mind-avatar-route' },
     { kind: 'on', event: 'agent/inbox/claimed' },
     { kind: 'on', event: 'agent/inbox/inserted' },
     { kind: 'on', event: 'agent/created' },
@@ -777,7 +781,7 @@ test('host-p3 生产入口：apply 经适配层同步挂看板双路由；GET/HE
     { kind: 'on', event: 'session/event' },
     { kind: 'on', event: 'skills/change' },
   ], '效果、事件（含 roomService 桥接的 3 个订阅）与 agents 注入的注册顺序保持真实接线顺序');
-  assert.equal(h.effects.length, 4, 'mind-resources + 两条命令 + 看板路由共 4 个 effect，房间服务挂进 mind-resources 不新增 effect');
+  assert.equal(h.effects.length, 5, 'mind-resources + 两条命令 + 看板路由 + 头像路由共 5 个 effect，房间服务挂进 mind-resources 不新增 effect');
   assert.equal([...h.listenerLists.values()].reduce((n, list) => n + list.length, 0), 9, '群聊桥接 3 条 + index.js 6 条事件监听');
 
   const snapshot = async (method, url = '/mind-board/snapshot') => {
