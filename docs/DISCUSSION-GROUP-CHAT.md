@@ -2,7 +2,7 @@
 
 Updated: 2026-12-28
 
-> **状态：方案已拍板，正在分阶段实现。** 未实现部分不得写成已完成；当前代码行为以 `src/` 和 `STATUS.md` 为准。
+> **状态：方案已拍板，正在分阶段实现（阶段 0 与阶段 0.5 已完成并实测；阶段 1 群聊主体未实现）。** 未实现部分不得写成已完成；当前代码行为以 `src/` 和 `STATUS.md` 为准。
 > 本文只记已拍板的目标、边界和默认参数，不堆未来实现的内部函数清单，也不写真库计数、本机路径或个人数据。
 
 ## 1. 一句话目标
@@ -49,12 +49,15 @@ Updated: 2026-12-28
 - 席位持久群会话单独建表（如 `b_group_members`）存 `session_id`、`last_seen_seq` 等：**不能存进 `b_seats.session_id`**——宿主 activation 空闲收尾会 dispose 子 Agent，触发 `agent/disposed` 清掉 `b_seats.session_id`。
 - 运行期故障与「每次运行用了哪个模型」如需落账，建一张精简运行记录表（如 `b_intent_runs`），**不要塞进 `b_attempts`**（`b_attempts` 只记真实交卷，混入未交卷记录会被误读成待验收）。新表同步进 `AUTHORITY_TABLES` 与备份对账。
 
-### 宿主会话与换模型（阶段 0.5 先真机 spike 再进群聊主体）
+### 宿主会话与换模型（接口与语义已经阶段 0.5 真机 spike 验证）
 
-- 首次建会话走 `ctx.subagents.startActivation({ delivery: 'caller', ... })`：同步拿真实 `childId`，不向根会话发 `subagent-settled`；续聊用 `ctx.subagents.deliverPrompt(childId, ...)`。
-- **冷恢复陷阱**：`deliverPrompt` 冷恢复会话时宿主默认仍按 `delivery: 'parent'` 发 `subagent-settled`。需在 `agent/inbox/inserted` 同步窗口（早于宿主 `wakeDriver`）仅对受管群会话的 settled 通知调 `inbox.remove(message.id)` 精确撤回（宿主 emit 后仍会 `wakeDriver`）。**禁用 `inbox.clear()` 兜底**，防误清用户排队消息。
-- 正文由 `session/event` 的 `assistant/message`（含流式回退）折叠到 `turn/end` 捕获；按轮在 inbox 同步窗口装对应只读/执行 guard（讨论只读放行 `read/glob/grep` 与 `skill` 加载），轮末/销毁释放。停止用宿主 `interrupt`。
-- 换模型续跑用 `ctx.subagents.selectModel(childId, ...)` 在同一 `childId` 上切模型（保留历史与工具轨迹；`session` 交卷授权因 `child_session_id` 不变而继续有效），简报写明「历史属于本岗位连续记录，本轮由当前模型化身发言」。子会话 `cwd` 遵守宿主同执行宿主目录约束（默认继承父会话目录）。
+- 首次建会话走 `ctx.get('subagents').startActivation({ provider: 'spawn', childId, delivery: 'caller', ... })`：支持调用方预指定 `childId`（可在首包入队前注册受管集合），同步返回 `{ childId, name, result, dispose, messageId }`；不向根会话发 `subagent-settled`；`result` Promise 在 activation 空闲收尾时 resolve `{ output, stopReason }` 并释放句柄（进入冷态）。
+- 续聊用公开外观方法 **`subagents.prompt({ childSessionId, delivery: 'queue', content, requestId }, signal)`**（或 `subagents.sendMessage`；注意 `deliverPrompt` 是内部 manager 方法不在公开外观层，`sendMessage` 会包 `Agent ... sent a message:` 前缀而 `prompt` 用干净 `source:{kind:'user'}`）。模型层服务通过 `host.getService('subagents')` 软取、事件通过 `host.on` 订阅，不直接依赖裸 `ctx` 闭包变量。
+- **冷恢复 `subagent-settled` 拦截（真机已验证可行，但有精确边界）**：冷恢复/续聊默认仍发 `subagent-settled` 并会真唤醒 Lead 跑一轮模型（不拦截时实测根会话出现 `user/message` 提交与 `turn/start`）。在 `agent/inbox/inserted` 同步窗口仅对受管群会话的 settled 通知调 `inbox.remove(message.id)`（**禁用 `inbox.clear()` 兜底**）后，实测：消息被精确移除（`removedCount:1`）、**零 `step/start`、零模型调用、零 token、零 `user/message` 提交，Lead 上下文不被污染**。已知无害簿记：宿主在 `inserted` emit 后无条件 `wakeDriver()`，当根会话空闲（`queue` 进 `next-turn`）撤回时可能留下一对**空壳 `turn/start`/`turn/end`**（约 200ms 即闭合，无任何 step），根会话忙时（`steer` 进 `next-step`）撤回则连空 turn 都没有；不为消除该空壳去改宿主 manager 私有状态。
+- 正文由 `session/event` 折叠 `assistant/message` 捕获，**必须按子会话 `turn/start` 重置本轮累积器**（否则被 `interrupt` 中止的轮会沿用上一轮文本）；只有 `turn/end` 且 `reason.kind === 'completed'` 才写发言/交卷，`aborted`/`error` 不写正文也不进他人上下文。
+- **按轮 guard 必须按 Agent 句柄生命周期重装**：`tools.guard` 装在 `agent.ctx.tools` 上（随句柄销毁），冷恢复会创建新 Agent 句柄，所以必须像现有 `restoreDiscussionGuard` 一样挂 **`agent/created`**（并在 inbox 首包兜底）对每个新句柄重装当轮只读/执行 guard，**不能按 sessionId 去重只装一次**。
+- 换模型续跑用 `subagents.selectModel(childId, selection, { kind: 'user' }, signal)`（冷态维护恢复切换与驻留切换均已支持）在同一 `childId` 上切模型，保留完整对话记忆与工具轨迹；`session` 交卷授权因 `child_session_id` 不变而继续有效。子会话 `cwd` 默认继承父会话目录（遵守宿主同执行宿主目录约束）。
+- `childBusy` 端口（无活 Agent → `false`；`agent.status !== 'idle'` 或 inbox 非空 → `true`）已在真机核验准确；停止用 `subagents.interrupt(childId, { kind: 'user' })`（实测十几毫秒级终止，`reason.kind='aborted'`、`childBusy` 归 `false`）。
 - 注入简报的人设补充、群公告、他人发言统一清洗 `<system-reminder>` 等宿主/插件标签，防伪造系统指令。
 
 ### 故障恢复三梯队（群聊与正式工单共用一套底座）
@@ -88,9 +91,17 @@ Updated: 2026-12-28
 - 模型故障止损：`delegateIntent` 支持显式模型参数（过宿主 preflight/白名单校验）；监听子会话运行期异常终止，让 `delegated` 工单把真实错误原因与 HTTP 状态落 `last_error`/`blocked_reason` 可见；提供受守卫的同工单安全重派 `requeueIntent`（确认旧会话停稳、CAS 退回 `open`、换 token，经既有 `delegateIntent` 重派，不另造派活路径）并配 GUI 入口。
 - 在线备份后清理早期 P9 探针测试讨论数据与对应残留 `last_error`（测试 `intent` 工单与交卷底账保留为 `done` 审计）。
 
-### 阶段 0.5：宿主真机 spike（不过不进群聊主体）
+### 阶段 0.5：宿主真机 spike（2026-12-28 已实测通过）
 
-验证：`startActivation(delivery:'caller')` 不扰 Lead、`deliverPrompt` 冷恢复及精确撤回 `subagent-settled`（不误清其他排队消息）、`session/event` 正文捕获、按轮 guard 切换、`interrupt`、`selectModel` 换模型保记忆且 `session` 交卷授权有效、`requeue` 后旧会话无法交卷且 `work_plan`/`commissions` 状态关联不漂移。失败则退回「每次新会话 + 有预算上下文包」并回写本文。
+真机隔离纯文本子会话（禁工具 guard）实测结果：
+
+1. `startActivation({ delivery:'caller', childId })` 同步返回指定 `childId` 与 `result` Promise，首回合正常完成并输出正文，`subagent-settled` 为 0、Lead 无新增回合、收尾后进入冷态（`childBusy=false`）。
+2. `sendMessage` 冷恢复续聊保留暗号记忆；默认 `delivery` 会产生 `subagent-settled` 并真唤醒 Lead 模型一轮（`rootTurnStarts` +1），证实拦截必要性。
+3. 开启 `inbox.remove(id)` 精确撤回后，后续续聊仍能召回多轮暗号，settled 消息被移除（`beforeCount=1 → afterCount=0`），无模型调用、无 `user/message` 提交、无 Lead 上下文污染（仅根空闲时出现无 step 的空 turn 日志对，详见 §4）。
+4. 冷态 `selectModel` 切换推理档位/模型选择成功且历史记忆完整保留（两个暗号全部召回）。
+5. 运行中 `interrupt` 在几十毫秒内以 `aborted` 结束回合，`childBusy` 归 `false`；同时暴露出正文累积器须按 `turn/start` 重置与 guard 须按句柄在 `agent/created` 重装的实现要求（已写入 §4）。
+
+以上核心链路均成立，无需退回「每次新会话 + 上下文包」兜底。`requeue` 后旧会话无法交卷已有阶段 0 自动回归与变异测试覆盖；`work_plan`/`commissions` 关联不变量在阶段 2 接正式执行闭环时补全链路测试。
 
 ### 阶段 1：群聊核心闭环
 

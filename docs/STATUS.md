@@ -126,7 +126,7 @@ schema 目标 **v27**（讨论时间线 v15/v16 + 语义通道两列 v17 + 交�
 | 自动提炼与冲突归因 | P5 已有只读体检与可见待办；后台自动提炼、冲突归因和自动处置仍不实现，先让模型看到真实健康问题 |
 | 低信息输入的交接与澄清 | P8b 已独立复核，专用缺交接场景只问一个关键澄清；仍需积累自然缺交接项目、后续回答与其他措辞样本，不做句式路由 |
 | 记忆可见性的安全边界 | P3 已收口任务动作与席位绑定活性；但 scope 仍是检索过滤，显式 member/projects/ids 不能被当成安全授权 |
-| 项目群聊 | P9 最小讨论切片已由 Lead 验收（真实工具、真实 GUI 两条链路均完成 discussion→dispatch→receipt，`c862f3d`）：唯一性、幂等、`after` 增量、重载/刷新持久化全部实测；P9b 补了 agent 工具面的多 Peer 一次派发；P9c 补了看板讨论页的 GUI 多选并统一走 `seat_ids`，有 linkedom 渲染级回归但未在真实 GUI 点过、无真实多席位回复；订阅、窄屏/双主题、完整多人群聊仍留待真实新需求再议，不冒充完整多人群聊。**2026-12-28 群聊化重设计方案已拍板并精简定稿（`docs/DISCUSSION-GROUP-CHAT.md`）；阶段 0 止损已在源码实现（GUI 讨论读写改走认证 `/mind-board/action` 不再刷命令日志、`last_error` 与按 attempt verdict 投影修复、空白卡根因修复、guard 放行 `skill`、`discussion` 移出 `rootOnly` 统一走 `access()`、`delegateIntent` 可选模型参数、`requeueIntent` 与看板 `retry`、运行期子会话错误落 `last_error`），单测与门禁通过但尚未重载实测 GUI；持久会话群聊主体与阶段 0.5 spike 尚未实现** |
+| 项目群聊 | P9 最小讨论切片已由 Lead 验收（真实工具、真实 GUI 两条链路均完成 discussion→dispatch→receipt，`c862f3d`）：唯一性、幂等、`after` 增量、重载/刷新持久化全部实测；P9b 补了 agent 工具面的多 Peer 一次派发；P9c 补了看板讨论页的 GUI 多选并统一走 `seat_ids`，有 linkedom 渲染级回归但未在真实 GUI 点过、无真实多席位回复；订阅、窄屏/双主题、完整多人群聊仍留待真实新需求再议，不冒充完整多人群聊。**2026-12-28 群聊化重设计方案已拍板并精简定稿（`docs/DISCUSSION-GROUP-CHAT.md`）；阶段 0 止损已在源码实现（GUI 讨论读写改走认证 `/mind-board/action` 不再刷命令日志、`last_error` 与按 attempt verdict 投影修复、空白卡根因修复、guard 放行 `skill`、`discussion` 移出 `rootOnly` 统一走 `access()`、`delegateIntent` 可选模型参数、`requeueIntent` 与看板 `retry`、运行期子会话错误落 `last_error`），单测与门禁通过且已完成真机重载与 GUI 实测（HTTP 发帖/派席位回复走通，`last_error` 清为 null，无 `command/run` 日志，无红字；`submitted` 待验收属 P9 账本预期）；阶段 0.5 宿主链路真机 spike 已通过（持久会话、冷恢复、settled 精确撤回免模型唤醒、`selectModel` 换模型保记忆、`interrupt` 快速停止均验证），持久会话群聊主体（阶段 1）尚未实现** |
 
 ## 五、组织层：现状与下一条
 
@@ -134,7 +134,7 @@ schema 目标 **v27**（讨论时间线 v15/v16 + 语义通道两列 v17 + 交�
 派活带身份卡与判据、交卷带产物、验收能回看全部 attempts。
 
 M2 支持项目总单。Lead 确定本单的作者和独立验收人。负责人用本单授权拆分、退回或验收，Mind 依据已提交记录衔接下一步。计划、成员工单和各轮尝试仍用原账本。新增授权与复验两表，备份对账覆盖 20 张权威表。具体调用和中断恢复见 README 的「授权项目负责人调度」。
-**还差的是**：人员需求流转。Project 讨论切片的真实 GUI/真实回复验收已完成（`c862f3d`）；P9b 在 agent 工具面补了多 Peer 一次派发（每席位独立 intent/dispatch，receipt 仍由 attempts 投影）；P9c 把看板讨论页改成 checkbox 多选并统一发 `seat_ids`，有 linkedom 渲染级回归，但**真实 GUI 点击与真实多席位回复仍没做**。订阅、窄屏/双主题等后续群聊能力不在当前范围，按真实新需求再议，不冒充平台级完成。下一阶段群聊化方案已定于 `docs/DISCUSSION-GROUP-CHAT.md`；阶段 0 止损与认证读写通道源码已实现并通过全量自动门禁（尚待重载 GUI 实测），后续阶段 0.5 宿主持久会话 spike 与群聊主体未实现，不得以设计稿替代现状描述。
+**还差的是**：人员需求流转。Project 讨论切片的真实 GUI/真实回复验收已完成（`c862f3d`）；P9b 在 agent 工具面补了多 Peer 一次派发（每席位独立 intent/dispatch，receipt 仍由 attempts 投影）；P9c 把看板讨论页改成 checkbox 多选并统一发 `seat_ids`，有 linkedom 渲染级回归，但**真实 GUI 点击与真实多席位回复仍没做**。订阅、窄屏/双主题等后续群聊能力不在当前范围，按真实新需求再议，不冒充平台级完成。下一阶段群聊化方案已定于 `docs/DISCUSSION-GROUP-CHAT.md`；阶段 0 止损与认证读写通道已实现并通过全量自动门禁与真机 GUI 实测，阶段 0.5 宿主持久会话 spike 已实测通过（结论与实现要点见该文档 §4 与阶段 0.5）；阶段 1 持久会话群聊主体尚未实现，不得以设计稿替代现状描述。
 
 三条约束（不能越过）：
 1. 子代理创建只能发生在**工具调用**里——装配期同步、零 await 是硬约束
