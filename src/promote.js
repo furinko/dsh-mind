@@ -99,7 +99,7 @@ export function promote(db, { ids, target, reason: why, actor, patch = {}, now =
       ...merged,
       skipDedup: true,
       scope: target,
-      derivedFrom: ids,
+      derivedFrom: merged.derivedFrom ?? [],
     });
     if (!res.ok) {
       db.exec('ROLLBACK');

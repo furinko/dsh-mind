@@ -1263,3 +1263,19 @@ test('档案宽屏双栏：左侧文档列表与右侧编辑区各自独立滚�
   assert.ok(q(root, '[data-mind-doc-editor-scroll]'), '宽屏右侧编辑区也有独立滚动容器');
   assert.ok(q(root, '[data-mind-doc-list-scroll]').closest('section').style !== undefined, '面板容器可承载吸顶样式');
 });
+
+test('记忆健康徽标：derivedFrom.invalid 非零时「坏边」计数与 attention 一致显示（不读错成 derivedEdges）', async () => {
+  const health = {
+    summary: { status: 'attention' },
+    duplicates: { count: 0 }, derivedFrom: { invalid: { count: 3, ids: ['a', 'b', 'c'] } },
+    disputed: { count: 0 }, maturity: { staleEvidence: { count: 0 } }, zeroHit: { count: 0 },
+    staleTools: { count: 0 }, missingIfWrong: { count: 0 },
+  };
+  const base = snapshot();
+  const board = mountBoard({ snapshotData: { memory: { ...base.memory, health } } });
+  await tick();
+  const root = board.host;
+  qa(root, 'nav button').find((b) => b.textContent?.includes('记忆')).click();
+  await tick();
+  assert.match(root.textContent, /坏边 3/, '坏边徽标显示 derivedFrom.invalid 的真实条数 3');
+});

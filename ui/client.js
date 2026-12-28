@@ -657,7 +657,7 @@ window.__ModuleLoader__.load({
       const matched = typeof mem.matchedCount === 'number' ? mem.matchedCount : filtered.length;
       const issues = health ? [
         ['重复', health.duplicates?.count ?? 0],
-        ['坏边', health.derivedEdges?.invalid?.count ?? 0],
+        ['坏边', health.derivedFrom?.invalid?.count ?? 0],
         ['争议', health.disputed?.count ?? 0],
         ['证据失效', health.maturity?.staleEvidence?.count ?? 0],
         ['长期零命中', health.zeroHit?.count ?? 0],

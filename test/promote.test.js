@@ -223,3 +223,21 @@ test('promote 工具：多来源 ifWrong 不一致时不擅自挑一个，显式
   assert.equal(ok.ok, true, ok.reason);
   db.close();
 });
+
+test('promote 回归：来源血缘只记 b_edges.promotes，不重复写 derived_from 导致晋升条被判非活跃证据', async () => {
+  const { memoryHealth } = await import('../src/health.js');
+  const db = openIndex(':memory:');
+  try {
+    const a = write(db, base({ kind: 'preference', title: '跨项目测试原则甲', scope: 'project:gameX' }));
+    const r = promote(db, { ids: [a.id], target: 'org', reason: '跨项目通用', actor: lead });
+    assert.equal(r.ok, true, r.reason);
+    const row = db.prepare('SELECT derived_from FROM b_items WHERE id = ?').get(r.id);
+    assert.equal(row.derived_from, '[]', '未显式给 derivedFrom 时晋升条不写成熟度证据边（来源已由 promotes 边记录）');
+    const h = memoryHealth(db);
+    assert.equal(h.derivedFrom.invalid.count, 0, '晋升后无指向非活跃来源的坏边');
+    assert.equal(h.summary.status, 'ok', '单次晋升不应把记忆健康打成 attention');
+    const rb = rollbackPromotion(db, { id: r.id, reason: '撤回测试' });
+    assert.equal(rb.ok, true, rb.reason);
+    assert.deepEqual(rb.restored, [a.id]);
+  } finally { db.close(); }
+});
