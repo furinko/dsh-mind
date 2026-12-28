@@ -2,11 +2,44 @@
  * 群里只存提议。用户决定后将原消息和普通工单原子关联，随后由既有委派流程占用工单、唤醒席位。
  * 既不把讨论会话升级为执行会话，也不从任何消息正文判定授权。
  */
+import { randomUUID } from 'node:crypto';
 import { callerIsRoot, callerSessionId, workDirectory } from './host/caller.js';
 import { appendDiscussionInTx, readDiscussionEntry, withDiscussionTx } from './discussion-store.js';
 import { getGroupMember } from './room-store.js';
 import { liveReadiness, projectProblem, seatProblem } from './org.js';
 import { openIntent, delegateIntent } from './intents.js';
+
+// 普通派单会唤醒父会话。群单只借用本次调用的根环境，正式回执统一由 submitIntent 投影。
+export function createChannelWorkers(db, bridge) {
+  // startActivation 返回前就会触发 agent/created。先登记，重派时也保留旧句柄的隔离。
+  const workers = new Set(db.prepare(`SELECT i.child_session_id FROM b_intents i
+    JOIN b_project_discussion d ON d.intent_id=i.id AND d.kind='decision'
+    WHERE i.child_session_id IS NOT NULL`).all().map(row => row.child_session_id));
+
+  async function dispatch(exec, payload, { id, token }) {
+    const childId = randomUUID();
+    workers.add(childId);
+    let activation;
+    try {
+      activation = await bridge.startWork({ parentSessionId: callerSessionId(exec), childId, payload, exec });
+    } catch {
+      workers.delete(childId);
+      return { ok: false, error: '宿主未能启动隔离的群聊工单，未转发给主会话' };
+    }
+    // 记录宿主已接收的执行会话，席位仍由 org bind 绑定。不能改写更晚的一次派发。
+    db.prepare(`UPDATE b_intents SET child_session_id=?
+      WHERE id=? AND submit_token=? AND child_session_id IS NULL`).run(childId, id, token);
+    // 只投影明确交卷的内容，绝不把工作会话末尾的文字、诊断信息或凭据发进群。
+    activation.result.then(() => {
+      if (!db.isOpen) return;
+      db.prepare(`UPDATE b_intents SET last_error=?, last_activity_at=?
+        WHERE id=? AND child_session_id=? AND submit_token=? AND state='delegated'`)
+        .run('执行会话已结束，未收到正式交付，请核对现场后重试', Date.now(), id, childId, token);
+    }).catch(() => { /* 插件可能已卸载 */ });
+    return { ok: true };
+  }
+  return { dispatch, isWorker: sid => workers.has(sid) };
+}
 
 export async function decideChannelWork(db, input, env, exec) {
   const { action, project_id: projectId, seq, proposal_id: proposalId } = input;

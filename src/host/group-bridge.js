@@ -3,11 +3,19 @@
  * Agent 句柄级工具 guard 安装与 settled 回执的精确撤回。
  *
  * getService / on / installGuard / childBusy 全部经参数注入，宿主服务每次现场软取不缓存；
- * 事件回调绝不向宿主事件总线抛异常，inbox 撤回只用 remove(messageId) 精确删除，绝不清空整队。
+ * 观察事件不向宿主抛异常。执行会话若缺少隔离守卫，在 agent/created 准入阶段拒绝创建。
+ * inbox 撤回只用 remove(messageId) 精确删除，绝不清空整队。
  */
 import { randomUUID } from 'node:crypto';
 
 const nonEmpty = (value) => value !== undefined && value !== null && value !== '';
+
+// 执行者需要正常编辑、绑定和交卷。只隔离代理之间的通信和转派，避免唤醒无关私聊。
+function workGuard(execution) {
+  if (['send_message', 'interrupt_agent', 'subagent'].includes(execution?.name)) {
+    return '项目群工单只通过 intent submit 交付，请勿联系父会话、其他代理或另行派发。';
+  }
+}
 
 function toAgentOptions(model) {
   if (!model || typeof model !== 'object') return undefined;
@@ -49,6 +57,32 @@ export function createGroupBridge({ getService, on, installGuard, childBusy, lis
     } catch {
       return null;
     }
+  }
+
+  async function startWork({ parentSessionId, childId, payload, exec }) {
+    const parent = rootAgent(parentSessionId);
+    if (!parent || parent !== exec?.agent || exec.signal?.aborted) throw new Error('执行窗口不可用');
+    // 官方 subagent 工具固定 delivery=parent。改用同一宿主服务前，仍核验工具可用性与调用方守卫。
+    const tools = getService?.('tools');
+    const definition = tools?.get?.('subagent', parent);
+    if (!definition || (exec.toolStep && !exec.toolStep.declares?.(definition))
+        || typeof tools.checkGuards !== 'function') throw new Error('无法核验派发权限');
+    const callId = 'mind-work-' + childId;
+    const denial = tools.checkGuards({
+      name: 'subagent', arguments: Object.freeze({ ...payload }), definition, agent: parent,
+      callId, rootCallId: callId, token: Symbol(), signal: exec.signal,
+      ...(exec.toolStep ? { toolStep: exec.toolStep } : {}),
+    });
+    if (denial !== undefined) throw new Error('宿主拒绝派发');
+    if (payload.provider) {
+      const routes = getService?.('subagentModelSelection')?.allowedRoutes?.() ?? [parent.model?.current?.()];
+      if (!routes.some(r => r?.provider === payload.provider && r.model === payload.model)) {
+        throw new Error('该模型不在宿主允许的派发范围内');
+      }
+    }
+    // 父会话的子代理目录无需显示群里的任务标题。
+    return startSession({ parentSessionId, childId, label: '项目群执行', text: payload.prompt,
+      model: payload.provider ? payload : defaultModel(), signal: exec.signal });
   }
 
   async function startSession({ parentSessionId, childId, label, text, model, signal } = {}) {
@@ -120,6 +154,7 @@ export function createGroupBridge({ getService, on, installGuard, childBusy, lis
 
   function subscribe({
     isManagedSession,
+    isWorkSession,
     shouldSuppressSettled,
     getGuardPolicy,
     onTurnStart,
@@ -143,8 +178,10 @@ export function createGroupBridge({ getService, on, installGuard, childBusy, lis
     // guard 挂在单个 Agent 句柄的 ctx 上，冷恢复同一 sessionId 会换新句柄，故按对象实例去重。
     const ensureGuard = (agent, sid, payload, fromInbox) => {
       try {
-        if (!agent || !sid || !isManagedSession?.(sid) || guardedAgents.has(agent)) return;
-        const policy = getGuardPolicy?.(sid, agent);
+        if (!agent || !sid || guardedAgents.has(agent)) return;
+        const working = isWorkSession?.(sid);
+        if (!working && !isManagedSession?.(sid)) return;
+        const policy = working ? workGuard : getGuardPolicy?.(sid, agent);
         if (typeof policy !== 'function') return;
         guardedAgents.add(agent);
         let guardDisposer;
@@ -155,12 +192,12 @@ export function createGroupBridge({ getService, on, installGuard, childBusy, lis
           if (fromInbox && payload?.message?.id && typeof agent.inbox?.remove === 'function') {
             try { agent.inbox.remove(payload.message.id); } catch { /* 撤回失败仍须上报 guard 错误 */ }
           }
-          reportGuardError(sid, err);
-          return;
+          throw err;
         }
         if (typeof guardDisposer === 'function') guardDisposers.push(guardDisposer);
       } catch (err) {
         reportGuardError(sid, err);
+        if (!fromInbox && isWorkSession?.(sid)) throw err;
       }
     };
 
@@ -214,11 +251,12 @@ export function createGroupBridge({ getService, on, installGuard, childBusy, lis
 
     const handleAgentCreated = (payload) => {
       if (disposed) return;
+      let agent, sid;
       try {
-        const agent = payload?.agent;
-        const sid = agent?.session?.id ?? agent?.id;
-        ensureGuard(agent, sid, payload, false);
-      } catch { /* 单次事件读取异常忽略 */ }
+        agent = payload?.agent;
+        sid = agent?.session?.id ?? agent?.id;
+      } catch { return; }
+      ensureGuard(agent, sid, payload, false);
     };
 
     const handleInboxInserted = (payload) => {
@@ -231,9 +269,12 @@ export function createGroupBridge({ getService, on, installGuard, childBusy, lis
       try {
         const agent = payload?.agent;
         const message = payload?.message;
-        if (message?.source?.kind !== 'subagent-settled') return;
-        if (!isManagedSession?.(message.source.senderSessionId)) return;
-        if (shouldSuppressSettled?.(message.source, agent) !== true) return;
+        const source = message?.source;
+        if (!message?.id || !source?.senderSessionId || !['agent-message', 'subagent-settled'].includes(source.kind)) return;
+        if (!isWorkSession?.(source.senderSessionId)) {
+          if (!isManagedSession?.(source.senderSessionId)) return;
+          if (source.kind === 'subagent-settled' && shouldSuppressSettled?.(source, agent) !== true) return;
+        }
         // 只按消息 id 精确撤回；remove 不可用时跳过，绝不清空队列误删其它排队消息。
         if (typeof agent?.inbox?.remove === 'function') {
           agent.inbox.remove(message.id);
@@ -265,6 +306,10 @@ export function createGroupBridge({ getService, on, installGuard, childBusy, lis
         const dispose = on(event, handler);
         if (typeof dispose === 'function') disposers.push(dispose);
       }
+      // 热重载不会重发 agent/created。
+      if (isWorkSession) {
+        for (const agent of listAgents?.() ?? []) handleAgentCreated({ agent });
+      }
     } catch (err) {
       disposeAll();
       throw err;
@@ -287,7 +332,7 @@ export function createGroupBridge({ getService, on, installGuard, childBusy, lis
   }
 
   function resolveRootSessionId(preferredId) {
-    if (preferredId && rootAgent(preferredId)) return String(preferredId);
+    if (preferredId) return rootAgent(preferredId) ? String(preferredId) : null;
     const idle = pickIdleRootAgent();
     return idle?.session?.id ? String(idle.session.id) : null;
   }
@@ -305,7 +350,7 @@ export function createGroupBridge({ getService, on, installGuard, childBusy, lis
   }
 
   return {
-    rootAgent, startSession, continueSession, selectModel, interrupt, isBusy, subscribe,
+    rootAgent, startSession, startWork, continueSession, selectModel, interrupt, isBusy, subscribe,
     pickIdleRootAgent, resolveRootSessionId, hasSkills: hasSkillsNow, defaultModel,
   };
 }

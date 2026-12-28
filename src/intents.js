@@ -29,11 +29,11 @@ import { assignment, commission, guardJob, requireOwner } from './commission-sco
 
 // 委派、重派、返工都只带同一群请求和一层引用，不传整段聊天或主会话记录。
 function channelContext(db, id, projectId) {
-  const link = db.prepare(`SELECT p.seq, p.in_reply_to_seq FROM b_project_discussion c
-    JOIN b_project_discussion p ON p.project_id=c.project_id AND p.seq=c.in_reply_to_seq AND p.kind='proposal'
-    WHERE c.intent_id=? AND c.project_id=? AND c.kind='decision'`)
-    .get(id, projectId);
+  const link = db.prepare(`SELECT c.project_id, p.seq, p.in_reply_to_seq FROM b_project_discussion c
+    LEFT JOIN b_project_discussion p ON p.project_id=c.project_id AND p.seq=c.in_reply_to_seq AND p.kind='proposal'
+    WHERE c.intent_id=? AND c.kind='decision'`).get(id);
   if (!link) return [];
+  if (link.project_id !== projectId || !link.seq) return null;
   const request = readDiscussionEntry(db, projectId, link.in_reply_to_seq);
   const quote = request?.inReplyToSeq && readDiscussionEntry(db, projectId, request.inReplyToSeq);
   return [
@@ -537,7 +537,8 @@ export function firstContactMessage(v) {
     ] : [
       `交卷凭据：${v.token}（下面调用若被拒，把它原样带上）`,
       '开工前必须先绑定席位，否则没有该席位的记忆视角，也不能使用 seat 授权交卷：',
-      `调 org bind，参数：\`seat_id\` = ${v.seatId}，\`id\` = ${v.id}，\`token\` = ${v.token}。绑定失败先向我报告，不要开始实质修改。`,
+      `调 org bind，参数：\`seat_id\` = ${v.seatId}，\`id\` = ${v.id}，\`token\` = ${v.token}。` +
+        (v.channelContext?.length ? '绑定失败时停止修改，通过下述交卷入口报告障碍。' : '绑定失败先向我报告，不要开始实质修改。'),
       '完成后必须做两件事，缺一不算交付：',
       // 字段名**各自用反引号包住**：测试按「反引号里的名字」逐个查 intent 的 schema
       // （把 `token` 改名成 `secret` 必须红）——所以这里不许写成整段 JSON 再包一个大反引号。
@@ -546,6 +547,9 @@ export function firstContactMessage(v) {
       '2. 回复末尾写一行：交付：<逐条说明判据是否满足>',
       '验证要给可复跑的命令或步骤、预期和实测结果，标明未覆盖项。遇阻也调 intent submit 写明障碍，无产物时省略 artifacts。不要静默结束。',
     ]),
+    ...(v.channelContext?.length ? [
+      '本单只通过 intent submit 向原项目群交付。父会话仅提供运行环境，禁止用 send_message 向父会话或其他代理汇报进度、发送结果或请求验收。',
+    ] : []),
   ].join('\n');
   return { role: 'user', content: [{ type: 'text', text }] };
 }
@@ -564,19 +568,18 @@ export function rollbackDelegatedIntent(db, input = {}) {
 }
 
 /**
- * 派活：校验 → 写库（先） → **叫官方 `subagent` 工具**（后）。每一跳都能单独失败、单独报。
+ * 派活：校验 → 写库 → 宿主派发。普通单走 subagent，群单走不通知父会话的 startActivation。
  *
  * **不自己 `agents.create`**：真机实测那样造出来的会话体落在 `sessions/_no-cwd/`，
  * 打不开（`session/not-found`）、删不掉。
  * ⚠ 但**理由要写准**：缺 `cwd` 是**可修**的（`ctx.get('workingDirectory').get(args2.agent.session)`，
  * 兜底 `args2.agent.session.header.cwd`）——不是"信息只在宿主工具实现里"。
- * 仍然走宿主工具，是因为它一并包了 descriptor / catalog 投影 / preset / 模型 / 权限 /
- * 完成后自动投递回执；`cwd` 只是它承担的其中一项。**别为了补 cwd 又回去手搓那个 create。**
+ * 普通工单由宿主工具处理模型、权限和父会话回执。群聊工单只向群内交付，
+ * 通过宿主 startActivation 指定执行会话 id 和 delivery=caller，待受理后记录执行者。
  *
  * ⚠ **宿主 `subagent` 工具不回传会话 id（真机实测）**。因此旧交卷主路通常不可用；
  * 子代理先绑定席位，之后走 seat；项目负责人可走 owner；token 仍是兼容备路。
  * 派发成功后 `child_session_id` 很可能是 NULL，`last_error` 会写明这件事；**不许编 id**。
- * 走官方工具，descriptor / catalog / preset / 模型 / 权限 / 完成后回执都由宿主包办。
  *
  * 失败归属（不许自己发明新种类）：
  * | 失败 | state | 清理 |
@@ -591,6 +594,7 @@ export function rollbackDelegatedIntent(db, input = {}) {
  *   hasSkills?:boolean, readiness?:object, now?:number, makeToken?:()=>string,
  *   checkDispatch?:()=>string|null,
  *   delegate?:(payload:{description:string,prompt:string})=>Promise<{ok:boolean,value?:any,error?:string}>,
+ *   delegateChannel?:(payload:object, task:{id:string,token:string})=>Promise<{ok:boolean,error?:string}>,
  *   log?:(m:string)=>void}} [input]
  * @returns {Promise<{ok:boolean, id:string, state?:string, woken?:boolean, child?:string|null,
  *   stage?:string, reason?:string}>}
@@ -653,19 +657,20 @@ export async function delegateIntent(db, input = {}) {
    *
    * ⚠ 这一版**不再自己 `agents.create`**：真机实测那样造出来的会话体落在 `sessions/_no-cwd/`，
    *   打不开（`session/not-found`）、删不掉。
-   *   仍然走官方 `subagent` 工具，是因为它一并包了 descriptor / catalog 投影 / preset / 模型 /
-   *   权限 / 完成后自动投递回执；`cwd` 只是其中一项。
-   *   宿主批调用形状（ToolBatchInput、callId、agent、signal）只在注入的 `delegate` 端口的
-   *   唯一实现里组装（src/host/delegate.js）；业务这里只给 `{ description, prompt }`。
+   *   按已确认的关联决定投递方式，重试和返工也一样。群单不可退回自动通知父会话的普通端口。
    */
-  if (typeof input.delegate !== 'function') {
+  const context = channelContext(db, key, projectId);
+  if (!context) return { ok: false, id: key, state: 'open', woken: false, reason: '群聊工单无法核实原提议，未派发' };
+  if (context.length && typeof input.delegateChannel !== 'function') {
+    return { ok: false, id: key, state: 'open', woken: false, reason: '群聊工单投递不可用，未派发' };
+  }
+  if (!context.length && typeof input.delegate !== 'function') {
     return { ok: false, id: key, state: 'open', woken: false, reason: '宿主未提供 tools.execute（无法走官方 subagent 工具）' };
   }
   const problem = input.checkDispatch?.();
   if (problem) return { ok: false, id: key, state: 'open', woken: false, reason: problem };
 
   // 4 生成交卷备路凭据（主路仍是 `callerSessionId === child_session_id`）。
-  //   **会话 id 不再由我们生成**——那是宿主的账，自己造一个只会再造一次 `_no-cwd`。
   const token = (input.makeToken ?? newSubmitToken)();
 
   // 5 **先写库再派发**：派发成功而库没写，子代理交卷时会找不到任务。
@@ -697,7 +702,7 @@ export async function delegateIntent(db, input = {}) {
     brief: input.brief,
     isProjectOwner,
     continuationNote: input.continuationNote,
-    channelContext: channelContext(db, key, projectId),
+    channelContext: context,
     rework: latestReworkContext(db, key),
   });
   const dispatchArgs = {
@@ -708,7 +713,9 @@ export async function delegateIntent(db, input = {}) {
 
   let dispatched;
   try {
-    dispatched = await input.delegate(dispatchArgs);
+    dispatched = context.length
+      ? await input.delegateChannel(dispatchArgs, { id: key, token })
+      : await input.delegate(dispatchArgs);
   } catch (e) {
     dispatched = { ok: false, error: `派发失败：${e?.message ?? e}` };
   }
@@ -968,6 +975,7 @@ export async function retryDelegatedIntent(db, input = {}) {
     readiness: input.readiness,
     checkDispatch: input.checkDispatch,
     delegate: input.delegate,
+    delegateChannel: input.delegateChannel,
     provider: input.provider,
     model: input.model,
     reasoningEffort: input.reasoningEffort,

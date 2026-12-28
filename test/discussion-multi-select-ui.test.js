@@ -946,6 +946,20 @@ test('sessionId 为空：不发任何 discussion 请求，显示「先打开一�
   board.unmount();
 });
 
+test('多个主窗口同时保留时群聊不借任意一个窗口派单', async () => {
+  const board = await openDiscussion({ sessionId: null });
+  const rows = ['root-a', 'root-b'].map(id => [id, { id, retainedBy: { mainView: 1 } }]);
+  board.handle.setProps({ useSessions: select => select({ byId: Object.fromEntries(rows) }) });
+  await tick();
+  const room = roomRoot(board.host);
+  assert.match(room.textContent, /多个主会话/);
+  assert.equal(q(room, '[data-mind-discussion-send]').disabled, true);
+  assert.equal(board.actionCalls.some(c => c.input.action.startsWith('discussion_')), false);
+  await board.swapSession('root-b');
+  assert.ok(board.actionCalls.some(c => c.input.action === 'discussion_list' && c.sessionId === 'root-b'));
+  board.unmount();
+});
+
 test('群聊确认卡展示范围、目录及验收，确认只提交原卡标识，支持拒绝和引用交付', async () => {
   const proposal = { kind: 'proposal', seq: 2, proposalId: 'p2', title: '修复双击', authorName: 'Lead',
     seatId: 'dev-p1', displayName: '开发乙', scope: 'ui/save.js', criteria: '只提交一次', state: 'pending' };
@@ -959,6 +973,7 @@ test('群聊确认卡展示范围、目录及验收，确认只提交原卡标�
   await tick();
   assert.equal(q(board.host, '[data-mind-at-chip="leader"]').getAttribute('aria-pressed'), 'true');
   const card = q(board.host, '[data-mind-room-work="2"]');
+  assert.match(card.textContent, /交付位置.*本项目群 · repos/);
   for (const text of ['修复双击', '开发乙', 'ui/save.js', '只提交一次', '/fixture', '等你确认']) assert.ok(card.textContent.includes(text), text);
   assert.match(q(board.host, '[data-mind-room-work="4"]').textContent, /第 2 次交付.*待验收.*失败用例已修复/);
   q(card, '[data-mind-work-confirm]').click();

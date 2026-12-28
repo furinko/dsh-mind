@@ -384,7 +384,7 @@ export function createRoomService({ db, bridge, deps = {} }) {
             if (closer) {
               rt.queue.unshift({
                 seatId: closer, sourceSeq: lastSpeechSeq(projectId), replyToSeq: next.replyToSeq ?? next.sourceSeq ?? null,
-                explicit: true, closing: true,
+                explicit: true, closing: true, requestedRootSessionId: next.requestedRootSessionId,
               });
               continue;
             }
@@ -678,7 +678,8 @@ export function createRoomService({ db, bridge, deps = {} }) {
         if (!validSeats.has(targetSeat)) continue;
         if (membersState.get(targetSeat)?.enabled === false) continue;
         if (!rt.queue.some((q) => q.seatId === targetSeat)) {
-          rt.queue.push({ seatId: targetSeat, sourceSeq: saved.seq, replyToSeq: saved.seq, explicit: false });
+          rt.queue.push({ seatId: targetSeat, sourceSeq: saved.seq, replyToSeq: saved.seq, explicit: false,
+            requestedRootSessionId: activeInfo?.requestedRootSessionId });
         }
       }
       if (unknown.length > 0) {
@@ -701,6 +702,7 @@ export function createRoomService({ db, bridge, deps = {} }) {
     if (attached) return;
     attached = true;
     unsubscribeBridge = bridge.subscribe({
+      isWorkSession: deps.isWorkSession,
       isManagedSession: (sid) => Boolean(sid && (sessionIndex.has(sid) || getGroupMemberBySession(db, sid))),
       shouldSuppressSettled: (source) => Boolean(source?.senderSessionId
         && (sessionIndex.has(source.senderSessionId) || getGroupMemberBySession(db, source.senderSessionId))),

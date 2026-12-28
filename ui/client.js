@@ -57,6 +57,7 @@ window.__ModuleLoader__.load({
         'discussion.send': '发送', 'discussion.sending': '发送中…',
         'discussion.loading': '打开中…',
         'discussion.noSession': '先打开一个聊天窗口再进房间。',
+        'discussion.multipleSessions': '当前有多个主会话，请先选定一个窗口，再进入群聊。',
         'discussion.noProject': '暂时没有可进的项目。',
         'discussion.readOnly': '项目已结束，仍可继续聊天（不派新工单）',
         'discussion.snapshot': '席位状态取自最近一次核验，实际派单时按所在会话复查。',
@@ -75,6 +76,7 @@ window.__ModuleLoader__.load({
         'discussion.send': 'Send', 'discussion.sending': 'Sending…',
         'discussion.loading': 'Opening…',
         'discussion.noSession': 'Open a chat window first to enter the room.',
+        'discussion.multipleSessions': 'Select a single chat window before entering the room.',
         'discussion.noProject': 'No project to open yet.',
         'discussion.readOnly': 'Project ended — chat still open (no new tasks).',
         'discussion.snapshot': 'Seat status reflects the last check; dispatch verifies it again in the current session.',
@@ -1228,7 +1230,7 @@ window.__ModuleLoader__.load({
     };
 
     /** 群聊房间：成员胶囊、房间设置、气泡时间线与底部输入区，读写统一走认证 runBoardAction。 */
-    function DiscussionRoom({ data, sessionId, runBoardAction, t, onOpenSettings }) {
+    function DiscussionRoom({ data, sessionId, multipleSessions, runBoardAction, t, onOpenSettings }) {
       const translate = typeof t === 'function' ? t : fallback;
       const projects = data?.now?.projects ?? [];
       const orderedProjects = activeFirst(projects);
@@ -1678,6 +1680,7 @@ window.__ModuleLoader__.load({
         receipt ? null : row('改动范围', item.scope),
         receipt ? null : row('验收条件', item.criteria),
         actionable ? row('工作目录', view.workDirectory || '请先选择有工作目录的主会话') : null,
+        actionable ? row('交付位置', '本项目群 · ' + projectId) : null,
         h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginTop: 4 } },
           h('button', { type: 'button', style: QUOTE_BTN_STYLE, 'data-mind-quote': item.seq,
             onClick: () => setQuoteDraft({ seq: item.seq, authorName: author, excerpt: quoteExcerptOf(item) }) }, '引用'),
@@ -2213,7 +2216,8 @@ window.__ModuleLoader__.load({
       },
       h('div', { style: { display: 'flex', flexDirection: 'column', flex: '1 1 auto', minWidth: 0, minHeight: 0 } },
         headerNode, settingsPanelNode, noticeBarNode,
-        !sessionId ? h(Banner, { tone: 'warn', role: 'note', style: { flexShrink: 0, margin: '8px 12px 0' } }, translate('discussion.noSession'))
+        !sessionId ? h(Banner, { tone: 'warn', role: 'note', style: { flexShrink: 0, margin: '8px 12px 0' } },
+          translate(multipleSessions ? 'discussion.multipleSessions' : 'discussion.noSession'))
           : !projectId ? h(Banner, { tone: 'neutral', role: 'note', style: { flexShrink: 0, margin: '8px 12px 0' } }, translate('discussion.noProject')) : null,
         error ? h(Banner, { tone: 'danger', role: 'alert', style: { flexShrink: 0, margin: '8px 12px 0' } }, error) : null,
         hint ? h('div', { role: 'status', style: { fontSize: 11.5, color: T.text3, flexShrink: 0, margin: '4px 12px 0' } }, hint) : null,
@@ -3936,8 +3940,12 @@ window.__ModuleLoader__.load({
       const close = typeof props?.close === 'function' ? props.close : null;
       // main 是 root-scoped 插槽；当前根会话由 Host/Client 的 mainView 保留标记确定。
       const useSessions = props.useSessions ?? ((selector) => selector({ byId: {} }));
-      const sessionId = useSessions((snapshot) => Object.values(snapshot.byId ?? {})
-        .find((row) => (row.retainedBy?.mainView ?? 0) > 0)?.id ?? null);
+      // 切换窗口时可能暂时保留多个 mainView，不凭注册表顺序挑一个执行环境。
+      const mainView = useSessions((snapshot) => {
+        const rows = Object.values(snapshot.byId ?? {}).filter(row => (row.retainedBy?.mainView ?? 0) > 0);
+        return rows.length > 1 ? false : (rows[0]?.id ?? null);
+      });
+      const sessionId = mainView || null;
       // 缺省翻译器自己补 {name} 替换：宿主的 t(key, params) 是否替换不由我们假定。
       // 宿主 t 返回原 key（未收录该词条）时也交给我们的字典兜底，避免界面露出 discussion.xxx。
       const translate = typeof props.t === 'function'
@@ -4037,6 +4045,7 @@ window.__ModuleLoader__.load({
             },
           })
             : tab === 'discussion' ? h(DiscussionRoom, {
+              multipleSessions: mainView === false,
               data, sessionId, runBoardAction: props.runBoardAction, t: translate, onRefresh: load,
               onOpenSettings: () => setTab('settings'),
             })

@@ -64,6 +64,31 @@ function setup({ services = {}, getService, installGuard, childBusy, nonFunction
   return { bridge, bus, guardCalls };
 }
 
+test('group-bridge 指定根会话已离线时不能改用其他空闲窗口', () => {
+  const root = makeRoot('other');
+  const { bridge } = setup({ services: { agents: { list: () => [root], get: id => id === 'other' ? root : null } } });
+  assert.equal(bridge.resolveRootSessionId('offline'), null);
+  assert.equal(bridge.resolveRootSessionId('other'), 'other');
+});
+
+test('group-bridge 插件热重载给现存执行者恢复通信限制，不影响普通会话', () => {
+  const work = makeAgentFixture('work').agent;
+  const other = makeAgentFixture('ordinary').agent;
+  const bus = makeBus();
+  const installed = [];
+  let released = 0;
+  const bridge = createGroupBridge({ on: bus.on, listAgents: () => [other, work],
+    installGuard(agent, policy) { installed.push([agent, policy]); return () => { released++; }; } });
+  const dispose = bridge.subscribe({ isWorkSession: id => id === 'work' });
+  bus.emit('agent/created', { agent: work });
+  assert.equal(installed.length, 1);
+  assert.equal(installed[0][0], work);
+  assert.match(installed[0][1]({ name: 'send_message' }), /项目群/);
+  assert.equal(installed[0][1]({ name: 'write' }), undefined);
+  dispose();
+  assert.equal(released, 1);
+});
+
 test('group-bridge rootAgent：仅返回带 session.header 且非 subagent 的活根 Agent，异常安全归 null', () => {
   const root = makeRoot('p-a');
   const sub = makeRoot('s-1', { origin: 'subagent' });
@@ -464,7 +489,9 @@ test('group-bridge subscribe：settled 消息仅在受管 sender 且 shouldSuppr
 
   const normalSource = { kind: 'user', senderSessionId: 's-child' };
   bus.emit('agent/inbox/inserted', { agent, message: { id: 'm-normal', source: normalSource } });
-  assert.deepEqual(removedIds, ['m-settle-1'], '非 subagent-settled 来源不删');
+  assert.deepEqual(removedIds, ['m-settle-1'], '用户消息不删');
+  bus.emit('agent/inbox/inserted', { agent, message: { id: 'private', source: { ...source, kind: 'agent-message' } } });
+  assert.deepEqual(removedIds, ['m-settle-1', 'private'], '群发言会话也不能通过代理私信唤醒父会话');
 });
 
 test('group-bridge subscribe：inbox.remove 不存在时绝不调用 inbox.clear()', () => {

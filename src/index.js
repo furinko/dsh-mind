@@ -44,6 +44,7 @@ import { linkIntentTeam, listIntentTeamLinks } from './team-links.js';
 import { indexPosts, createPostCard, postsDir } from './posts.js';
 import { createRoomService } from './room.js';
 import { createGroupBridgeFromHost } from './host/group-bridge.js';
+import { createChannelWorkers } from './channel-work.js';
 import { memoryHealth } from './health.js';
 import { continuationContext } from './continuation.js';
 import { intentReadScope } from './intent-scope.js';
@@ -1450,6 +1451,7 @@ function registerMind(host, db, indexPath, embeddingScheduler, mode, signal, lif
     const query = visibleUserText(text);
     if (id && query) lastUserText.set(id, query);
   }
+  let channelWorkers = null;
   const env = {
     signal,
     // 可选宿主服务统一经适配层的单一软取端口：每次现场读取、不缓存，这里不另建闭包。
@@ -1463,6 +1465,7 @@ function registerMind(host, db, indexPath, embeddingScheduler, mode, signal, lif
     delivery: args2 => ({
       hasSkills: host.hasSkills(),
       checkDispatch: () => env.checkDispatch(args2),
+      delegateChannel: (payload, task) => channelWorkers.dispatch(args2, payload, task),
       delegate: payload => host.invokeSubagent(payload, {
         agent: args2?.agent,
         signal: args2?.signal,
@@ -1476,6 +1479,7 @@ function registerMind(host, db, indexPath, embeddingScheduler, mode, signal, lif
   let personaSettings = null;
   if (collaboration) {
     const groupBridge = createGroupBridgeFromHost(host);
+    channelWorkers = createChannelWorkers(db, groupBridge);
     const getLeadModelInfo = (sessionId = null) => {
       try {
         const sid = sessionId || groupBridge.resolveRootSessionId(null);
@@ -1509,10 +1513,11 @@ function registerMind(host, db, indexPath, embeddingScheduler, mode, signal, lif
       bridge: groupBridge,
       deps: {
         postNameFor,
+        isWorkSession: channelWorkers.isWorker,
         personaSettings,
         getLeadModelInfo,
         seatReadyError: async (projectId, seatIds, exec) => {
-          const rootAgent = groupBridge.rootAgent(exec?.sessionId) ?? groupBridge.pickIdleRootAgent();
+          const rootAgent = exec?.sessionId ? groupBridge.rootAgent(exec.sessionId) : groupBridge.pickIdleRootAgent();
           if (!rootAgent) return '当前没有在线根会话可用于核验席位技能';
           const readiness = await liveReadiness(db, env, { agent: rootAgent, signal: exec?.signal }, { projectId, seatIds });
           const projectError = projectProblem(db, projectId, readiness);

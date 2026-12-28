@@ -5,6 +5,7 @@ import { join, dirname } from 'node:path';
 import { createRequire } from 'node:module';
 import { DatabaseSync } from 'node:sqlite';
 import { apply } from '../src/index.js';
+import { createChannelWorkers } from '../src/channel-work.js';
 import { bindSeat, seatStatus, markAllSkillRefsStale } from '../src/org.js';
 import { createTempDir } from './helpers/temp-dir.js';
 
@@ -140,12 +141,18 @@ test('群聊提议不派活，只有本人点原卡才派一次，工单交付�
   const send = () => x.board('confirm', { ...card, title: '冒名更改范围', seat_id: 'owner' });
   const replies = await Promise.all([send(), send()]);
   assert.equal(replies.filter(result => result.ok).length, 1, JSON.stringify(replies));
-  assert.deepEqual([x.count(), x.calls.length], [1, 1]);
+  assert.deepEqual([x.count(), x.calls.length, x.subagentCalls.starts.length], [1, 0, 2]);
   const row = x.db.prepare('SELECT * FROM b_intents').get();
   assert.deepEqual([row.state, row.title, row.seat_id], ['delegated', '修复保存按钮', 'peer']);
-  const { prompt } = JSON.parse(x.calls[0].calls[0].arguments);
+  const activation = x.subagentCalls.starts[1];
+  assert.equal(activation.delivery, 'caller');
+  assert.equal(activation.parent, x.exec.agent);
+  assert.doesNotMatch(activation.label, /保存按钮/);
+  assert.notEqual(activation.childId, x.child.agent.session.id);
+  const prompt = activation.prompt[0].text;
+  assert.match(prompt, /禁止.*send_message/);
   for (const s of ['仅 ui/save.js', '重复点击只保存一次', '背景资料', '请修一下保存按钮']) assert.ok(prompt.includes(s), s);
-  const worker = { agent: { session: { id: 'worker-1', header: { origin: 'subagent' } } } };
+  const worker = { agent: { session: { id: activation.childId, header: { origin: 'subagent' } } } };
   const id = row.id;
   assert.ok((await x.org({ action: 'bind', id, token: row.submit_token, seat_id: 'peer' }, worker)).ok);
   const leaked = await x.intent({ action: 'submit', id, result: '误附凭据 ' + row.submit_token }, worker);
@@ -161,11 +168,140 @@ test('群聊提议不派活，只有本人点原卡才派一次，工单交付�
   assert.ok((await x.intent({ action: 'close', id, verdict: 'rejected', note: '补测键盘' })).ok);
   assert.ok((await x.intent({ action: 'reopen', id })).ok);
   assert.ok((await x.intent({ action: 'delegate', id, seat_id: 'peer' })).ok);
+  assert.equal(x.calls.length, 0);
+  assert.equal(x.subagentCalls.starts.length, 3);
+  assert.equal(x.subagentCalls.starts[2].delivery, 'caller');
+  worker.agent.session.id = x.subagentCalls.starts[2].childId;
   const retry = x.db.prepare('SELECT submit_token FROM b_intents WHERE id=?').get(id);
   assert.ok((await x.org({ action: 'bind', id, token: retry.submit_token, seat_id: 'peer' }, worker)).ok);
   assert.ok((await x.intent({ action: 'submit', id, result: '已补测键盘' }, worker)).ok);
   const receipts = (await x.board('list')).items.filter(i => i.kind === 'receipt');
   assert.deepEqual(receipts.map(e => [e.attempt, e.state, e.body]), [[1, 'rejected', '已通过双击测试'], [2, 'submitted', '已补测键盘']]);
+});
+
+test('群聊执行者首包前阻断私信，交付只回原群，普通代理的消息与完成通知仍投递', async t => {
+  const x = await channel(t, '__mind_lead__');
+  const p = await x.propose();
+  const removed = [];
+  const recipient = { ...x.exec.agent, inbox: { remove: id => removed.push(id) } };
+  const relay = (id, kind, senderSessionId) => x.emitAll('agent/inbox/inserted', {
+    agent: recipient, message: { id, source: { kind, senderSessionId } },
+  });
+  const policies = [];
+  const createWorker = id => {
+    const agent = { id, session: { id, header: { origin: 'subagent', parentSession: 'root' } },
+      ctx: { tools: { guard(fn) { policies.push(fn); return () => {}; } } } };
+    x.emitAll('agent/created', { agent });
+    return agent;
+  };
+  let agent, finish;
+  x.services.subagents.startActivation = spec => {
+    agent = createWorker(spec.childId);
+    relay('progress', 'agent-message', agent.id);
+    return { childId: agent.id, result: new Promise(resolve => { finish = resolve; }) };
+  };
+  const task = await x.board('confirm', { seq: p.seq, proposal_id: p.proposalId, work_directory: x.dir });
+  assert.ok(task.ok, task.reason);
+  assert.equal(policies.length, 1);
+  for (const name of ['send_message', 'subagent', 'interrupt_agent']) assert.match(policies[0]({ name }), /项目群/);
+  for (const name of ['edit', 'org', 'intent']) assert.equal(policies[0]({ name }), undefined);
+  const { submit_token: token } = x.db.prepare('SELECT submit_token FROM b_intents WHERE id=?').get(task.id);
+  const bind = { action: 'bind', id: task.id, token, seat_id: 'peer' };
+  assert.equal((await x.org(bind, x.child)).ok, false);
+  assert.ok((await x.org(bind, { agent })).ok);
+  assert.ok((await x.intent({ action: 'submit', id: task.id, result: '正式回执' }, { agent })).ok);
+  const output = [{ type: 'text', text: '工作会话内部文字' }];
+  x.emitAll('session/event', agent.session, { type: 'assistant/message', data: { message: { content: output } } });
+  x.emitAll('session/event', agent.session, { type: 'turn/end', seq: 2, data: { reason: { kind: 'completed' } } });
+  finish({ output });
+  await new Promise(resolve => setImmediate(resolve));
+  const restarted = createChannelWorkers(x.db);
+  assert.ok(restarted.isWorker(agent.id));
+  assert.equal(restarted.isWorker(x.child.agent.session.id), false);
+  createWorker(agent.id);
+  assert.equal(policies.length, 2);
+  relay('late', 'agent-message', agent.id);
+  relay('settled', 'subagent-settled', agent.id);
+  relay('user', 'user', agent.id);
+  relay('normal', 'agent-message', 'another-child');
+  relay('other', 'subagent-settled', 'another-child');
+  assert.deepEqual(removed, ['progress', 'late', 'settled']);
+  const items = (await x.board('list')).items;
+  assert.deepEqual(items.filter(i => i.kind === 'receipt').map(i => i.body), ['正式回执']);
+  assert.equal(items.find(i => i.kind === 'proposal').state, 'submitted');
+  assert.doesNotMatch(JSON.stringify(items), /工作会话内部文字/);
+});
+
+test('群聊工单未交卷可在看板重派，原执行者迟到的结束事件不影响新工单且不唤醒主窗口', async t => {
+  const x = await channel(t);
+  const p = await x.propose();
+  const finishes = [];
+  x.services.subagents.startActivation = spec => {
+    x.subagentCalls.starts.push(spec);
+    return { childId: spec.childId, result: new Promise(resolve => finishes.push(resolve)) };
+  };
+  const start = await x.board('confirm', { seq: p.seq, proposal_id: p.proposalId, work_directory: x.dir });
+  assert.ok(start.ok, start.reason);
+  const first = x.subagentCalls.starts.at(-1);
+  const row = () => x.db.prepare('SELECT * FROM b_intents WHERE id=?').get(start.id);
+  assert.equal(row().child_session_id, first.childId);
+  x.services.subagentModelSelection = { allowedRoutes: () => [{ provider: 'local', model: 'test' }] };
+  const retry = await x.action({ action: 'retry', session_id: 'root', id: start.id,
+    provider: 'local', model: 'test', reasoning_effort: 'low' });
+  assert.ok(retry.ok, retry.reason);
+  const second = x.subagentCalls.starts.at(-1);
+  assert.equal(second.delivery, 'caller');
+  assert.deepEqual(second.agentOptions, { provider: 'local', model: 'test', reasoningEffort: 'low' });
+  assert.notEqual(first.childId, second.childId);
+  assert.equal(row().child_session_id, second.childId);
+  finishes[0]({ output: [{ type: 'text', text: '旧结果' }] });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(row().last_error, null);
+  const removed = [];
+  x.emitAll('agent/inbox/inserted', { agent: { ...x.exec.agent, inbox: { remove: id => removed.push(id) } },
+    message: { id: 'late', source: { kind: 'subagent-settled', senderSessionId: first.childId } } });
+  assert.deepEqual(removed, ['late']);
+  finishes[1]({ stopReason: 'error', diagnostic: '内部信息' });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(row().last_error, /未收到正式交付/);
+  assert.doesNotMatch(row().last_error, /内部信息/);
+  assert.equal((await x.board('list')).items.some(i => i.kind === 'receipt'), false);
+  assert.deepEqual([x.count(), x.calls.length], [1, 0]);
+});
+
+test('群聊确认时宿主禁派、执行守卫不可用或根窗口变更都不得转发给其他主会话', async t => {
+  const x = await channel(t);
+  const p = await x.propose();
+  const card = { seq: p.seq, proposal_id: p.proposalId, work_directory: x.dir };
+  const check = x.services.tools.checkGuards;
+  x.services.tools.checkGuards = call => call.name === 'subagent' ? { reason: '拒派' } : undefined;
+  const refused = await x.board('confirm', card);
+  assert.equal(refused.ok, false);
+  assert.equal(refused.state, 'open');
+  assert.equal(x.subagentCalls.starts.length, 1);
+  x.services.tools.checkGuards = check;
+  x.services.subagents.startActivation = spec => {
+    x.emitAll('agent/created', { agent: { session: { id: spec.childId, header: { origin: 'subagent' } } } });
+    return { childId: spec.childId, result: Promise.resolve() };
+  };
+  const noGuard = await x.board('confirm', { ...card, retry_id: refused.id });
+  assert.equal(noGuard.ok, false);
+  assert.equal(noGuard.state, 'open');
+  const original = x.services.subagents.startActivation;
+  delete x.services.subagents.startActivation;
+  const unavailable = await x.board('confirm', { ...card, retry_id: refused.id });
+  assert.equal(unavailable.ok, false);
+  assert.equal(unavailable.state, 'open');
+  x.services.subagents.startActivation = original;
+  const snapshot = x.skills.snapshot;
+  x.skills.snapshot = async view => {
+    const r = await snapshot(view);
+    x.services.agents.get = () => ({ session: { id: 'other', header: {} } });
+    return r;
+  };
+  assert.equal((await x.board('confirm', { ...card, retry_id: refused.id })).ok, false);
+  assert.deepEqual([x.count(), x.calls.length], [1, 0]);
+  assert.equal((await x.board('list')).ok, false);
 });
 
 test('群聊 Lead 在同一项目中可点名、提议派给真实成员，换主会话可精读原话', async t => {
@@ -233,7 +369,7 @@ test('群聊 Lead 可分别提议同岗两席并行工作，同席重复开工�
   const blocked = await confirm(await x.propose({}, actor));
   assert.equal(blocked.ok, false);
   assert.match(blocked.reason, /执行其他工单/);
-  assert.deepEqual([x.count(), x.calls.length], [2, 2]);
+  assert.deepEqual([x.count(), x.calls.length, x.subagentCalls.starts.length], [2, 0, 4]);
 });
 
 test('群聊确认重新检查目标和根窗口，席位暂停、技能失效、项目关闭时不留空单', async t => {
@@ -263,16 +399,16 @@ test('群聊确认后宿主拒派，旧确认不能重新派活，显式重试�
   const x = await channel(t);
   const p = await x.propose();
   const card = { seq: p.seq, proposal_id: p.proposalId, work_directory: x.dir };
-  const original = x.services.tools.execute;
-  x.services.tools.execute = async () => { throw new Error('fixture'); };
+  const original = x.services.subagents.startActivation;
+  x.services.subagents.startActivation = async () => { throw new Error('fixture'); };
   const failed = await x.board('confirm', card);
   assert.equal(failed.ok, false);
   const item = (await x.board('list')).items.find(i => i.kind === 'proposal');
   assert.equal(item.state, 'open');
-  x.services.tools.execute = original;
+  x.services.subagents.startActivation = original;
   assert.equal((await x.board('confirm', card)).ok, false);
   assert.equal((await x.board('confirm', { ...card, retry_id: item.intentId })).ok, true);
-  assert.deepEqual([x.count(), x.calls.length], [1, 1]);
+  assert.deepEqual([x.count(), x.calls.length, x.subagentCalls.starts.length], [1, 0, 2]);
 });
 
 test('群聊确认前的原话与提议跨过 200 条仍可见，决策只追加一次，旧卡不能重放', async t => {
