@@ -13,6 +13,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import { parseHTML } from 'linkedom';
+import { splitContentSegments } from '../src/room-view.js';
 
 const CLIENT = readFileSync(new URL('../ui/client.js', import.meta.url), 'utf8');
 const tick = async (rounds = 8) => {
@@ -587,6 +588,7 @@ function mountBoard(opts = {}) {
   const fetchLog = [];
   runInNewContext(CLIENT, {
     window, document, AbortController, queueMicrotask, console, crypto: globalThis.crypto,
+    navigator: opts.navigator,
     ResizeObserver: opts.resizeObserver ?? undefined,
     setInterval: timers.setInterval, clearInterval: timers.clearInterval,
     setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout,
@@ -665,6 +667,7 @@ const pressKey = async (board, el, key, opts = {}) => {
   const e = new board.window.Event('keydown', { bubbles: true, cancelable: true });
   e.key = key;
   e.shiftKey = Boolean(opts.shiftKey);
+  e.isComposing = Boolean(opts.isComposing);
   el.dispatchEvent(e);
   await tick();
   return e;
@@ -909,8 +912,15 @@ test('轮询在页面隐藏时跳过；用户上翻历史时不强拉吸底并�
 
   const ol = q(board.host, '[data-mind-discussion-timeline]');
   assert.match(ol.getAttribute('style'), /overflow-y:auto/);
-  assert.match(ol.getAttribute('style'), /max-height:calc\(100vh - 330px\)/);
+  assert.match(ol.getAttribute('style'), /flex:1 1 auto/);
+  assert.doesNotMatch(ol.getAttribute('style'), /max-height/, '时间线靠 flex 撑满剩余空间，不用视口硬算 max-height');
   assert.match(ol.getAttribute('style'), /min-height:180/);
+  const roomEl = q(board.host, '[data-mind-discussion-room]');
+  assert.match(roomEl.getAttribute('style'), /overflow:hidden/);
+  assert.match(roomEl.getAttribute('style'), /min-height:0/);
+  for (let node = ol.parentNode; node && node !== roomEl.parentNode; node = node.parentNode) {
+    assert.doesNotMatch(String(node.getAttribute?.('style') || ''), /overflow(?:-y)?:\s*(?:auto|scroll)/, '消息流外层不再有任何整页滚动容器');
+  }
 
   // 初始贴底 → 新消息自动吸底
   ol.scrollHeight = 800; ol.clientHeight = 300; ol.scrollTop = 500;
@@ -1970,5 +1980,155 @@ test('档案候选：据此新建先调用 prepare 提取会话草稿并预填�
   assert.ok(save);
   assert.equal(save.candidate_id, 'dc_ui_1');
   assert.equal(save.title, '会话标题');
+  board.unmount();
+});
+
+
+test('群聊页外壳锁死不整页滚：除时间线自身外，房间到看板根之间没有任何纵向滚动容器', async () => {
+  const board = await openDiscussion({ room: { items: [seatItem(1, '第一条'), seatItem(2, '第二条')] } });
+  const ol = q(board.host, '[data-mind-discussion-timeline]');
+  const boardRoot = q(board.host, '[data-mind-board="root"]');
+  assert.match(boardRoot.getAttribute('style'), /overflow:hidden/);
+  let count = 0;
+  for (let node = ol.parentNode; node && node !== boardRoot; node = node.parentNode) {
+    const st = String(node.getAttribute?.('style') || '');
+    assert.doesNotMatch(st, /overflow(?:-y)?:\s*(?:auto|scroll)/, `外层容器不得滚动：${st}`);
+    count += 1;
+  }
+  assert.ok(count >= 3, '遍历到完整外层祖先链');
+  const composerSend = q(board.host, '[data-mind-discussion-send]');
+  let composerBox = composerSend;
+  while (composerBox && !(composerBox.getAttribute?.('style') || '').includes('flex-shrink:0')) composerBox = composerBox.parentNode;
+  assert.ok(composerBox, '底部输入区容器 shrink 锁定，不被消息流顶走');
+  board.unmount();
+});
+
+test('富文本渲染：粗体/行内代码/表格/链接渲染为真实节点，HTML 与脚本只作纯文本不执行，全程零 innerHTML', async () => {
+  const md = [
+    '先说 **重点结论**，再看 `a < b`。',
+    '',
+    '| 维度 | 结论 |',
+    '| --- | --- |',
+    '| 人设 | **不掉点** |',
+    '',
+    '> 引用一句 [参考资料](https://example.com/doc)',
+    '',
+    '- 第一项',
+    '- 第二项',
+    '',
+    '<img src=x onerror="globalThis.__pwned=1"> <script>globalThis.__pwned=2</script>',
+    '',
+    '这里有 **未闭合标记 原样保留',
+  ].join('\n');
+  const board = await openDiscussion({
+    room: { items: [seatItem(1, md, { segments: splitContentSegments(md) })] },
+  });
+  const bubble = q(q(board.host, '[data-mind-room-item="seat"]'), '[data-mind-bubble="seat"]');
+  assert.ok(qa(bubble, 'strong').some((s) => s.textContent === '重点结论'), '粗体渲染为 strong 节点');
+  assert.ok(qa(bubble, 'code').some((c) => c.textContent === 'a < b'), '行内代码安全渲染为 code 文本');
+  const table = q(bubble, 'table');
+  assert.ok(table, 'Markdown 表格渲染为 table');
+  assert.deepEqual(qa(table, 'th').map((th) => th.textContent), ['维度', '结论']);
+  assert.deepEqual(qa(table, 'td').map((td) => td.textContent), ['人设', '不掉点']);
+  const link = q(bubble, 'a');
+  assert.equal(link.getAttribute('href'), 'https://example.com/doc');
+  assert.match(link.getAttribute('rel'), /noopener/);
+  assert.equal(qa(bubble, 'img').length, 0, '正文 HTML img 绝不变成真实元素');
+  assert.equal(qa(bubble, 'script').length, 0, '正文 script 绝不变成真实元素');
+  assert.match(bubble.textContent, /<img src=x onerror=/, '标签字符串以纯文本呈现');
+  assert.match(bubble.textContent, /\*\*未闭合标记 原样保留/, '未闭合粗体不吞字、原样呈现');
+  assert.doesNotMatch(bubble.textContent, /\*\*重点结论\*\*|\| --- \|/, 'Markdown 标记符号本身不糊在界面上');
+  assert.equal(CLIENT.includes('innerHTML'), false, '客户端源码不含 innerHTML');
+  board.unmount();
+});
+
+test('代码块与消息复制：写剪贴板、显示已复制并定时恢复、只重绘复制按钮自身且卸载清理定时器；无剪贴板环境可读降级', async () => {
+  const body = '看代码\n```js\nconst a = 1;\n```';
+  const written = [];
+  const board = await openDiscussion({
+    room: { items: [seatItem(1, body, { segments: splitContentSegments(body) })] },
+    navigator: { clipboard: { writeText: async (t) => { written.push(String(t)); } } },
+  });
+  const bubble = q(q(board.host, '[data-mind-room-item="seat"]'), '[data-mind-bubble="seat"]');
+  const buttons = qa(bubble, '[data-mind-copy]');
+  assert.ok(buttons.length >= 2, '代码块与消息各有复制按钮');
+  const codeCopy = buttons[0];
+  const rendersBefore = board.renderCounts.DiscussionRoom;
+  codeCopy.click();
+  await tick();
+  assert.deepEqual(written, ['const a = 1;'], '代码块只复制纯代码文本，不含头部语言标签');
+  const codeCopyAfter = qa(bubble, '[data-mind-copy]')[0];
+  assert.equal(codeCopyAfter.getAttribute('data-mind-copy'), 'copied');
+  assert.equal(codeCopyAfter.textContent, '已复制');
+  assert.equal(board.renderCounts.DiscussionRoom, rendersBefore, '复制状态变化不重绘 DiscussionRoom');
+
+  board.timers.fireTimeout(1600);
+  await tick();
+  assert.equal(qa(bubble, '[data-mind-copy]')[0].textContent, '复制', '1.6 秒后恢复为复制');
+  assert.equal(board.renderCounts.DiscussionRoom, rendersBefore, '定时恢复也不重绘 DiscussionRoom');
+
+  qa(q(q(board.host, '[data-mind-room-item="seat"]'), '[data-mind-bubble="seat"]'), '[data-mind-copy]')[1].click();
+  await tick();
+  assert.equal(written[1], body, '消息复制复制完整原始正文');
+  assert.equal(board.timers.countTimeout(1600), 1);
+  board.unmount();
+  assert.equal(board.timers.countTimeout(1600), 0, '卸载时复制恢复定时器全部清理');
+
+  const noClip = await openDiscussion({
+    room: { items: [seatItem(2, '纯文本消息')] },
+    navigator: { clipboard: { writeText: async () => { throw new Error('denied'); } } },
+  });
+  const btn = qa(noClip.host, '[data-mind-copy]').pop();
+  btn.click();
+  await tick();
+  const btnAfter = qa(noClip.host, '[data-mind-copy]').pop();
+  assert.equal(btnAfter.getAttribute('data-mind-copy'), 'failed');
+  assert.equal(btnAfter.textContent, '请手动复制');
+  noClip.unmount();
+  assert.equal(noClip.timers.countTimeout(1600), 0);
+});
+
+test('@ 浮层：ArrowDown/ArrowUp 循环选候选后 Enter 插入选中项；输入法组词 Enter 不选人不发送；Esc 取消引用草稿', async () => {
+  const board = await openDiscussion({ room: { items: [seatItem(1, '可引用的话')] } });
+  const ta = () => q(board.host, '[data-mind-discussion-input]');
+  const popupItems = () => qa(q(board.host, '[data-mind-mention-popup]'), '[data-mind-mention-item]');
+
+  await setValue(board, ta(), '看看 @');
+  assert.ok(popupItems().length >= 3);
+  await pressKey(board, ta(), 'ArrowDown');
+  assert.equal(popupItems()[1].getAttribute('aria-selected'), 'true', 'ArrowDown 把选中态移到第 2 项');
+  await pressKey(board, ta(), 'Enter');
+  assert.equal(ta().value, '看看 @猫猫 ', 'Enter 插入选中的第 2 项而非固定第 1 项');
+  assert.equal(board.actionCalls.filter((c) => c.input.action === 'discussion_post').length, 0);
+
+  await setValue(board, ta(), '再来 @');
+  await pressKey(board, ta(), 'ArrowUp');
+  const itemsAfterUp = popupItems();
+  assert.equal(itemsAfterUp[itemsAfterUp.length - 1].getAttribute('aria-selected'), 'true', '首项按 ArrowUp 环绕到末项');
+  await pressKey(board, ta(), 'Enter');
+  assert.ok(ta().value.endsWith(' '), '末项已插入');
+  assert.notEqual(ta().value, '再来 @');
+
+  // 浮层打开时的组词 Enter：不选人也不发送，浮层保留
+  await setValue(board, ta(), '组词 @');
+  await pressKey(board, ta(), 'Enter', { isComposing: true });
+  assert.ok(q(board.host, '[data-mind-mention-popup]'), '组词 Enter 不关闭浮层');
+  assert.equal(ta().value, '组词 @');
+  assert.equal(board.actionCalls.filter((c) => c.input.action === 'discussion_post').length, 0);
+
+  await pressKey(board, ta(), 'Escape');
+  assert.equal(q(board.host, '[data-mind-mention-popup]'), null);
+
+  // 浮层关闭时的组词 Enter：同样不触发发送
+  await pressKey(board, ta(), 'Enter', { isComposing: true });
+  assert.equal(board.actionCalls.filter((c) => c.input.action === 'discussion_post').length, 0, '输入法组词 Enter 不发送消息');
+
+  // Esc 取消引用草稿（且不动草稿正文）
+  q(q(board.host, '[data-seq="1"]'), '[data-mind-quote]').click();
+  await tick();
+  assert.ok(q(board.host, '[data-mind-quote-draft]'));
+  await pressKey(board, ta(), 'Escape');
+  assert.equal(q(board.host, '[data-mind-quote-draft]'), null, 'Esc 取消引用草稿');
+  assert.ok(ta().value.length > 0, '取消引用不清空用户草稿');
   board.unmount();
 });

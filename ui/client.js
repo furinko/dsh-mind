@@ -337,8 +337,21 @@ window.__ModuleLoader__.load({
       ['skills', '技能', 'shield'],
     ];
 
-    /** ① 总览：先给要你处理的，再给项目/席位全貌。 */
-    /** 总览里的流程账本：只读展示 Lead 的路由、承接者、缺口与停滞/升级记录。 */
+    const TAB_SUBTITLES = {
+      now: '先处理要紧的，再看全局',
+      discussion: '和项目成员坐下来聊',
+      memory: '查证过的结论与偏好',
+      people: '岗位、席位与技能装载',
+      docs: '方案与决策的长文归档',
+      skills: '可复用的方法与岗位技能',
+    };
+
+    const SEAT_STATE_BADGES = {
+      ready: '就绪', active: '在岗', blocked: '受阻', pending: '待复验',
+      unverified: '待校验', archived: '已归档', invalid: '异常',
+    };
+
+    /** 近况页里的流程账本：只读展示 Lead 的路由、承接者、缺口与停滞/升级记录。 */
     function WorkflowPanel({ data }) {
       const allPlans = (data && data.workflow && Array.isArray(data.workflow.plans)) ? data.workflow.plans : [];
       const plans = allPlans.filter((p) => p.status !== 'done' && p.status !== 'cancelled');
@@ -755,7 +768,7 @@ window.__ModuleLoader__.load({
             : h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } }, issues.map(([label, n]) => h(Badge, { key: label, tone: 'warn' }, `${label} ${n}`)))));
     }
 
-    /** ③ 组织：按项目看席位，再看岗位卡与无主记忆。 */
+    /** 成员页：按项目看席位，再看岗位卡与无主记忆。 */
     function PeopleTab({ data }) {
       const people = data && data.people;
       if (!people) return h(Empty, { icon: 'alert' }, '没有读到组织数据');
@@ -781,7 +794,7 @@ window.__ModuleLoader__.load({
         h('div', { style: { display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0, flex: '1 1 auto' } },
           h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' } },
             h('span', { style: { fontSize: 13, fontWeight: 600, color: T.text } }, s.seatId),
-            h(Badge, { tone: stateTone(s.state) }, s.state),
+            h(Badge, { tone: stateTone(s.state) }, SEAT_STATE_BADGES[s.state] ?? s.state),
             h(Badge, { tone: bindingTone(s), dot: true }, bindingLabel(s))),
           h('div', { style: { fontSize: 11.5, color: T.text2, lineHeight: 1.55 } }, meta),
           skills.length > 0 ? h('div', { style: { display: 'flex', gap: 5, flexWrap: 'wrap' } },
@@ -833,55 +846,283 @@ window.__ModuleLoader__.load({
           : null);
     }
 
-    /** 群聊成员小头像：纯 SVG 几何图形，按 avatarKind 区分，颜色用成员色 + 主题底色。 */
+    /** 群聊成员小头像：纯 SVG 几何图形，人设色细描边圆环 + 主题浅底，深浅色下都清透。 */
     function PersonAvatar({ kind, color, size = 34 }) {
       const c = color || '#5B7C99';
       const stroke = { fill: 'none', stroke: c, strokeWidth: 1.8, strokeLinecap: 'round', strokeLinejoin: 'round' };
       let shape;
       if (kind === 'fish') {
         shape = [
-          h('path', { key: 'tail', d: 'M24 19 L32 13 L32 25 Z', fill: c }),
-          h('ellipse', { key: 'body', cx: 16, cy: 19, rx: 10, ry: 7, ...stroke }),
+          h('path', { key: 'tail', d: 'M24 19 L32 13 L32 25 Z', fill: c, fillOpacity: 0.2, ...stroke }),
+          h('ellipse', { key: 'body', cx: 16, cy: 19, rx: 10, ry: 7, fill: T.bg, ...stroke }),
           h('circle', { key: 'eye', cx: 11.5, cy: 17.5, r: 1.5, fill: c }),
         ];
       } else if (kind === 'dragon') {
         shape = [
-          h('path', { key: 'horn-l', d: 'M11 12 L10 4 L16 9 Z', fill: c }),
-          h('path', { key: 'horn-r', d: 'M25 12 L26 4 L20 9 Z', fill: c }),
-          h('circle', { key: 'face', cx: 18, cy: 20, r: 10, fill: T.layer2, ...stroke }),
+          h('path', { key: 'horn-l', d: 'M11 12 L10 4 L16 9 Z', fill: c, fillOpacity: 0.28, ...stroke, strokeWidth: 1.4 }),
+          h('path', { key: 'horn-r', d: 'M25 12 L26 4 L20 9 Z', fill: c, fillOpacity: 0.28, ...stroke, strokeWidth: 1.4 }),
+          h('circle', { key: 'face', cx: 18, cy: 20, r: 10, fill: T.bg, ...stroke }),
           h('circle', { key: 'eye-l', cx: 14, cy: 19, r: 1.4, fill: c }),
           h('circle', { key: 'eye-r', cx: 22, cy: 19, r: 1.4, fill: c }),
+          h('path', { key: 'smile', d: 'M14.5 24 Q18 26.5 21.5 24', ...stroke, strokeWidth: 1.4 }),
         ];
       } else if (kind === 'cat') {
         shape = [
-          h('path', { key: 'ear-l', d: 'M8 17 L7 6 L17 12 Z', fill: T.layer2, ...stroke }),
-          h('path', { key: 'ear-r', d: 'M28 17 L29 6 L19 12 Z', fill: T.layer2, ...stroke }),
-          h('circle', { key: 'head', cx: 18, cy: 20, r: 10, fill: T.layer2, ...stroke }),
+          h('path', { key: 'ear-l', d: 'M8 17 L7 6 L17 12 Z', fill: T.bg, ...stroke }),
+          h('path', { key: 'ear-r', d: 'M28 17 L29 6 L19 12 Z', fill: T.bg, ...stroke }),
+          h('circle', { key: 'head', cx: 18, cy: 20, r: 10, fill: T.bg, ...stroke }),
           h('circle', { key: 'eye-l', cx: 14, cy: 20, r: 1.4, fill: c }),
           h('circle', { key: 'eye-r', cx: 22, cy: 20, r: 1.4, fill: c }),
+          h('path', { key: 'mouth', d: 'M15 24 Q16.5 25.5 18 24 Q19.5 25.5 21 24', ...stroke, strokeWidth: 1.2 }),
         ];
       } else if (kind === 'leaf') {
         shape = [
-          h('path', { key: 'leaf', d: 'M9 27 C9 14 20 8 28 8 C28 20 21 28 9 27 Z', ...stroke }),
-          h('path', { key: 'vein', d: 'M9 27 L25 11', ...stroke, strokeWidth: 1.5 }),
+          h('path', { key: 'leaf', d: 'M9 27 C9 14 20 8 28 8 C28 20 21 28 9 27 Z', fill: c, fillOpacity: 0.14, ...stroke }),
+          h('path', { key: 'vein', d: 'M9 27 L25 11', ...stroke, strokeWidth: 1.4 }),
         ];
       } else if (kind === 'crescent') {
         shape = [
-          h('path', { key: 'moon', d: 'M18.8 7.7 A11 11 0 1 0 18.8 28.3 A12 12 0 0 1 18.8 7.7 Z', fill: c, fillOpacity: 0.22, ...stroke, strokeWidth: 1.5 }),
-          h('path', { key: 'prism', d: 'M28 15 L33 25 L23 25 Z', ...stroke, strokeWidth: 1.5 }),
+          h('path', { key: 'moon', d: 'M18.8 7.7 A11 11 0 1 0 18.8 28.3 A12 12 0 0 1 18.8 7.7 Z', fill: c, fillOpacity: 0.2, ...stroke, strokeWidth: 1.5 }),
+          h('path', { key: 'prism', d: 'M28 15 L33 25 L23 25 Z', fill: T.bg, ...stroke, strokeWidth: 1.4 }),
         ];
       } else {
         shape = [
-          h('circle', { key: 'dot', cx: 18, cy: 18, r: 11, fill: c }),
-          h('circle', { key: 'shine', cx: 14, cy: 14, r: 2.5, fill: 'rgba(255,255,255,0.65)' }),
+          h('circle', { key: 'dot', cx: 18, cy: 18, r: 9.5, fill: c, fillOpacity: 0.22, ...stroke }),
+          h('circle', { key: 'core', cx: 18, cy: 18, r: 3.5, fill: c }),
         ];
       }
       return h('svg', {
         width: size, height: size, viewBox: '0 0 36 36', 'aria-hidden': true,
         style: { display: 'block', flex: '0 0 auto' },
-      }, h('circle', { cx: 18, cy: 18, r: 17, fill: T.layer2 }), ...shape);
+      },
+      h('circle', { cx: 18, cy: 18, r: 16.5, fill: T.bg, stroke: c, strokeOpacity: 0.45, strokeWidth: 1.4 }),
+      ...shape);
     }
     PersonAvatar.__plain = true;
+
+    /** 软取剪贴板写入；任何环境缺 API 或拒绝授权都只返回 false，绝不抛异常。 */
+    async function writeClipboard(text) {
+      try {
+        const nav = typeof globalThis !== 'undefined' ? globalThis.navigator : undefined;
+        const clip = nav?.clipboard;
+        if (clip && typeof clip.writeText === 'function') {
+          await clip.writeText(String(text ?? ''));
+          return true;
+        }
+      } catch { /* 拒绝授权或安全上下文限制：走失败提示 */ }
+      return false;
+    }
+
+    /** 独立的复制小按钮：计时状态只重绘自己，不触发父组件或房间重渲染。 */
+    function CopyButton({ text, label = '复制', style }) {
+      const [state, setState] = React.useState('idle');
+      const timerRef = React.useRef(null);
+      React.useEffect(() => () => {
+        if (timerRef.current) clearTimeout(timerRef.current);
+      }, []);
+      const onCopy = async () => {
+        const ok = await writeClipboard(text);
+        setState(ok ? 'copied' : 'failed');
+        if (timerRef.current) clearTimeout(timerRef.current);
+        timerRef.current = setTimeout(() => { timerRef.current = null; setState('idle'); }, 1600);
+      };
+      const color = state === 'copied' ? T.success : state === 'failed' ? T.warn : T.text3;
+      return h('button', {
+        type: 'button', 'data-mind-copy': state, onClick: onCopy, title: '复制内容',
+        style: {
+          background: 'transparent', border: '1px solid transparent', borderRadius: 5,
+          padding: '1px 6px', fontSize: 11, lineHeight: '18px', cursor: 'pointer',
+          color, fontFamily: T.font, whiteSpace: 'nowrap', ...style,
+        },
+      }, state === 'copied' ? '已复制' : state === 'failed' ? '请手动复制' : label);
+    }
+
+    /** 代码块：头部语言标签 + 复制按钮放外层 div；<pre> 内只放纯代码文本。 */
+    function CodeBlock({ lang, text }) {
+      const label = String(lang || '').trim() || 'text';
+      return h('div', {
+        style: {
+          margin: '6px 0 2px', borderRadius: T.radiusSm, overflow: 'hidden',
+          border: `1px solid ${T.border2}`, background: T.layer2, maxWidth: '100%',
+        },
+      },
+      h('div', {
+        style: {
+          display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8,
+          padding: '3px 8px 3px 10px', background: T.layer3, borderBottom: `1px solid ${T.border}`,
+          fontSize: 11, color: T.text2, fontFamily: T.mono, lineHeight: '18px',
+        },
+      },
+      h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, label),
+      h(CopyButton, { text, label: '复制' })),
+      h('pre', {
+        'data-mind-code': label,
+        style: {
+          fontFamily: T.mono, background: 'transparent', color: T.text, padding: '9px 11px',
+          overflowX: 'auto', fontSize: 12, lineHeight: 1.6, margin: 0, maxWidth: '100%',
+          whiteSpace: 'pre', tabSize: 2,
+        },
+      }, String(text ?? '')));
+    }
+    CodeBlock.__plain = true;
+
+    /** 行内格式：只识别 **粗体**、`行内代码` 与 http(s) 链接；其余原样作为文本子节点（React 自动转义）。 */
+    function inlineNodes(text, keyPrefix) {
+      const src = String(text ?? '');
+      const re = /(\*\*[^*\n]+\*\*|`[^`\n]+`|\[[^\]\n]+\]\(https?:\/\/[^\s)]+\))/g;
+      const out = [];
+      let last = 0;
+      let m;
+      let i = 0;
+      while ((m = re.exec(src)) !== null) {
+        if (m.index > last) out.push(src.slice(last, m.index));
+        const token = m[0];
+        const key = `${keyPrefix}-i${i++}`;
+        if (token.startsWith('**')) {
+          out.push(h('strong', { key, style: { fontWeight: 650 } }, token.slice(2, -2)));
+        } else if (token.startsWith('`')) {
+          out.push(h('code', {
+            key,
+            style: {
+              fontFamily: T.mono, fontSize: '0.92em', background: 'rgba(127,127,127,0.15)',
+              borderRadius: 4, padding: '1px 4px', overflowWrap: 'anywhere',
+            },
+          }, token.slice(1, -1)));
+        } else {
+          const lm = /^\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)$/.exec(token);
+          out.push(h('a', {
+            key, href: lm[2], target: '_blank', rel: 'noreferrer noopener',
+            style: { color: T.brand, textDecoration: 'underline', textUnderlineOffset: 2 },
+          }, lm[1]));
+        }
+        last = m.index + token.length;
+      }
+      if (last < src.length) out.push(src.slice(last));
+      return out.length > 0 ? out : [''];
+    }
+
+    function splitTableRow(line) {
+      let s = String(line ?? '').trim();
+      if (s.startsWith('|')) s = s.slice(1);
+      if (s.endsWith('|')) s = s.slice(0, -1);
+      return s.split('|').map((cell) => cell.trim());
+    }
+
+    function isTableDivider(line) {
+      const s = String(line ?? '').trim();
+      return s.includes('-') && /^\|?[\s:|-]+\|?$/.test(s);
+    }
+
+    /**
+     * 轻量块级渲染：把 text 段解析为标题 / 列表 / 引用 / 表格 / 段落。
+     * 段落容器统一用 white-space: pre-wrap，文本只作为 React 子节点，绝不拼 HTML。
+     */
+    function richTextBlocks(text) {
+      const lines = String(text ?? '').replace(/\r\n?/g, '\n').split('\n');
+      const blocks = [];
+      let para = [];
+      const flushPara = () => {
+        if (!para.length) return;
+        while (para.length && !para[0].trim()) para.shift();
+        while (para.length && !para[para.length - 1].trim()) para.pop();
+        if (para.length) blocks.push({ type: 'p', text: para.join('\n') });
+        para = [];
+      };
+      for (let i = 0; i < lines.length; i++) {
+        const raw = lines[i];
+        const trimmed = raw.trim();
+        const next = lines[i + 1];
+        if (trimmed.includes('|') && next != null && next.includes('-') && isTableDivider(next)) {
+          flushPara();
+          const head = splitTableRow(raw);
+          const rows = [];
+          i += 2;
+          for (; i < lines.length; i++) {
+            const r = lines[i].trim();
+            if (!r || !r.includes('|')) break;
+            rows.push(splitTableRow(r));
+          }
+          i -= 1;
+          blocks.push({ type: 'table', head, rows });
+          continue;
+        }
+        if (!trimmed) { flushPara(); continue; }
+        if (/^(?:-{3,}|\*{3,}|_{3,})$/.test(trimmed)) { flushPara(); blocks.push({ type: 'hr' }); continue; }
+        const hm = /^(#{1,4})\s+(.+)$/.exec(trimmed);
+        if (hm) { flushPara(); blocks.push({ type: 'h', level: hm[1].length, text: hm[2] }); continue; }
+        const qm = /^>\s?(.*)$/.exec(trimmed);
+        if (qm) { flushPara(); blocks.push({ type: 'quote', text: qm[1] }); continue; }
+        const lm = /^(\s*)([-*•]|\d+[.)])\s+(.+)$/.exec(raw);
+        if (lm) {
+          flushPara();
+          const lastBlock = blocks[blocks.length - 1];
+          const indent = Math.min(4, Math.floor(lm[1].replace(/\t/g, '  ').length / 2));
+          const item = { marker: lm[2].match(/^\d/) ? lm[2] : '•', text: lm[3], indent };
+          if (lastBlock && lastBlock.type === 'list') lastBlock.items.push(item);
+          else blocks.push({ type: 'list', items: [item] });
+          continue;
+        }
+        para.push(raw);
+      }
+      flushPara();
+      return blocks;
+    }
+
+    function RichText({ text }) {
+      const blocks = richTextBlocks(text);
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 } },
+        blocks.map((b, idx) => {
+          const key = `b-${idx}`;
+          if (b.type === 'hr') return h('div', { key, style: { height: 1, background: T.border, margin: '4px 0' } });
+          if (b.type === 'h') {
+            return h('div', {
+              key,
+              style: { fontWeight: 650, fontSize: b.level <= 2 ? 14 : 13, lineHeight: 1.5, marginTop: idx === 0 ? 0 : 3 },
+            }, inlineNodes(b.text, key));
+          }
+          if (b.type === 'quote') {
+            return h('div', {
+              key,
+              style: {
+                borderLeft: `3px solid ${T.border2}`, padding: '2px 0 2px 8px', color: T.text2,
+                whiteSpace: 'pre-wrap', overflowWrap: 'break-word', fontSize: 12.5, lineHeight: 1.6,
+              },
+            }, inlineNodes(b.text, key));
+          }
+          if (b.type === 'list') {
+            return h('div', { key, style: { display: 'flex', flexDirection: 'column', gap: 3 } },
+              b.items.map((it, j) => h('div', {
+                key: `${key}-${j}`,
+                style: { display: 'flex', alignItems: 'baseline', gap: 7, paddingLeft: it.indent * 14, minWidth: 0 },
+              },
+              h('span', { style: { flex: '0 0 auto', color: T.text3, fontSize: 11.5, fontFamily: /^\d/.test(it.marker) ? T.font : T.mono, minWidth: it.marker.length > 1 ? 18 : undefined } }, it.marker),
+              h('span', {
+                style: { flex: '1 1 auto', minWidth: 0, whiteSpace: 'pre-wrap', overflowWrap: 'break-word', wordBreak: 'break-word', fontSize: 13, lineHeight: 1.62 },
+              }, inlineNodes(it.text, `${key}-${j}`)))));
+          }
+          if (b.type === 'table') {
+            const cellStyle = {
+              borderBottom: `1px solid ${T.border}`, padding: '5px 8px',
+              textAlign: 'left', verticalAlign: 'top', lineHeight: 1.5, overflowWrap: 'break-word',
+            };
+            return h('div', { key, style: { overflowX: 'auto', maxWidth: '100%', margin: '4px 0', border: `1px solid ${T.border}`, borderRadius: T.radiusSm } },
+              h('table', { style: { borderCollapse: 'collapse', width: '100%', fontSize: 12, lineHeight: 1.5 } },
+                h('thead', null, h('tr', null, b.head.map((c, ci) => h('th', {
+                  key: ci, style: { ...cellStyle, fontWeight: 600, background: T.layer2, borderBottom: `1px solid ${T.border2}`, whiteSpace: 'nowrap' },
+                }, inlineNodes(c, `${key}-th${ci}`))))),
+                h('tbody', null, b.rows.map((r, ri) => h('tr', { key: ri },
+                  r.map((c, ci) => h('td', { key: ci, style: cellStyle }, inlineNodes(c, `${key}-r${ri}c${ci}`))))))));
+          }
+          return h('div', {
+            key,
+            style: {
+              whiteSpace: 'pre-wrap', overflowWrap: 'break-word', wordBreak: 'break-word',
+              fontSize: 13, lineHeight: 1.65, minWidth: 0,
+            },
+          }, inlineNodes(b.text, key));
+        }));
+    }
+    RichText.__plain = true;
 
     /** 「谁正在想」占位泡：计时器只更新自己的本地 state，到点重绘不会碰父组件或历史气泡 DOM。 */
     function PendingBubble({ item, color }) {
@@ -949,6 +1190,7 @@ window.__ModuleLoader__.load({
       const [quoteDraft, setQuoteDraft] = React.useState(null);
       const [checkedSeatIds, setCheckedSeatIds] = React.useState([]);
       const [mention, setMention] = React.useState(null);
+      const [mentionIndex, setMentionIndex] = React.useState(0);
       const [openMemberId, setOpenMemberId] = React.useState(null);
       const [personaValues, setPersonaValues] = React.useState({});
       const [modelInputs, setModelInputs] = React.useState({});
@@ -1084,6 +1326,15 @@ window.__ModuleLoader__.load({
         }
       }, [view]);
 
+      // 输入框随内容自动增高（52–180px），无 scrollHeight 的环境静默跳过。
+      React.useEffect(() => {
+        const el = inputRef.current;
+        if (!el) return;
+        el.style.height = 'auto';
+        const sh = Number(el.scrollHeight) || 0;
+        if (sh > 0) el.style.height = `${Math.min(180, Math.max(52, sh))}px`;
+      }, [draft, projectId]);
+
       const handleScroll = () => {
         const el = listRef.current;
         if (!el) return;
@@ -1108,7 +1359,13 @@ window.__ModuleLoader__.load({
       const nameOfSeat = (sid) => members.find((m) => m.seatId === sid)?.displayName || sid;
       const openMember = members.find((m) => m.seatId === openMemberId) ?? null;
       const mentionCandidates = mention
-        ? members.filter((m) => m.displayName && String(m.displayName).toLowerCase().includes(mention.query.toLowerCase())).slice(0, 6)
+        ? members.filter((m) => {
+          const q = mention.query.toLowerCase();
+          if (!q) return Boolean(m.displayName);
+          return (m.displayName && String(m.displayName).toLowerCase().includes(q))
+            || (m.postLabel && String(m.postLabel).toLowerCase().includes(q))
+            || (m.seatId && String(m.seatId).toLowerCase().includes(q));
+        }).slice(0, 6)
         : [];
 
       async function send(silent = false) {
@@ -1220,12 +1477,13 @@ window.__ModuleLoader__.load({
       const pickMention = (m) => {
         if (!mention || !m) return;
         const token = draft.slice(mention.start, mention.end);
-        if (!token.startsWith('@')) { setMention(null); return; }
+        if (!token.startsWith('@')) { setMention(null); setMentionIndex(0); return; }
         const insert = `@${m.displayName} `;
         const next = draft.slice(0, mention.start) + insert + draft.slice(mention.end);
         const caret = mention.start + insert.length;
         setDraft(next);
         setMention(null);
+        setMentionIndex(0);
         const el = inputRef.current;
         if (el) {
           try {
@@ -1240,6 +1498,7 @@ window.__ModuleLoader__.load({
         const next = e.target.value ?? '';
         const pos = Number.isSafeInteger(e.target.selectionStart) ? e.target.selectionStart : next.length;
         setDraft(next);
+        setMentionIndex(0);
         const matched = canWrite ? next.slice(0, pos).match(/(?:^|\s)@([^\s@]{0,20})$/) : null;
         if (matched) setMention({ query: matched[1], start: pos - matched[1].length - 1, end: pos });
         else setMention(null);
@@ -1247,10 +1506,26 @@ window.__ModuleLoader__.load({
 
       const handleKeyDown = (e) => {
         if (mention && mentionCandidates.length > 0) {
-          if (e.key === 'Escape') { e.preventDefault(); setMention(null); return; }
-          if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); pickMention(mentionCandidates[0]); return; }
+          if (e.key === 'Escape') { e.preventDefault(); setMention(null); setMentionIndex(0); return; }
+          if (e.key === 'ArrowDown') {
+            e.preventDefault();
+            setMentionIndex((i) => (i + 1) % mentionCandidates.length);
+            return;
+          }
+          if (e.key === 'ArrowUp') {
+            e.preventDefault();
+            setMentionIndex((i) => (i - 1 + mentionCandidates.length) % mentionCandidates.length);
+            return;
+          }
+          if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+            e.preventDefault();
+            pickMention(mentionCandidates[Math.min(mentionIndex, mentionCandidates.length - 1)]);
+            return;
+          }
         } else if (e.key === 'Escape') {
           setMention(null);
+          setMentionIndex(0);
+          if (quoteDraft) { setQuoteDraft(null); return; }
         }
         if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
           e.preventDefault();
@@ -1259,10 +1534,10 @@ window.__ModuleLoader__.load({
       };
 
       const renderQuoteBlock = (q) => q ? h('button', {
-        type: 'button', 'data-mind-quote-jump': q.seq, onClick: () => jumpToQuote(q.seq),
+        type: 'button', 'data-mind-quote-jump': q.seq, onClick: () => jumpToQuote(q.seq), title: '跳到原消息',
         style: {
-          display: 'block', width: '100%', textAlign: 'left', background: T.layer2,
-          border: 'none', borderLeft: `3px solid ${T.border2}`, borderRadius: 4,
+          display: 'block', width: '100%', textAlign: 'left', background: 'rgba(127,127,127,0.09)',
+          border: 'none', borderLeft: `3px solid ${q.authorName ? T.brand : T.border2}`, borderRadius: 5,
           padding: '4px 8px', marginBottom: 6, fontSize: 12, color: T.text2,
           cursor: 'pointer', fontFamily: T.font, overflowWrap: 'anywhere', lineHeight: 1.5,
         },
@@ -1272,18 +1547,8 @@ window.__ModuleLoader__.load({
         const segs = Array.isArray(item.segments) && item.segments.length > 0
           ? item.segments : [{ type: 'text', text: item.body ?? '' }];
         return segs.map((seg, i) => seg.type === 'code'
-          ? h('pre', {
-            key: i, 'data-mind-code': seg.lang || 'code',
-            style: {
-              fontFamily: T.mono, background: T.layer2, color: T.text, padding: '8px 10px',
-              borderRadius: T.radiusSm, overflowX: 'auto', fontSize: 12, lineHeight: 1.55,
-              margin: '4px 0 0', maxWidth: '100%',
-            },
-          }, seg.text)
-          : h('div', {
-            key: i,
-            style: { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', fontSize: 13, lineHeight: 1.6 },
-          }, seg.text));
+          ? h(CodeBlock, { key: i, lang: seg.lang, text: seg.text })
+          : h(RichText, { key: i, text: seg.text }));
       };
 
       const quoteExcerptOf = (item) => String(item.body ?? item.text ?? '').replace(/\s+/g, ' ').trim().slice(0, 80);
@@ -1295,17 +1560,17 @@ window.__ModuleLoader__.load({
         };
         const bubbleOutline = highlightSeq !== null && highlightSeq === item.seq ? `2px solid ${T.brand}` : undefined;
         if (item.kind === 'pending') {
-          return h('li', { ...liBase, 'data-mind-pending-row': item.seatId }, h(PendingBubble, { item, color: item.color || T.brand }));
+          return h('li', { ...liBase, 'data-mind-pending-row': item.seatId, style: { marginTop: 2 } }, h(PendingBubble, { item, color: item.color || T.brand }));
         }
         if (item.kind === 'pass') {
-          return h('li', { ...liBase, style: { textAlign: 'center', fontSize: 11.5, color: T.text3, padding: '1px 0' } }, item.text);
+          return h('li', { ...liBase, style: { textAlign: 'center', fontSize: 11.5, color: T.text3, padding: '0', lineHeight: 1.4 } }, item.text);
         }
         if (item.kind === 'event') {
           return h('li', { ...liBase, style: { textAlign: 'center' } },
             h('span', {
               style: {
                 display: 'inline-block', maxWidth: '90%', background: T.layer2, color: T.text3,
-                fontSize: 11, borderRadius: 999, padding: '2px 10px', overflowWrap: 'anywhere',
+                fontSize: 11, borderRadius: 999, padding: '2px 10px', lineHeight: 1.5, overflowWrap: 'anywhere',
               },
             }, item.text));
         }
@@ -1315,42 +1580,47 @@ window.__ModuleLoader__.load({
               'data-mind-bubble': 'user',
               style: {
                 maxWidth: '78%', background: T.brandSoft, color: T.text, border: `1px solid ${T.border}`,
-                borderRadius: 12, padding: '8px 12px', minWidth: 0, overflowWrap: 'anywhere',
+                borderRadius: '14px 14px 4px 14px', padding: '7px 12px 5px', minWidth: 0, boxShadow: T.shadow,
                 ...(bubbleOutline ? { outline: bubbleOutline } : {}),
               },
             },
-            h('div', { style: { display: 'flex', justifyContent: 'space-between', gap: 12, fontSize: 11, color: T.text3, marginBottom: 4 } },
-              h('span', null, '你'), h('span', null, ago(item.createdAt))),
+            h('div', { style: { display: 'flex', justifyContent: 'flex-end', alignItems: 'center', gap: 8, fontSize: 11, color: T.text3, marginBottom: 3 } },
+              h('span', { style: { fontWeight: 500, color: T.text2 } }, '你'),
+              h('span', null, ago(item.createdAt))),
             renderQuoteBlock(item.quote),
             renderSegments(item),
-            h('div', { style: { display: 'flex', justifyContent: 'flex-end', marginTop: 4 } },
+            h('div', { style: { display: 'flex', justifyContent: 'flex-end', alignItems: 'center', gap: 2, marginTop: 4 } },
+              h(CopyButton, { text: item.body ?? '' }),
               h('button', {
                 type: 'button', 'data-mind-quote': item.seq, style: QUOTE_BTN_STYLE,
                 onClick: () => setQuoteDraft({ seq: item.seq, authorName: item.authorName || '你', excerpt: quoteExcerptOf(item) }),
               }, '引用'))));
         }
-        return h('li', { ...liBase, 'data-highlighted': highlightSeq === item.seq ? 'true' : undefined, style: { display: 'flex', gap: 8, alignItems: 'flex-start' } },
-          h(PersonAvatar, { kind: item.avatarKind, color: item.color, size: 34 }),
+        return h('li', { ...liBase, 'data-highlighted': highlightSeq === item.seq ? 'true' : undefined, style: { display: 'flex', gap: 10, alignItems: 'flex-start' } },
+          h('div', { style: { paddingTop: 1, flex: '0 0 auto' } },
+            h(PersonAvatar, { kind: item.avatarKind, color: item.color, size: 36 })),
           h('div', { style: { maxWidth: '80%', minWidth: 0, display: 'flex', flexDirection: 'column', gap: 4 } },
-            h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' } },
-              h('span', { style: { color: item.color || T.text, fontWeight: 600, fontSize: 12.5 } }, item.authorName),
+            h('div', { style: { display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap', minHeight: 18 } },
+              h('span', { style: { width: 6, height: 6, borderRadius: 3, background: item.color || T.brand, flex: '0 0 auto' } }),
+              h('span', { style: { color: T.text, fontWeight: 650, fontSize: 12.5 } }, item.authorName),
               item.postLabel ? h('span', {
                 'data-mind-post-label': true,
-                style: { fontSize: 10.5, padding: '0 6px', borderRadius: 999, background: T.layer2, color: T.text2, lineHeight: '18px', border: `1px solid ${T.border}` },
+                style: { fontSize: 10.5, padding: '0 6px', borderRadius: 5, background: T.layer2, color: T.text2, lineHeight: '18px' },
               }, item.postLabel) : null,
-              item.modelLabel ? h('span', { 'data-mind-model-label': true, style: { fontSize: 11, color: T.text3 } }, item.modelLabel) : null,
-              h('span', { style: { marginLeft: 'auto', fontSize: 11, color: T.text3 } }, ago(item.createdAt))),
+              item.modelLabel ? h('span', { 'data-mind-model-label': true, style: { fontSize: 11, color: T.text3, fontFamily: T.mono } }, item.modelLabel) : null,
+              h('span', { style: { fontSize: 11, color: T.text3 } }, ago(item.createdAt))),
             h('div', {
               'data-mind-bubble': 'seat',
               style: {
-                background: T.layer1, border: `1px solid ${T.border}`, borderRadius: 12,
-                padding: '8px 12px', color: T.text, minWidth: 0, overflowWrap: 'anywhere',
+                background: T.layer1, border: `1px solid ${T.border}`, borderRadius: '4px 14px 14px 14px',
+                padding: '8px 12px 5px', color: T.text, minWidth: 0, boxShadow: T.shadow,
                 ...(bubbleOutline ? { outline: bubbleOutline } : {}),
               },
             },
             renderQuoteBlock(item.quote),
             renderSegments(item),
-            h('div', { style: { display: 'flex', alignItems: 'center', gap: 10, marginTop: 4, flexWrap: 'wrap' } },
+            h('div', { style: { display: 'flex', alignItems: 'center', gap: 4, marginTop: 4, flexWrap: 'wrap' } },
+              h(CopyButton, { text: item.body ?? '' }),
               h('button', {
                 type: 'button', 'data-mind-quote': item.seq, style: QUOTE_BTN_STYLE,
                 onClick: () => setQuoteDraft({ seq: item.seq, authorName: item.authorName, excerpt: quoteExcerptOf(item) }),
@@ -1366,39 +1636,63 @@ window.__ModuleLoader__.load({
       const personaSelectValue = openMember
         ? (personaValues[openMember.seatId] ?? (PERSONA_OPTIONS.some(([v]) => v !== '' && v === openMember.personaId) ? openMember.personaId : ''))
         : '';
+      const roomBusy = items.some((i) => i.kind === 'pending') || members.some((m) => m.busy);
+      const activeMentionIdx = Math.min(mentionIndex, Math.max(0, mentionCandidates.length - 1));
+      const statusLabelMap = { ready: '就绪', active: '在岗', blocked: '受阻', pending: '待复验', unverified: '待校验', archived: '已归档', unknown: '未知' };
+      const inputStyle = {
+        color: T.text, background: T.bg, border: `1px solid ${T.border2}`, borderRadius: 6,
+        padding: '3px 8px', fontFamily: T.font, fontSize: 12, lineHeight: '20px', boxSizing: 'border-box',
+      };
 
       return h('div', {
         'data-mind-discussion-room': projectId || true,
         'aria-label': translate('discussion.tab'),
-        style: { display: 'flex', flexDirection: 'column', gap: 10, minWidth: 0, overflowX: 'hidden', overflowWrap: 'anywhere' },
+        style: {
+          display: 'flex', flexDirection: 'column', gap: 8, flex: '1 1 auto', height: '100%',
+          minHeight: 0, minWidth: 0, overflow: 'hidden', boxSizing: 'border-box',
+        },
       },
       h('div', {
         style: {
-          display: 'flex', flexDirection: 'column', gap: 8, minWidth: 0,
-          padding: '10px 12px', borderRadius: T.radius, background: T.layer1, border: `1px solid ${T.border}`,
+          display: 'flex', flexDirection: 'column', gap: 8, minWidth: 0, flexShrink: 0,
+          padding: '9px 12px', borderRadius: T.radius, background: T.layer1, border: `1px solid ${T.border}`,
         },
       },
       h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0 } },
-        h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, color: T.text2 } },
-          translate('discussion.project'),
+        h('span', {
+          style: {
+            width: 28, height: 28, borderRadius: 8, background: T.brandSoft, color: T.brand,
+            display: 'inline-flex', alignItems: 'center', justifyContent: 'center', flex: '0 0 auto',
+          },
+        }, h(Icon, { name: 'chat', size: 15 })),
+        h('label', { style: { display: 'inline-flex', alignItems: 'center', minWidth: 0, maxWidth: '100%' } },
           h('select', {
             'aria-label': translate('discussion.project'), 'data-mind-discussion-project': true,
             value: projectId, onChange: (e) => setProjectId(e.target.value),
             style: {
-              color: T.text, background: T.layer2, border: `1px solid ${T.border2}`, borderRadius: T.radiusSm,
-              padding: '3px 8px', fontFamily: T.font, fontSize: 12, lineHeight: '20px', maxWidth: '100%',
+              ...inputStyle, fontWeight: 600, fontSize: 12.5, padding: '4px 9px', borderRadius: 8,
+              maxWidth: '100%', cursor: 'pointer',
             },
           }, orderedProjects.map((p) => h('option', { key: p.projectId, value: p.projectId }, `${p.projectId} · ${ROOM_PROJECT_STATE[p.state] ?? p.state}`)))),
-        h(Button, {
-          variant: 'secondary', size: 'sm', icon: 'refresh', 'data-mind-room-refresh': true,
-          onClick: () => load(), disabled: loading || !projectId || !sessionId,
-        }, loading && !view ? translate('discussion.loading') : translate('discussion.refresh')),
-        h(Button, {
-          variant: 'ghost', size: 'sm', 'data-mind-room-stop': true,
-          onClick: stopRoom, disabled: !canWrite || busyAction || sending,
-        }, '停止'),
-        h('span', { style: { marginLeft: 'auto', fontSize: 11.5, color: T.text3 } },
-          view?.messageCount != null ? `${view.messageCount} 条发言` : '')),
+        view?.messageCount != null ? h('span', { style: { fontSize: 11.5, color: T.text3 } }, `${view.messageCount} 条发言`) : null,
+        h('div', { style: { marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' } },
+          h('button', {
+            type: 'button', 'data-mind-room-settings-toggle': true, 'aria-expanded': settingsOpen ? 'true' : 'false',
+            onClick: () => setSettingsOpen((v) => !v),
+            style: {
+              ...QUOTE_BTN_STYLE, fontSize: 12, padding: '4px 8px', borderRadius: 8,
+              color: settingsOpen ? T.brand : T.text2, background: settingsOpen ? T.brandSoft : 'transparent',
+              border: `1px solid ${settingsOpen ? T.brand : T.border}`,
+            },
+          }, settingsOpen ? '收起设置' : '房间设置'),
+          h(Button, {
+            variant: 'secondary', size: 'sm', icon: 'refresh', 'data-mind-room-refresh': true,
+            onClick: () => load(), disabled: loading || !projectId || !sessionId,
+          }, loading && !view ? translate('discussion.loading') : translate('discussion.refresh')),
+          h(Button, {
+            variant: roomBusy ? 'danger' : 'ghost', size: 'sm', 'data-mind-room-stop': true,
+            onClick: stopRoom, disabled: !canWrite || busyAction || sending,
+          }, roomBusy ? '停止发言' : '停止'))),
 
       members.length > 0 ? h('div', {
         role: 'group', 'aria-label': '房间成员',
@@ -1411,18 +1705,19 @@ window.__ModuleLoader__.load({
           'aria-expanded': expanded ? 'true' : 'false', title: reasonsTitle,
           onClick: () => setOpenMemberId(expanded ? null : m.seatId),
           style: {
-            display: 'inline-flex', alignItems: 'center', gap: 5, padding: '2px 9px 2px 4px',
-            borderRadius: 999, fontSize: 12, lineHeight: '20px', cursor: 'pointer', fontFamily: T.font,
-            border: `1px solid ${expanded ? T.brand : T.border}`, background: expanded ? T.brandSoft : T.bg,
-            color: T.text, opacity: m.enabled === false ? 0.5 : 1, maxWidth: '100%',
+            display: 'inline-flex', alignItems: 'center', gap: 5, padding: '2px 10px 2px 3px',
+            borderRadius: 999, fontSize: 12, lineHeight: '22px', cursor: 'pointer', fontFamily: T.font,
+            border: `1px solid ${expanded || m.busy ? T.brand : T.border}`,
+            background: expanded ? T.brandSoft : m.busy ? T.brandSoft : T.bg,
+            color: T.text, opacity: m.enabled === false ? 0.5 : 1, maxWidth: '100%', transition: 'background 120ms ease',
           },
         },
-        h(PersonAvatar, { kind: m.avatarKind, color: m.color, size: 20 }),
-        h('span', { style: { fontWeight: 500 } }, m.displayName),
+        h(PersonAvatar, { kind: m.avatarKind, color: m.color, size: 24 }),
+        h('span', { style: { fontWeight: 600 } }, m.displayName),
         m.postLabel ? h('span', { style: { fontSize: 11, color: T.text3 } }, m.postLabel) : null,
-        m.isAdmin ? h('span', { style: { fontSize: 10.5, color: T.brand } }, '接话') : null,
+        m.isAdmin ? h('span', { style: { fontSize: 10.5, color: T.brand, background: T.brandSoft, borderRadius: 4, padding: '0 4px' } }, '接话') : null,
         m.isOwner ? h('span', { style: { fontSize: 10.5, color: T.text2 } }, '负责人') : null,
-        m.busy ? h('span', { style: { fontSize: 10.5, color: T.brand } }, '· 发言中') : null,
+        m.busy ? h('span', { style: { fontSize: 10.5, color: T.brand, fontWeight: 600 } }, '· 发言中') : null,
         m.ready === false ? h('span', {
           'data-mind-member-warn': m.seatId, title: reasonsTitle,
           style: { width: 6, height: 6, borderRadius: 3, background: T.warn, display: 'inline-block', flex: '0 0 auto' },
@@ -1433,19 +1728,23 @@ window.__ModuleLoader__.load({
       openMember ? h('div', {
         'data-mind-member-card': openMember.seatId,
         style: {
-          display: 'flex', flexDirection: 'column', gap: 8, padding: '9px 11px',
-          borderRadius: T.radiusSm, background: T.layer2, border: `1px solid ${T.border}`, minWidth: 0,
+          display: 'flex', flexDirection: 'column', gap: 8, padding: '10px 12px',
+          borderRadius: T.radiusSm, background: T.bg, border: `1px solid ${T.border2}`, minWidth: 0,
+          boxShadow: T.shadow,
         },
       },
       h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 11.5, color: T.text2 } },
-        h('span', { style: { fontFamily: T.mono, color: T.text, fontWeight: 600 } }, openMember.seatId),
-        h('span', null, `状态：${openMember.state || 'unknown'}${openMember.ready === false ? '（未就绪）' : ''}`),
-        h('span', null, `最近原因：${openMember.reasons?.length ? openMember.reasons.join('；') : '无'}`),
+        h(PersonAvatar, { kind: openMember.avatarKind, color: openMember.color, size: 26 }),
+        h('span', { style: { color: T.text, fontWeight: 650, fontSize: 12.5 } }, openMember.displayName),
+        h('span', { style: { fontFamily: T.mono, color: T.text3, fontSize: 11 } }, openMember.seatId),
+        h('span', null, `状态：${statusLabelMap[openMember.state] || openMember.state || '未知'}（${openMember.state || 'unknown'}）${openMember.ready === false ? ' · 未就绪' : ''}`),
         h('button', {
           type: 'button', 'aria-label': '收起成员设置', 'data-mind-member-close': true,
           onClick: () => setOpenMemberId(null),
-          style: { ...QUOTE_BTN_STYLE, marginLeft: 'auto', fontSize: 14, color: T.text2 },
+          style: { ...QUOTE_BTN_STYLE, marginLeft: 'auto', fontSize: 14, color: T.text2, padding: '0 4px' },
         }, '×')),
+      openMember.reasons?.length ? h('div', { style: { fontSize: 11.5, color: T.text3, lineHeight: 1.5 } },
+        `最近原因：${openMember.reasons.join('；')}`) : h('div', { style: { fontSize: 11.5, color: T.text3 } }, '最近原因：无'),
       h('div', { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 } },
         h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12, color: T.text2 } },
           '人设',
@@ -1456,47 +1755,40 @@ window.__ModuleLoader__.load({
               setPersonaValues((cur) => ({ ...cur, [openMember.seatId]: v }));
               void saveMember(openMember.seatId, { personaOverride: v || null });
             },
-            style: { color: T.text, background: T.bg, border: `1px solid ${T.border2}`, borderRadius: 6, padding: '2px 6px', fontFamily: T.font, fontSize: 12 },
+            style: inputStyle,
           }, PERSONA_OPTIONS.map(([value, label]) => h('option', { key: value || 'default', value }, label)))),
         h('input', {
           type: 'text', 'aria-label': '模型覆盖', 'data-mind-member-model': true,
-          placeholder: 'provider/model（留空跟随默认）',
+          placeholder: '顶班模型 provider/model（留空保存即恢复默认）',
           value: modelInputs[openMember.seatId] ?? '',
           onChange: (e) => setModelInputs((cur) => ({ ...cur, [openMember.seatId]: e.target.value })),
           onKeyDown: (e) => { if (e.key === 'Enter') { e.preventDefault(); saveModelOverride(openMember.seatId); } },
-          style: { flex: '1 1 220px', minWidth: 140, color: T.text, background: T.bg, border: `1px solid ${T.border2}`, borderRadius: 6, padding: '3px 8px', fontFamily: T.font, fontSize: 12 },
+          style: { ...inputStyle, flex: '1 1 240px', minWidth: 150, fontFamily: T.mono, fontSize: 11.5 },
         }),
         h(Button, {
           variant: 'secondary', size: 'sm', 'data-mind-member-model-save': true,
           onClick: () => saveModelOverride(openMember.seatId),
         }, '保存模型'),
         h(Button, {
-          variant: 'secondary', size: 'sm', 'data-mind-member-toggle-enabled': true,
+          variant: openMember.enabled === false ? 'primary' : 'secondary', size: 'sm', 'data-mind-member-toggle-enabled': true,
           onClick: () => saveMember(openMember.seatId, { enabled: !openMember.enabled }),
-        }, openMember.enabled === false ? '恢复参与' : '暂停参与'))) : null,
-
-      h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0 } },
-        h('button', {
-          type: 'button', 'data-mind-room-settings-toggle': true, 'aria-expanded': settingsOpen ? 'true' : 'false',
-          onClick: () => setSettingsOpen((v) => !v),
-          style: { ...QUOTE_BTN_STYLE, fontSize: 11.5, color: T.text2, padding: '2px 0' },
-        }, settingsOpen ? '收起房间设置' : '房间设置'),
-        readOnly ? h('span', { 'data-mind-room-notice': true, style: { fontSize: 11.5, color: T.warn } }, translate('discussion.readOnly'))
-          : noticeText ? h('span', {
-            'data-mind-room-notice': true, title: noticeText,
-            style: { fontSize: 11.5, color: T.text3, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '100%', minWidth: 0 },
-          }, noticeText.length > 80 ? `${noticeText.slice(0, 80)}…` : noticeText) : null),
+        }, openMember.enabled === false ? '恢复参与' : '暂停参与')),
+      h('div', { style: { fontSize: 11, color: T.text3, lineHeight: 1.5 } },
+        '模型顶班在同一会话内切换：换模型后群名与说话人设跟随新模型，前面的聊天记忆保留。')) : null,
 
       settingsOpen ? h('div', {
         'data-mind-room-settings': true,
-        style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 12, fontSize: 12, color: T.text2 },
+        style: {
+          display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 12, fontSize: 12, color: T.text2,
+          padding: '7px 10px', borderRadius: T.radiusSm, background: T.bg, border: `1px solid ${T.border}`,
+        },
       },
       h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: 5 } },
         '接话方式',
         h('select', {
           'aria-label': '接话方式', 'data-mind-setting-reply-mode': true, value: room.replyMode ?? 'admin',
           onChange: (e) => void saveSettings({ replyMode: e.target.value }),
-          style: { color: T.text, background: T.layer2, border: `1px solid ${T.border2}`, borderRadius: 6, padding: '2px 6px', fontFamily: T.font, fontSize: 12 },
+          style: inputStyle,
         },
         h('option', { value: 'admin' }, '接话人先接'),
         h('option', { value: 'all' }, '大家依次说'))),
@@ -1511,58 +1803,66 @@ window.__ModuleLoader__.load({
             const n = Number(raw);
             if (raw !== '' && Number.isInteger(n) && n >= 1 && n <= 12) void saveSettings({ maxHops: n });
           },
-          style: { width: 64, color: T.text, background: T.layer2, border: `1px solid ${T.border2}`, borderRadius: 6, padding: '2px 6px', fontFamily: T.font, fontSize: 12 },
+          style: { ...inputStyle, width: 64 },
         })),
       h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: 5 } },
         '人设浓度',
         h('select', {
           'aria-label': '人设浓度', 'data-mind-setting-persona-mode': true, value: room.personaMode ?? 'medium',
           onChange: (e) => void saveSettings({ personaMode: e.target.value }),
-          style: { color: T.text, background: T.layer2, border: `1px solid ${T.border2}`, borderRadius: 6, padding: '2px 6px', fontFamily: T.font, fontSize: 12 },
+          style: inputStyle,
         },
         h('option', { value: 'medium' }, '适中'),
         h('option', { value: 'light' }, '淡'),
-        h('option', { value: 'off' }, '关闭')))) : null),
+        h('option', { value: 'off' }, '关闭')))) : null,
 
-      !sessionId ? h(Banner, { tone: 'warn', role: 'note' }, translate('discussion.noSession'))
-        : !projectId ? h(Banner, { tone: 'neutral', role: 'note' }, translate('discussion.noProject')) : null,
-      error ? h(Banner, { tone: 'danger', role: 'alert' }, error) : null,
-      hint ? h('div', { role: 'status', style: { fontSize: 11.5, color: T.text3 } }, hint) : null,
+      (readOnly || noticeText) ? h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, fontSize: 11.5 } },
+        h('span', { style: { fontSize: 10.5, color: T.text3, flex: '0 0 auto' } }, readOnly ? '状态' : '公告'),
+        readOnly ? h('span', { 'data-mind-room-notice': true, style: { fontSize: 11.5, color: T.warn } }, translate('discussion.readOnly'))
+          : h('span', {
+            'data-mind-room-notice': true, title: noticeText,
+            style: { fontSize: 11.5, color: T.text3, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 },
+          }, noticeText.length > 80 ? `${noticeText.slice(0, 80)}…` : noticeText)) : null),
 
-      h('div', { style: { position: 'relative', minWidth: 0 } },
+      !sessionId ? h(Banner, { tone: 'warn', role: 'note', style: { flexShrink: 0 } }, translate('discussion.noSession'))
+        : !projectId ? h(Banner, { tone: 'neutral', role: 'note', style: { flexShrink: 0 } }, translate('discussion.noProject')) : null,
+      error ? h(Banner, { tone: 'danger', role: 'alert', style: { flexShrink: 0 } }, error) : null,
+      hint ? h('div', { role: 'status', style: { fontSize: 11.5, color: T.text3, flexShrink: 0 } }, hint) : null,
+
+      h('div', { style: { position: 'relative', minWidth: 0, minHeight: 0, flex: '1 1 auto', display: 'flex', flexDirection: 'column' } },
         h('ol', {
           'data-mind-discussion-timeline': true, 'aria-label': translate('discussion.tab'),
           ref: listRef, onScroll: handleScroll,
           style: {
-            margin: 0, padding: '12px 10px', listStyle: 'none', display: 'flex', flexDirection: 'column', gap: 10,
-            overflowY: 'auto', maxHeight: 'calc(100vh - 330px)', minHeight: 180, minWidth: 0, overflowWrap: 'anywhere',
+            margin: 0, padding: '14px 14px 12px', listStyle: 'none', display: 'flex', flexDirection: 'column', gap: 12,
+            overflowY: 'auto', overscrollBehavior: 'contain', flex: '1 1 auto', minHeight: 180, minWidth: 0,
             background: T.bg, borderRadius: T.radius, border: `1px solid ${T.border}`,
           },
         },
         items.length === 0
-          ? h('li', { style: { listStyle: 'none', textAlign: 'center', color: T.text3, fontSize: 12.5, padding: '22px 8px' } },
+          ? h('li', { style: { listStyle: 'none', textAlign: 'center', color: T.text3, fontSize: 12.5, padding: '26px 8px' } },
             loading ? translate('discussion.loading') : readOnly ? translate('discussion.readOnly') : '这个房间还很安静，说第一句话吧。')
           : items.map(renderItem)),
         newBelow ? h('button', {
           type: 'button', 'data-mind-new-below': true, onClick: scrollToLatest,
           style: {
-            position: 'absolute', bottom: 10, left: '50%', transform: 'translateX(-50%)',
-            padding: '4px 12px', borderRadius: 999, border: `1px solid ${T.border2}`,
-            background: T.layer3, color: T.text, fontSize: 11.5, cursor: 'pointer', fontFamily: T.font, boxShadow: T.shadow,
+            position: 'absolute', bottom: 12, left: '50%', transform: 'translateX(-50%)',
+            padding: '4px 14px', borderRadius: 999, border: `1px solid ${T.brand}`,
+            background: T.bg, color: T.brand, fontWeight: 600, fontSize: 11.5, cursor: 'pointer', fontFamily: T.font, boxShadow: T.shadow,
           },
         }, '↓ 有新消息') : null),
 
       h('div', {
         style: {
-          display: 'flex', flexDirection: 'column', gap: 8, minWidth: 0,
-          padding: '10px 12px', borderRadius: T.radius, background: T.layer1, border: `1px solid ${T.border}`,
+          position: 'relative', display: 'flex', flexDirection: 'column', gap: 7, minWidth: 0, flexShrink: 0,
+          padding: '9px 12px 10px', borderRadius: T.radius, background: T.layer1, border: `1px solid ${T.border}`,
         },
       },
       quoteDraft ? h('div', {
         'data-mind-quote-draft': true,
         style: {
           display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, color: T.text2,
-          background: T.layer2, borderLeft: `3px solid ${T.brand}`, borderRadius: 4, padding: '4px 8px', minWidth: 0,
+          background: T.bg, borderLeft: `3px solid ${T.brand}`, borderRadius: 5, padding: '4px 8px', minWidth: 0,
         },
       },
       h('span', { style: { flex: '1 1 auto', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
@@ -1572,10 +1872,35 @@ window.__ModuleLoader__.load({
         style: { ...QUOTE_BTN_STYLE, fontSize: 14, color: T.text2 },
       }, '×')) : null,
 
+      mention && mentionCandidates.length > 0 ? h('div', {
+        ref: mentionPopupRef, 'data-mind-mention-popup': true, role: 'listbox',
+        onMouseDown: (e) => e.preventDefault(),
+        style: {
+          position: 'absolute', bottom: '100%', left: 12, right: 12, marginBottom: 6, zIndex: 30,
+          display: 'flex', flexDirection: 'column', gap: 2, padding: 5, borderRadius: T.radiusSm,
+          background: T.bg, border: `1px solid ${T.border2}`, boxShadow: T.shadow,
+          maxHeight: 220, overflowY: 'auto', minWidth: 0, boxSizing: 'border-box',
+        },
+      }, mentionCandidates.map((m, idx) => h('button', {
+        type: 'button', key: m.seatId, role: 'option', 'aria-selected': idx === activeMentionIdx ? 'true' : 'false',
+        'data-mind-mention-item': m.seatId,
+        onClick: () => pickMention(m),
+        onMouseEnter: () => setMentionIndex(idx),
+        style: {
+          display: 'flex', alignItems: 'center', gap: 8, textAlign: 'left', padding: '5px 8px',
+          border: 'none', borderRadius: 7, background: idx === activeMentionIdx ? T.brandSoft : 'transparent',
+          color: T.text, fontSize: 12.5, cursor: 'pointer', fontFamily: T.font,
+        },
+      },
+      h(PersonAvatar, { kind: m.avatarKind, color: m.color, size: 22 }),
+      h('span', { style: { color: T.text, fontWeight: 600 } }, `@${m.displayName}`),
+      m.postLabel ? h('span', { style: { fontSize: 11, color: T.text3 } }, m.postLabel) : null,
+      m.isAdmin ? h('span', { style: { marginLeft: 'auto', fontSize: 10.5, color: T.brand } }, '接话') : null))) : null,
+
       members.some((m) => m.ready !== false) ? h('div', {
         'data-mind-at-chips': true, style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6, minWidth: 0 },
       },
-      h('span', { style: { fontSize: 11, color: T.text3 } }, '点名'),
+      h('span', { style: { fontSize: 11, color: T.text3, marginRight: 2 } }, '点名'),
       members.filter((m) => m.ready !== false).map((m) => {
         const on = checkedSeatIds.includes(m.seatId);
         return h('button', {
@@ -1583,33 +1908,14 @@ window.__ModuleLoader__.load({
           disabled: !canWrite,
           onClick: () => setCheckedSeatIds((cur) => on ? cur.filter((id) => id !== m.seatId) : [...cur, m.seatId]),
           style: {
-            padding: '2px 9px', borderRadius: 999, fontSize: 11.5, lineHeight: '18px',
+            padding: '2px 10px', borderRadius: 12, fontSize: 11.5, lineHeight: '18px', fontWeight: on ? 600 : 500,
             cursor: canWrite ? 'pointer' : 'not-allowed', fontFamily: T.font,
-            background: on ? T.brandSoft : 'transparent', color: on ? T.brand : T.text2,
+            background: on ? T.brandSoft : T.bg, color: on ? T.brand : T.text2,
             border: `1px solid ${on ? T.brand : T.border}`, opacity: canWrite ? 1 : 0.5,
+            transition: 'background 120ms ease, color 120ms ease',
           },
         }, `@${m.displayName}`);
       })) : null,
-
-      mention && mentionCandidates.length > 0 ? h('div', {
-        ref: mentionPopupRef, 'data-mind-mention-popup': true, role: 'listbox',
-        onMouseDown: (e) => e.preventDefault(),
-        style: {
-          display: 'flex', flexDirection: 'column', gap: 2, padding: 4, borderRadius: T.radiusSm,
-          background: T.bg, border: `1px solid ${T.border2}`, boxShadow: T.shadow,
-          maxHeight: 180, overflowY: 'auto', minWidth: 0,
-        },
-      }, mentionCandidates.map((m) => h('button', {
-        type: 'button', key: m.seatId, role: 'option', 'data-mind-mention-item': m.seatId,
-        onClick: () => pickMention(m),
-        style: {
-          display: 'flex', alignItems: 'center', gap: 8, textAlign: 'left', padding: '4px 8px',
-          border: 'none', borderRadius: 6, background: 'transparent', color: T.text,
-          fontSize: 12, cursor: 'pointer', fontFamily: T.font,
-        },
-      },
-      h('span', { style: { color: m.color || T.text, fontWeight: 500 } }, `@${m.displayName}`),
-      m.postLabel ? h('span', { style: { fontSize: 11, color: T.text3 } }, m.postLabel) : null))) : null,
 
       h('textarea', {
         ref: inputRef,
@@ -1620,13 +1926,14 @@ window.__ModuleLoader__.load({
           const popup = mentionPopupRef.current;
           if (popup && nextFocus && typeof popup.contains === 'function' && popup.contains(nextFocus)) return;
           setMention(null);
+          setMentionIndex(0);
         },
         placeholder: translate('discussion.placeholder'),
-        disabled: !canWrite, rows: 3,
+        disabled: !canWrite, rows: 2,
         style: {
-          resize: 'vertical', minHeight: 68, width: '100%', boxSizing: 'border-box',
-          color: T.text, background: T.layer2, border: `1px solid ${T.border2}`,
-          borderRadius: T.radiusSm, padding: '8px 10px', fontFamily: T.font, fontSize: 13, lineHeight: 1.6,
+          resize: 'none', minHeight: 52, maxHeight: 180, width: '100%', boxSizing: 'border-box',
+          color: T.text, background: T.bg, border: `1px solid ${T.border2}`,
+          borderRadius: 10, padding: '9px 11px', fontFamily: T.font, fontSize: 13, lineHeight: 1.6,
           minWidth: 0,
         },
       }),
@@ -1634,15 +1941,17 @@ window.__ModuleLoader__.load({
         h(Button, {
           variant: 'primary', size: 'sm', icon: 'send', 'data-mind-discussion-send': true,
           onClick: () => send(false), disabled: !canWrite || !draft.trim() || sending,
+          style: { padding: '6px 14px', borderRadius: 9, fontWeight: 600 },
         }, sending ? translate('discussion.sending')
           : checkedSeatIds.length > 0 ? `发送（叫 ${checkedSeatIds.map(nameOfSeat).join('、')} 回应）` : translate('discussion.send')),
         h(Button, {
           variant: 'secondary', size: 'sm', 'data-mind-silent-send': true,
           onClick: () => send(true), disabled: !canWrite || !draft.trim() || sending,
+          style: { padding: '6px 11px', borderRadius: 9 },
         }, '仅记录'),
         h('span', { style: { fontSize: 11, color: T.text3, marginLeft: 'auto' } },
           readOnly ? translate('discussion.readOnly')
-            : checkedSeatIds.length > 0 ? '已勾选成员：只叫勾选席位；正文 @ 由群聊自动识别'
+            : checkedSeatIds.length > 0 ? '只叫勾选成员回应 · 正文 @ 也会识别'
               : 'Enter 发送 · Shift+Enter 换行'))));
     }
 
@@ -2287,11 +2596,13 @@ window.__ModuleLoader__.load({
                 width: 34, height: 34, borderRadius: 10, background: T.brandSoft, color: T.brand,
                 display: 'flex', alignItems: 'center', justifyContent: 'center', flex: '0 0 auto',
               },
-            }, h(Icon, { name: 'overview', size: 18 })),
+            }, h(Icon, { name: tabs.find(([k]) => k === tab)?.[2] || 'overview', size: 18 })),
             h('div', { style: { minWidth: 0 } },
               h('h1', { style: { margin: 0, fontSize: 18, lineHeight: '24px', fontWeight: 650, letterSpacing: 0.2, color: T.text } }, '心智空间'),
-              h('div', { style: { fontSize: 11.5, color: T.text3, marginTop: 2 } },
-                data ? `schema v${data.schemaVersion} · 更新于 ${ago(data.at)}` : '还没有读到数据'))),
+              h('div', {
+                title: data ? `schema v${data.schemaVersion}` : undefined,
+                style: { fontSize: 11.5, color: T.text3, marginTop: 2 },
+              }, data ? `${TAB_SUBTITLES[tab] || ''} · 更新于 ${ago(data.at)}` : '还没有读到数据'))),
           h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, flex: '0 0 auto' } },
             h(Button, { variant: 'secondary', size: 'sm', icon: 'refresh', onClick: () => load(true), disabled: loading }, loading ? '刷新中…' : '刷新'),
             close ? h(Button, { variant: 'ghost', size: 'sm', onClick: close }, '回到对话') : null)),
@@ -2327,14 +2638,16 @@ window.__ModuleLoader__.load({
         ((data && data.notices) || []).map((n, i) => h(Banner, { key: `notice-${i}`, tone: 'warn' }, n))),
 
       h('div', {
-        style: tab === 'docs'
-          ? { flex: '1 1 auto', minHeight: 0, minWidth: 0, overflow: 'hidden', display: 'flex', flexDirection: 'column', padding: '0 18px 14px', boxSizing: 'border-box' }
+        style: tab === 'docs' || tab === 'discussion'
+          ? { flex: '1 1 auto', minHeight: 0, minWidth: 0, overflow: 'hidden', display: 'flex', flexDirection: 'column', padding: tab === 'discussion' ? '0 18px 12px' : '0 18px 14px', boxSizing: 'border-box' }
           : { flex: '1 1 auto', minHeight: 0, minWidth: 0, overflowY: 'auto', overflowX: 'hidden', overscrollBehavior: 'contain', padding: '0 18px 16px', boxSizing: 'border-box' },
       },
         h('div', {
           style: tab === 'docs'
             ? { maxWidth: 1560, width: '100%', height: '100%', minHeight: 0, margin: '0 auto', display: 'flex', flexDirection: 'column', boxSizing: 'border-box' }
-            : { maxWidth: 1560, width: '100%', minWidth: 0, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 14 },
+            : tab === 'discussion'
+              ? { maxWidth: 1180, width: '100%', height: '100%', minHeight: 0, margin: '0 auto', display: 'flex', flexDirection: 'column', boxSizing: 'border-box' }
+              : { maxWidth: 1560, width: '100%', minWidth: 0, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 14 },
         },
           !data && state.status !== 'error' ? empty('打开后正在读取本机 mind-data…') : null,
           data ? (tab === 'now' ? h(NowTab, {
@@ -2360,8 +2673,8 @@ window.__ModuleLoader__.load({
                     : h(SkillsTab, {
                       data, sessionId, runBoardAction: props.runBoardAction, ui: skillsUi, setUi: setSkillsUi, onRefresh: load,
                     })) : null,
-          tab !== 'docs' ? h('div', { style: { fontSize: 11, color: T.text3, marginTop: 'auto', paddingTop: 6, textAlign: 'center', lineHeight: 1.6 } },
-            tab === 'discussion' ? '群聊消息保存在本机 mind-data；读写均经认证接口完成。' : '看板读取本机 mind-data；讨论与验收经认证看板接口写入，讨论回复由 intent submit 自动投影。') : null)));
+          tab !== 'docs' && tab !== 'discussion' ? h('div', { style: { fontSize: 11, color: T.text3, marginTop: 'auto', paddingTop: 8, textAlign: 'center', lineHeight: 1.6 } },
+            '数据保存在本机 mind-data · 读写经认证接口完成') : null)));
     }
 
     /** 侧栏那个小图标：方块里三根横条。 */
