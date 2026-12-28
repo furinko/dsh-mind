@@ -1241,6 +1241,7 @@ window.__ModuleLoader__.load({
       const [clientId, setClientId] = React.useState(newClientId);
       const [sending, setSending] = React.useState(false);
       const [askSeq, setAskSeq] = React.useState(null);
+      const [deciding, setDeciding] = React.useState(null);
       const [busyAction, setBusyAction] = React.useState(false);
       const [quoteDraft, setQuoteDraft] = React.useState(null);
       const [checkedSeatIds, setCheckedSeatIds] = React.useState([]);
@@ -1318,6 +1319,7 @@ window.__ModuleLoader__.load({
             : Array.isArray(result.entries) ? result.entries : [];
           const normalized = {
             ...result,
+            sessionId: ctxSid,
             items,
             members: Array.isArray(result.members) ? result.members : [],
             room: result.room && typeof result.room === 'object' ? result.room : {},
@@ -1350,6 +1352,7 @@ window.__ModuleLoader__.load({
         stickBottom.current = true;
         forceStickRef.current = true;
         setView(null);
+        setDeciding(null);
         setError(null);
         setNewBelow(false);
         setHighlightSeq(null);
@@ -1422,6 +1425,7 @@ window.__ModuleLoader__.load({
       };
 
       const members = view?.members ?? [];
+      const participants = view?.lead ? [view.lead, ...members] : members;
       const room = view?.room ?? {};
       const items = view?.items ?? [];
       const projectState = view?.projectState ?? orderedProjects.find((p) => p.projectId === projectId)?.state ?? 'active';
@@ -1429,10 +1433,10 @@ window.__ModuleLoader__.load({
       const readOnly = Boolean(view?.readOnly);
       const projectEnded = Boolean(view?.projectEnded) || projectState !== 'active';
       const canWrite = Boolean(sessionId && projectId) && !readOnly;
-      const nameOfSeat = (sid) => members.find((m) => m.seatId === sid)?.displayName || sid;
+      const nameOfSeat = (sid) => participants.find((m) => m.seatId === sid)?.displayName || sid;
       const openMember = members.find((m) => m.seatId === openMemberId) ?? null;
       const mentionCandidates = mention
-        ? members.filter((m) => {
+        ? participants.filter((m) => {
           const q = mention.query.toLowerCase();
           if (!q) return Boolean(m.displayName);
           return (m.displayName && String(m.displayName).toLowerCase().includes(q))
@@ -1471,6 +1475,28 @@ window.__ModuleLoader__.load({
         stickBottom.current = true;
         forceStickRef.current = true;
         await load({ quiet: true });
+      }
+
+      async function decideWork(item, confirm) {
+        if (!canWrite || deciding || view.sessionId !== sessionId || view.projectId !== projectId) return;
+        if (confirm && (projectEnded || !view.workDirectory)) return;
+        setDeciding(item.proposalId);
+        setError(null);
+        const result = await callBoard({
+          action: confirm ? 'discussion_confirm' : 'discussion_dismiss', project_id: projectId,
+          seq: item.seq, proposal_id: item.proposalId,
+          ...(confirm ? { work_directory: view.workDirectory } : {}),
+          ...(confirm && item.state === 'open' ? { retry_id: item.intentId } : {}),
+        });
+        const sameRoom = () => currentCtx.current.projectId === projectId && currentCtx.current.sessionId === sessionId;
+        if (!sameRoom()) return;
+        // 已在途的轮询不能把旧的待确认卡覆盖回去。
+        generation.current += 1;
+        inFlightRef.current = 0;
+        await load({ quiet: true });
+        if (!sameRoom()) return;
+        setDeciding(null);
+        if (!result.ok) setError(String(result.reason || '操作未完成，请刷新后重试'));
       }
 
       async function askSeat(item) {
@@ -1624,7 +1650,45 @@ window.__ModuleLoader__.load({
           : h(RichText, { key: i, text: seg.text }));
       };
 
-      const quoteExcerptOf = (item) => String(item.body ?? item.text ?? '').replace(/\s+/g, ' ').trim().slice(0, 80);
+      const quoteExcerptOf = (item) => String(item.body ?? item.title ?? item.text ?? '').replace(/\s+/g, ' ').trim().slice(0, 80);
+
+      function workCard(item) {
+        const receipt = item.kind === 'receipt';
+        const pending = item.state === 'pending';
+        const retry = item.state === 'open';
+        const status = { pending: '等你确认', declined: '已拒绝', open: '待派发', delegated: '已派发',
+          submitted: '待验收', rejected: '已打回', done: '已通过', cancelled: '已取消' }[item.state] ?? item.state;
+        const actionable = !receipt && (pending || retry);
+        const row = (label, text) => h('div', { style: { display: 'flex', alignItems: 'baseline', gap: 12 } },
+          h('span', { style: { color: T.text3, fontSize: 12, flexShrink: 0 } }, label),
+          h('span', { style: { whiteSpace: 'pre-wrap', minWidth: 0 } }, text));
+        const author = receipt ? nameOfSeat(item.seatId) : item.authorName;
+        return h('div', { 'data-mind-room-work': item.seq, style: {
+          maxWidth: 560, padding: '12px 14px', margin: '2px auto', background: T.layer1, borderRadius: 12,
+          border: '1px solid ' + (actionable ? T.brand : T.border), boxShadow: T.shadow, color: T.text,
+          display: 'flex', flexDirection: 'column', gap: 6, fontSize: 13, lineHeight: 1.55, overflowWrap: 'anywhere',
+        } },
+        h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', color: T.text2, fontSize: 12 } },
+          h('span', null, receipt ? author + ' · 第 ' + item.attempt + ' 次交付' : author + ' 提议'),
+          item.intentId ? h('span', { style: { color: T.text3 } }, '工单 ' + item.intentId) : null,
+          h('strong', { style: { marginLeft: 'auto', color: actionable ? T.brand : T.text2 } }, status)),
+        renderQuoteBlock(item.quote),
+        receipt ? renderSegments(item) : h('strong', { style: { fontSize: 14, whiteSpace: 'pre-wrap' } }, item.title),
+        receipt ? null : row('执行成员', item.displayName + ' · ' + item.seatId),
+        receipt ? null : row('改动范围', item.scope),
+        receipt ? null : row('验收条件', item.criteria),
+        actionable ? row('工作目录', view.workDirectory || '请先选择有工作目录的主会话') : null,
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginTop: 4 } },
+          h('button', { type: 'button', style: QUOTE_BTN_STYLE, 'data-mind-quote': item.seq,
+            onClick: () => setQuoteDraft({ seq: item.seq, authorName: author, excerpt: quoteExcerptOf(item) }) }, '引用'),
+          receipt ? h(CopyButton, { text: item.body ?? '' }) : null,
+          h('span', { style: { flex: 1 } }),
+          pending ? h(Button, { variant: 'ghost', size: 'sm', 'data-mind-work-dismiss': item.seq,
+            disabled: !canWrite || !!deciding, onClick: () => decideWork(item, false) }, '暂不执行') : null,
+          actionable ? h(Button, { variant: 'primary', size: 'sm', 'data-mind-work-confirm': item.seq,
+            disabled: !canWrite || !!deciding || projectEnded || !view.workDirectory, onClick: () => decideWork(item, true) },
+          deciding === item.proposalId ? '处理中…' : projectEnded ? '已结项' : retry ? '重派原工单' : '确认执行') : null));
+      }
 
       const renderItem = (item, index) => {
         const key = item.key ?? `${item.kind}-${item.seq ?? index}`;
@@ -1632,6 +1696,9 @@ window.__ModuleLoader__.load({
           key, 'data-seq': item.seq, 'data-mind-room-item': item.kind, listStyle: 'none', minWidth: 0,
         };
         const bubbleOutline = highlightSeq !== null && highlightSeq === item.seq ? `2px solid ${T.brand}` : undefined;
+        if (item.kind === 'proposal' || item.kind === 'receipt') {
+          return h('li', { ...liBase, style: { outline: bubbleOutline, borderRadius: 12 } }, workCard(item));
+        }
         if (item.kind === 'pending') {
           return h('li', { ...liBase, 'data-mind-pending-row': item.seatId, style: { marginTop: 2 } }, h(PendingBubble, { item, color: item.color || T.brand }));
         }
@@ -1740,8 +1807,8 @@ window.__ModuleLoader__.load({
       const narrowRoom = roomWidth < 840;
       const fq = memberFilter.trim().toLowerCase();
       const railMembers = fq
-        ? members.filter((m) => [m.displayName, m.postLabel, m.seatId].some((v) => String(v ?? '').toLowerCase().includes(fq)))
-        : members;
+        ? participants.filter((m) => [m.displayName, m.postLabel, m.seatId].some((v) => String(v ?? '').toLowerCase().includes(fq)))
+        : participants;
 
       const insertSnippetAtCaret = (before, after = '') => {
         if (!canWrite) return;
@@ -1897,13 +1964,13 @@ window.__ModuleLoader__.load({
           },
         }, orderedProjects.map((p) => h('option', { key: p.projectId, value: p.projectId }, `${p.projectId} · ${ROOM_PROJECT_STATE[p.state] ?? p.state}`)))),
       h('span', { style: { fontSize: 11.5, color: T.text3 } },
-        view?.messageCount != null ? `${members.length} 人 · ${view.messageCount} 条发言` : `${members.length} 人`),
+        view?.messageCount != null ? `${participants.length} 人 · ${view.messageCount} 条发言` : `${participants.length} 人`),
       h('div', { style: { marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' } },
         h('button', {
           type: 'button', 'data-mind-room-members-toggle': true, 'aria-pressed': memberRailOpen ? 'true' : 'false',
           onClick: () => setMemberRailOpen((v) => !v), title: memberRailOpen ? '收起右侧成员列表' : '展开成员列表',
           style: quietIconBtn(memberRailOpen),
-        }, h(Icon, { name: 'people', size: 13 }), `${members.length}`),
+        }, h(Icon, { name: 'people', size: 13 }), `${participants.length}`),
         h('button', {
           type: 'button', 'data-mind-room-settings-toggle': true, 'aria-expanded': settingsOpen ? 'true' : 'false',
           onClick: () => setSettingsOpen((v) => !v),
@@ -1989,11 +2056,11 @@ window.__ModuleLoader__.load({
       }, '×')) : null,
 
       h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', minWidth: 0, minHeight: 22 } },
-        members.some((m) => m.ready !== false) ? h('div', {
+        participants.some((m) => m.ready !== false) ? h('div', {
           'data-mind-at-chips': true, style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 4, minWidth: 0 },
         },
         h('span', { style: { fontSize: 11, color: T.text3, marginRight: 2 } }, '点名'),
-        members.filter((m) => m.ready !== false).map((m) => {
+        participants.filter((m) => m.ready !== false).map((m) => {
           const on = checkedSeatIds.includes(m.seatId);
           return h('button', {
             type: 'button', key: m.seatId, 'data-mind-at-chip': m.seatId, 'aria-pressed': on ? 'true' : 'false',
@@ -2005,7 +2072,7 @@ window.__ModuleLoader__.load({
               background: on ? T.brandSoft : T.layer1, color: on ? T.brand : T.text2,
               border: `1px solid ${on ? T.brand : T.border}`, opacity: canWrite ? 1 : 0.5,
             },
-          }, `@${m.displayName}`);
+          }, m === view.lead && m.displayName !== 'Lead' ? '@' + m.displayName + ' · Lead' : '@' + m.displayName);
         })) : null,
         h('button', {
           type: 'button', 'data-mind-insert-code': true, disabled: !canWrite, title: '在光标处插入代码块模板',
@@ -2050,12 +2117,14 @@ window.__ModuleLoader__.load({
         }, '仅记录'),
         h('span', { style: { fontSize: 11, color: T.text3, marginLeft: 'auto' } },
           readOnly ? translate('discussion.readOnly')
-            : checkedSeatIds.length > 0 ? '只叫勾选成员回应 · 正文 @ 也会识别'
+            : checkedSeatIds.length > 0 ? '只叫勾选成员回应 · 改文件前会请你确认'
               : 'Enter 发送 · Shift+Enter 换行 · @ 可点名')));
 
       const renderRailMember = (m) => {
-        const expanded = openMemberId === m.seatId;
-        const reasonsTitle = Array.isArray(m.reasons) && m.reasons.length ? m.reasons.join('；') : m.seatId;
+        const isLead = m === view.lead;
+        const expanded = isLead ? checkedSeatIds.includes(m.seatId) : openMemberId === m.seatId;
+        const reasonsTitle = isLead ? '点名主会话的 Lead。群里只使用公开发言和共享资料。'
+          : Array.isArray(m.reasons) && m.reasons.length ? m.reasons.join('；') : m.seatId;
         const dotColor = m.busy ? T.brand : m.enabled === false ? T.text3 : m.ready !== false ? T.success : T.warn;
         const nameRow = h('div', { style: { display: 'flex', alignItems: 'center', gap: 5, minWidth: 0 } },
           h('span', { style: { fontSize: 12.5, fontWeight: 600, color: T.text, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, m.displayName),
@@ -2064,7 +2133,7 @@ window.__ModuleLoader__.load({
             style: { width: 6, height: 6, borderRadius: 3, background: dotColor, display: 'inline-block', flex: '0 0 auto', marginLeft: 'auto' },
           }));
         const metaTags = h('div', { style: { display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap', fontSize: 10.5, lineHeight: '15px', color: T.text3 } },
-          m.postLabel ? h('span', null, m.postLabel) : null,
+          isLead ? h('span', { style: { color: T.brand } }, '主会话 · Lead') : m.postLabel ? h('span', null, m.postLabel) : null,
           m.isAdmin ? h('span', { style: { color: T.brand, fontWeight: 600 } }, '接话') : null,
           m.isOwner ? h('span', { style: { color: T.text2 } }, '负责人') : null,
           m.busy ? h('span', { style: { color: T.brand, fontWeight: 600 } }, '· 发言中') : null,
@@ -2075,9 +2144,11 @@ window.__ModuleLoader__.load({
           m.enabled === false ? h('span', { style: { color: T.text3 } }, '暂停') : null);
         return h('button', {
           type: 'button', key: m.seatId, 'data-mind-room-member': m.seatId,
-          'aria-expanded': expanded ? 'true' : 'false', title: reasonsTitle,
+          ...(isLead ? { 'aria-pressed': expanded ? 'true' : 'false', disabled: !canWrite } : { 'aria-expanded': expanded ? 'true' : 'false' }),
+          title: reasonsTitle,
           onClick: () => {
-            setOpenMemberId(expanded ? null : m.seatId);
+            if (isLead) setCheckedSeatIds(cur => expanded ? cur.filter(id => id !== m.seatId) : [...cur, m.seatId]);
+            else setOpenMemberId(expanded ? null : m.seatId);
             if (!expanded && narrowRoom) setMemberRailOpen(false);
           },
           style: {
@@ -2106,7 +2177,7 @@ window.__ModuleLoader__.load({
           padding: '10px 12px 6px', fontSize: 12, fontWeight: 600, color: T.text2, flexShrink: 0,
         },
       },
-      h('span', null, `群成员（${members.length}）`),
+      h('span', null, `群成员（${participants.length}）`),
       narrowRoom ? h('button', {
         type: 'button', 'aria-label': '收起成员栏', onClick: () => setMemberRailOpen(false),
         style: { ...QUOTE_BTN_STYLE, fontSize: 13 },
@@ -2126,7 +2197,7 @@ window.__ModuleLoader__.load({
         style: { flex: '1 1 auto', overflowY: 'auto', overscrollBehavior: 'contain', padding: '0 6px 10px', display: 'flex', flexDirection: 'column', gap: 2, minHeight: 0 },
       },
       railMembers.length === 0 ? h('div', { style: { padding: '14px 8px', fontSize: 11.5, color: T.text3, textAlign: 'center' } },
-        members.length === 0 ? '还没有席位成员' : '没有匹配的成员') : null,
+        participants.length === 0 ? '还没有席位成员' : '没有匹配的成员') : null,
       railMembers.map(renderRailMember))) : null;
 
       return h('div', {

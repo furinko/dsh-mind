@@ -366,7 +366,9 @@ test('生产入口：discussion 工具与 mind-discussion 命令共用房间操�
 
   const afterReply = await discussion.execute({ action: 'list', project_id: 'p' }, ROOT_LEAD);
   const seatItems = afterReply.items.filter((i) => i.kind === 'seat');
-  assert.deepEqual(seatItems.map((i) => [i.body, i.inReplyToSeq]), [['成员在群里的回复', 1]]);
+  assert.deepEqual(seatItems.map((i) => [i.seatId, i.body, i.inReplyToSeq]), [
+    [afterReply.lead.seatId, '工具发来的讨论', null], ['owner', '成员在群里的回复', 1],
+  ]);
 
   const child = { session: { id: 'child', header: { origin: 'subagent' } } };
   assert.equal((await discussion.execute({ action: 'post', project_id: 'p', body: '越权' }, { agent: child })).ok, false);

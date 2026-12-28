@@ -2,7 +2,7 @@
  * Project 群聊的共享操作门面：agent `discussion` 工具、认证看板动作路由与 `/mind-discussion` 兼容命令
  * 统一调用同一个 env.roomService（`src/room.js`），不另存第二套派单或回执逻辑。
  */
-import { callerIsRoot, callerSessionId } from './host/caller.js';
+import { callerIsRoot, callerSessionId, workDirectory } from './host/caller.js';
 
 function failure(action, projectId, reason, extra = {}) {
   return { ok: false, action, projectId: projectId || null, reason, ...extra };
@@ -26,7 +26,7 @@ function access(db, projectId, args2) {
     : { ok: false, reason: `授权失败：当前会话不是根 Lead，也没有绑定项目 ${projectId} 的活跃席位` };
 }
 
-const ACTIONS = ['list', 'post', 'reply', 'stop', 'settings', 'member'];
+const ACTIONS = ['list', 'post', 'reply', 'stop', 'settings', 'member', 'propose'];
 
 function compactPatch(obj) {
   const out = {};
@@ -34,7 +34,7 @@ function compactPatch(obj) {
   return out;
 }
 
-export async function executeDiscussion(db, input = {}, env = {}, args2 = {}) {
+export async function executeDiscussion(db, input = {}, env = {}, args2 = {}, { fromLead = false } = {}) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) {
     return failure('(空)', null, 'discussion 参数必须是 JSON 对象');
   }
@@ -46,14 +46,21 @@ export async function executeDiscussion(db, input = {}, env = {}, args2 = {}) {
     }
     const room = env?.roomService;
     if (!room) return failure(action, projectId, '群聊房间服务未挂载');
+    if (action === 'propose') return room.propose(projectId, input, callerSessionId(args2));
     const auth = access(db, projectId, args2);
     if (!auth.ok) return failure(action, projectId, auth.reason);
 
     if (action === 'list') {
       if (!project(db, projectId)) return failure(action, projectId, `项目 ${projectId || '(空)'} 不存在`);
-      const view = room.listView(projectId);
+      const view = room.listView(projectId, { sessionId: auth.sessionId, seq: input.seq });
       if (!view?.ok) return failure(action, projectId, view?.reason ?? '读取群聊失败');
-      return { ...view, entries: view.items };
+      if (input.limit != null && input.seq == null && !args2?.boardOwner) {
+        if (!Number.isSafeInteger(input.limit) || input.limit < 1 || input.limit > 200) return failure(action, projectId, 'limit 应为 1 到 200 的整数');
+        const items = view.items.filter(item => item.seq != null).slice(-input.limit);
+        return { ok: true, action, projectId, lastSeq: view.lastSeq, items };
+      }
+      return { ...view, entries: view.items,
+        ...(args2?.boardOwner === true ? { workDirectory: workDirectory(env, args2) } : {}) };
     }
 
     if (!auth.lead) {
@@ -64,19 +71,19 @@ export async function executeDiscussion(db, input = {}, env = {}, args2 = {}) {
       return room.postMessage(projectId, {
         body: input.body,
         client_id: input.client_id,
-        session_id: input.session_id ?? auth.sessionId,
+        session_id: auth.sessionId,
         seat_ids: input.seat_ids,
         silent: input.silent === true,
         reply_to_seq: input.reply_to_seq,
-      }, { sessionId: input.session_id ?? auth.sessionId, signal: args2?.signal });
+      }, { sessionId: auth.sessionId, signal: args2?.signal, boardOwner: args2?.boardOwner, fromLead });
     }
     if (action === 'reply') {
       return room.requestReply(projectId, {
         seq: input.seq,
         seat_id: input.seat_id,
         seat_ids: input.seat_ids,
-        session_id: input.session_id ?? auth.sessionId,
-      }, { sessionId: input.session_id ?? auth.sessionId, signal: args2?.signal });
+        session_id: auth.sessionId,
+      }, { sessionId: auth.sessionId, signal: args2?.signal, boardOwner: args2?.boardOwner });
     }
     if (action === 'stop') {
       return room.stop(projectId);

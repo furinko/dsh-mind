@@ -174,6 +174,9 @@ export function getGroupMember(db, projectId, seatId) {
   ).get(projectId, seatId));
 }
 
+// 项目群的 Lead 独立于任何一个根窗口。这个键只用于群内发言，不能绑定为工单席位。
+export const CHANNEL_LEAD = '__mind_lead__';
+
 export function getGroupMemberBySession(db, sessionId) {
   if (typeof sessionId !== 'string' || sessionId === '') return null;
   return toGroupMember(db.prepare(

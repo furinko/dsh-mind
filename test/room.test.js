@@ -94,8 +94,15 @@ test('parseMentions：中文别名后接汉字、带空格别名、英文边界�
   assert.deepEqual(r.unknown, ['Kimi2', '阿间']);
 });
 
-test('roomReadOnlyGuard 只放行五种只读/技能工具，拦截写与工单工具', () => {
+test('roomReadOnlyGuard 只放行只读工具、共享检索和提议，拦截写入、确认与工单', () => {
   const guard = roomReadOnlyGuard();
+  for (const [name, args] of [['discussion', { action: 'propose' }], ['recall', { query: 'x' }], ['document', { op: 'read' }]]) {
+    assert.equal(guard({ name, arguments: args }), undefined);
+  }
+  for (const [name, args] of [['discussion', { action: 'confirm' }], ['discussion', { action: 'post' }],
+    ['recall', { mode: 'continue' }], ['recall', { member: 'owner' }], ['document', { op: 'write' }]]) {
+    assert.equal(typeof guard({ name, arguments: args }), 'string');
+  }
   for (const name of ['read', 'read_image', 'glob', 'grep', 'skill']) {
     assert.equal(guard({ name, arguments: {} }), undefined, name);
   }
@@ -478,6 +485,43 @@ test('插件重载恢复：新实例内存为空也能按 DB session_id 认出�
     assert.equal(svc2.listView('p').items.filter((i) => i.kind === 'seat').length, 2);
     svc2.dispose();
   } finally { db.close(); }
+});
+
+test('Lead 或席位的旧会话不可恢复时只重建一次，保留原话、本人发言与待确认提议，超时不重发', async t => {
+  const db = openIndex(':memory:');
+  t.after(() => db.close());
+  setupProject(db);
+  const fb = fakeBridge();
+  let code = 'NOT_RESUMABLE';
+  fb.bridge.continueSession = async () => { throw Object.assign(new Error('fixture'), { code }); };
+  const svc = newSvc(db, fb);
+  t.after(() => svc.dispose());
+  for (const seat of ['__mind_lead__', 'b']) {
+    code = 'NOT_RESUMABLE';
+    const send = async body => {
+      await svc.postMessage('p', { body, seat_ids: [seat] }, { boardOwner: true });
+      await settleDispatch(svc, 'p');
+    };
+    await send('请检查保存按钮');
+    const prev = fb.calls.start.at(-1).childId;
+    const proposal = svc.propose('p', { seat_id: 'b', title: '检查保存交互', write_scope: 'save.js', criteria: '双击单发' }, prev);
+    assert.ok(proposal.ok, proposal.reason);
+    fb.emitEnd(prev, '上次我建议修复双击' + seat);
+    if (seat === '__mind_lead__') await svc.postMessage('p', { body: '主会话的公开补充', session_id: 'root', silent: true }, { fromLead: true });
+    await send('继续看看');
+    const next = fb.calls.start.at(-1);
+    assert.notEqual(next.childId, prev);
+    assert.ok(next.text.includes('上次我建议修复双击' + seat));
+    assert.match(next.text, /待确认.*检查保存交互/);
+    assert.ok(next.text.includes('主会话的公开补充'));
+    assert.ok(!fb.handlers().isManagedSession(prev));
+    assert.equal(svc.propose('p', {}, prev).ok, false);
+    fb.emitEnd(next.childId, '接着聊');
+    code = 'TIMEOUT';
+    await send('继续');
+    assert.equal(fb.calls.start.at(-1).childId, next.childId);
+  }
+  assert.equal(fb.calls.start.length, 4);
 });
 
 test('同一 eventSeq 的 turn/end 重放：不双写消息也不重复触发 @ 接力', async () => {

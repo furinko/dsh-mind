@@ -3,10 +3,11 @@
  *
  * 现行群聊（`room.js`）：`message` 行直接存发言正文（只有这一份），`author_name` 与 `meta` 存发言时展示快照；
  * `pass` 是「没有补充」灰字游标行（不进上下文），`event` 是轻量系统提示。
+ * proposal 是提议原文。decision 按提议序号唯一，含工单号为确认，无工单号为拒绝。
  * 历史 P9 行（`discussion/dispatch/receipt`）保持原语义可读：receipt 正文仍只从对应 attempt 的 `b_attempts` 投影，不存第二份。
  */
 
-export const DISCUSSION_KINDS = ['discussion', 'dispatch', 'receipt', 'message', 'pass', 'event'];
+export const DISCUSSION_KINDS = ['discussion', 'dispatch', 'receipt', 'message', 'pass', 'event', 'proposal', 'decision'];
 
 /** 投递成功但同步回执未带子会话 id 时的过程提示：不是错误，不作为红字展示。 */
 export const DISPATCH_PENDING_NOTE = '已派发；宿主未回传会话 id（子代理先绑定席位，之后按 seat 或 token 交卷）';
@@ -63,13 +64,16 @@ CREATE UNIQUE INDEX IF NOT EXISTS b_project_discussion_intent_attempt
 
 const ENTRY_SELECT = `
   SELECT d.project_id, d.seq, d.kind, d.body, d.actor_session_id, d.seat_id,
-         d.intent_id, d.in_reply_to_seq, d.attempt AS timeline_attempt, d.dedup_key, d.created_at,
+         COALESCE(d.intent_id, choice.intent_id) AS intent_id, choice.seq AS decision_seq,
+         d.in_reply_to_seq, d.attempt AS timeline_attempt, d.dedup_key, d.created_at,
          d.author_name, d.meta,
          i.state AS intent_state, i.last_error AS intent_last_error,
          a.result AS attempt_result, a.submitted_at AS attempt_submitted_at,
          a.verdict AS attempt_verdict, a.note AS attempt_note
     FROM b_project_discussion d
-    LEFT JOIN b_intents i ON i.id = d.intent_id
+    LEFT JOIN b_project_discussion choice ON d.kind='proposal' AND choice.kind='decision'
+      AND choice.project_id=d.project_id AND choice.dedup_key=CAST(d.seq AS TEXT)
+    LEFT JOIN b_intents i ON i.id = COALESCE(d.intent_id, choice.intent_id)
     LEFT JOIN b_attempts a ON a.intent_id = d.intent_id AND a.attempt = d.attempt
 `;
 
@@ -116,9 +120,10 @@ function toEntry(row) {
     // receipt 的状态跟着自己那次 attempt 的验收结论走，不被后续返工/验收串染。
     intentState: kind === 'receipt'
       ? (row.attempt_verdict ?? 'submitted')
+      : kind === 'proposal' && !row.intent_id ? (row.decision_seq ? 'declined' : 'pending')
       : (row.intent_state ?? null),
     // last_error 只可能属于「当前未化解投递/执行失败」：固定过程提示、receipt 和已交卷/已结任务一律不投。
-    intentLastError: kind === 'dispatch'
+    intentLastError: (kind === 'dispatch' || kind === 'proposal')
       && row.intent_last_error
       && row.intent_last_error !== DISPATCH_PENDING_NOTE
       && !['done', 'submitted', 'cancelled'].includes(row.intent_state)
@@ -135,6 +140,23 @@ function toEntry(row) {
 /** @returns {object|null} */
 export function readDiscussionEntry(db, projectId, seq) {
   return toEntry(db.prepare(`${ENTRY_SELECT} WHERE d.project_id = ? AND d.seq = ?`).get(projectId, seq));
+}
+
+/** 群列表一次取齐最近消息和仍需用户处理的旧卡。决策投影回原卡，不另占一个气泡。 */
+export function roomTimeline(db, projectId) {
+  return db.prepare(`WITH unresolved AS (
+    SELECT p.seq, p.in_reply_to_seq AS source FROM b_project_discussion p
+      LEFT JOIN b_project_discussion c ON c.project_id=p.project_id AND c.kind='decision' AND c.dedup_key=CAST(p.seq AS TEXT)
+      LEFT JOIN b_intents w ON w.id=c.intent_id
+      WHERE p.project_id=? AND p.kind='proposal' AND (c.seq IS NULL OR w.state='open')
+    )
+    ${ENTRY_SELECT}
+    WHERE d.project_id=? AND d.seq IN (
+      SELECT seq FROM (SELECT seq FROM b_project_discussion WHERE project_id=? AND kind<>'decision'
+        ORDER BY seq DESC LIMIT 200)
+      UNION ALL SELECT seq FROM unresolved
+      UNION ALL SELECT source FROM unresolved
+    ) ORDER BY d.seq`).all(projectId, projectId, projectId).map(toEntry);
 }
 
 /**
@@ -198,7 +220,7 @@ export function withDiscussionTx(db, fn) {
 }
 
 /**
- * submitIntent 的唯一讨论投影钩子。普通任务无 dispatch 链接时完全不动。
+ * submitIntent 的唯一讨论投影钩子。普通任务无 dispatch 或已确认提议时完全不动。
  * 同一 attempt 重放复用已有 receipt；新的真实 attempt 追加新 seq，after=旧seq 也能发现返工。
  */
 export function projectDiscussionReceipt(db, input = {}) {
@@ -208,7 +230,11 @@ export function projectDiscussionReceipt(db, input = {}) {
   const dispatch = db.prepare(`
     SELECT project_id, seat_id, in_reply_to_seq FROM b_project_discussion
     WHERE intent_id = ? AND kind = 'dispatch' AND attempt = ?
-  `).get(intentId, attempt);
+  `).get(intentId, attempt) ?? db.prepare(`
+    SELECT d.project_id, i.seat_id, d.in_reply_to_seq, 1 AS channel_work
+    FROM b_project_discussion d JOIN b_intents i ON i.id=d.intent_id AND i.project_id=d.project_id
+    WHERE d.intent_id=? AND d.kind='decision' AND d.attempt=0
+  `).get(intentId);
   if (!dispatch) return null;
   const existing = db.prepare(`
     SELECT seq FROM b_project_discussion WHERE intent_id = ? AND kind = 'receipt' AND attempt = ?
@@ -219,6 +245,7 @@ export function projectDiscussionReceipt(db, input = {}) {
     kind: 'receipt',
     body: null,
     seatId: dispatch.seat_id,
+    meta: dispatch.channel_work ? { channelWork: true } : null,
     intentId,
     inReplyToSeq: dispatch.in_reply_to_seq,
     attempt,

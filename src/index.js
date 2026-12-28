@@ -217,7 +217,7 @@ function viewerOf(db, args2, args = {}, { continuation = false, memoryOnly = fal
  * 单独一个工具而不是塞进 `remember`：文档和断言是两种东西，
  * 塞进去会让"写一条记忆"和"存一篇文档"共用一套参数，两边都别扭。
  */
-function documentTool(db, tracker) {
+function documentTool(db, tracker, env) {
   return {
     name: 'document',
     description: '文档层：整篇 PRD / 方案 / 会议纪要。op=write 写入或覆盖（同 scope 同名是覆盖，不堆副本）；'
@@ -239,7 +239,9 @@ function documentTool(db, tracker) {
     },
     output: out({ type: 'object' }),
     async execute(args, args2) {
-      const viewer = viewerOf(db, args2);
+      const shared = env.roomService?.sharedViewer(callerSessionId(args2));
+      if (shared && !['read', 'search'].includes(args.op)) return { ok: false, reason: '群聊只可查看共享文档' };
+      const viewer = shared ?? viewerOf(db, args2);
       if (viewer.error) return { ok: false, reason: viewer.error };
       try {
         if (args.op === 'write') {
@@ -513,7 +515,8 @@ function memoryTools(db, env, collaboration) {
         if (args.need === false) {
           return { ok: true, skipped: true, reason: args.reason ?? '当前问题不需要历史记忆' };
         }
-        const viewer = viewerOf(db, args2, args, { continuation: args.mode === 'continue', memoryOnly: !collaboration });
+        const viewer = env.roomService?.sharedViewer(callerSessionId(args2), args)
+          ?? viewerOf(db, args2, args, { continuation: args.mode === 'continue', memoryOnly: !collaboration });
         if (viewer.error) return { ok: false, reason: viewer.error };
         if (args.cross_seat) {
           if (!viewer.actor?.lead) return { ok: false, reason: '只有根 Lead 可用 cross_seat' };
@@ -757,17 +760,22 @@ function collaborationTools(db, indexPath, env, host, commissions) {
       description: '项目群聊房间：list 读取房间视图（消息、成员花名册、在途发言占位、房间设置）；'
         + 'post 由根 Lead/当前用户在群里发一条消息（可选 seat_ids 点名席位、silent=true 仅记录不叫人、reply_to_seq 引用某条消息；'
         + '不点名时正文 @名字 或默认接话人接话，AI 可在回复里用 @名字 有限接力，成员发言由系统从回合结束自动写回，无需也不许手工调 intent submit 交回群发言）；'
-        + 'reply 不另发用户正文，直接请指定席位回应已有消息 #seq；stop 停止当前讨论队列；settings/member 改房间或成员偏好。',
+        + 'reply 请指定席位回应已有消息 #seq；stop 停止当前讨论队列；settings/member 改偏好。'
+        + 'propose 仅供当前群聊发言成员提出任务，需 seat_id、title、write_scope、criteria。须由用户在群里点确认才能执行，文字回复不算确认。',
       parameters: {
         type: 'object',
         properties: {
-          action: { type: 'string', enum: ['list', 'post', 'reply', 'stop', 'settings', 'member'] },
+          action: { type: 'string', enum: ['list', 'post', 'reply', 'stop', 'settings', 'member', 'propose'] },
+          title: { type: 'string', description: '提议要做的事' },
+          write_scope: { type: 'string', description: '允许改动的具体文件或目录和边界' },
+          criteria: { type: 'string', description: '可验证的完成条件' },
           project_id: { type: 'string' },
           body: { type: 'string', description: 'post 用：群消息正文' },
           client_id: { type: 'string', description: 'post 可选用：幂等键，防同一条草稿重复提交' },
           silent: { type: 'boolean', description: 'post 可选：true 时只发进群里留记录，不叫成员回应' },
           reply_to_seq: { type: 'number', description: 'post 可选：引用的消息 seq' },
-          seq: { type: 'number', description: 'reply 用：请成员回应哪一条已有消息的 seq' },
+          seq: { type: 'number', description: 'reply 指定消息，list 可按编号精读一条消息及其直接引用' },
+          limit: { type: 'number', description: 'list 仅取最近几条群记录，取值 1 到 200' },
           seat_id: { type: 'string', description: 'reply/member 用：单个本项目席位 id' },
           seat_ids: {
             type: 'array', items: { type: 'string' },
@@ -783,13 +791,14 @@ function collaborationTools(db, indexPath, env, host, commissions) {
           ok: { type: 'boolean' }, action: { type: 'string' },
           projectId: { oneOf: [{ type: 'string' }, { type: 'null' }] },
           entries: { type: 'array' }, items: { type: 'array' },
+          seq: { type: 'number' }, state: { type: 'string' }, proposalId: { type: 'string' }, created: { type: 'boolean' },
           lastSeq: { type: 'number' }, messageCount: { type: 'number' },
           entry: { oneOf: [{ type: 'object' }, { type: 'null' }] }, reason: { type: 'string' },
           seatIds: { type: 'array' },
         },
       }),
       async execute(args = {}, args2) {
-        return executeDiscussion(db, args, env, args2);
+        return executeDiscussion(db, args, env, args2, { fromLead: callerIsRoot(args2) });
       },
     },
 
@@ -1501,6 +1510,7 @@ function registerMind(host, db, indexPath, embeddingScheduler, mode, signal, lif
       deps: {
         postNameFor,
         personaSettings,
+        getLeadModelInfo,
         seatReadyError: async (projectId, seatIds, exec) => {
           const rootAgent = groupBridge.rootAgent(exec?.sessionId) ?? groupBridge.pickIdleRootAgent();
           if (!rootAgent) return '当前没有在线根会话可用于核验席位技能';
@@ -1526,7 +1536,7 @@ function registerMind(host, db, indexPath, embeddingScheduler, mode, signal, lif
   // promote 必须留给子代理：not_applicable（未绑席位不可调）、post 升级与 project 升级都依赖成员/owner 席位身份。
   host.registerTools([
     ...memoryTools(db, env, collaboration),
-    documentTool(db, docTracker),
+    documentTool(db, docTracker, env),
     ...(collaboration ? collaborationTools(db, indexPath, env, host, commissions) : []),
   ], { rootOnly: ['work_plan', 'report', 'skill_mine'] });
   const refreshPosts = collaboration ? registerCollaboration(host, db, env) : null;
@@ -1614,6 +1624,7 @@ function registerMind(host, db, indexPath, embeddingScheduler, mode, signal, lif
         try {
           const live = collaboration && host.hasSkills();
           const isRoot = callerIsRoot(context);
+          if (roomService?.sharedViewer(sessionId)) return '项目群发言。只能使用本群上下文、项目及组织共享资料，无需绑定执行席位。';
           const projectHint = projectOfCwd(callerCwd(context));
           let docNotice = '';
           if (sessionId) {
@@ -1624,12 +1635,13 @@ function registerMind(host, db, indexPath, embeddingScheduler, mode, signal, lif
               docNotice = notice.text;
             } catch { docNotice = ''; }
           }
-          return sessionBlock(db, {
+          const block = sessionBlock(db, {
             memoryOnly: !collaboration, hasSkills: live, sessionId, isRoot, projectHint,
             query: lastUserText.get(sessionId), docCandidateNotice: docNotice,
             results: collaboration && requiresSkillScope(env, context) ? catalogSkillResults(env, context, skillEpoch(db)) : undefined,
             isSessionLive: (id) => host.isSessionLive(id),
           });
+          return block + (isRoot && roomService ? roomService.leadHint(sessionId, projectHint) : '');
         } catch (e) {
           return `⚠️ 目录层暂不可用：${e?.message ?? e}`;
         }
@@ -1651,6 +1663,7 @@ function registerMind(host, db, indexPath, embeddingScheduler, mode, signal, lif
       interpolate: false,
       text: (context) => {
         if (!collaboration) return MEMORY_HINT;
+        if (roomService?.sharedViewer(callerSessionId(context))) return '';
         return !context?.agent || callerIsRoot(context) ? EXTRACT_HINT : SUBAGENT_EXTRACT_HINT;
       },
     },

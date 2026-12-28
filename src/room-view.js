@@ -29,7 +29,7 @@ function quoteFor(bySeq, anchor) {
   return {
     seq: Number(target.seq),
     authorName: target.authorName || target.seatId || (target.kind === 'discussion' ? '你' : null),
-    excerpt: String(target.body ?? '').replace(/\s+/g, ' ').slice(0, 80),
+    excerpt: String(target.body || target.meta?.title || '').replace(/\s+/g, ' ').slice(0, 80),
   };
 }
 
@@ -82,6 +82,20 @@ export function buildRoomView({
         quote: quoteFor(bySeq, e.inReplyToSeq ?? null),
         inReplyToSeq: e.inReplyToSeq ?? null,
         createdAt,
+      });
+    } else if (e.kind === 'proposal') {
+      const { id, title, scope, criteria, displayName } = e.meta;
+      items.push({
+        key: `m-${seq}`, kind: 'proposal', seq, createdAt, seatId: e.seatId, authorName: e.authorName,
+        proposalId: id, title, scope, criteria, displayName, intentId: e.intentId,
+        state: e.intentState,
+        inReplyToSeq: e.inReplyToSeq, quote: quoteFor(bySeq, e.inReplyToSeq),
+      });
+    } else if (e.kind === 'receipt' && e.meta?.channelWork) {
+      items.push({
+        key: `m-${seq}`, kind: 'receipt', seq, createdAt, seatId: e.seatId, intentId: e.intentId,
+        attempt: e.attempt, state: e.intentState, body: e.body, segments: splitContentSegments(e.body),
+        inReplyToSeq: e.inReplyToSeq, quote: quoteFor(bySeq, e.inReplyToSeq),
       });
     } else if (e.kind === 'pass') {
       items.push({

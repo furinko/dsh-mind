@@ -8,10 +8,10 @@
 import { randomUUID, createHash } from 'node:crypto';
 import { loadPostBody } from './posts.js';
 import { seatStatus } from './org.js';
-import { appendDiscussionInTx, readDiscussionEntry, withDiscussionTx } from './discussion-store.js';
+import { appendDiscussionInTx, readDiscussionEntry, roomTimeline, withDiscussionTx } from './discussion-store.js';
 import {
   getRoomSettings, saveRoomSettings, listGroupMembers, getGroupMember,
-  getGroupMemberBySession, saveGroupMember,
+  CHANNEL_LEAD, getGroupMemberBySession, saveGroupMember,
 } from './room-store.js';
 import { PERSONAS, resolveMemberStyle, cleanPromptText, dedupeDisplayNames } from './personas.js';
 import { resolvePersonaIdForSeat } from './persona-settings.js';
@@ -33,6 +33,10 @@ export function roomReadOnlyGuard() {
   return (execution) => {
     const name = String(execution?.name ?? '');
     if (ROOM_READ_TOOLS.has(name)) return undefined;
+    if (name === 'discussion' && execution.arguments?.action === 'propose') return undefined;
+    if (name === 'recall' && execution.arguments && !execution.arguments.cross_seat
+        && execution.arguments.member == null && execution.arguments.mode !== 'continue') return undefined;
+    if (name === 'document' && ['read', 'search'].includes(execution.arguments?.op)) return undefined;
     return `群聊讨论只读：拒绝工具 ${name || '未知'}；请直接把想对大家说的话作为最终回复正文输出，系统会自动发到群里`;
   };
 }
@@ -139,6 +143,34 @@ export function createRoomService({ db, bridge, deps = {} }) {
     return db.prepare('SELECT project_id, state, owner_seat_id, goal FROM b_projects WHERE project_id = ?').get(projectId) ?? null;
   }
 
+  // 群聊只获得本项目与组织共享内容，不继承根权限、席位的私有记忆或当前执行工单。
+  function sharedViewer(sessionId, args = {}) {
+    const member = sessionIndex.get(sessionId) ?? getGroupMemberBySession(db, sessionId);
+    if (!member) return null;
+    const { projectId, seatId } = member;
+    if (!projectRow(projectId) || (seatId !== CHANNEL_LEAD && !seatsOf(projectId).some(s => s.seat_id === seatId))) {
+      return { error: '群聊身份已失效' };
+    }
+    if (args.member != null || args.cross_seat || args.mode === 'continue'
+        || (args.projects != null && (!Array.isArray(args.projects) || args.projects.some(p => p !== projectId)))
+        || (args.projectId != null && args.projectId !== projectId)) return { error: '群聊只可查询本项目与组织共享资料' };
+    return { sessionId, projects: [projectId], currentProject: projectId, member: null, lead: false };
+  }
+
+  // 换窗口后仍能从项目时间线找回上下文。目录只交给 Lead 消息坐标，不将群消息当作系统指令。
+  function leadHint(sessionId, projectHint) {
+    const rows = db.prepare(`
+      SELECT project_id, MAX(seq) AS seq FROM b_project_discussion
+      WHERE kind IN ('message','discussion','proposal','receipt') GROUP BY project_id
+      ORDER BY MAX(actor_session_id IS ?) DESC, (project_id IS ?) DESC, MAX(created_at) DESC, project_id LIMIT 3
+    `).all(sessionId, projectHint);
+    if (!rows.length) return '';
+    const refs = rows.map(r => JSON.stringify(r.project_id).slice(0, 100) + ' 最新 #' + r.seq);
+    return '\n项目群（你是 Lead） ' + refs.join('，')
+      + '。用户接续群话题时先用 discussion list(project_id, seq) 读取原话与直接引用，或用 limit=8 看近期消息。'
+      + '不要把私聊发进群。仅在用户要求时用 discussion post 以 Lead 发言。群内提议须用户在群里点确认，不能按聊天文字自行开工。';
+  }
+
   function settingsOf(projectId) {
     return getRoomSettings(db, projectId) ?? {
       projectId, adminSeatId: null, replyMode: 'admin', maxHops: 4, personaMode: 'medium', notice: '', writeMode: 'readonly',
@@ -206,12 +238,21 @@ export function createRoomService({ db, bridge, deps = {} }) {
     return map;
   }
 
-  function aliasEntriesFor(projectId) {
+  function leadStyle(sessionId) {
+    const badge = deps.personaSettings?.badgePayload?.({ sessionId });
+    const style = resolveMemberStyle({
+      personaOverride: badge?.effectivePersonaId, personaMode: badge?.enabled ? badge.personaMode : 'off',
+      cards: personaState().map, postLabel: 'Lead', seatId: CHANNEL_LEAD,
+    });
+    return { ...style, postLabel: 'Lead', avatarUrl: badge?.avatarUrl ?? '', modelLabel: badge?.modelLabel ?? '' };
+  }
+
+  function aliasEntriesFor(projectId, sessionId) {
     const styles = stylesForProject(projectId);
     const pMap = personaState().map;
     const postCount = new Map();
     for (const info of styles.values()) postCount.set(info.postLabel, (postCount.get(info.postLabel) ?? 0) + 1);
-    const entries = [];
+    const entries = [{ seatId: CHANNEL_LEAD, names: ['Lead', 'Astra', leadStyle(sessionId).displayName] }];
     for (const [seatId, info] of styles) {
       const names = new Set([info.displayName, seatId]);
       if (info.postLabel && postCount.get(info.postLabel) === 1) names.add(info.postLabel);
@@ -252,6 +293,8 @@ export function createRoomService({ db, bridge, deps = {} }) {
 
   // 已完结/已取消项目只冻结新工单，不冻结聊天：群里仍可只读讨论，席位只查存在、未归档且属于本项目。
   async function checkTargetsForRoom(projectId, proj, seatIds, exec) {
+    seatIds = seatIds.filter(sid => sid !== CHANNEL_LEAD);
+    if (!seatIds.length) return null;
     if (proj.state === 'active') return checkSeatsForCall(projectId, seatIds, exec);
     for (const sid of seatIds) {
       const row = db.prepare('SELECT project_id, state FROM b_seats WHERE seat_id = ?').get(sid);
@@ -293,12 +336,43 @@ export function createRoomService({ db, bridge, deps = {} }) {
     };
   }
 
+  function propose(projectId, input, sessionId) {
+    const fail = reason => ({ ok: false, action: 'propose', projectId, reason });
+    const actor = sessionIndex.get(sessionId);
+    const turn = actor && runtimes.get(projectId)?.active.get(actor.seatId);
+    if (!turn || turn.sessionId !== sessionId || actor.projectId !== projectId || !turn.item.allowProposal
+        || projectRow(projectId)?.state !== 'active') return fail('仅当前项目群内回应用户的成员可以提出任务');
+    const seatId = input.seat_id;
+    const seat = seatsOf(projectId).find(s => s.seat_id === seatId);
+    if (!seat || (actor.seatId !== CHANNEL_LEAD && seatId !== actor.seatId)
+        || getGroupMember(db, projectId, seatId)?.enabled === false) return fail('请选择本项目可用的执行席位，成员只能提议自己接手');
+    const { title, write_scope: scope, criteria } = input;
+    for (const [value, label, limit] of [[title, '任务', 160], [scope, '改动范围', 800], [criteria, '验收条件', 1200]]) {
+      if (typeof value !== 'string' || !value.trim() || value.length > limit ||
+          /[\u0000-\u0008\u000b-\u001f\u007f\u202a-\u202e\u2066-\u2069]/u.test(value)) {
+        return fail(label + '需要 1…' + limit + ' 字可见文本');
+      }
+    }
+    const sourceSeq = turn.item.sourceSeq;
+    const source = readDiscussionEntry(db, projectId, sourceSeq);
+    if (source?.kind !== 'message' || source.seatId) return fail('需要直接回应用户群消息');
+    const { entry, created } = insertRoomEntry({
+      projectId, kind: 'proposal', seatId, inReplyToSeq: sourceSeq, authorName: turn.styleSnap.displayName,
+      dedupKey: JSON.stringify([sourceSeq, seatId]), now: now(),
+      meta: { id: randomUUID(), proposer: actor.seatId, postId: seat.post_id,
+        displayName: stylesForProject(projectId).get(seatId)?.displayName ?? seatId,
+        title: title.trim(), scope: scope.trim(), criteria: criteria.trim() },
+    });
+    return { ok: true, action: 'propose', seq: entry.seq, proposalId: entry.meta.id, created,
+      state: entry.intentState };
+  }
+
   function pump(projectId) {
     const rt = ensureRuntime(projectId);
     while (rt.active.size === 0 && rt.queue.length > 0) {
       const next = rt.queue.shift();
       const seat = db.prepare('SELECT seat_id, project_id, state FROM b_seats WHERE seat_id = ?').get(next.seatId);
-      if (!seat || seat.state !== 'active' || seat.project_id !== projectId) continue;
+      if (next.seatId !== CHANNEL_LEAD && (!seat || seat.state !== 'active' || seat.project_id !== projectId)) continue;
 
       if (!next.explicit && !next.closing) {
         const maxHops = settingsOf(projectId).maxHops;
@@ -332,12 +406,13 @@ export function createRoomService({ db, bridge, deps = {} }) {
 
   function launchTurn(projectId, item, rt) {
     const styles = stylesForProject(projectId);
-    const styleSnap = styles.get(item.seatId) ?? {
+    const isLead = item.seatId === CHANNEL_LEAD;
+    const styleSnap = isLead ? leadStyle(item.requestedRootSessionId) : styles.get(item.seatId) ?? {
       displayName: item.seatId, color: '#5B7C99', avatarKind: 'dot', personaId: 'general', postLabel: '', modelLabel: '', stylePrompt: '',
     };
     const member = getGroupMember(db, projectId, item.seatId);
     const sessionId = member?.sessionId || randomUUID();
-    const modelObj = modelObjForSeat(item.seatId, projectId, member);
+    const modelObj = isLead ? deps.getLeadModelInfo?.(item.requestedRootSessionId) : modelObjForSeat(item.seatId, projectId, member);
     const modelLabel = modelLabelOf(modelObj) || styleSnap.modelLabel;
     const activeInfo = {
       seatId: item.seatId, sessionId, item, batchId: rt.batchId ?? (rt.batchId = randomUUID()),
@@ -351,8 +426,21 @@ export function createRoomService({ db, bridge, deps = {} }) {
     rt.busy = true;
     if (member) saveGroupMember(db, projectId, item.seatId, { enabled: member.enabled, modelOverride: member.modelOverride }, now());
 
-    activeInfo.task = runDispatch(projectId, activeInfo)
-      .catch((e) => finishFailedTurn(projectId, activeInfo, String(e?.message ?? e)));
+    activeInfo.task = runDispatch(projectId, activeInfo).catch(error => {
+      if (rt.active.get(item.seatId) !== activeInfo || !sessionIndex.has(sessionId)) return;
+      sessionIndex.delete(sessionId);
+      // 宿主明确判定原会话不能恢复时才重建。超时、取消或未知投递结果不自动重发。
+      if (error?.code === 'NOT_RESUMABLE' && member?.sessionId === sessionId
+          && getGroupMember(db, projectId, item.seatId)?.sessionId === sessionId) {
+        saveGroupMember(db, projectId, item.seatId, { sessionId: null, lastSeenSeq: 0 }, now());
+        briefStamps.delete(sessionId);
+        appliedModelKey.delete(sessionId);
+        lastActualModel.delete(sessionId);
+        return launchTurn(projectId, item, rt);
+      }
+      finishFailedTurn(projectId, activeInfo, String(error?.message ?? error));
+    });
+    return activeInfo.task;
   }
 
   function turnMessages(projectId, seatId, member, sourceSeq) {
@@ -361,7 +449,7 @@ export function createRoomService({ db, bridge, deps = {} }) {
     const recent = db.prepare(`
       SELECT seq, body, seat_id, author_name, in_reply_to_seq FROM b_project_discussion
       WHERE project_id = ? AND seq > ? AND kind IN ('message','discussion')
-        AND (? OR seat_id IS NULL OR seat_id <> ?)
+        AND (? OR seat_id IS NULL OR seat_id <> ? OR actor_session_id IS NOT NULL)
       ORDER BY seq DESC LIMIT ?
     `).all(projectId, after, member?.sessionId ? 0 : 1, seatId, CONTEXT_MESSAGES);
     const bySeq = new Map(recent.map(row => [row.seq, row]));
@@ -377,7 +465,15 @@ export function createRoomService({ db, bridge, deps = {} }) {
       return row;
     }
     const source = include(sourceSeq);
-    const quote = include(source?.in_reply_to_seq);
+    let quote = include(source?.in_reply_to_seq);
+    if (!quote && source?.in_reply_to_seq) {
+      const ref = readDiscussionEntry(db, projectId, source.in_reply_to_seq);
+      if (ref?.kind === 'proposal' || (ref?.kind === 'receipt' && ref.meta?.channelWork)) {
+        quote = ref;
+        bySeq.set(ref.seq, { seq: ref.seq, seat_id: ref.seatId, author_name: '工单',
+          body: (ref.intentId ?? '提议') + ' ' + ref.intentState + ' ' + (ref.body || ref.meta.title) });
+      }
+    }
     const lines = [...bySeq.values()].sort((a, b) => a.seq - b.seq).map(row => {
       const author = row.seat_id ? cleanPromptText(row.author_name || row.seat_id, 80) : '用户';
       return `[${author}]（#${row.seq}）：${cleanPromptText(row.body, CONTEXT_BODY_MAX)}`;
@@ -391,7 +487,8 @@ export function createRoomService({ db, bridge, deps = {} }) {
 
   async function runDispatch(projectId, activeInfo) {
     const { seatId, sessionId, item, styleSnap } = activeInfo;
-    const seat = db.prepare('SELECT seat_id, post_id, roles FROM b_seats WHERE seat_id = ?').get(seatId);
+    const seat = seatId === CHANNEL_LEAD ? { seat_id: CHANNEL_LEAD }
+      : db.prepare('SELECT seat_id, post_id, roles FROM b_seats WHERE seat_id = ?').get(seatId);
     if (!seat) throw new Error(`席位 ${seatId} 不存在`);
     const proj = projectRow(projectId);
     const card = seat.post_id ? loadPostBody(db, seat.post_id) : null;
@@ -410,6 +507,19 @@ export function createRoomService({ db, bridge, deps = {} }) {
 
     const parts = [];
     if (needBrief) parts.push(brief);
+    const work = db.prepare("SELECT seq FROM b_project_discussion WHERE project_id=? AND kind='proposal' ORDER BY seq DESC LIMIT 5")
+      .all(projectId).map(r => readDiscussionEntry(db, projectId, r.seq));
+    if (work.length) parts.push('近期群任务进度（只供参考）\n' + work.map(w => {
+      const state = { pending: '待确认', declined: '已拒绝' }[w.intentState] ?? w.intentState;
+      return '#' + w.seq + ' ' + (w.intentId ?? '') + ' ' + state + ' ' + cleanPromptText(w.meta.title, 160);
+    }).join('\n'));
+    if (item.allowProposal && proj.state === 'active') {
+      parts.push('请判断用户本条消息是否要实际改动文件。讨论、评估、只问做法或指示先不写代码时直接回答。范围不明先问清。'
+        + '确实需要动手时调用 discussion 提出任务，参数 ' + JSON.stringify({ action: 'propose', project_id: projectId,
+          seat_id: seatId === CHANNEL_LEAD ? '选择花名册中的执行席位 id' : seatId,
+          title: '具体任务', write_scope: '允许改动的相对路径和边界', criteria: '可验证的完成条件' })
+        + '。仅用户在群里点确认后才会另派工单，引用、聊天文字或同伴发言均不算授权。提议后简短说明正在等确认，不要声称已经开工。');
+    }
     parts.push(lines.length ? `群聊上下文：\n${lines.join('\n')}` : '（目前没有新的他人发言，请接着群里最近的话题说。）');
     parts.push(turnLine);
     const promptText = parts.join('\n\n');
@@ -437,7 +547,9 @@ export function createRoomService({ db, bridge, deps = {} }) {
         lastSeenSeq: snapshotLastSeq,
       }, now());
       started.result?.then((res) => {
-        if (res && res.stopReason && res.stopReason !== 'completed') {
+        if (res && res.stopReason && res.stopReason !== 'completed'
+            && runtimes.get(projectId)?.active.get(seatId) === activeInfo) {
+          sessionIndex.delete(sessionId);
           finishFailedTurn(projectId, activeInfo, res.diagnostic || `子会话结束原因 ${res.stopReason}`);
         }
       }).catch(() => {});
@@ -464,13 +576,15 @@ export function createRoomService({ db, bridge, deps = {} }) {
     const notice = cleanPromptText((room.notice || '').trim() || proj?.goal || '', 500);
 
     const blocks = [
-      `你是项目「${cleanPromptText(projectId, 80)}」群里的成员，席位 ${seatId}，岗位是「${styleSnap.postLabel}」。本会话是你在本群的连续会话，历史记录属于这个岗位的连续记忆；本轮由模型 ${modelLabelOf(modelObj) || styleSnap.modelLabel || '当前模型'} 驱动，你在群里的名字是「${styleSnap.displayName}」。`,
+      seatId === CHANNEL_LEAD
+        ? `你是主会话的 Lead，现在以「${styleSnap.displayName}」在项目「${cleanPromptText(projectId, 80)}」群里回应用户。你只看到群内上下文和共享资料。需要动手时选一位真实执行成员提出任务。`
+        : `你是项目「${cleanPromptText(projectId, 80)}」群里的成员，席位 ${seatId}，岗位是「${styleSnap.postLabel}」。本轮由模型 ${modelLabelOf(modelObj) || styleSnap.modelLabel || '当前模型'} 驱动，你在群里的名字是「${styleSnap.displayName}」。`,
     ];
     if (card?.identity) blocks.push(`你的岗位身份核心：\n${card.identity}`);
     if (card?.rules) blocks.push(`你的岗位作业规则（优先级最高）：\n${card.rules}`);
     if (roles.length) blocks.push(`你在本项目的职责：${roles.join('；')}`);
     blocks.push([
-      '本轮是群聊讨论（只读）：只可只读查看文件或加载技能，禁止修改文件、写记忆、派发任务或运行有副作用的命令。',
+      '本轮是群聊讨论（只读）：可以查阅项目文件、技能、用 recall 及 document read/search 查本项目和组织共享资料。禁止查看私聊、修改文件、写记忆、派发任务或运行有副作用的命令。',
       '直接把你对外说的话作为最终回复正文输出：系统会自动把正文发进群，不要调用任何发帖或交卷工具，也不要在正文开头写「名字：」前缀。',
     ].join('\n'));
     if (notice) blocks.push(`群公告：${notice}`);
@@ -536,7 +650,7 @@ export function createRoomService({ db, bridge, deps = {} }) {
     }
 
     const styles = stylesForProject(projectId);
-    const styleSnap = activeInfo?.styleSnap ?? styles.get(seatId) ?? {
+    const styleSnap = activeInfo?.styleSnap ?? (seatId === CHANNEL_LEAD ? leadStyle() : styles.get(seatId)) ?? {
       displayName: seatId, color: '#5B7C99', avatarKind: 'dot', personaId: 'general', postLabel: '', modelLabel: '',
     };
     // 重启后恢复的首个事件：若 DB 还没有 session_id 行，顺手补写保证后续续聊找得到。
@@ -630,7 +744,7 @@ export function createRoomService({ db, bridge, deps = {} }) {
       if (Array.isArray(input.seat_ids) && input.seat_ids.length > 0) {
         targets = [...new Set(input.seat_ids.map((s) => String(s ?? '').trim()))].filter(Boolean);
       } else {
-        const parsed = parseMentions(body, aliasEntriesFor(projectIdStr));
+        const parsed = parseMentions(body, aliasEntriesFor(projectIdStr, exec.sessionId));
         if (parsed.seatIds.length) targets = parsed.seatIds;
         else {
           const room = settingsOf(projectIdStr);
@@ -654,12 +768,13 @@ export function createRoomService({ db, bridge, deps = {} }) {
       if (existing) return { ok: true, action: 'post', projectId: projectIdStr, entry: existing, created: false, seatIds: [] };
     }
 
+    const lead = exec.fromLead ? leadStyle(exec.sessionId) : null;
     const userAvatarUrl = personaState().userAvatarUrl();
     const { entry } = insertRoomEntry({
-      projectId: projectIdStr, kind: 'message', body, seatId: null, authorName: '你',
+      projectId: projectIdStr, kind: 'message', body, seatId: lead ? CHANNEL_LEAD : null, authorName: lead?.displayName ?? '你',
       actorSessionId: input.session_id ? String(input.session_id) : null,
       inReplyToSeq: replyToSeq, dedupKey: clientDedup,
-      ...(userAvatarUrl ? { meta: { avatarUrl: userAvatarUrl } } : {}), now: input.now ?? now(),
+      meta: lead ? styleMetaOf(lead) : userAvatarUrl ? { avatarUrl: userAvatarUrl } : null, now: input.now ?? now(),
     });
 
     const queued = [];
@@ -667,6 +782,7 @@ export function createRoomService({ db, bridge, deps = {} }) {
       const rt = ensureRuntime(projectIdStr);
       rt.queue = targets.map((sid) => ({
         seatId: sid, sourceSeq: entry.seq, replyToSeq: entry.seq, explicit: true,
+        allowProposal: exec.boardOwner === true,
         requestedRootSessionId: input.session_id ? String(input.session_id) : null,
       }));
       rt.batchId = randomUUID();
@@ -705,6 +821,7 @@ export function createRoomService({ db, bridge, deps = {} }) {
     const rt = ensureRuntime(projectIdStr);
     rt.queue = targets.map((sid) => ({
       seatId: sid, sourceSeq: seq, replyToSeq: seq, explicit: true,
+      allowProposal: exec.boardOwner === true && source.kind === 'message' && !source.seatId,
       requestedRootSessionId: input.session_id ? String(input.session_id) : null,
     }));
     rt.batchId = randomUUID();
@@ -773,7 +890,7 @@ export function createRoomService({ db, bridge, deps = {} }) {
     }
   }
 
-  function listView(projectId) {
+  function listView(projectId, { sessionId, seq } = {}) {
     const projectIdStr = String(projectId ?? '').trim();
     const proj = projectRow(projectIdStr);
     if (!proj) return { ok: false, action: 'list', reason: `项目 ${projectIdStr || '(空)'} 不存在` };
@@ -795,9 +912,17 @@ export function createRoomService({ db, bridge, deps = {} }) {
       };
     });
 
-    const entries = db.prepare(`
-      SELECT seq FROM b_project_discussion WHERE project_id = ? ORDER BY seq DESC LIMIT 200
-    `).all(projectIdStr).map((r) => readDiscussionEntry(db, projectIdStr, Number(r.seq))).filter(Boolean);
+    const read = n => readDiscussionEntry(db, projectIdStr, n);
+    const entries = [];
+    if (seq != null) {
+      const source = Number.isSafeInteger(seq) && seq > 0 && read(seq);
+      if (!source) return { ok: false, reason: '找不到该群消息' };
+      const quote = source.inReplyToSeq && read(source.inReplyToSeq);
+      if (quote) entries.push(quote);
+      entries.push(source);
+    } else {
+      entries.push(...roomTimeline(db, projectIdStr));
+    }
     const maxSeq = Number(db.prepare('SELECT COALESCE(MAX(seq), 0) AS n FROM b_project_discussion WHERE project_id = ?').get(projectIdStr).n);
 
     const activeTurns = [...(runtimes.get(projectIdStr)?.active.values() ?? [])].map((a) => ({
@@ -808,9 +933,12 @@ export function createRoomService({ db, bridge, deps = {} }) {
 
     const view = buildRoomView({
       projectId: projectIdStr, projectState: proj.state, projectGoal: proj.goal ?? '',
-      entries, activeTurns, members, room,
+      entries, activeTurns: seq == null ? activeTurns : [], members, room,
     });
     view.lastSeq = maxSeq;
+    const lead = leadStyle(sessionId);
+    view.lead = { seatId: CHANNEL_LEAD, displayName: lead.displayName, ...styleMetaOf(lead),
+      busy: Boolean(runtimes.get(projectIdStr)?.active.has(CHANNEL_LEAD)) };
     return {
       ok: true, action: 'list', projectId: projectIdStr, readOnly: false, projectEnded: proj.state !== 'active',
       personaOptions: personaState().options(), ...view,
@@ -823,6 +951,7 @@ export function createRoomService({ db, bridge, deps = {} }) {
   }
 
   return {
-    attach, dispose, postMessage, requestReply, stop, updateSettings, updateMember, listView, whenDispatched,
+    attach, dispose, postMessage, requestReply, stop, updateSettings, updateMember, listView, whenDispatched, propose,
+    sharedViewer, leadHint,
   };
 }

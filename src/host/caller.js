@@ -30,6 +30,16 @@ export function callerCwd(args2) {
   return args2?.agent?.session?.header?.cwd;
 }
 
+/** 与技能复验使用同一个根会话。远端工作目录同时展示宿主，避免同路径串到另一台机器。 */
+export function workDirectory(env, exec) {
+  const session = exec?.agent?.session;
+  const wd = env.get?.('workingDirectory');
+  const remote = wd?.host?.(session);
+  const cwd = remote?.cwd ?? wd?.get?.(session) ?? callerCwd(exec);
+  if (typeof cwd !== 'string' || !cwd.trim()) return null;
+  return remote ? (remote.id && remote.cwd ? '[' + remote.id + '] ' + cwd : null) : cwd;
+}
+
 /** 只信子代理的宿主会话头。转发正文里的角色和父会话声明无效。 */
 export function callerParent(args2) {
   const header = args2?.agent?.session?.header;

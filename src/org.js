@@ -15,6 +15,7 @@ import { catalog, orphans, postsUsable, scopeKey, viewerScopes } from './db.js';
 import { duplicateMemoryGroups } from './health.js';
 import { intentReadScope } from './intent-scope.js';
 import { promptLines } from './headlines.js';
+import { CHANNEL_LEAD } from './room-store.js';
 import { turnHeadlines } from './turn-context.js';
 import { allSeatSkillOverrides, applySeatSkillOverrides, effectiveSeatSkills } from './skill-mounts.js';
 import { hasSkillResolver, resolveSkills, skillView } from './host/skill-view.js';
@@ -54,6 +55,7 @@ export function skillsSeen(db) {
  */
 export function openSeat(db, seat) {
   const now = seat.now ?? Date.now();
+  if (seat.seat_id === CHANNEL_LEAD) throw new Error('Lead 群聊标识不能用作执行席位');
   if (!seat.seat_id) throw new Error('seat_id 必填');
   if (!seat.post_id) throw new Error(`席位 ${seat.seat_id} 缺 post_id`);
   if (!seat.project_id) throw new Error(`席位 ${seat.seat_id} 缺 project_id`);

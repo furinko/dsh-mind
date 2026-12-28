@@ -334,7 +334,7 @@ test('host-p4 静态守卫自测：复核完整别名样本逐形态命中，Map
 // ════════════════════════════════════════════════════════════════════
 
 test('host-p4 导出契约：迁移后原导出名齐全且均为函数；真实入口 index.js 可加载', () => {
-  assert.deepEqual(Object.keys(callerHost).sort(), ['callerCwd', 'callerIsRoot', 'callerParent', 'callerSessionId']);
+  assert.deepEqual(Object.keys(callerHost).sort(), ['callerCwd', 'callerIsRoot', 'callerParent', 'callerSessionId', 'workDirectory']);
   for (const [name, fn] of Object.entries(callerHost)) assert.equal(typeof fn, 'function', `caller 导出 ${name} 应为函数`);
   assert.deepEqual(Object.keys(skillViewHost).sort(), [
     'boardSkillView', 'catalogSkillResults', 'forgetSkillScope', 'hasSkillResolver', 'hasSkillSnapshot',

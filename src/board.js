@@ -449,7 +449,7 @@ export function registerBoardRoute(db, opts = {}) {
       // 认证由 webServer auth:'required' + peer.principal==='owner' 完成。
       // 讨论读写与退回重派需要真实根 Agent 调 subagent 工具：按 session_id 解析在线根会话，
       // 同时把它的真实会话 id 记入审计，不用合成 mind-board-web id 冒名。
-      const isDiscussion = /^discussion_(list|post|reply|stop|settings|member)$/.test(input?.action ?? '');
+      const isDiscussion = /^discussion_(list|post|reply|stop|settings|member|confirm|dismiss)$/.test(input?.action ?? '');
       const useLiveRoot = isDiscussion || input?.action === 'retry';
       const sessionHint = useLiveRoot
         ? (typeof input?.session_id === 'string' ? input.session_id.trim() : '')

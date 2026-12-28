@@ -8,6 +8,7 @@
  */
 import { closeIntent, reopenIntent, retryDelegatedIntent } from './intents.js';
 import { executeDiscussion } from './discussions.js';
+import { decideChannelWork } from './channel-work.js';
 import { callerIsRoot, callerSessionId } from './host/caller.js';
 import { writeDoc, updateDoc, getDoc, searchDocs, listDocs, listDocRevisions, getDocRevision, restoreDocRevision, deleteDoc } from './docs.js';
 import { saveSkillDraft, getSkillDraft, deleteSkillDraft, exportDraft, listDrafts, importSkillFile } from './skill-mine.js';
@@ -66,6 +67,11 @@ export function executeBoardAction(db, input = {}, args2 = {}, env = {}) {
     // ── 讨论读写与卡死工单退回重派：与 agent 工具/命令共用同一领域函数，不复制 SQL 或权限 ──
     if (action.startsWith('discussion_')) {
       const sub = action.slice('discussion_'.length);
+      if (sub === 'confirm' || sub === 'dismiss') {
+        if (args2.boardOwner !== true || !caller.callerIsLead) return denied();
+        return decideChannelWork(db, input, env, args2)
+          .catch(error => ({ ok: false, action, reason: String(error?.message ?? error) }));
+      }
       if (!['list', 'post', 'reply', 'stop', 'settings', 'member'].includes(sub)) {
         return { ok: false, action, reason: `未知讨论动作：${sub}` };
       }

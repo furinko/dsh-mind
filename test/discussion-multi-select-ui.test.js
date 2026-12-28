@@ -527,6 +527,7 @@ function createRoomServer(init = {}) {
       const items = p.items.map((i) => ({ ...i }));
       return {
         ok: true, action: 'discussion_list', projectId: input.project_id,
+        workDirectory: init.workDirectory, lead: init.lead,
         projectState: p.state, readOnly: Boolean(p.forceReadOnly), projectEnded: p.state !== 'active',
         lastSeq: items.reduce((m, i) => Math.max(m, i.seq || 0), 0),
         messageCount: items.filter((i) => i.kind === 'user' || i.kind === 'seat').length,
@@ -535,6 +536,11 @@ function createRoomServer(init = {}) {
           ? init.personaOptions.map((o) => ({ ...o }))
           : [{ id: 'card-alpha', name: '测试卡甲', color: '#111111', avatarKind: 'cat' }, { id: 'card-beta', name: '测试卡乙', color: '#222222', avatarKind: 'fox' }],
       };
+    }
+    if (['discussion_confirm', 'discussion_dismiss'].includes(input.action)) {
+      const proposal = p.items.find(item => item.proposalId === input.proposal_id);
+      proposal.state = input.action === 'discussion_confirm' ? 'delegated' : 'declined';
+      return { ok: true };
     }
     if (input.action === 'discussion_post') {
       if (server.onPost) return server.onPost(input, p, sessionId);
@@ -938,6 +944,36 @@ test('sessionId 为空：不发任何 discussion 请求，显示「先打开一�
   await board.swapSession('s9');
   assert.ok(board.actionCalls.some((c) => c.input.action === 'discussion_list' && c.sessionId === 's9' && c.input.session_id === 's9'));
   board.unmount();
+});
+
+test('群聊确认卡展示范围、目录及验收，确认只提交原卡标识，支持拒绝和引用交付', async () => {
+  const proposal = { kind: 'proposal', seq: 2, proposalId: 'p2', title: '修复双击', authorName: 'Lead',
+    seatId: 'dev-p1', displayName: '开发乙', scope: 'ui/save.js', criteria: '只提交一次', state: 'pending' };
+  const board = await openDiscussion({ room: { workDirectory: '/fixture', lead: { seatId: 'leader', displayName: 'Astra' },
+    items: [userItem(1, '请修一下'), proposal, { ...proposal, seq: 3, proposalId: 'p3' },
+      { kind: 'receipt', seq: 4, state: 'submitted', body: '失败用例已修复', seatId: 'dev-p1', attempt: 2, intentId: 'i-1' }] } });
+  assert.match(q(board.host, '[data-mind-at-chip="leader"]').textContent, /Astra.*Lead/);
+  const lead = q(board.host, '[data-mind-room-member="leader"]');
+  assert.match(lead.textContent, /主会话 · Lead/);
+  lead.click();
+  await tick();
+  assert.equal(q(board.host, '[data-mind-at-chip="leader"]').getAttribute('aria-pressed'), 'true');
+  const card = q(board.host, '[data-mind-room-work="2"]');
+  for (const text of ['修复双击', '开发乙', 'ui/save.js', '只提交一次', '/fixture', '等你确认']) assert.ok(card.textContent.includes(text), text);
+  assert.match(q(board.host, '[data-mind-room-work="4"]').textContent, /第 2 次交付.*待验收.*失败用例已修复/);
+  q(card, '[data-mind-work-confirm]').click();
+  await tick();
+  const action = board.actionCalls.find(c => c.input.action === 'discussion_confirm').input;
+  assert.deepEqual(JSON.parse(JSON.stringify(action)), { action: 'discussion_confirm', project_id: 'repos',
+    seq: 2, session_id: 's1', work_directory: '/fixture', proposal_id: 'p2' });
+  assert.match(q(board.host, '[data-mind-room-work="2"]').textContent, /已派发/);
+  assert.equal(q(board.host, '[data-mind-work-confirm="2"]'), null);
+  q(board.host, '[data-mind-work-dismiss="3"]').click();
+  await tick();
+  assert.match(q(board.host, '[data-mind-room-work="3"]').textContent, /已拒绝/);
+  q(board.host, '[data-mind-quote="4"]').click();
+  await tick();
+  assert.match(q(board.host, '[data-mind-quote-draft]').textContent, /失败用例已修复/);
 });
 
 test('首帧加载：discussion_list 走 runBoardAction 带 project_id/session_id；胶囊与四类气泡、代码段与六种头像渲染', async () => {
