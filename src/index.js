@@ -1480,6 +1480,7 @@ function registerMind(host, db, indexPath, embeddingScheduler, mode, signal, lif
       bridge: groupBridge,
       deps: {
         postNameFor,
+        personasFile: pathJoin(dirname(indexPath), 'private', 'personas.json'),
         seatReadyError: async (projectId, seatIds, exec) => {
           const rootAgent = groupBridge.rootAgent(exec?.sessionId) ?? groupBridge.pickIdleRootAgent();
           if (!rootAgent) return '当前没有在线根会话可用于核验席位技能';

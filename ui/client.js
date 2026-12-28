@@ -885,6 +885,53 @@ window.__ModuleLoader__.load({
           h('path', { key: 'moon', d: 'M18.8 7.7 A11 11 0 1 0 18.8 28.3 A12 12 0 0 1 18.8 7.7 Z', fill: c, fillOpacity: 0.2, ...stroke, strokeWidth: 1.5 }),
           h('path', { key: 'prism', d: 'M28 15 L33 25 L23 25 Z', fill: T.bg, ...stroke, strokeWidth: 1.4 }),
         ];
+      } else if (kind === 'flower') {
+        shape = [
+          ...[0, 45, 90, 135, 180, 225, 270, 315].map((deg) => {
+            const rad = (deg * Math.PI) / 180;
+            return h('ellipse', {
+              key: `petal-${deg}`, cx: 18 + Math.cos(rad) * 7, cy: 18 + Math.sin(rad) * 7,
+              rx: 4.4, ry: 3.1, transform: `rotate(${deg} ${18 + Math.cos(rad) * 7} ${18 + Math.sin(rad) * 7})`,
+              fill: c, fillOpacity: 0.18, ...stroke, strokeWidth: 1.3,
+            });
+          }),
+          h('circle', { key: 'heart', cx: 18, cy: 18, r: 3.6, fill: T.bg, ...stroke, strokeWidth: 1.4 }),
+        ];
+      } else if (kind === 'fox') {
+        shape = [
+          h('path', { key: 'ear-l', d: 'M7 19 L5 5 L16 11 Z', fill: T.bg, ...stroke }),
+          h('path', { key: 'ear-r', d: 'M29 19 L31 5 L20 11 Z', fill: T.bg, ...stroke }),
+          h('path', { key: 'face', d: 'M8 15 L18 12 L28 15 L27 24 L18 30 L9 24 Z', fill: T.bg, ...stroke }),
+          h('circle', { key: 'eye-l', cx: 13.5, cy: 19, r: 1.4, fill: c }),
+          h('circle', { key: 'eye-r', cx: 22.5, cy: 19, r: 1.4, fill: c }),
+          h('circle', { key: 'nose', cx: 18, cy: 26.5, r: 1.5, fill: c }),
+        ];
+      } else if (kind === 'fan') {
+        shape = [
+          h('path', { key: 'leaf', d: 'M18 29 L7 15 A13 13 0 0 1 29 15 Z', fill: c, fillOpacity: 0.16, ...stroke, strokeWidth: 1.5 }),
+          h('path', { key: 'rib-1', d: 'M18 29 L11 11', ...stroke, strokeWidth: 1.2 }),
+          h('path', { key: 'rib-2', d: 'M18 29 L18 8.5', ...stroke, strokeWidth: 1.2 }),
+          h('path', { key: 'rib-3', d: 'M18 29 L25 11', ...stroke, strokeWidth: 1.2 }),
+          h('circle', { key: 'pivot', cx: 18, cy: 29, r: 1.8, fill: c }),
+        ];
+      } else if (kind === 'wave') {
+        shape = [
+          h('path', { key: 'w1', d: 'M6 18 L10 18 L12 11 L15 26 L19 8 L22 25 L24 15 L26 18 L30 18', ...stroke, strokeWidth: 2 }),
+        ];
+      } else if (kind === 'star') {
+        shape = [
+          h('path', {
+            key: 'star4',
+            d: 'M18 6 Q19.5 16.5 30 18 Q19.5 19.5 18 30 Q16.5 19.5 6 18 Q16.5 16.5 18 6 Z',
+            fill: c, fillOpacity: 0.22, ...stroke, strokeWidth: 1.5,
+          }),
+        ];
+      } else if (kind === 'prism') {
+        shape = [
+          h('path', { key: 'tri', d: 'M18 8 L29 27 L7 27 Z', fill: c, fillOpacity: 0.14, ...stroke, strokeWidth: 1.6 }),
+          h('path', { key: 'beam', d: 'M4 19 L13 19', ...stroke, strokeWidth: 1.4 }),
+          h('path', { key: 'ray', d: 'M21 20 L32 15 M21 20 L33 20 M21 20 L32 25', ...stroke, strokeWidth: 1.2 }),
+        ];
       } else {
         shape = [
           h('circle', { key: 'dot', cx: 18, cy: 18, r: 9.5, fill: c, fillOpacity: 0.22, ...stroke }),
@@ -1159,14 +1206,6 @@ window.__ModuleLoader__.load({
     }
 
     const ROOM_PROJECT_STATE = { active: '进行中', done: '已完结', cancelled: '已取消' };
-    const PERSONA_OPTIONS = [
-      ['', '跟随模型'],
-      ['deepseek-fish', '大肥鱼'],
-      ['gpt-dragon', '龙娘'],
-      ['claude-sister', 'Claude 姐姐'],
-      ['gemini-cat', '猫猫'],
-      ['kimi-flute', 'Kimi'],
-    ];
     const QUOTE_BTN_STYLE = {
       background: 'transparent', border: 'none', padding: '1px 2px',
       fontSize: 11, color: T.text3, cursor: 'pointer', fontFamily: T.font,
@@ -1633,9 +1672,18 @@ window.__ModuleLoader__.load({
       };
 
       const noticeText = String(room.notice ?? '');
-      const personaSelectValue = openMember
-        ? (personaValues[openMember.seatId] ?? (PERSONA_OPTIONS.some(([v]) => v !== '' && v === openMember.personaId) ? openMember.personaId : ''))
+      // 人设选项完全来自后端私有卡目录（view.personaOptions），前端不写死任何具体人设角色。
+      const personaOptions = [
+        ['', '跟随模型'],
+        ['general', '通用（不设人设）'],
+        ...(Array.isArray(view?.personaOptions) ? view.personaOptions : [])
+          .filter((p) => p && p.id && p.id !== 'general')
+          .map((p) => [String(p.id), String(p.name || p.id)]),
+      ];
+      const rawPersonaSel = openMember
+        ? (personaValues[openMember.seatId] ?? (openMember.personaOverride ?? ''))
         : '';
+      const personaSelectValue = personaOptions.some(([v]) => v === rawPersonaSel) ? rawPersonaSel : '';
       const roomBusy = items.some((i) => i.kind === 'pending') || members.some((m) => m.busy);
       const activeMentionIdx = Math.min(mentionIndex, Math.max(0, mentionCandidates.length - 1));
       const statusLabelMap = { ready: '就绪', active: '在岗', blocked: '受阻', pending: '待复验', unverified: '待校验', archived: '已归档', unknown: '未知' };
@@ -1756,7 +1804,7 @@ window.__ModuleLoader__.load({
               void saveMember(openMember.seatId, { personaOverride: v || null });
             },
             style: inputStyle,
-          }, PERSONA_OPTIONS.map(([value, label]) => h('option', { key: value || 'default', value }, label)))),
+          }, personaOptions.map(([value, label]) => h('option', { key: value || 'default', value }, label)))),
         h('input', {
           type: 'text', 'aria-label': '模型覆盖', 'data-mind-member-model': true,
           placeholder: '顶班模型 provider/model（留空保存即恢复默认）',
@@ -2622,14 +2670,15 @@ window.__ModuleLoader__.load({
             style: {
               flex: '0 0 auto', display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12, padding: '5px 10px', borderRadius: 8,
               border: '1px solid transparent', cursor: 'pointer', fontFamily: T.font,
-              ...(on ? { background: T.layer3, color: T.text, fontWeight: 600, boxShadow: T.shadow }
+              ...(on
+                ? { background: T.brandSoft, color: T.brand, fontWeight: 650, border: `1px solid ${T.brand}` }
                 : { background: 'transparent', color: T.text2, fontWeight: 500 }),
             },
           }, h(Icon, { name: icon, size: 14 }), label,
           typeof n === 'number' && n > 0 ? h('span', {
             style: {
               fontSize: 11, padding: '0 6px', height: 18, lineHeight: '18px', borderRadius: 9,
-              background: on ? T.brandSoft : T.layer2, color: on ? T.brand : T.text3, fontWeight: 600,
+              background: on ? T.brand : T.layer2, color: on ? T.primaryFg : T.text3, fontWeight: 600,
             },
           }, String(n)) : null);
         })),

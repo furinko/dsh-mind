@@ -207,6 +207,10 @@ function makeRoomWithFakeBridge(db, { modelForSeat } = {}) {
     deps: {
       postNameFor: () => '插件工程',
       modelForSeat: modelForSeat ?? (() => ({ provider: 'prov-a', model: 'deepseek-v4' })),
+      personaCards: [
+        { id: 'test-ds', name: '测试鱼', match: ['deepseek'], stylePrompt: '测试鱼风格' },
+        { id: 'test-claude', name: '测试狐', match: ['claude'], stylePrompt: '测试狐风格' },
+      ],
     },
   });
   roomService.attach();
@@ -278,7 +282,7 @@ test('讨论模型覆盖经 discussion_member 生效并传到 startSession/续�
     assert.deepEqual(calls.selectModel[0], { childId: sid, model: { provider: 'p3', model: 'claude-sonnet-5' } });
     assert.equal(calls.continue.length, 1);
     assert.equal(calls.start.length, 1, '已有持久会话不重复 startSession');
-    assert.equal(roomService.listView('p').members.find((m) => m.seatId === 'p-dev').personaId, 'claude-sister');
+    assert.equal(roomService.listView('p').members.find((m) => m.seatId === 'p-dev').personaId, 'test-claude');
 
     const listed = await executeBoardAction(db, {
       action: 'discussion_list', project_id: 'p', session_id: 'root-1',

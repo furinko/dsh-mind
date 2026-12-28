@@ -531,6 +531,9 @@ function createRoomServer(init = {}) {
         lastSeq: items.reduce((m, i) => Math.max(m, i.seq || 0), 0),
         messageCount: items.filter((i) => i.kind === 'user' || i.kind === 'seat').length,
         room: { ...p.room }, members: p.members.map((m) => ({ ...m })), items, entries: items,
+        personaOptions: Array.isArray(init.personaOptions)
+          ? init.personaOptions.map((o) => ({ ...o }))
+          : [{ id: 'card-alpha', name: '测试卡甲', color: '#111111', avatarKind: 'cat' }, { id: 'card-beta', name: '测试卡乙', color: '#222222', avatarKind: 'fox' }],
       };
     }
     if (input.action === 'discussion_post') {
@@ -558,7 +561,10 @@ function createRoomServer(init = {}) {
       const m = p?.members.find((x) => x.seatId === input.seat_id);
       if (!m) return { ok: false, reason: `席位 ${input.seat_id} 不存在` };
       Object.assign(m, input.patch);
-      if (input.patch.personaOverride !== undefined) m.personaId = input.patch.personaOverride || 'general';
+      if (input.patch.personaOverride !== undefined) {
+        m.personaOverride = input.patch.personaOverride;
+        m.personaId = input.patch.personaOverride || 'test-follow-model';
+      }
       return { ok: true };
     }
     return { ok: false, reason: `未预期的动作 ${input.action}` };
@@ -1352,12 +1358,15 @@ test('成员设置卡：胶囊展开收起互斥，改人设/清空跟随模型�
   q(board.host, '[data-mind-room-member="art-p1"]').click();
   await tick();
 
-  await selectOption(board, q(board.host, '[data-mind-member-persona]'), 'kimi-flute');
+  const initialPersonaSelect = q(board.host, '[data-mind-member-persona]');
+  assert.deepEqual(qa(initialPersonaSelect, 'option').map((o) => o.getAttribute('value')), ['', 'general', 'card-alpha', 'card-beta'], '下拉项来自后端 personaOptions，前端不写死角色');
+
+  await selectOption(board, q(board.host, '[data-mind-member-persona]'), 'card-alpha');
   let memberCalls = board.actionCalls.filter((c) => c.input.action === 'discussion_member');
   assert.equal(memberCalls.length, 1);
   assert.equal(memberCalls[0].input.seat_id, 'art-p1');
   assert.equal(memberCalls[0].input.session_id, 's1');
-  assert.deepEqual(JSON.parse(JSON.stringify(memberCalls[0].input.patch)), { personaOverride: 'kimi-flute' });
+  assert.deepEqual(JSON.parse(JSON.stringify(memberCalls[0].input.patch)), { personaOverride: 'card-alpha' });
 
   await selectOption(board, q(board.host, '[data-mind-member-persona]'), '');
   memberCalls = board.actionCalls.filter((c) => c.input.action === 'discussion_member');
@@ -2130,5 +2139,60 @@ test('@ 浮层：ArrowDown/ArrowUp 循环选候选后 Enter 插入选中项；�
   await pressKey(board, ta(), 'Escape');
   assert.equal(q(board.host, '[data-mind-quote-draft]'), null, 'Esc 取消引用草稿');
   assert.ok(ta().value.length > 0, '取消引用不清空用户草稿');
+  board.unmount();
+});
+
+
+test('人设下拉回显原始 personaOverride：跟随模型显示「跟随模型」而非误显锁定通用；无私有卡时只有两项默认项', async () => {
+  const board = await openDiscussion({ room: { items: [] } });
+  q(board.host, '[data-mind-room-member="art-p1"]').click();
+  await tick();
+  assert.equal(q(board.host, '[data-mind-member-persona]').value, '', 'personaOverride=null 时回显跟随模型');
+  assert.equal(q(board.host, '[data-mind-member-persona]').value === 'general', false);
+
+  await selectOption(board, q(board.host, '[data-mind-member-persona]'), 'general');
+  await tick();
+  const generalPatch = board.actionCalls.filter((c) => c.input.action === 'discussion_member').at(-1).input.patch;
+  assert.deepEqual(JSON.parse(JSON.stringify(generalPatch)), { personaOverride: 'general' });
+  // 展开另一个成员卡片触发组件重读，确认后端 personaOverride='general' 原样回显
+  q(board.host, '[data-mind-room-member="dev-p1"]').click();
+  await tick();
+  q(board.host, '[data-mind-room-member="art-p1"]').click();
+  await tick();
+  assert.equal(q(board.host, '[data-mind-member-persona]').value, 'general', '锁定通用后回显 general');
+  board.unmount();
+
+  // 无私有卡时：只有「跟随模型」「通用（不设人设）」两项；手动锁定私有卡成员能正确回显其原始 override
+  const bare = await openDiscussion({ room: { items: [], personaOptions: [] } });
+  q(bare.host, '[data-mind-room-member="art-p1"]').click();
+  await tick();
+  assert.deepEqual(qa(q(bare.host, '[data-mind-member-persona]'), 'option').map((o) => o.getAttribute('value')), ['', 'general']);
+  bare.unmount();
+
+  const preLocked = await openDiscussion({
+    room: { items: [], personaOptions: [{ id: 'card-alpha', name: '测试卡甲' }] },
+  });
+  preLocked.roomServer.projects.repos.members.find((m) => m.seatId === 'art-p1').personaOverride = 'card-alpha';
+  preLocked.timers.fireInterval(3000);
+  await tick();
+  q(preLocked.host, '[data-mind-room-member="dev-p1"]').click();
+  await tick();
+  q(preLocked.host, '[data-mind-room-member="art-p1"]').click();
+  await tick();
+  assert.equal(q(preLocked.host, '[data-mind-member-persona]').value, 'card-alpha', '后端 personaOverride 原样回显私有卡选中项');
+  preLocked.unmount();
+});
+
+test('新增几何头像类型：flower / fox / fan / wave / star / prism 均渲染 SVG 形状', async () => {
+  const kinds = ['flower', 'fox', 'fan', 'wave', 'star', 'prism'];
+  const board = await openDiscussion({ room: { items: [] } });
+  board.roomServer.projects.repos.items = kinds.map((k, i) => seatItem(40 + i, `新头像 ${k}`, { avatarKind: k, key: `nk-${k}` }));
+  board.timers.fireInterval(3000);
+  await tick();
+  for (const k of kinds) {
+    const row = qa(board.host, '[data-mind-room-item="seat"]').find((li) => li.textContent.includes(`新头像 ${k}`));
+    assert.ok(row && q(row, 'svg'), `${k} 渲染 svg`);
+    assert.ok(qa(row, 'svg').some((svg) => svg.childNodes.length > 1), `${k} 头像内有几何图形子节点`);
+  }
   board.unmount();
 });

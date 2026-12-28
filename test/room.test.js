@@ -51,12 +51,19 @@ async function settleDispatch(svc, projectId) {
   }
 }
 
+const TEST_PERSONA_CARDS = [
+  { id: 'test-fish', name: '测试鱼', color: '#2F6FDB', avatarKind: 'fish', aliases: ['阿鱼'], match: ['deepseek'], shortStyle: '测试短风格', stylePrompt: '测试完整说话风格设定' },
+  { id: 'test-dragon', name: '测试龙', aliases: ['阿龙'], match: ['gpt'], shortStyle: '测试龙短风格', stylePrompt: '测试龙完整风格' },
+  { id: 'test-manual', name: '手选角色', shortStyle: '', stylePrompt: '手选储备卡风格' },
+];
+
 function newSvc(db, fb, deps = {}) {
   const svc = createRoomService({
     db, bridge: fb.bridge,
     deps: {
       postNameFor: () => '插件工程',
       modelForSeat: (seatId) => ({ provider: 'prov-ds', model: seatId === 'owner' ? 'deepseek-v4' : 'gpt-5' }),
+      personaCards: TEST_PERSONA_CARDS,
       ...deps,
     },
   });
@@ -101,19 +108,19 @@ test('默认管理员接话：即时返回用户气泡与占位泡，turn/end �
     let view = svc.listView('p');
     assert.deepEqual(view.items.map((i) => i.kind), ['user', 'pending']);
     assert.equal(view.items[0].authorName, '你');
-    assert.equal(view.items[1].authorName, '大肥鱼');
+    assert.equal(view.items[1].authorName, '测试鱼');
 
     const childSid = fb.calls.start[0].childId;
     assert.match(fb.calls.start[0].text, /群公告/);
     assert.match(fb.calls.start[0].text, /只读/);
     assert.match(fb.calls.start[0].text, /说话风格设定/);
-    assert.equal(view.members.find((m) => m.seatId === 'owner').displayName, '大肥鱼');
+    assert.equal(view.members.find((m) => m.seatId === 'owner').displayName, '测试鱼');
     assert.match(fb.calls.start[0].text, /\[用户\]（#1）：方案 A 怎么样？/);
 
     fb.emitEnd(childSid, '我认为 A 可行，先小步验证。', 'completed', 101);
     view = svc.listView('p');
     assert.deepEqual(view.items.map((i) => i.kind), ['user', 'seat']);
-    assert.equal(view.items[1].authorName, '大肥鱼');
+    assert.equal(view.items[1].authorName, '测试鱼');
     assert.equal(view.items[1].body, '我认为 A 可行，先小步验证。');
     assert.equal(view.items[1].inReplyToSeq, 1);
     assert.deepEqual(view.items[1].quote, { seq: 1, authorName: '你', excerpt: '方案 A 怎么样？' });
@@ -344,9 +351,9 @@ test('模型覆盖 modelOverride：续聊前 selectModel 一次后缓存，人�
     setupProject(db, 'p', ['owner']);
     const fb = fakeBridge();
     const svc = newSvc(db, fb, { modelForSeat: () => ({ provider: 'prov', model: 'gpt-5' }) });
-    // 首次用覆盖模型 deepseek → 新建会话带 agentOptions model=deepseek，人设大肥鱼
+    // 首次用覆盖模型 deepseek → 新建会话带 agentOptions model=deepseek，匹配私有测试卡
     svc.updateMember('p', 'owner', { modelOverride: { provider: 'prov', model: 'deepseek-v4' } });
-    assert.equal(svc.listView('p').members[0].displayName, '大肥鱼');
+    assert.equal(svc.listView('p').members[0].displayName, '测试鱼');
 
     await svc.postMessage('p', { body: '你好', seat_ids: ['owner'] });
     await settleDispatch(svc, 'p');
@@ -355,17 +362,17 @@ test('模型覆盖 modelOverride：续聊前 selectModel 一次后缓存，人�
     fb.emitEnd(sid, '我在', 'completed', 901, { model: { provider: 'prov', model: 'deepseek-v4' } });
     await settleDispatch(svc, 'p');
     assert.equal(svc.listView('p').items.find((i) => i.kind === 'seat').displayName, undefined, 'item 字段名为 authorName');
-    assert.equal(svc.listView('p').items.find((i) => i.kind === 'seat').authorName, '大肥鱼');
+    assert.equal(svc.listView('p').items.find((i) => i.kind === 'seat').authorName, '测试鱼');
 
-    // 切换覆盖模型到 GPT → 人设变龙娘，续聊前先 selectModel 一次，再下轮不再重复 selectModel
+    // 切换覆盖模型到 GPT → 人设变测试龙，续聊前先 selectModel 一次，再下轮不再重复 selectModel
     svc.updateMember('p', 'owner', { modelOverride: { provider: 'prov', model: 'gpt-5' } });
-    assert.equal(svc.listView('p').members[0].displayName, '龙娘');
+    assert.equal(svc.listView('p').members[0].displayName, '测试龙');
     await svc.postMessage('p', { body: '换模型顶班', seat_ids: ['owner'] });
     await settleDispatch(svc, 'p');
     assert.equal(fb.calls.selectModel.length, 1);
     fb.emitEnd(sid, '顶班就位', 'completed', 902, { model: { provider: 'prov', model: 'gpt-5' } });
     await settleDispatch(svc, 'p');
-    assert.equal(svc.listView('p').items.filter((i) => i.kind === 'seat').at(-1).authorName, '龙娘');
+    assert.equal(svc.listView('p').items.filter((i) => i.kind === 'seat').at(-1).authorName, '测试龙');
 
     await svc.postMessage('p', { body: '再聊一句', seat_ids: ['owner'] });
     await settleDispatch(svc, 'p');
@@ -443,8 +450,8 @@ test('成员正文里 @自己 不会唤起自己再跑一轮', async () => {
     await svc.postMessage('p', { body: '自检', seat_ids: ['owner'] });
     await settleDispatch(svc, 'p');
     const ownerSid = fb.calls.start[0].childId;
-    // owner 显示名为大肥鱼，正文写 @大肥鱼 与 @owner（两种自己的别名）
-    fb.emitEnd(ownerSid, '我自己的补充 @大肥鱼 和 @owner', 'completed', 4301);
+    // owner 显示名为测试鱼，正文写 @测试鱼 与 @owner（两种自己的别名）
+    fb.emitEnd(ownerSid, '我自己的补充 @测试鱼 和 @owner', 'completed', 4301);
     await settleDispatch(svc, 'p');
     const view = svc.listView('p');
     assert.equal(view.items.some((i) => i.kind === 'pending'), false, '自 @ 不进入接力队列');
@@ -498,6 +505,73 @@ test('用户一次显式点名超过 maxHops 的人数仍全部叫到（maxHops 
     const speakers = svc.listView('p').items.filter((i) => i.kind === 'seat').map((i) => i.seatId);
     assert.deepEqual(speakers, ['s1', 's2', 's3', 's4', 's5'], '5 个显式点名的席位全部发言，不被 maxHops=2 截断');
     assert.equal(svc.listView('p').items.some((i) => i.kind === 'event'), false, '没有误触到顶收口事件');
+    svc.dispose();
+  } finally { db.close(); }
+});
+
+test('出厂默认（无私有卡来源）：列表无人设昵称与风格、personaOptions 为空；注入 personasFile 后热读私有卡且校验 override', async () => {
+  const { createTempDir } = await import('./helpers/temp-dir.js');
+  const { mkdirSync, writeFileSync } = await import('node:fs');
+  const { join } = await import('node:path');
+
+  const plainDb = openIndex(':memory:');
+  try {
+    setupProject(plainDb, 'p', ['owner']);
+    const fb = fakeBridge();
+    const plain = newSvc(plainDb, fb, { personaCards: undefined });
+    const view = plain.listView('p');
+    assert.equal(view.members[0].displayName, '插件工程', '无私有人设卡时昵称用岗位名');
+    assert.equal(view.members[0].personaId, 'general');
+    assert.equal(view.members[0].personaOverride, null);
+    assert.deepEqual(view.personaOptions, []);
+    plain.dispose();
+  } finally { plainDb.close(); }
+
+  const dir = createTempDir('mind-room-personas-');
+  mkdirSync(join(dir, 'private'), { recursive: true });
+  const file = join(dir, 'private', 'personas.json');
+  writeFileSync(file, JSON.stringify({
+    personas: [
+      { id: 'file-card-a', name: '私有卡甲', match: ['deepseek'], aliases: ['小甲'], stylePrompt: '私有卡甲风格', color: '#123456', avatarKind: 'fox' },
+      { id: 'file-card-b', name: '私有卡乙', stylePrompt: '私有卡乙风格' },
+    ],
+  }), 'utf8');
+
+  const db = openIndex(':memory:');
+  try {
+    setupProject(db, 'p', ['owner']);
+    const fb = fakeBridge();
+    const svc = newSvc(db, fb, { personaCards: undefined, personasFile: file });
+    let view = svc.listView('p');
+    assert.equal(view.members[0].displayName, '私有卡甲');
+    assert.equal(view.members[0].personaOverride, null);
+    assert.deepEqual(view.personaOptions.map((o) => o.id), ['file-card-a', 'file-card-b']);
+
+    const bad = svc.updateMember('p', 'owner', { personaOverride: 'not-in-file' });
+    assert.equal(bad.ok, false, '不存在的卡 id 拒绝写入');
+    assert.equal(bad.reason.includes('未知人设'), true);
+
+    const lockGeneral = svc.updateMember('p', 'owner', { personaOverride: 'general' });
+    assert.equal(lockGeneral.ok, true, '允许显式锁定 general（通用不设人设）');
+    view = svc.listView('p');
+    assert.equal(view.members[0].personaOverride, 'general');
+    assert.equal(view.members[0].personaId, 'general');
+    assert.equal(view.members[0].displayName, '插件工程');
+
+    const lockManual = svc.updateMember('p', 'owner', { personaOverride: 'file-card-b' });
+    assert.equal(lockManual.ok, true, '无 match 的私有储备卡可被手动锁定');
+    assert.equal(svc.listView('p').members[0].displayName, '私有卡乙');
+
+    // 私有文件新增一张卡：不改 roomService 配置也能被热重读识别为合法 override
+    writeFileSync(file, JSON.stringify({
+      personas: [{ id: 'file-card-new', name: '私有新卡', stylePrompt: '新卡风格' }],
+    }), 'utf8');
+    const { utimesSync } = await import('node:fs');
+    utimesSync(file, new Date(Date.now() + 3000), new Date(Date.now() + 3000));
+    const lockNew = svc.updateMember('p', 'owner', { personaOverride: 'file-card-new' });
+    assert.equal(lockNew.ok, true, '私有文件热重读后的新卡立即可选');
+    assert.equal(svc.listView('p').members[0].displayName, '私有新卡');
+    assert.deepEqual(svc.listView('p').personaOptions.map((o) => o.id), ['file-card-new']);
     svc.dispose();
   } finally { db.close(); }
 });

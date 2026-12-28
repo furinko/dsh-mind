@@ -13,7 +13,10 @@ import {
   getRoomSettings, saveRoomSettings, listGroupMembers, getGroupMember,
   getGroupMemberBySession, saveGroupMember,
 } from './room-store.js';
-import { PERSONAS, resolveMemberStyle, cleanPromptText, dedupeDisplayNames } from './personas.js';
+import {
+  PERSONAS, resolveMemberStyle, cleanPromptText, dedupeDisplayNames,
+  loadPrivatePersonas, buildPersonaMap, personaOptionsFrom,
+} from './personas.js';
 import { buildRoomView } from './room-view.js';
 
 const MESSAGE_MAX = 8000;
@@ -96,6 +99,20 @@ export function createRoomService({ db, bridge, deps = {} }) {
   const postNameFor = deps.postNameFor ?? ((postId) => String(postId ?? ''));
   const modelForSeat = deps.modelForSeat ?? (() => bridge.defaultModel?.() ?? null);
 
+  // 人设卡来源：优先 deps.personaCards（数组或函数），其次私有 personasFile；都没有时只有内置中性 general（出厂不设人设）。
+  function personaState() {
+    if (deps.personaCards !== undefined) {
+      const raw = typeof deps.personaCards === 'function' ? deps.personaCards() : deps.personaCards;
+      const map = buildPersonaMap(raw);
+      return { map, options: personaOptionsFrom(map) };
+    }
+    if (deps.personasFile) {
+      const r = loadPrivatePersonas(deps.personasFile);
+      return { map: r.map, options: r.options };
+    }
+    return { map: PERSONAS, options: [] };
+  }
+
   const runtimes = new Map();
   const sessionIndex = new Map(); // 内存 sessionId -> { projectId, seatId }：保证首包入队前受管/guard 立即生效
   const briefStamps = new Map(); // sessionId -> 简报 sha1（重启重发一次简报最安全）
@@ -145,6 +162,7 @@ export function createRoomService({ db, bridge, deps = {} }) {
   function stylesForProject(projectId) {
     const room = settingsOf(projectId);
     const proj = projectRow(projectId);
+    const pMap = personaState().map;
     const memberRows = new Map(listGroupMembers(db, projectId).map((m) => [m.seatId, m]));
     const raw = [];
     for (const seat of seatsOf(projectId)) {
@@ -159,10 +177,12 @@ export function createRoomService({ db, bridge, deps = {} }) {
         postLabel: postNameFor(seat.post_id) || seat.post_id,
         seatId: seat.seat_id,
         personaNote: m?.personaNote ?? null,
+        cards: pMap,
       });
       raw.push({
         seat, style, postLabel: postNameFor(seat.post_id) || seat.post_id, modelLabel: label,
         isOwner: proj?.owner_seat_id === seat.seat_id, enabled: m?.enabled !== false,
+        personaOverride: m?.personaOverride ?? null,
       });
     }
     const names = dedupeDisplayNames(raw.map((r) => ({ seatId: r.seat.seat_id, displayName: r.style.displayName })));
@@ -172,6 +192,7 @@ export function createRoomService({ db, bridge, deps = {} }) {
         ...r.style,
         displayName: names[r.seat.seat_id] ?? r.style.displayName,
         postLabel: r.postLabel, modelLabel: r.modelLabel, isOwner: r.isOwner, enabled: r.enabled,
+        personaOverride: r.personaOverride,
       });
     }
     return map;
@@ -179,13 +200,14 @@ export function createRoomService({ db, bridge, deps = {} }) {
 
   function aliasEntriesFor(projectId) {
     const styles = stylesForProject(projectId);
+    const pMap = personaState().map;
     const postCount = new Map();
     for (const info of styles.values()) postCount.set(info.postLabel, (postCount.get(info.postLabel) ?? 0) + 1);
     const entries = [];
     for (const [seatId, info] of styles) {
       const names = new Set([info.displayName, seatId]);
       if (info.postLabel && postCount.get(info.postLabel) === 1) names.add(info.postLabel);
-      for (const alias of PERSONAS[info.personaId]?.aliases ?? []) names.add(alias);
+      for (const alias of pMap[info.personaId]?.aliases ?? []) names.add(alias);
       entries.push({ seatId, names: [...names] });
     }
     return entries;
@@ -688,7 +710,7 @@ export function createRoomService({ db, bridge, deps = {} }) {
     if (!row || row.state !== 'active' || row.project_id !== projectId) {
       return { ok: false, reason: `席位 ${seatId} 不是本项目活跃席位` };
     }
-    if (patch.personaOverride != null && !PERSONAS[patch.personaOverride]) {
+    if (patch.personaOverride != null && !personaState().map[patch.personaOverride]) {
       return { ok: false, reason: `未知人设：${patch.personaOverride}` };
     }
     try {
@@ -720,6 +742,7 @@ export function createRoomService({ db, bridge, deps = {} }) {
       return {
         seatId: s.seat_id, postId: s.post_id, postLabel: info.postLabel,
         displayName: info.displayName, color: info.color, avatarKind: info.avatarKind, personaId: info.personaId,
+        personaOverride: info.personaOverride ?? null,
         modelLabel: info.modelLabel, isOwner: Boolean(info.isOwner), isAdmin: s.seat_id === adminSeatId,
         enabled: info.enabled, ready: st ? Boolean(st.ready) : false, state: st?.state ?? 'unknown',
         reasons: st?.reasons ?? [], busy: Boolean(runtimes.get(projectIdStr)?.active.has(s.seat_id)),
@@ -742,7 +765,10 @@ export function createRoomService({ db, bridge, deps = {} }) {
       entries, activeTurns, members, room,
     });
     view.lastSeq = maxSeq;
-    return { ok: true, action: 'list', projectId: projectIdStr, readOnly: proj.state !== 'active', ...view };
+    return {
+      ok: true, action: 'list', projectId: projectIdStr, readOnly: proj.state !== 'active',
+      personaOptions: personaState().options, ...view,
+    };
   }
 
   async function whenDispatched(projectId) {
