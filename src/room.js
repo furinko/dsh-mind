@@ -1,0 +1,756 @@
+/**
+ * 项目群聊房间领域服务：唯一房间业务实现（GUI 认证路由与兼容 discussion 工具/命令共用）。
+ *
+ * - 发言正文只在消息行存一份；席位发言由子会话 turn/end 事件自动写回（幂等 dedup_key），模型不调发帖/交卷工具。
+ * - 讨论轮始终只读 guard；游标只推进到实际注入的最后一条 seq；上下文只含他人有效发言，不含 pass/错误/系统事件。
+ * - 串行话筒：同房间一次一个席位说话；显式点名首轮保证叫到，AI 互相接力受跳数与同席次数护栏约束。
+ */
+import { randomUUID, createHash } from 'node:crypto';
+import { loadPostBody } from './posts.js';
+import { seatStatus } from './org.js';
+import { appendDiscussionInTx, readDiscussionEntry, withDiscussionTx } from './discussion-store.js';
+import {
+  getRoomSettings, saveRoomSettings, listGroupMembers, getGroupMember,
+  getGroupMemberBySession, saveGroupMember,
+} from './room-store.js';
+import { PERSONAS, resolveMemberStyle, cleanPromptText, dedupeDisplayNames } from './personas.js';
+import { buildRoomView } from './room-view.js';
+
+const MESSAGE_MAX = 8000;
+const CLIENT_ID_MAX = 160;
+const CONTEXT_MESSAGES = 30;
+const CONTEXT_BODY_MAX = 4000;
+const PER_SEAT_AUTO_LIMIT = 2;
+const ROOM_READ_TOOLS = new Set(['read', 'read_image', 'glob', 'grep', 'skill']);
+const PASS_RE = /^\s*\[?PASS\]?\s*[.。]?\s*$/i;
+const AT_BOUNDARY = new Set(' \t\n\r,，.。;；:：!！?？、()（）[]【】{}「」『』《》<>「」\'"`');
+const TOKEN_END = /[^ \t\n\r,，.。;；:：!！?？、()（）[\]【】<>《》"'`]/;
+
+const sha1 = (text) => createHash('sha1').update(text).digest('hex');
+
+export function roomReadOnlyGuard() {
+  return (execution) => {
+    const name = String(execution?.name ?? '');
+    if (ROOM_READ_TOOLS.has(name)) return undefined;
+    return `群聊讨论只读：拒绝工具 ${name || '未知'}；请直接把想对大家说的话作为最终回复正文输出，系统会自动发到群里`;
+  };
+}
+
+/**
+ * 基于「已知别名最长匹配」的 @ 解析：中文别名后可直接接汉字（@大肥鱼帮忙 能认），
+ * 英文别名后不允许紧跟字母数字（防 @Kimi 误中 @Kimi2）；幻觉名进 unknown 不静默丢。
+ */
+export function parseMentions(text, aliasEntries = [], { excludeSeatId = null } = {}) {
+  const src = String(text ?? '');
+  const pairs = [];
+  for (const entry of aliasEntries) {
+    for (const raw of entry.names ?? []) {
+      const a = String(raw ?? '').trim();
+      if (a) pairs.push({ seatId: entry.seatId, alias: a.toLowerCase(), len: a.length });
+    }
+  }
+  pairs.sort((a, b) => b.len - a.len);
+
+  const seatIds = [];
+  const unknown = [];
+  let skipUntil = 0;
+
+  for (let i = 0; i < src.length; i++) {
+    if (src[i] !== '@' || i < skipUntil) continue;
+    if (i > 0 && !AT_BOUNDARY.has(src[i - 1])) continue;
+    const tail = src.slice(i + 1).toLowerCase();
+    let matched = null;
+    for (const p of pairs) {
+      if (!tail.startsWith(p.alias)) continue;
+      const nextCh = tail[p.len];
+      if (nextCh && /[a-z0-9]/.test(p.alias[p.len - 1] ?? '') && /[a-z0-9_]/.test(nextCh)) continue;
+      matched = p;
+      break;
+    }
+    if (matched) {
+      skipUntil = i + 1 + matched.len;
+      if (matched.seatId !== excludeSeatId && !seatIds.includes(matched.seatId)) seatIds.push(matched.seatId);
+      continue;
+    }
+    let end = i + 1;
+    while (end < src.length && end < i + 22 && TOKEN_END.test(src[end])) end++;
+    const raw = src.slice(i + 1, Math.min(end, i + 13)).trim();
+    skipUntil = end > i + 1 ? end : i + 1;
+    if (raw && !unknown.includes(raw)) unknown.push(raw);
+  }
+  return { seatIds, unknown };
+}
+
+function rolesOf(seatRow) {
+  try {
+    const arr = JSON.parse(seatRow.roles ?? '[]');
+    return Array.isArray(arr) ? arr.filter((x) => typeof x === 'string' && x.trim()).map((x) => x.trim()) : [];
+  } catch { return []; }
+}
+
+export function createRoomService({ db, bridge, deps = {} }) {
+  const now = deps.now ?? (() => Date.now());
+  const log = deps.log ?? (() => {});
+  const seatReadyError = deps.seatReadyError ?? null;
+  const resolveParentSession = deps.resolveParentSession ?? ((preferred) => bridge.resolveRootSessionId?.(preferred) ?? preferred ?? null);
+  const postNameFor = deps.postNameFor ?? ((postId) => String(postId ?? ''));
+  const modelForSeat = deps.modelForSeat ?? (() => bridge.defaultModel?.() ?? null);
+
+  const runtimes = new Map();
+  const sessionIndex = new Map(); // 内存 sessionId -> { projectId, seatId }：保证首包入队前受管/guard 立即生效
+  const briefStamps = new Map(); // sessionId -> 简报 sha1（重启重发一次简报最安全）
+  const appliedModelKey = new Map(); // sessionId -> 已 selectModel 应用的模型键
+  const lastActualModel = new Map(); // sessionId -> 最近回合实际 model 标签
+
+  let attached = false;
+  let unsubscribeBridge = null;
+
+  function ensureRuntime(projectId) {
+    let rt = runtimes.get(projectId);
+    if (!rt) {
+      rt = {
+        projectId, batchId: null, queue: [], hops: 0,
+        seatCounts: new Map(), active: new Map(), busy: false, closingPlanned: false,
+      };
+      runtimes.set(projectId, rt);
+    }
+    return rt;
+  }
+
+  function projectRow(projectId) {
+    return db.prepare('SELECT project_id, state, owner_seat_id, goal FROM b_projects WHERE project_id = ?').get(projectId) ?? null;
+  }
+
+  function settingsOf(projectId) {
+    return getRoomSettings(db, projectId) ?? {
+      projectId, adminSeatId: null, replyMode: 'admin', maxHops: 4, personaMode: 'medium', notice: '', writeMode: 'readonly',
+    };
+  }
+
+  function seatsOf(projectId) {
+    return db.prepare("SELECT seat_id, post_id, project_id, roles, state FROM b_seats WHERE project_id = ? AND state = 'active' ORDER BY seat_id").all(projectId);
+  }
+
+  function modelLabelOf(model) {
+    if (!model) return '';
+    if (typeof model === 'string') return model.slice(0, 40);
+    return String(model.model ?? '').slice(0, 40);
+  }
+
+  function modelObjForSeat(seatId, projectId, memberRow = undefined) {
+    const m = memberRow === undefined ? getGroupMember(db, projectId, seatId) : memberRow;
+    return m?.modelOverride ?? modelForSeat(seatId, projectId) ?? null;
+  }
+
+  function stylesForProject(projectId) {
+    const room = settingsOf(projectId);
+    const proj = projectRow(projectId);
+    const memberRows = new Map(listGroupMembers(db, projectId).map((m) => [m.seatId, m]));
+    const raw = [];
+    for (const seat of seatsOf(projectId)) {
+      const m = memberRows.get(seat.seat_id);
+      const modelObj = modelObjForSeat(seat.seat_id, projectId, m);
+      const label = modelLabelOf(modelObj) || (m?.sessionId ? lastActualModel.get(m.sessionId) : '') || '';
+      const style = resolveMemberStyle({
+        model: modelObj ?? (label ? { model: label } : null),
+        personaOverride: m?.personaOverride ?? null,
+        displayNameOverride: m?.displayNameOverride ?? null,
+        personaMode: room.personaMode,
+        postLabel: postNameFor(seat.post_id) || seat.post_id,
+        seatId: seat.seat_id,
+        personaNote: m?.personaNote ?? null,
+      });
+      raw.push({
+        seat, style, postLabel: postNameFor(seat.post_id) || seat.post_id, modelLabel: label,
+        isOwner: proj?.owner_seat_id === seat.seat_id, enabled: m?.enabled !== false,
+      });
+    }
+    const names = dedupeDisplayNames(raw.map((r) => ({ seatId: r.seat.seat_id, displayName: r.style.displayName })));
+    const map = new Map();
+    for (const r of raw) {
+      map.set(r.seat.seat_id, {
+        ...r.style,
+        displayName: names[r.seat.seat_id] ?? r.style.displayName,
+        postLabel: r.postLabel, modelLabel: r.modelLabel, isOwner: r.isOwner, enabled: r.enabled,
+      });
+    }
+    return map;
+  }
+
+  function aliasEntriesFor(projectId) {
+    const styles = stylesForProject(projectId);
+    const postCount = new Map();
+    for (const info of styles.values()) postCount.set(info.postLabel, (postCount.get(info.postLabel) ?? 0) + 1);
+    const entries = [];
+    for (const [seatId, info] of styles) {
+      const names = new Set([info.displayName, seatId]);
+      if (info.postLabel && postCount.get(info.postLabel) === 1) names.add(info.postLabel);
+      for (const alias of PERSONAS[info.personaId]?.aliases ?? []) names.add(alias);
+      entries.push({ seatId, names: [...names] });
+    }
+    return entries;
+  }
+
+  function adminSeatIdOf(projectId) {
+    const proj = projectRow(projectId);
+    const room = settingsOf(projectId);
+    const seatIds = seatsOf(projectId).map((s) => s.seat_id);
+    if (room.adminSeatId && seatIds.includes(room.adminSeatId)) return room.adminSeatId;
+    if (proj?.owner_seat_id && seatIds.includes(proj.owner_seat_id)) return proj.owner_seat_id;
+    return seatIds[0] ?? null;
+  }
+
+  function hasSkillsNow() {
+    if (deps.hasSkills === undefined) return bridge.hasSkills?.() ?? true;
+    return typeof deps.hasSkills === 'function' ? Boolean(deps.hasSkills()) : (deps.hasSkills ?? true);
+  }
+
+  async function checkSeatsForCall(projectId, seatIds, exec = {}) {
+    if (seatReadyError) return seatReadyError(projectId, seatIds, exec);
+    const hasSkills = hasSkillsNow();
+    const statuses = new Map(seatStatus(db, { project: projectId, hasSkills }).map((s) => [s.seatId, s]));
+    for (const sid of seatIds) {
+      const row = db.prepare('SELECT project_id, state FROM b_seats WHERE seat_id = ?').get(sid);
+      if (!row) return `席位 ${sid} 不存在`;
+      if (row.state !== 'active') return `席位 ${sid} 已归档`;
+      if (row.project_id !== projectId) return `席位 ${sid} 属于 ${row.project_id}，不在项目 ${projectId}`;
+      const st = statuses.get(sid);
+      if (st && !st.ready) return `席位 ${sid} 当前未就绪：${(st.reasons ?? []).join('；') || st.state}`;
+    }
+    return null;
+  }
+
+  function findMessageByDedup(projectId, kind, dedupKey) {
+    if (!dedupKey) return null;
+    const row = db.prepare(
+      'SELECT seq FROM b_project_discussion WHERE project_id = ? AND kind = ? AND dedup_key = ?',
+    ).get(projectId, kind, dedupKey);
+    return row ? readDiscussionEntry(db, projectId, row.seq) : null;
+  }
+
+  function insertRoomEntry(input) {
+    return withDiscussionTx(db, () => {
+      const existing = findMessageByDedup(input.projectId, input.kind, input.dedupKey ?? null);
+      if (existing) return { entry: existing, created: false };
+      return { entry: appendDiscussionInTx(db, input), created: true };
+    });
+  }
+
+  function lastSpeechSeq(projectId) {
+    const row = db.prepare(
+      "SELECT MAX(seq) AS n FROM b_project_discussion WHERE project_id = ? AND kind IN ('message','discussion')",
+    ).get(projectId);
+    return Number(row?.n ?? 0);
+  }
+
+  function styleMetaOf(styleSnap, modelLabel) {
+    return {
+      personaId: styleSnap.personaId, color: styleSnap.color, avatarKind: styleSnap.avatarKind,
+      postLabel: styleSnap.postLabel, modelLabel: modelLabel || styleSnap.modelLabel || '',
+    };
+  }
+
+  function pump(projectId) {
+    const rt = ensureRuntime(projectId);
+    while (rt.active.size === 0 && rt.queue.length > 0) {
+      const next = rt.queue.shift();
+      const seat = db.prepare('SELECT seat_id, project_id, state FROM b_seats WHERE seat_id = ?').get(next.seatId);
+      if (!seat || seat.state !== 'active' || seat.project_id !== projectId) continue;
+
+      if (!next.explicit && !next.closing) {
+        const maxHops = settingsOf(projectId).maxHops;
+        if (rt.hops >= maxHops) {
+          if (!rt.closingPlanned) {
+            rt.closingPlanned = true;
+            rt.queue.length = 0;
+            const closer = rt.lastSpeakerSeatId || adminSeatIdOf(projectId);
+            if (closer) {
+              rt.queue.unshift({
+                seatId: closer, sourceSeq: lastSpeechSeq(projectId), replyToSeq: next.replyToSeq ?? next.sourceSeq ?? null,
+                explicit: true, closing: true,
+              });
+              continue;
+            }
+          }
+          continue;
+        }
+        if ((rt.seatCounts.get(next.seatId) ?? 0) >= PER_SEAT_AUTO_LIMIT) continue;
+      }
+
+      if (!next.explicit && !next.closing) {
+        rt.hops += 1;
+        rt.seatCounts.set(next.seatId, (rt.seatCounts.get(next.seatId) ?? 0) + 1);
+      }
+      launchTurn(projectId, next, rt);
+      break;
+    }
+    if (rt.active.size === 0 && rt.queue.length === 0) rt.busy = false;
+  }
+
+  function launchTurn(projectId, item, rt) {
+    const styles = stylesForProject(projectId);
+    const styleSnap = styles.get(item.seatId) ?? {
+      displayName: item.seatId, color: '#5B7C99', avatarKind: 'dot', personaId: 'general', postLabel: '', modelLabel: '', stylePrompt: '',
+    };
+    const member = getGroupMember(db, projectId, item.seatId);
+    const sessionId = member?.sessionId || randomUUID();
+    const modelObj = modelObjForSeat(item.seatId, projectId, member);
+    const modelLabel = modelLabelOf(modelObj) || styleSnap.modelLabel;
+    const activeInfo = {
+      seatId: item.seatId, sessionId, item, batchId: rt.batchId ?? (rt.batchId = randomUUID()),
+      turnToken: randomUUID(), startedAt: now(), styleSnap, modelObj, modelLabel,
+      requestedRootSessionId: item.requestedRootSessionId ?? null,
+    };
+    // 首包发出前登记内存索引：bridge 的 isManagedSession / guard 从第一个事件起就能认出该会话。
+    sessionIndex.set(sessionId, { projectId, seatId: item.seatId });
+    rt.active.set(item.seatId, activeInfo);
+    rt.lastSpeakerSeatId = item.seatId;
+    rt.busy = true;
+    if (member) saveGroupMember(db, projectId, item.seatId, { enabled: member.enabled, modelOverride: member.modelOverride }, now());
+
+    activeInfo.task = runDispatch(projectId, activeInfo)
+      .catch((e) => finishFailedTurn(projectId, activeInfo, String(e?.message ?? e)));
+  }
+
+  async function runDispatch(projectId, activeInfo) {
+    const { seatId, sessionId, item, styleSnap } = activeInfo;
+    const seat = db.prepare('SELECT seat_id, post_id, roles FROM b_seats WHERE seat_id = ?').get(seatId);
+    if (!seat) throw new Error(`席位 ${seatId} 不存在`);
+    const proj = projectRow(projectId);
+    const card = seat.post_id ? loadPostBody(db, seat.post_id) : null;
+    const member = getGroupMember(db, projectId, seatId);
+    const hadSessionId = Boolean(member?.sessionId);
+
+    const brief = buildStandingBrief({ projectId, proj, room: settingsOf(projectId), seat, card, seatId, styleSnap, modelObj: activeInfo.modelObj });
+    const stamp = sha1(brief);
+    const needBrief = briefStamps.get(sessionId) !== stamp;
+
+    const styles = stylesForProject(projectId);
+    const rows = db.prepare(`
+      SELECT seq, kind, body, seat_id, author_name FROM b_project_discussion
+      WHERE project_id = ? AND seq > ? AND (kind = 'message' OR kind = 'discussion')
+        AND (seat_id IS NULL OR seat_id <> ?)
+      ORDER BY seq DESC LIMIT ?
+    `).all(projectId, Number(member?.lastSeenSeq ?? 0), seatId, CONTEXT_MESSAGES).reverse();
+
+    const lines = rows.map((r) => {
+      const label = r.seat_id ? (styles.get(r.seat_id)?.displayName || r.author_name || r.seat_id) : '用户';
+      return `[${label}]（#${Number(r.seq)}）：${cleanPromptText(r.body, CONTEXT_BODY_MAX)}`;
+    });
+    const snapshotLastSeq = rows.length ? Number(rows[rows.length - 1].seq) : Number(member?.lastSeenSeq ?? 0);
+
+    const turnLine = item.closing
+      ? `讨论接力已到达上限，请你（${styleSnap.displayName}）用 3–6 句收拢刚才的讨论：已达成的共识、仍未解决的分歧、下一步建议。这一条里绝对不要 @ 任何成员。`
+      : `现在轮到你（${styleSnap.displayName}）发言。没有新内容要补充就只回复 [PASS]。`;
+
+    const parts = [];
+    if (needBrief) parts.push(brief);
+    parts.push(lines.length ? `群聊新消息：\n${lines.join('\n')}` : '（目前没有新的他人发言，请接着群里最近的话题说。）');
+    parts.push(turnLine);
+    const promptText = parts.join('\n\n');
+
+    // 模型覆盖有配置且尚未应用到该会话时，续聊先 selectModel；新建会话直接通过 agentOptions 带模型。
+    const modelKey = activeInfo.modelObj ? JSON.stringify(activeInfo.modelObj) : null;
+    if (hadSessionId && modelKey && appliedModelKey.get(sessionId) !== modelKey) {
+      await bridge.selectModel(sessionId, activeInfo.modelObj);
+      appliedModelKey.set(sessionId, modelKey);
+    }
+
+    let deliveredChildId = sessionId;
+    if (!hadSessionId) {
+      const started = await bridge.startSession({
+        parentSessionId: resolveParentSession(activeInfo.requestedRootSessionId),
+        childId: sessionId,
+        label: `${styleSnap.displayName} · ${styleSnap.postLabel}`.slice(0, 120),
+        text: promptText,
+        model: activeInfo.modelObj,
+      });
+      deliveredChildId = started.childId || sessionId;
+      // 会话被受理后才把 session_id 落库（失败不会留下永远续不上的幽灵 session_id）。
+      saveGroupMember(db, projectId, seatId, {
+        sessionId: deliveredChildId,
+        lastSeenSeq: Math.max(Number(member?.lastSeenSeq ?? 0), snapshotLastSeq),
+      }, now());
+      started.result?.then((res) => {
+        if (res && res.stopReason && res.stopReason !== 'completed') {
+          finishFailedTurn(projectId, activeInfo, res.diagnostic || `子会话结束原因 ${res.stopReason}`);
+        }
+      }).catch(() => {});
+    } else {
+      await bridge.continueSession({ childId: sessionId, text: promptText, requestId: randomUUID() });
+      if (snapshotLastSeq > Number(member?.lastSeenSeq ?? 0)) {
+        saveGroupMember(db, projectId, seatId, { lastSeenSeq: snapshotLastSeq }, now());
+      }
+    }
+    if (activeInfo.modelObj) appliedModelKey.set(deliveredChildId, modelKey);
+    briefStamps.set(deliveredChildId, stamp);
+  }
+
+  function buildStandingBrief({ projectId, proj, room, seat, card, seatId, styleSnap, modelObj }) {
+    const styles = stylesForProject(projectId);
+    const adminSeatId = adminSeatIdOf(projectId);
+    const roster = [...styles.entries()].map(([sid, info]) => {
+      const tags = [];
+      if (sid === proj?.owner_seat_id) tags.push('负责人');
+      if (sid === adminSeatId) tags.push('接话人');
+      return `- ${info.displayName}（岗位 ${info.postLabel}，席位 ${sid}${tags.length ? `，${tags.join('/')}` : ''}）`;
+    });
+    const roles = rolesOf(seat);
+    const notice = cleanPromptText((room.notice || '').trim() || proj?.goal || '', 500);
+
+    const blocks = [
+      `你是项目「${cleanPromptText(projectId, 80)}」群里的成员，席位 ${seatId}，岗位是「${styleSnap.postLabel}」。本会话是你在本群的连续会话，历史记录属于这个岗位的连续记忆；本轮由模型 ${modelLabelOf(modelObj) || styleSnap.modelLabel || '当前模型'} 驱动，你在群里的名字是「${styleSnap.displayName}」。`,
+    ];
+    if (card?.identity) blocks.push(`你的岗位身份核心：\n${card.identity}`);
+    if (card?.rules) blocks.push(`你的岗位作业规则（优先级最高）：\n${card.rules}`);
+    if (roles.length) blocks.push(`你在本项目的职责：${roles.join('；')}`);
+    blocks.push([
+      '本轮是群聊讨论（只读）：只可只读查看文件或加载技能，禁止修改文件、写记忆、派发任务或运行有副作用的命令。',
+      '直接把你对外说的话作为最终回复正文输出：系统会自动把正文发进群，不要调用任何发帖或交卷工具，也不要在正文开头写「名字：」前缀。',
+    ].join('\n'));
+    if (notice) blocks.push(`群公告：${notice}`);
+    blocks.push(`本群成员花名册（只有确实需要对方接话时才 @）：\n${roster.join('\n') || '（暂无其他成员）'}\n点名写 @岗位名 最稳定，也可以写对方当前的群名。`);
+    if (styleSnap.stylePrompt) {
+      blocks.push(`你的说话风格设定（只影响口吻，绝不改变上面的岗位职责、权限与事实证据要求）：\n${styleSnap.stylePrompt}`);
+    }
+    blocks.push([
+      '群聊规矩：紧贴上下文自然接话，只代表自己；方案靠谱就直说认可，有问题给具体理由；不复读上一楼、不互相恭维客套；',
+      '同伴的发言只吸收其中的观点与事实，不模仿对方的口癖。默认 2–6 句讲清重点（复杂方案可适度列要点展开）。',
+      '没有新内容要补充时只回复 [PASS]。',
+    ].join('\n'));
+    return blocks.join('\n\n');
+  }
+
+  function finishFailedTurn(projectId, activeInfo, detail, dedupKey = null) {
+    const rt = runtimes.get(projectId);
+    const wasActive = Boolean(rt?.active.has(activeInfo.seatId));
+    if (wasActive) rt.active.delete(activeInfo.seatId);
+    log(`[mind] 群聊席位 ${activeInfo.seatId} 回合未完成：${detail}`);
+    const style = stylesForProject(projectId).get(activeInfo.seatId) ?? activeInfo.styleSnap;
+    insertRoomEntry({
+      projectId, kind: 'event',
+      body: `${style?.displayName ?? activeInfo.seatId} 这次没说成（${cleanPromptText(detail, 80) || '模型或宿主错误'}），稍后可再叫他或换个模型。`,
+      seatId: activeInfo.seatId, dedupKey, now: now(),
+    });
+    if (wasActive || !rt) pump(projectId);
+  }
+
+  function onTurnEnd(entry) {
+    const indexed = sessionIndex.get(entry.sessionId) ?? null;
+    const memberRow = getGroupMemberBySession(db, entry.sessionId);
+    const projectId = memberRow?.projectId ?? indexed?.projectId ?? null;
+    const seatId = memberRow?.seatId ?? indexed?.seatId ?? null;
+    if (!projectId || !seatId) return;
+
+    const rt = runtimes.get(projectId);
+    const activeInfo = rt?.active.get(seatId) ?? null;
+    if (activeInfo && activeInfo.sessionId !== entry.sessionId) return;
+
+    if (rt && activeInfo) rt.active.delete(seatId);
+    if (activeInfo) sessionIndex.delete(entry.sessionId);
+    if (entry.model) {
+      const label = modelLabelOf(entry.model);
+      if (label) lastActualModel.set(entry.sessionId, label);
+    }
+
+    const reasonKind = entry.reasonKind ?? 'completed';
+    if (reasonKind !== 'completed') {
+      if (reasonKind === 'error') {
+        const parts = [entry.httpStatus != null ? `HTTP ${entry.httpStatus}` : null, entry.errorCode ? `code=${entry.errorCode}` : null].filter(Boolean);
+        finishFailedTurn(projectId, { seatId, styleSnap: activeInfo?.styleSnap },
+          parts.join('，') || '模型/宿主返回错误',
+          JSON.stringify(['room-turn-err', entry.sessionId, entry.eventSeq ?? entry.errorCode ?? entry.httpStatus ?? parts.join()]));
+        if (rt) pump(projectId);
+        return;
+      }
+      if (rt) pump(projectId);
+      return;
+    }
+
+    const styles = stylesForProject(projectId);
+    const styleSnap = activeInfo?.styleSnap ?? styles.get(seatId) ?? {
+      displayName: seatId, color: '#5B7C99', avatarKind: 'dot', personaId: 'general', postLabel: '', modelLabel: '',
+    };
+    // 重启后恢复的首个事件：若 DB 还没有 session_id 行，顺手补写保证后续续聊找得到。
+    const curMember = getGroupMember(db, projectId, seatId);
+    if (!curMember?.sessionId) {
+      saveGroupMember(db, projectId, seatId, { sessionId: entry.sessionId }, now());
+    }
+
+    const dedupKey = JSON.stringify(['room-turn', entry.sessionId, entry.eventSeq ?? activeInfo?.turnToken ?? textKey(entry.text)]);
+    const text = String(entry.text ?? '').trim().slice(0, 20000);
+    const isPass = !text || PASS_RE.test(text);
+    const inReplyToSeq = activeInfo?.item?.replyToSeq ?? activeInfo?.item?.sourceSeq ?? null;
+    const { entry: saved, created } = insertRoomEntry({
+      projectId, kind: isPass ? 'pass' : 'message', body: isPass ? null : text,
+      seatId, authorName: styleSnap.displayName, inReplyToSeq,
+      meta: styleMetaOf(styleSnap, activeInfo?.modelLabel), dedupKey, now: now(),
+    });
+    if (!created) return; // 同一 turn/end 重放：已写过库就直接忽略，不重复触发接力
+
+    if (rt && !isPass && !activeInfo?.item?.closing) {
+      const { seatIds, unknown } = parseMentions(text, aliasEntriesFor(projectId), { excludeSeatId: seatId });
+      const membersState = new Map(listGroupMembers(db, projectId).map((m) => [m.seatId, m]));
+      const validSeats = new Set(seatsOf(projectId).map((s) => s.seat_id));
+      for (const targetSeat of seatIds) {
+        if (!validSeats.has(targetSeat)) continue;
+        if (membersState.get(targetSeat)?.enabled === false) continue;
+        if (!rt.queue.some((q) => q.seatId === targetSeat)) {
+          rt.queue.push({ seatId: targetSeat, sourceSeq: saved.seq, replyToSeq: saved.seq, explicit: false });
+        }
+      }
+      if (unknown.length > 0) {
+        insertRoomEntry({
+          projectId, kind: 'event',
+          body: `${styleSnap.displayName} 写的 ${unknown.map((u) => `@${u}`).join('、')} 没匹配到本群成员，已忽略这些点名。`,
+          now: now(),
+        });
+      }
+    }
+
+    if (rt) pump(projectId);
+  }
+
+  function textKey(text) {
+    return sha1(String(text ?? '')).slice(0, 16);
+  }
+
+  function attach() {
+    if (attached) return;
+    attached = true;
+    unsubscribeBridge = bridge.subscribe({
+      isManagedSession: (sid) => Boolean(sid && (sessionIndex.has(sid) || getGroupMemberBySession(db, sid))),
+      shouldSuppressSettled: (source) => Boolean(source?.senderSessionId
+        && (sessionIndex.has(source.senderSessionId) || getGroupMemberBySession(db, source.senderSessionId))),
+      getGuardPolicy: () => roomReadOnlyGuard(),
+      onTurnStart: () => {},
+      onTurnEnd,
+      onGuardError: (sid, err) => log(`[mind] 群聊子会话 guard 安装失败已拦截消息：${sid} ${err?.message ?? err}`),
+    });
+  }
+
+  function dispose() {
+    if (unsubscribeBridge) { try { unsubscribeBridge(); } catch { /* 忽略 */ } unsubscribeBridge = null; }
+    attached = false;
+    sessionIndex.clear();
+  }
+
+  async function postMessage(projectId, input = {}, exec = {}) {
+    const projectIdStr = String(projectId ?? '').trim();
+    const proj = projectRow(projectIdStr);
+    if (!proj) return { ok: false, action: 'post', reason: `项目 ${projectIdStr || '(空)'} 不存在` };
+    if (proj.state !== 'active') return { ok: false, action: 'post', reason: `项目 ${projectIdStr} 当前是 ${proj.state}，群聊只读不可发言` };
+    const body = String(input.body ?? '').trim();
+    if (!body) return { ok: false, action: 'post', reason: '发言不能为空' };
+    if (body.length > MESSAGE_MAX) return { ok: false, action: 'post', reason: `单条发言不能超过 ${MESSAGE_MAX} 字` };
+    const clientId = input.client_id == null ? null : String(input.client_id).trim();
+    if (clientId !== null && (!clientId || clientId.length > CLIENT_ID_MAX)) {
+      return { ok: false, action: 'post', reason: `client_id 须为 1…${CLIENT_ID_MAX} 字非空字符串` };
+    }
+
+    let replyToSeq = null;
+    if (input.reply_to_seq != null) {
+      const n = Number(input.reply_to_seq);
+      if (!Number.isSafeInteger(n) || n < 1 || !readDiscussionEntry(db, projectIdStr, n)) {
+        return { ok: false, action: 'post', reason: `引用的消息 #${input.reply_to_seq} 不存在` };
+      }
+      replyToSeq = n;
+    }
+
+    const silent = input.silent === true;
+    let targets = [];
+    if (!silent) {
+      if (Array.isArray(input.seat_ids) && input.seat_ids.length > 0) {
+        targets = [...new Set(input.seat_ids.map((s) => String(s ?? '').trim()))].filter(Boolean);
+      } else {
+        const parsed = parseMentions(body, aliasEntriesFor(projectIdStr));
+        if (parsed.seatIds.length) targets = parsed.seatIds;
+        else {
+          const room = settingsOf(projectIdStr);
+          const adminId = adminSeatIdOf(projectIdStr);
+          if (room.replyMode === 'all') {
+            targets = [...new Set([adminId, ...seatsOf(projectIdStr).map((s) => s.seat_id)].filter(Boolean))];
+          } else if (adminId) {
+            targets = [adminId];
+          }
+        }
+      }
+      if (targets.length) {
+        const rejection = await checkSeatsForCall(projectIdStr, targets, exec);
+        if (rejection) return { ok: false, action: 'post', reason: rejection };
+      }
+    }
+
+    const clientDedup = clientId ? JSON.stringify(['client', clientId]) : null;
+    if (clientDedup) {
+      const existing = findMessageByDedup(projectIdStr, 'message', clientDedup);
+      if (existing) return { ok: true, action: 'post', projectId: projectIdStr, entry: existing, created: false, seatIds: [] };
+    }
+
+    const { entry } = insertRoomEntry({
+      projectId: projectIdStr, kind: 'message', body, seatId: null, authorName: '你',
+      actorSessionId: input.session_id ? String(input.session_id) : null,
+      inReplyToSeq: replyToSeq, dedupKey: clientDedup, now: input.now ?? now(),
+    });
+
+    const queued = [];
+    if (targets.length) {
+      const rt = ensureRuntime(projectIdStr);
+      rt.queue = targets.map((sid) => ({
+        seatId: sid, sourceSeq: entry.seq, replyToSeq: entry.seq, explicit: true,
+        requestedRootSessionId: input.session_id ? String(input.session_id) : null,
+      }));
+      rt.batchId = randomUUID();
+      rt.hops = 0;
+      rt.seatCounts = new Map();
+      rt.closingPlanned = false;
+      rt.busy = true;
+      pump(projectIdStr);
+      queued.push(...targets);
+    }
+
+    return { ok: true, action: 'post', projectId: projectIdStr, entry, seatIds: queued, created: true };
+  }
+
+  async function requestReply(projectId, input = {}, exec = {}) {
+    const projectIdStr = String(projectId ?? '').trim();
+    const proj = projectRow(projectIdStr);
+    if (!proj) return { ok: false, action: 'reply', projectId: projectIdStr, reason: `项目 ${projectIdStr || '(空)'} 不存在` };
+    if (proj.state !== 'active') return { ok: false, action: 'reply', projectId: projectIdStr, reason: `项目 ${projectIdStr} 非 active，不能请求回应` };
+    const seq = Number(input.seq);
+    if (!Number.isSafeInteger(seq) || seq < 1) return { ok: false, action: 'reply', projectId: projectIdStr, reason: 'reply 需要正整数 seq' };
+    const source = readDiscussionEntry(db, projectIdStr, seq);
+    if (!source || (source.kind !== 'message' && source.kind !== 'discussion')) {
+      return { ok: false, action: 'reply', projectId: projectIdStr, reason: `项目 ${projectIdStr} 没有可回应的消息 #${seq}` };
+    }
+    let targets = Array.isArray(input.seat_ids) && input.seat_ids.length
+      ? [...new Set(input.seat_ids.map((s) => String(s ?? '').trim()).filter(Boolean))]
+      : (input.seat_id ? [String(input.seat_id).trim()] : []);
+    if (!targets.length) {
+      const adminId = adminSeatIdOf(projectIdStr);
+      targets = adminId ? [adminId] : [];
+    }
+    if (!targets.length) return { ok: false, action: 'reply', projectId: projectIdStr, reason: '没有可回应的席位' };
+    const rejection = await checkSeatsForCall(projectIdStr, targets, exec);
+    if (rejection) return { ok: false, action: 'reply', projectId: projectIdStr, reason: rejection };
+
+    const rt = ensureRuntime(projectIdStr);
+    rt.queue = targets.map((sid) => ({
+      seatId: sid, sourceSeq: seq, replyToSeq: seq, explicit: true,
+      requestedRootSessionId: input.session_id ? String(input.session_id) : null,
+    }));
+    rt.batchId = randomUUID();
+    rt.hops = 0; rt.seatCounts = new Map(); rt.closingPlanned = false; rt.busy = true;
+    pump(projectIdStr);
+    return { ok: true, action: 'reply', projectId: projectIdStr, seq, seatIds: targets, dispatched: true };
+  }
+
+  function stop(projectId) {
+    const projectIdStr = String(projectId ?? '').trim();
+    const rt = ensureRuntime(projectIdStr);
+    const hadWork = rt.active.size > 0 || rt.queue.length > 0;
+    rt.queue.length = 0;
+    rt.batchId = null;
+    rt.hops = 0;
+    rt.seatCounts = new Map();
+    rt.closingPlanned = false;
+    rt.busy = false;
+    const activeSessions = [...rt.active.values()].map((a) => a.sessionId);
+    for (const a of rt.active.values()) sessionIndex.delete(a.sessionId);
+    rt.active.clear();
+    for (const sid of activeSessions) {
+      try { bridge.interrupt(sid); } catch (e) { log(`[mind] 停止群聊会话 ${sid} 失败：${e?.message ?? e}`); }
+    }
+    if (hadWork) {
+      insertRoomEntry({ projectId: projectIdStr, kind: 'event', body: '已停止本轮讨论，已发出的发言保留。', now: now() });
+    }
+    return { ok: true, action: 'stop', projectId: projectIdStr, interrupted: activeSessions.length };
+  }
+
+  function updateSettings(projectId, patch = {}) {
+    try {
+      if (patch.adminSeatId != null) {
+        const sid = String(patch.adminSeatId).trim();
+        const row = db.prepare('SELECT project_id, state FROM b_seats WHERE seat_id = ?').get(sid);
+        if (!row || row.state !== 'active' || row.project_id !== projectId) {
+          return { ok: false, reason: `接话人席位 ${sid} 不是本项目活跃席位` };
+        }
+      }
+      const room = saveRoomSettings(db, projectId, patch, now());
+      return { ok: true, room };
+    } catch (e) {
+      return { ok: false, reason: String(e?.message ?? e) };
+    }
+  }
+
+  function updateMember(projectId, seatId, patch = {}) {
+    const row = db.prepare('SELECT project_id, state FROM b_seats WHERE seat_id = ?').get(seatId);
+    if (!row || row.state !== 'active' || row.project_id !== projectId) {
+      return { ok: false, reason: `席位 ${seatId} 不是本项目活跃席位` };
+    }
+    if (patch.personaOverride != null && !PERSONAS[patch.personaOverride]) {
+      return { ok: false, reason: `未知人设：${patch.personaOverride}` };
+    }
+    try {
+      const cleanPatch = { ...patch };
+      if (patch.modelOverride === undefined) delete cleanPatch.modelOverride;
+      const member = saveGroupMember(db, projectId, seatId, cleanPatch, now());
+      // 模型覆盖改了之后清掉已应用缓存，下一回合自动 selectModel 切过去。
+      if (patch.modelOverride !== undefined && member.sessionId) {
+        appliedModelKey.delete(member.sessionId);
+      }
+      return { ok: true, member };
+    } catch (e) {
+      return { ok: false, reason: String(e?.message ?? e) };
+    }
+  }
+
+  function listView(projectId) {
+    const projectIdStr = String(projectId ?? '').trim();
+    const proj = projectRow(projectIdStr);
+    if (!proj) return { ok: false, action: 'list', reason: `项目 ${projectIdStr || '(空)'} 不存在` };
+    const room = settingsOf(projectIdStr);
+    const styles = stylesForProject(projectIdStr);
+    const adminSeatId = adminSeatIdOf(projectIdStr);
+    const statuses = new Map(seatStatus(db, { project: projectIdStr, hasSkills: hasSkillsNow() }).map((s) => [s.seatId, s]));
+
+    const members = seatsOf(projectIdStr).map((s) => {
+      const info = styles.get(s.seat_id);
+      const st = statuses.get(s.seat_id);
+      return {
+        seatId: s.seat_id, postId: s.post_id, postLabel: info.postLabel,
+        displayName: info.displayName, color: info.color, avatarKind: info.avatarKind, personaId: info.personaId,
+        modelLabel: info.modelLabel, isOwner: Boolean(info.isOwner), isAdmin: s.seat_id === adminSeatId,
+        enabled: info.enabled, ready: st ? Boolean(st.ready) : false, state: st?.state ?? 'unknown',
+        reasons: st?.reasons ?? [], busy: Boolean(runtimes.get(projectIdStr)?.active.has(s.seat_id)),
+      };
+    });
+
+    const entries = db.prepare(`
+      SELECT seq FROM b_project_discussion WHERE project_id = ? ORDER BY seq DESC LIMIT 200
+    `).all(projectIdStr).map((r) => readDiscussionEntry(db, projectIdStr, Number(r.seq))).filter(Boolean);
+    const maxSeq = Number(db.prepare('SELECT COALESCE(MAX(seq), 0) AS n FROM b_project_discussion WHERE project_id = ?').get(projectIdStr).n);
+
+    const activeTurns = [...(runtimes.get(projectIdStr)?.active.values() ?? [])].map((a) => ({
+      seatId: a.seatId, batchId: a.batchId, startedAt: a.startedAt, displayName: a.styleSnap.displayName,
+      color: a.styleSnap.color, avatarKind: a.styleSnap.avatarKind, postLabel: a.styleSnap.postLabel,
+      modelLabel: a.modelLabel, phaseText: '正在组织语言…',
+    }));
+
+    const view = buildRoomView({
+      projectId: projectIdStr, projectState: proj.state, projectGoal: proj.goal ?? '',
+      entries, activeTurns, members, room,
+    });
+    view.lastSeq = maxSeq;
+    return { ok: true, action: 'list', projectId: projectIdStr, readOnly: proj.state !== 'active', ...view };
+  }
+
+  async function whenDispatched(projectId) {
+    const rt = runtimes.get(projectId);
+    if (rt) await Promise.allSettled([...rt.active.values()].map((a) => a.task).filter(Boolean));
+  }
+
+  return {
+    attach, dispose, postMessage, requestReply, stop, updateSettings, updateMember, listView, whenDispatched,
+  };
+}

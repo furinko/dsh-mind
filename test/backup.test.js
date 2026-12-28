@@ -64,6 +64,10 @@ function makeCurrentDb(file) {
       VALUES('wp_fixture','ws_fixture','created','lead',1);
       INSERT INTO b_commissions VALUES('intent-1','session-1','seat-1','["writer"]','qa','wp_fixture');
       INSERT INTO b_commission_jobs VALUES('job-1','intent-1','wp_fixture','writer',0,NULL);
+      INSERT INTO b_group_members(project_id,seat_id,session_id,last_seen_seq,enabled,updated_at)
+      VALUES('project-1','seat-1','group-session-1',0,1,1);
+      INSERT INTO b_group_rooms(project_id,admin_seat_id,reply_mode,max_hops,persona_mode,notice,write_mode,updated_at)
+      VALUES('project-1','seat-1','admin',4,'medium','','readonly',1);
     `);
   } finally { db.close(); }
 }
@@ -128,9 +132,12 @@ test('权威表清单：v19–v23 的文档层、档案候选、负信号、访�
   assert.equal(AUTHORITY_TABLES.includes('b_docs_fts'), false);
 });
 
-test('权威表清单：Work Plan、授权与复验共五张表在列且总数为 20，派生索引不在列', () => {
-  assert.equal(AUTHORITY_TABLES.length, 20);
-  for (const table of ['b_work_plans', 'b_work_slices', 'b_work_route_events', 'b_commissions', 'b_commission_jobs']) {
+test('权威表清单：Work Plan、授权复验与群聊两表在列且总数为 22，派生索引不在列', () => {
+  assert.equal(AUTHORITY_TABLES.length, 22);
+  for (const table of [
+    'b_work_plans', 'b_work_slices', 'b_work_route_events', 'b_commissions', 'b_commission_jobs',
+    'b_group_members', 'b_group_rooms',
+  ]) {
     assert.ok(AUTHORITY_TABLES.includes(table), `AUTHORITY_TABLES 缺少 ${table}`);
   }
   assert.equal(AUTHORITY_TABLES.includes('b_docs_fts'), false);
@@ -144,7 +151,7 @@ test('失败：新表在源库与备份间行数或存在性不一致时必须�
   for (const table of [
     'b_docs', 'b_doc_candidates', 'b_not_applicable', 'b_access_log', 'b_skill_drafts',
     'b_work_plans', 'b_work_slices', 'b_work_route_events',
-    'b_commissions', 'b_commission_jobs',
+    'b_commissions', 'b_commission_jobs', 'b_group_members', 'b_group_rooms',
   ]) {
     // 源库有 1 行、备份 0 行
     assert.throws(

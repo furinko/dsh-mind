@@ -166,9 +166,6 @@ const RESIDUAL_ALLOWLIST = new Map([
     `-- 活指针：现在谁在扮演这个席位（由工具执行时的 args2.agent.session.id 写入，`,
     'SQL schema 模板字符串内注释，非可执行 JS'),
   // P3 已收口的派活载荷透传：只把宿主执行上下文原样交给 env.invokeSubagent / 预检，不解析身份。
-  allow('src/discussions.js', 'caller-args2-agent',
-    `agent: args2?.agent,`,
-    'P3 派活执行载荷透传（交 env.invokeSubagent），不解析身份'),
   allow('src/index.js', 'caller-args2-agent',
     `agent: args2?.agent,`,
     'P3 派活执行载荷透传（交 host.invokeSubagent / 预检），不解析身份'),

@@ -1,11 +1,12 @@
 /**
- * Project 讨论时间线的持久层。
+ * Project 讨论/群聊时间线的持久层（同一张表、同一 (project_id, seq) 单调游标）。
  *
- * discussion 的正文由本表权威保存；dispatch 只保存 intent 链接；receipt 只保存
- * 一个幂等游标，正文与 attempt 始终从现有 b_attempts 投影，不形成第二份回执权威。
+ * 现行群聊（`room.js`）：`message` 行直接存发言正文（只有这一份），`author_name` 与 `meta` 存发言时展示快照；
+ * `pass` 是「没有补充」灰字游标行（不进上下文），`event` 是轻量系统提示。
+ * 历史 P9 行（`discussion/dispatch/receipt`）保持原语义可读：receipt 正文仍只从对应 attempt 的 `b_attempts` 投影，不存第二份。
  */
 
-export const DISCUSSION_KINDS = ['discussion', 'dispatch', 'receipt'];
+export const DISCUSSION_KINDS = ['discussion', 'dispatch', 'receipt', 'message', 'pass', 'event'];
 
 /** 投递成功但同步回执未带子会话 id 时的过程提示：不是错误，不作为红字展示。 */
 export const DISPATCH_PENDING_NOTE = '已派发；宿主未回传会话 id（子代理先绑定席位，之后按 seat 或 token 交卷）';
@@ -33,7 +34,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS b_project_discussion_intent_kind
   ON b_project_discussion(intent_id, kind) WHERE intent_id IS NOT NULL;
 `;
 
-/** 当前 v16：dispatch/receipt 按任务 attempt 追加；每个真实提交都有新的 seq。 */
+/** 当前讨论表 DDL：v16 的 attempt 形状，加 v28 的 author_name / meta 两列。 */
 export const DDL_DISCUSSION = `
 CREATE TABLE IF NOT EXISTS b_project_discussion (
   project_id       TEXT NOT NULL,
@@ -45,6 +46,8 @@ CREATE TABLE IF NOT EXISTS b_project_discussion (
   intent_id        TEXT,
   in_reply_to_seq  INTEGER,
   attempt          INTEGER,                   -- 与 b_attempts.attempt 对齐；NULL 仅 discussion/旧行
+  author_name      TEXT,                      -- v28：发言时展示名快照
+  meta             TEXT,                      -- v28：JSON 文本元数据（引用/批次/展示快照等）
   dedup_key        TEXT,
   created_at       INTEGER NOT NULL,
   PRIMARY KEY (project_id, seq)
@@ -61,6 +64,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS b_project_discussion_intent_attempt
 const ENTRY_SELECT = `
   SELECT d.project_id, d.seq, d.kind, d.body, d.actor_session_id, d.seat_id,
          d.intent_id, d.in_reply_to_seq, d.attempt AS timeline_attempt, d.dedup_key, d.created_at,
+         d.author_name, d.meta,
          i.state AS intent_state, i.last_error AS intent_last_error,
          a.result AS attempt_result, a.submitted_at AS attempt_submitted_at,
          a.verdict AS attempt_verdict, a.note AS attempt_note
@@ -71,6 +75,20 @@ const ENTRY_SELECT = `
 
 function numberOrNull(value) {
   return value == null ? null : Number(value);
+}
+
+function serializeMeta(value) {
+  if (value == null) return null;
+  return typeof value === 'string' ? value : (JSON.stringify(value) ?? null);
+}
+
+function parseMeta(raw) {
+  if (raw == null || raw === '') return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
 }
 
 function toEntry(row) {
@@ -90,6 +108,8 @@ function toEntry(row) {
         : String(row.body ?? ''),
     actor: kind === 'discussion' ? 'lead' : seatId,
     actorSessionId: row.actor_session_id ?? null,
+    authorName: row.author_name ?? null,
+    meta: parseMeta(row.meta),
     seatId,
     intentId: row.intent_id ?? null,
     inReplyToSeq: anchor,
@@ -152,12 +172,13 @@ export function appendDiscussionInTx(db, input) {
   db.prepare(`
     INSERT INTO b_project_discussion(
       project_id, seq, kind, body, actor_session_id, seat_id, intent_id,
-      in_reply_to_seq, attempt, dedup_key, created_at
-    ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+      in_reply_to_seq, attempt, dedup_key, author_name, meta, created_at
+    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
   `).run(
     projectId, seq, kind, input.body ?? null, input.actorSessionId ?? null,
     input.seatId ?? null, input.intentId ?? null, input.inReplyToSeq ?? null,
-    input.attempt ?? null, input.dedupKey ?? null, input.now ?? Date.now(),
+    input.attempt ?? null, input.dedupKey ?? null,
+    input.authorName ?? null, serializeMeta(input.meta), input.now ?? Date.now(),
   );
   return readDiscussionEntry(db, projectId, seq);
 }

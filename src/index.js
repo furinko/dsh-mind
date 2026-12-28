@@ -6,8 +6,8 @@
  *
  * @module mind
  */
-import { mkdirSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { mkdirSync, readFileSync } from 'node:fs';
+import { dirname, join as pathJoin } from 'node:path';
 import { homedir } from 'node:os';
 import { openIndex, stats, catalog, scopeKey, parseScope, viewerScopes } from './db.js';
 import { recall } from './recall.js';
@@ -24,7 +24,7 @@ import { runMaintain, summarize } from './maintain.js';
 import { headlines, renderHeadlines } from './headlines.js';
 import { replaySession } from './replay.js';
 import { sessionBlock, renderPending, skillEpoch, markAllSkillRefsStale, noteSkillsSeen, liveReadiness, prepareProject, ownerReady,
-  openSeat, archiveSeat, bindSeat, unbindSeat, clearSeatBinding, seatStatus } from './org.js';
+  openSeat, archiveSeat, bindSeat, unbindSeat, clearSeatBinding, seatStatus, projectProblem, seatProblem } from './org.js';
 import { boardSkillView, catalogSkillResults, forgetSkillScope, hasSkillSnapshot, requiresSkillScope, skillView } from './host/skill-view.js';
 import { createCommissions } from './commissions.js';
 import { bindDelivery, bindOrder } from './commission-scope.js';
@@ -40,7 +40,9 @@ import { logAccess, accessReport, shapeCrossSeat, CROSS_SEAT_LIMIT } from './acc
 import { nodeReport, pendingDecisions, NODES } from './report.js';
 import { skillCandidates, draftSkill, listDrafts, exportDraft } from './skill-mine.js';
 import { linkIntentTeam, listIntentTeamLinks } from './team-links.js';
-import { indexPosts, createPostCard } from './posts.js';
+import { indexPosts, createPostCard, postsDir } from './posts.js';
+import { createRoomService } from './room.js';
+import { createGroupBridgeFromHost } from './host/group-bridge.js';
 import { memoryHealth } from './health.js';
 import { continuationContext } from './continuation.js';
 import { intentReadScope } from './intent-scope.js';
@@ -746,25 +748,26 @@ function collaborationTools(db, indexPath, env, host, commissions) {
 
     {
       name: 'discussion',
-      description: 'Project 讨论区：list 按 after=seq 增量读取统一时间线；post 由根 Lead/当前用户发讨论；'
-        + 'reply 显式指定本项目 ready 席位，经 intent open/delegate 产生一次真实只读回复；'
-        + 'reply 可用 seat_ids 一次派给多个 ready 席位，每个席位各自一个任务与一条 dispatch，同 seq+同席位重放返回 existing。'
-        + '回复由 submit 自动投影为 receipt，成员不得手工选择回执类型或另发群聊。',
+      description: '项目群聊房间：list 读取房间视图（消息、成员花名册、在途发言占位、房间设置）；'
+        + 'post 由根 Lead/当前用户在群里发一条消息（可选 seat_ids 点名席位、silent=true 仅记录不叫人、reply_to_seq 引用某条消息；'
+        + '不点名时正文 @名字 或默认接话人接话，AI 可在回复里用 @名字 有限接力，成员发言由系统从回合结束自动写回，无需也不许手工调 intent submit 交回群发言）；'
+        + 'reply 不另发用户正文，直接请指定席位回应已有消息 #seq；stop 停止当前讨论队列；settings/member 改房间或成员偏好。',
       parameters: {
         type: 'object',
         properties: {
-          action: { type: 'string', enum: ['list', 'post', 'reply'] },
+          action: { type: 'string', enum: ['list', 'post', 'reply', 'stop', 'settings', 'member'] },
           project_id: { type: 'string' },
-          after: { type: 'number', description: 'list 用：只取 seq 严格大于此值的条目，默认 0' },
-          limit: { type: 'number', description: 'list 用：1…200，默认 200' },
-          body: { type: 'string', description: 'post 用：讨论正文；不是 receipt 类型' },
-          client_id: { type: 'string', description: 'post 可选用：UI 重试幂等键' },
-          seq: { type: 'number', description: 'reply 用：要回复的 discussion seq' },
-          seat_id: { type: 'string', description: 'reply 用：本项目单个 ready 席位；绝不随机选择' },
+          body: { type: 'string', description: 'post 用：群消息正文' },
+          client_id: { type: 'string', description: 'post 可选用：幂等键，防同一条草稿重复提交' },
+          silent: { type: 'boolean', description: 'post 可选：true 时只发进群里留记录，不叫成员回应' },
+          reply_to_seq: { type: 'number', description: 'post 可选：引用的消息 seq' },
+          seq: { type: 'number', description: 'reply 用：请成员回应哪一条已有消息的 seq' },
+          seat_id: { type: 'string', description: 'reply/member 用：单个本项目席位 id' },
           seat_ids: {
             type: 'array', items: { type: 'string' },
-            description: 'reply 可选用：一次派给多个本项目 ready 席位；与 seat_id 互斥，任一席位不合格则整批拒发',
+            description: 'post/reply 可选用：点名的本项目 ready 席位数组；任一席位不合格则整批拒发',
           },
+          patch: { type: 'object', description: 'settings/member 用：要更新的字段对象（camelCase）' },
         },
         required: ['action', 'project_id'],
       },
@@ -773,9 +776,10 @@ function collaborationTools(db, indexPath, env, host, commissions) {
         properties: {
           ok: { type: 'boolean' }, action: { type: 'string' },
           projectId: { oneOf: [{ type: 'string' }, { type: 'null' }] },
-          entries: { type: 'array' }, nextAfter: { type: 'number' }, hasMore: { type: 'boolean' },
+          entries: { type: 'array' }, items: { type: 'array' },
+          lastSeq: { type: 'number' }, messageCount: { type: 'number' },
           entry: { oneOf: [{ type: 'object' }, { type: 'null' }] }, reason: { type: 'string' },
-          multi: { type: 'boolean' }, seatIds: { type: 'array' }, results: { type: 'array' },
+          seatIds: { type: 'array' },
         },
       }),
       async execute(args = {}, args2) {
@@ -1339,6 +1343,7 @@ export function apply(ctx, { mode = 'full' } = {}) {
   const { log } = host;
   let db;
   let embeddingScheduler = null;
+  const lifecycleHooks = {};
   let active = false;
   let closing;
   const lifetime = new AbortController();
@@ -1347,6 +1352,8 @@ export function apply(ctx, { mode = 'full' } = {}) {
   function dispose() {
     if (!active) return closing;
     active = false;
+    try { lifecycleHooks.room?.(); } catch { /* 房间退订失败不阻碍关库 */ }
+    lifecycleHooks.room = null;
     lifetime.abort();
     if (!embeddingScheduler) return db?.close();
     closing = embeddingScheduler.shutdown().finally(() => db.close());
@@ -1397,7 +1404,7 @@ export function apply(ctx, { mode = 'full' } = {}) {
     } else {
       log.info('[mind] 语义通道未配置（MIND_EMBED_ENDPOINT/MODEL 为空），召回走词面');
     }
-    return registerMind(host, db, indexPath, embeddingScheduler, mode, lifetime.signal);
+    return registerMind(host, db, indexPath, embeddingScheduler, mode, lifetime.signal, lifecycleHooks);
   } catch (error) {
     // 装配同步失败也走同一条清理路径；宿主随后再卸载不会重复关库。
     const warn = (e) => log.warn(`[mind] 装配回滚失败：${e?.message ?? e}`);
@@ -1406,7 +1413,7 @@ export function apply(ctx, { mode = 'full' } = {}) {
   }
 }
 
-function registerMind(host, db, indexPath, embeddingScheduler, mode, signal) {
+function registerMind(host, db, indexPath, embeddingScheduler, mode, signal, lifecycleHooks = {}) {
   const collaboration = mode === 'full';
   const { log } = host;
   // ── 巩固体检：装配时跑一次，**只报告不改库**（见 src/maintain.js）──
@@ -1450,6 +1457,48 @@ function registerMind(host, db, indexPath, embeddingScheduler, mode, signal) {
     }),
   };
   const commissions = collaboration ? createCommissions(db, env) : null;
+  let roomService = null;
+  if (collaboration) {
+    const groupBridge = createGroupBridgeFromHost(host);
+    // 岗位中文名 frontmatter 只带 60s 缓存读一次小文件，群聊轮询不做重复磁盘 IO。
+    const postNameCache = new Map();
+    const postNameFor = (postId) => {
+      const key = String(postId ?? '');
+      const hit = postNameCache.get(key);
+      if (hit && Date.now() - hit.at < 60_000) return hit.name;
+      let name = key;
+      try {
+        const text = readFileSync(pathJoin(postsDir(), `${key}.md`), 'utf8');
+        const m = /^name:\s*(.+)$/m.exec(text);
+        if (m?.[1]?.trim()) name = m[1].trim();
+      } catch { /* 读不到卡名时回落 post_id */ }
+      postNameCache.set(key, { name, at: Date.now() });
+      return name;
+    };
+    roomService = createRoomService({
+      db,
+      bridge: groupBridge,
+      deps: {
+        postNameFor,
+        seatReadyError: async (projectId, seatIds, exec) => {
+          const rootAgent = groupBridge.rootAgent(exec?.sessionId) ?? groupBridge.pickIdleRootAgent();
+          if (!rootAgent) return '当前没有在线根会话可用于核验席位技能';
+          const readiness = await liveReadiness(db, env, { agent: rootAgent, signal: exec?.signal }, { projectId, seatIds });
+          const projectError = projectProblem(db, projectId, readiness);
+          if (projectError) return projectError;
+          for (const sid of seatIds) {
+            const seatError = seatProblem(db, projectId, sid, readiness);
+            if (seatError) return seatError;
+          }
+          return null;
+        },
+        log: (m) => log.info(m),
+      },
+    });
+    roomService.attach();
+    lifecycleHooks.room = () => roomService.dispose();
+    env.roomService = roomService;
+  }
   // 仅根会话可见的 3 个工具：work_plan、report、skill_mine。
   // discussion 走普通注册：post/reply 本就限根 Lead，list 需向绑定本项目的活跃席位开放，
   // 业务权限由 executeDiscussion 的 access() 统一判定，与讨论只读 guard 保持一致。
@@ -1475,7 +1524,7 @@ function registerMind(host, db, indexPath, embeddingScheduler, mode, signal) {
     log.warn(`[mind] 自产技能注册失败：${e?.message ?? e}`);
   }
 
-  // 心智看板：一条只读路由 `/mind-board/snapshot`（`ui/client.js` 去 fetch 它）。
+  // 心智空间：一条只读路由 `/mind-board/snapshot`（`ui/client.js` 去 fetch 它）。
   // **不碰 `/api`**——那条通道被 `dsh-api-*` 官方插件占着，一个通道只容一个拦截器。
   // 失败不许让插件不加载：看板是补充，记忆才是主功能。
   try {
@@ -1492,6 +1541,7 @@ function registerMind(host, db, indexPath, embeddingScheduler, mode, signal) {
         invokeSubagent: env.invokeSubagent,
         delivery: env.delivery,
         childBusy: (sid) => host.childBusy(sid),
+        roomService,
         log: env.log,
       },
     });
@@ -1768,8 +1818,8 @@ function registerCollaboration(host, db, env) {
       label: 'mind-discussion-command',
       definition: {
         name: 'mind-discussion',
-        description: 'Project 讨论区操作（JSON：list / post / reply）',
-        input: { hint: '{"action":"list","project_id":"…","after":0}' },
+        description: '项目群聊操作（JSON：list / post / reply / stop / settings / member）',
+        input: { hint: '{"action":"list","project_id":"…"}' },
         async handler({ agent, rawInput, signal }) {
           let input;
           try {
@@ -1789,7 +1839,7 @@ function registerCollaboration(host, db, env) {
       label: 'mind-board-command',
       definition: {
         name: 'mind-board',
-        description: '心智看板写操作（JSON：close / reopen；验收通过、打回、重开任务）',
+        description: '心智空间写操作（JSON：close / reopen；验收通过、打回、重开任务）',
         input: { hint: '{"action":"close","id":"t-…","verdict":"done","note":""}' },
         async handler({ agent, rawInput, signal }) {
           let input;

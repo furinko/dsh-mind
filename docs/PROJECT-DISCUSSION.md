@@ -1,6 +1,8 @@
-# Project 讨论区：最小真实纵向切片（P9）
+# Project 讨论区：P9 最小切片档案（历史文档，已被群聊取代）
 
-Updated: 2026-12-08
+Updated: 2026-12-28
+
+> **档案说明**：本文记录 2026-12-08 P9「讨论 → dispatch → intent submit 投影 receipt」切片当时的契约与验证证据。自 2026-12-28 阶段 1 起，界面与讨论入口已统一为 `src/room.js` 的持久会话群聊房间（「心智空间 · 群聊」），本文不再按现状维护；现行方案与实现契约见 [DISCUSSION-GROUP-CHAT.md](DISCUSSION-GROUP-CHAT.md)。下文除本节外保留 P9 当时记录原貌。
 
 > P9b（多 Peer，2026-12-08）追加在文末「多 Peer 只读回复」一节；本文前面的“本切片只提供三件事”“不实现多 Peer”等描述是 **P9 当时**的范围，现状以文末一节为准。
 > 下一阶段群聊化重设计已拍板方案主体（尚未实现），见 [DISCUSSION-GROUP-CHAT.md](DISCUSSION-GROUP-CHAT.md)；落地前当前代码行为仍以本文与 `src/` 为准。

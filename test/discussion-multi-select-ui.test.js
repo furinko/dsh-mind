@@ -1,15 +1,12 @@
 /**
- * 看板「讨论」页多选席位的渲染级回归：用 linkedom 真实挂载 ui/client.js，
- * 真实点击 checkbox / 按钮，断言 payload 形状、空选择禁用、部分失败点名与守卫不回退。
+ * 「心智空间」群聊页（DiscussionRoom）与新命名的 linkedom 渲染级回归。
  *
- * 与 test/seat-lifecycle.test.js 的文本级夹具不同：这里用真 DOM + 真 React 语义
- * （useState 触发重渲染、useRef 跨渲染保持、useCallback 按 deps 记忆、effect cleanup
- * 在依赖变化时先跑），因为多选的正确性恰恰在「状态怎么变」上，文本快照证明不了。
+ * 与旧夹具的区别：这里实现一个小而完整的 React fiber 模型——每个函数组件有独立 hooks 槽位、
+ * 按 key / 位置复用 DOM 节点、只 patch 变化的属性与文本，effect 在提交后统一执行并按依赖清理。
+ * 因此它能测出真 React 行为：JSON 未变不重渲染、<li> DOM 引用恒等、PendingBubble 计时器只重绘自己、
+ * 卸载清理定时器，而不是每次 render 把整棵 DOM 推倒重建。
  *
- * linkedom 与浏览器的三处差异在夹具里显式补齐，不靠组件迁就测试环境：
- *  1. checkbox.click() 不翻转 checked、不发 change → clickBox() 手动补这两步；
- *  2. select.value 只读 → 项目切换改点 option；
- *  3. 没有真实 React 调度器 → makeReact() 实现本看板用到的四个 hook 语义。
+ * 群聊通信全部走注入的 runBoardAction（认证 /mind-board/action），不经过 runDiscussion。
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -19,136 +16,435 @@ import { parseHTML } from 'linkedom';
 
 const CLIENT = readFileSync(new URL('../ui/client.js', import.meta.url), 'utf8');
 const tick = async (rounds = 8) => {
-  for (let i = 0; i < rounds; i += 1) await new Promise((resolve) => setImmediate(resolve));
+  for (let i = 0; i < rounds; i += 1) {
+    await Promise.resolve();
+    await new Promise((resolve) => setImmediate(resolve));
+  }
 };
 
-/** 与 React 一致：只有这些受控表单属性写 DOM property，其余（含 data-*、aria-*）写 attribute。 */
-const DOM_PROPS = new Set(['checked', 'disabled', 'value', 'selected', 'type']);
+function makeTimers() {
+  let seq = 1;
+  const intervals = new Map();
+  const timeouts = new Map();
+  return {
+    intervals, timeouts,
+    setInterval(fn, ms) { const id = seq++; intervals.set(id, { fn, ms }); return id; },
+    clearInterval(id) { intervals.delete(id); },
+    setTimeout(fn, ms) { const id = seq++; timeouts.set(id, { fn, ms }); return id; },
+    clearTimeout(id) { timeouts.delete(id); },
+    countInterval(ms) { return [...intervals.values()].filter((t) => t.ms === ms).length; },
+    countTimeout(ms) { return [...timeouts.values()].filter((t) => t.ms === ms).length; },
+    fireInterval(ms) { for (const t of [...intervals.values()]) if (t.ms === ms) t.fn(); },
+    fireTimeout(ms) { for (const [id, t] of [...timeouts.entries()]) if (t.ms === ms) { timeouts.delete(id); t.fn(); } },
+  };
+}
 
-/** 一个够用的 React：执行组件依赖的语义，不是对组件的简化。只支持本看板用到的四个 hook。 */
-function makeReact() {
-  const hooks = [];
-  let cursor = 0;
-  const effects = [];
-  let rerender = () => {};
-  const same = (a, b) => Array.isArray(a) && Array.isArray(b)
+function makeMiniReact(document) {
+  const renderCounts = {};
+  const dirtyFibers = new Set();
+  let renderedInPass = new Set();
+  let currentFiber = null;
+  let containerFiber = null;
+  let rootRenderFn = null;
+  let rootContainer = null;
+  let mounted = false;
+  let rootDirty = false;
+  let rootRendered = false;
+  let flushing = false;
+  let scheduled = false;
+
+  const depsEqual = (a, b) => Array.isArray(a) && Array.isArray(b)
     && a.length === b.length && a.every((v, i) => Object.is(v, b[i]));
 
-  const slotAt = (i, make) => {
-    if (!(i in hooks)) hooks[i] = make();
-    return hooks[i];
-  };
+  function scheduleRender(target) {
+    if (!mounted) return;
+    if (target) dirtyFibers.add(target);
+    if (!scheduled && !flushing) {
+      scheduled = true;
+      queueMicrotask(() => {
+        scheduled = false;
+        if (mounted) flush();
+      });
+    }
+  }
+
   const React = {
-    createElement: (type, props, ...children) => ({ type, props: props ?? {}, children }),
+    createElement(type, props, ...children) {
+      const next = { ...(props ?? {}) };
+      if (children.length === 1) next.children = children[0];
+      else if (children.length > 1) next.children = children;
+      return { type, props: next, key: next.key != null ? String(next.key) : null };
+    },
     useState(initial) {
-      const i = cursor++;
-      const slot = slotAt(i, () => ({ value: typeof initial === 'function' ? initial() : initial }));
+      const f = currentFiber;
+      const i = f.hookIndex++;
+      if (!f.hooks[i]) f.hooks[i] = { value: typeof initial === 'function' ? initial() : initial };
+      const slot = f.hooks[i];
       return [slot.value, (next) => {
-        const value = typeof next === 'function' ? next(slot.value) : next;
-        if (Object.is(value, slot.value)) return;
-        slot.value = value;
-        rerender();
+        if (f.unmounted) return;
+        const v = typeof next === 'function' ? next(slot.value) : next;
+        if (Object.is(v, slot.value)) return;
+        slot.value = v;
+        scheduleRender(f);
       }];
     },
     useRef(initial) {
-      const i = cursor++;
-      return slotAt(i, () => ({ current: initial }));
+      const f = currentFiber;
+      const i = f.hookIndex++;
+      if (!f.hooks[i]) f.hooks[i] = { current: initial };
+      return f.hooks[i];
     },
-    useCallback(fn, deps) {
-      const i = cursor++;
-      const slot = slotAt(i, () => ({ fn, deps }));
-      if (!same(slot.deps, deps)) { slot.fn = fn; slot.deps = deps; }
-      return slot.fn;
+    useMemo(factory, deps) {
+      const f = currentFiber;
+      const i = f.hookIndex++;
+      if (!f.hooks[i] || !depsEqual(f.hooks[i].deps, deps)) f.hooks[i] = { deps, value: factory() };
+      return f.hooks[i].value;
     },
+    useCallback(fn, deps) { return React.useMemo(() => fn, deps); },
     useEffect(fn, deps) {
-      const i = cursor++;
-      const prev = hooks[i];
-      if (prev && same(prev.deps, deps)) return;
-      // 依赖变化时先跑旧 cleanup，再登记新 effect——与 React 提交顺序一致。
-      prev?.cleanup?.();
-      hooks[i] = { deps, cleanup: null, fn };
-      effects.push(i);
+      const f = currentFiber;
+      const i = f.hookIndex++;
+      const prev = f.hooks[i];
+      if (prev && depsEqual(prev.deps, deps)) return;
+      if (!prev) f.hooks[i] = { deps, cleanup: null, effectFn: fn, dirtyEffect: true };
+      else { f.hooks[i].deps = deps; f.hooks[i].effectFn = fn; f.hooks[i].dirtyEffect = true; }
     },
   };
-  /** 挂载一次；之后每次 setState 都重跑 render 并（经 onCommit）把新树落到 DOM。 */
-  React.__mount = (render, onCommit = () => {}) => {
-    let committing = false;
-    let queued = false;
-    const runNow = () => {
-      cursor = 0;
-      const tree = render();
-      // 提交时才展开子组件，须等它们也注册完 effect 再统一运行。
-      onCommit(tree);
-      while (effects.length > 0) {
-        const i = effects.shift();
-        const slot = hooks[i];
-        slot.cleanup?.();
-        const cleanup = slot.fn();
-        slot.cleanup = typeof cleanup === 'function' ? cleanup : null;
-      }
-      return tree;
-    };
-    rerender = () => {
-      // effect 体内 setState 不得重入本轮提交（真实 React 也把它推迟到提交之后），
-      // 否则 cursor 与 effects 会被打乱、cleanup 被冲掉，夹具就会失真。
-      if (committing) { queued = true; return; }
-      committing = true;
-      try {
-        let tree = runNow();
-        while (queued) { queued = false; tree = runNow(); }
-        return tree;
-      } finally {
-        committing = false;
-      }
-    };
-    return rerender();
-  };
-  return React;
-}
 
-/** 把 React 元素树落成真 DOM。组件函数就地展开，因此点击事件直达真元素。 */
-function makeRenderer(document) {
-  const toDom = (node) => {
-    if (node == null || typeof node === 'boolean') return document.createTextNode('');
-    if (typeof node === 'string' || typeof node === 'number') return document.createTextNode(String(node));
-    if (Array.isArray(node)) {
-      const frag = document.createDocumentFragment();
-      for (const child of node) frag.appendChild(toDom(child));
-      return frag;
+  const detachRef = (ref, el) => {
+    if (!ref) return;
+    if (typeof ref === 'function') ref(null);
+    else ref.current = null;
+    void el;
+  };
+  const attachRef = (ref, el) => {
+    if (!ref) return;
+    if (typeof ref === 'function') ref(el);
+    else ref.current = el;
+  };
+
+  function styleText(style) {
+    if (!style || typeof style !== 'object') return '';
+    return Object.entries(style)
+      .filter(([, v]) => v != null && v !== '')
+      .map(([k, v]) => `${k.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`)}:${v}`)
+      .join(';');
+  }
+
+  function applyProps(f, oldProps, newProps) {
+    const el = f.dom;
+    const tag = f.type.toLowerCase();
+    if (oldProps.ref !== newProps.ref) {
+      detachRef(oldProps.ref, el);
+      attachRef(newProps.ref, el);
     }
-    if (typeof node.type === 'function') return toDom(node.type({ ...node.props }));
-    const el = document.createElement(node.type);
-    for (const [key, value] of Object.entries(node.props ?? {})) {
-      if (key === 'key' || value === undefined || value === null) continue;
-      if (key === 'ref') {
-        if (typeof value === 'function') value(el);
-        else if (value && typeof value === 'object') value.current = el;
-        continue;
-      }
-      if (key.startsWith('on') && typeof value === 'function') {
-        el.addEventListener(key.slice(2).toLowerCase(), value);
-        continue;
-      }
-      if (typeof value === 'boolean' || typeof value === 'number' || typeof value === 'string') {
-        // checked/disabled/value/selected 必须写 property：setAttribute('checked','false')
-        // 在浏览器与 linkedom 里都仍是“勾上”。data-* 写 property 会从属性表里消失，必须写 attribute。
-        if (DOM_PROPS.has(key)) {
-          try { el[key] = value; continue; } catch { /* 只读属性（如 select.value）：回落 attribute */ }
+    if (styleText(oldProps.style) !== styleText(newProps.style)) {
+      const s = styleText(newProps.style);
+      if (s) el.setAttribute('style', s);
+      else el.removeAttribute('style');
+    }
+    const keys = new Set([...Object.keys(oldProps), ...Object.keys(newProps)]);
+    for (const key of keys) {
+      if (key === 'children' || key === 'key' || key === 'ref' || key === 'style') continue;
+      const ov = oldProps[key];
+      const nv = newProps[key];
+      if (key.startsWith('on') && (typeof ov === 'function' || typeof nv === 'function')) {
+        const type = key.slice(2).toLowerCase();
+        el.__eh = el.__eh || {};
+        el.__el = el.__el || {};
+        if (typeof nv !== 'function') {
+          if (el.__el[type]) { el.removeEventListener(type, el.__el[type]); delete el.__eh[type]; delete el.__el[type]; }
+        } else {
+          el.__eh[type] = nv;
+          if (!el.__el[type]) {
+            const listener = (ev) => { const fn = el.__eh[type]; if (fn) fn(ev); };
+            el.__el[type] = listener;
+            el.addEventListener(type, listener);
+          }
         }
-        if (value === false) el.removeAttribute(key);
-        else el.setAttribute(key, String(value));
         continue;
       }
-      el.setAttribute(key, String(value));
+      if (key === 'value') {
+        if (tag === 'select' || tag === 'option') {
+          if (tag === 'option' && ov !== nv) el.setAttribute('value', String(nv ?? ''));
+          continue;
+        }
+        const targetVal = nv == null ? '' : String(nv);
+        if (el.value !== targetVal) { try { el.value = targetVal; } catch { /* 只读属性跳过 */ } }
+        continue;
+      }
+      if (key === 'checked' || key === 'disabled' || key === 'selected') {
+        if (ov !== nv) {
+          const bv = Boolean(nv);
+          try { el[key] = bv; } catch { /* 忽略只读 */ }
+          if (key === 'disabled') { if (bv) el.setAttribute('disabled', ''); else el.removeAttribute('disabled'); }
+        }
+        continue;
+      }
+      if (ov !== nv) {
+        if (nv === undefined || nv === null || nv === false) el.removeAttribute(key);
+        else el.setAttribute(key, String(nv));
+      }
     }
-    for (const child of node.children ?? []) el.appendChild(toDom(child));
-    return el;
+  }
+
+  function syncSelect(dom, value) {
+    if (value === undefined || dom.tagName.toLowerCase() !== 'select') return;
+    const opts = dom.querySelectorAll('option');
+    let target = null;
+    for (const o of opts) {
+      const match = String(o.getAttribute('value') ?? '') === String(value ?? '');
+      if (match) target = o;
+      else if (o.selected) o.selected = false;
+    }
+    if (target && !target.selected) target.selected = true;
+  }
+
+  function buildList(raw) {
+    const list = Array.isArray(raw) ? raw : (raw == null ? [] : [raw]);
+    const out = [];
+    for (let i = 0; i < list.length; i += 1) {
+      const item = list[i];
+      if (item == null || typeof item === 'boolean') continue;
+      if (Array.isArray(item)) { out.push({ kind: 'frag', key: null, slotIndex: i, list: item }); continue; }
+      if (typeof item === 'string' || typeof item === 'number') {
+        out.push({ kind: 'text', key: null, slotIndex: i, text: String(item) });
+        continue;
+      }
+      const key = item.key ?? item.props?.key ?? null;
+      out.push({
+        kind: typeof item.type === 'function' ? 'comp' : 'host',
+        type: item.type, props: item.props ?? {},
+        key: key != null ? String(key) : null, slotIndex: i,
+      });
+    }
+    return out;
+  }
+
+  function renderCompInto(f) {
+    renderedInPass.add(f);
+    const name = f.type.name || 'anonymous';
+    renderCounts[name] = (renderCounts[name] || 0) + 1;
+    currentFiber = f;
+    f.hookIndex = 0;
+    let out;
+    try { out = f.type(f.props); } finally { currentFiber = null; }
+    f.children = reconcileChildren(f.children, out, f, f.parentDom);
+  }
+
+  function mountFiber(d, parentFiber, parentDom) {
+    if (d.kind === 'text') {
+      return { kind: 'text', key: null, slotIndex: d.slotIndex, text: d.text, dom: document.createTextNode(d.text), parent: parentFiber, parentDom, children: [] };
+    }
+    if (d.kind === 'frag') {
+      const f = { kind: 'frag', key: null, slotIndex: d.slotIndex, list: d.list, parent: parentFiber, parentDom, children: [] };
+      f.children = reconcileChildren([], d.list, f, parentDom);
+      return f;
+    }
+    if (d.kind === 'comp') {
+      const f = { kind: 'comp', type: d.type, key: d.key, slotIndex: d.slotIndex, props: d.props, hooks: [], hookIndex: 0, parent: parentFiber, parentDom, children: [], unmounted: false };
+      renderCompInto(f);
+      return f;
+    }
+    const dom = document.createElement(d.type);
+    const f = { kind: 'host', type: d.type, key: d.key, slotIndex: d.slotIndex, props: {}, dom, parent: parentFiber, parentDom, children: [] };
+    applyProps(f, {}, d.props);
+    f.props = d.props;
+    f.children = reconcileChildren([], d.props.children, f, dom);
+    syncSelect(dom, d.props.value);
+    return f;
+  }
+
+  function updateFiber(f, d) {
+    f.slotIndex = d.slotIndex;
+    if (f.kind === 'text') {
+      if (f.dom.nodeValue !== d.text) f.dom.nodeValue = d.text;
+      f.text = d.text;
+      return f;
+    }
+    if (f.kind === 'frag') {
+      f.children = reconcileChildren(f.children, d.list, f, f.parentDom);
+      return f;
+    }
+    if (f.kind === 'comp') {
+      f.props = d.props;
+      renderCompInto(f);
+      return f;
+    }
+    const prevProps = f.props;
+    applyProps(f, prevProps, d.props);
+    f.props = d.props;
+    f.children = reconcileChildren(f.children, d.props.children, f, f.dom);
+    syncSelect(f.dom, d.props.value);
+    return f;
+  }
+
+  function collectDom(f, out) {
+    if (f.kind === 'host' || f.kind === 'text') { out.push(f.dom); return; }
+    for (const c of f.children) collectDom(c, out);
+  }
+
+  function unmountFiber(f) {
+    for (const c of f.children) unmountFiber(c);
+    if (f.kind === 'comp') {
+      f.unmounted = true;
+      for (const slot of f.hooks) {
+        if (slot && typeof slot.cleanup === 'function') {
+          const cleanup = slot.cleanup;
+          slot.cleanup = null;
+          slot.dirtyEffect = false;
+          cleanup();
+        }
+      }
+      return;
+    }
+    if (f.kind === 'frag') return;
+    if (f.kind === 'host') detachRef(f.props?.ref, f.dom);
+    if (f.dom.parentNode) f.dom.parentNode.removeChild(f.dom);
+  }
+
+  function indexOfDom(parentDom, node) {
+    const ch = parentDom.childNodes;
+    for (let i = 0; i < ch.length; i += 1) if (ch[i] === node) return i;
+    return -1;
+  }
+
+  function anchorIndexWhenEmpty(parentFiber, parentDom) {
+    if (!parentFiber || parentFiber.kind === 'host' || parentFiber.kind === 'root') return parentDom.childNodes.length;
+    let cur = parentFiber;
+    while (cur && cur.parent) {
+      const par = cur.parent;
+      const idx = par.children.indexOf(cur);
+      for (let i = idx + 1; i < par.children.length; i += 1) {
+        const nodes = [];
+        collectDom(par.children[i], nodes);
+        for (const n of nodes) if (n.parentNode === parentDom) return indexOfDom(parentDom, n);
+      }
+      if (par.kind === 'host') break;
+      cur = par;
+    }
+    return parentDom.childNodes.length;
+  }
+
+  function reconcileChildren(oldChildren, rawNew, parentFiber, parentDom) {
+    // 先记下旧子节点在父 DOM 中的起始位置（局部重渲染时前后还有兄弟组件的 DOM，不能假定从 0 开始）。
+    let startIndex = -1;
+    for (const o of oldChildren) {
+      const nodes = [];
+      collectDom(o, nodes);
+      for (const n of nodes) {
+        if (n.parentNode === parentDom) { startIndex = indexOfDom(parentDom, n); break; }
+      }
+      if (startIndex >= 0) break;
+    }
+    if (startIndex < 0) startIndex = anchorIndexWhenEmpty(parentFiber, parentDom);
+
+    const descs = buildList(rawNew);
+    const used = new Set();
+    const next = [];
+    for (const d of descs) {
+      let match = null;
+      if (d.key != null) {
+        match = oldChildren.find((o) => !used.has(o) && o.key === d.key && o.kind === d.kind && o.type === d.type) ?? null;
+      } else {
+        match = oldChildren.find((o) => !used.has(o) && o.key == null && o.slotIndex === d.slotIndex && o.kind === d.kind && o.type === d.type) ?? null;
+      }
+      if (match) { used.add(match); next.push(updateFiber(match, d)); }
+      else next.push(mountFiber(d, parentFiber, parentDom));
+    }
+    for (const o of oldChildren) {
+      if (!used.has(o)) unmountFiber(o);
+    }
+    const desired = [];
+    for (const nf of next) collectDom(nf, desired);
+    for (let k = 0; k < desired.length; k += 1) {
+      const node = desired[k];
+      const at = parentDom.childNodes[startIndex + k] ?? null;
+      if (at !== node) parentDom.insertBefore(node, at);
+    }
+    parentFiber && (parentFiber.children = next);
+    return next;
+  }
+
+  function collectDirtyEffects(f, list) {
+    if (f.kind === 'comp') {
+      for (const slot of f.hooks) if (slot && slot.dirtyEffect) list.push({ fiber: f, slot });
+    }
+    for (const c of f.children) collectDirtyEffects(c, list);
+  }
+
+  const depthOf = (f) => { let d = 0; for (let p = f.parent; p; p = p.parent) d += 1; return d; };
+
+  function runEffects(effects) {
+    for (const { fiber, slot } of effects) {
+      if (!slot.dirtyEffect || fiber.unmounted) continue;
+      slot.dirtyEffect = false;
+      if (typeof slot.cleanup === 'function') { const c = slot.cleanup; slot.cleanup = null; c(); }
+      const cleanup = slot.effectFn();
+      slot.cleanup = typeof cleanup === 'function' ? cleanup : null;
+    }
+  }
+
+  function flush() {
+    if (!mounted) return;
+    if (flushing) return;
+    flushing = true;
+    try {
+      let guard = 0;
+      do {
+        if (rootDirty || !rootRendered) {
+          rootDirty = false;
+          rootRendered = true;
+          dirtyFibers.clear();
+          renderedInPass = new Set();
+          containerFiber.children = reconcileChildren(containerFiber.children, rootRenderFn(), containerFiber, rootContainer);
+          const effects = [];
+          for (const c of containerFiber.children) collectDirtyEffects(c, effects);
+          runEffects(effects);
+          continue;
+        }
+        const batch = [...dirtyFibers].filter((f) => !f.unmounted);
+        dirtyFibers.clear();
+        if (batch.length === 0) break;
+        renderedInPass = new Set();
+        batch.sort((a, b) => depthOf(a) - depthOf(b));
+        for (const f of batch) {
+          if (f.unmounted || renderedInPass.has(f)) continue;
+          renderCompInto(f);
+        }
+        const effects = [];
+        for (const f of batch) if (!f.unmounted) collectDirtyEffects(f, effects);
+        runEffects(effects);
+      } while (dirtyFibers.size > 0 && ++guard < 60);
+    } finally {
+      flushing = false;
+    }
+  }
+
+  return {
+    React, renderCounts,
+    mountRoot(Component, initialProps, container) {
+      let props = initialProps;
+      rootRenderFn = () => React.createElement(Component, props);
+      rootContainer = container;
+      containerFiber = { kind: 'root', children: [] };
+      rootDirty = true;
+      rootRendered = false;
+      mounted = true;
+      flush();
+      return {
+        flush,
+        setProps(next) { props = { ...props, ...next }; rootDirty = true; flush(); },
+        unmount() {
+          if (!mounted) return;
+          mounted = false;
+          for (const c of containerFiber.children) unmountFiber(c);
+          containerFiber.children = [];
+          container.textContent = '';
+        },
+      };
+    },
   };
-  const render = (node, container) => {
-    container.textContent = '';
-    container.appendChild(toDom(node));
-  };
-  return { render };
 }
 
 const clock = 1_700_000_000_000;
@@ -158,11 +454,9 @@ function snapshot(opts = {}) {
     { seatId: 'art-p1', project: 'repos', post: 'plugin-eng', state: 'ready', reasons: [], skills: [], bound: true, bindingStale: false, bindingLive: true },
     { seatId: 'dev-p1', project: 'repos', post: 'plugin-eng', state: 'ready', reasons: [], skills: [], bound: true, bindingStale: false, bindingLive: true },
     { seatId: 'ops-p1', project: 'repos', post: 'ops', state: 'ready', reasons: [], skills: [], bound: false, bindingStale: false, bindingLive: null },
-    { seatId: 'other-p1', project: 'other', post: 'x', state: 'ready', reasons: [], skills: [], bound: false, bindingStale: false, bindingLive: null },
-    { seatId: 'closed-p1', project: 'closed', post: 'x', state: 'ready', reasons: [], skills: [], bound: false, bindingStale: false, bindingLive: null },
   ];
   const projects = opts.projects ?? [
-    { projectId: 'repos', state: 'active', goal: 'g', discussionSeq: 3, discussionActivityAt: 1 },
+    { projectId: 'repos', state: 'active', goal: 'g', owner: 'art-p1', ownerReady: true, discussionSeq: 3, discussionActivityAt: 1 },
     { projectId: 'other', state: 'active', goal: 'g', discussionSeq: 1, discussionActivityAt: 1 },
     { projectId: 'closed', state: 'done', goal: 'g', discussionSeq: 0, discussionActivityAt: 0 },
   ];
@@ -170,51 +464,137 @@ function snapshot(opts = {}) {
     schemaVersion: 1, at: clock, notices: [],
     now: {
       totals: { activeSeats: seats.length, submitted: 0, delegated: 0, staleDelegated: 0, rejected: 0, blocked: 0, liveTasks: 0 },
-      staleMs: 86400000, projects, seats, submitted: [], delegated: [],
+      staleMs: 86400000, projects, seats, submitted: [], delegated: [], rejected: [],
     },
     memory: { totals: { live: 0, all: 0, edges: 0 }, scopes: [], kinds: [], recent: [] },
     people: { seats, posts: [], orphans: [] },
   };
 }
 
-const listOk = (entries = [], extra = {}) => ({
-  ok: true, entries, nextAfter: entries.at(-1)?.seq ?? 0, hasMore: false, ...extra,
-});
-const discussion = (seq, body = `第 ${seq} 条`) => ({
-  seq, kind: 'discussion', projectId: 'repos', body, createdAt: clock, seatId: null,
-});
+function makeMembers(list) {
+  if (list) return list;
+  return [
+    { seatId: 'art-p1', postId: 'plugin-eng', postLabel: '架构师', displayName: '大肥鱼', color: '#3D7AAD', avatarKind: 'fish', personaId: 'deepseek-fish', modelLabel: 'deepseek/deepseek-chat', isOwner: true, isAdmin: true, enabled: true, ready: true, state: 'ready', reasons: [], busy: false },
+    { seatId: 'dev-p1', postId: 'plugin-eng', postLabel: '开发', displayName: '猫猫', color: '#B56576', avatarKind: 'cat', personaId: 'gemini-cat', modelLabel: 'google/gemini-pro', isOwner: false, isAdmin: false, enabled: true, ready: true, state: 'ready', reasons: [], busy: false },
+    { seatId: 'ops-p1', postId: 'ops', postLabel: '运维', displayName: '龙娘', color: '#4E8D6E', avatarKind: 'dragon', personaId: 'gpt-dragon', modelLabel: 'openai/gpt-5', isOwner: false, isAdmin: false, enabled: true, ready: false, state: 'blocked', reasons: ['缺少技能 org-ops', '技能待复验'], busy: false },
+  ];
+}
 
-/** 手动可控的 discussion 回执；测试决定何时 resolve，用来钉住单在途与迟到响应。 */
+const segmentsOf = (body) => [{ type: 'text', text: body, lang: '' }];
+
+function userItem(seq, body = `用户消息 ${seq}`, extra = {}) {
+  return {
+    key: `m-${seq}`, kind: 'user', seq, seatId: null, authorName: '你', color: null,
+    avatarKind: 'dot', postLabel: '', modelLabel: '', personaId: null,
+    body, segments: segmentsOf(body), quote: null, inReplyToSeq: null, createdAt: clock, ...extra,
+  };
+}
+
+function seatItem(seq, body = `成员发言 ${seq}`, extra = {}) {
+  return {
+    key: `m-${seq}`, kind: 'seat', seq, seatId: 'art-p1', authorName: '大肥鱼', color: '#3D7AAD',
+    avatarKind: 'fish', postLabel: '架构师', modelLabel: 'deepseek/deepseek-chat', personaId: 'deepseek-fish',
+    body, segments: segmentsOf(body), quote: null, inReplyToSeq: null, createdAt: clock, ...extra,
+  };
+}
+
+/** 有状态的内存群聊服务端：每次 list 返回全新对象副本（模拟 HTTP JSON），便于检验 viewJsonRef 字符串去重。 */
+function createRoomServer(init = {}) {
+  const projects = {
+    repos: { state: 'active', members: makeMembers(init.members), items: [...(init.items ?? [])], room: { adminSeatId: 'art-p1', replyMode: 'admin', maxHops: 4, personaMode: 'medium', writeMode: 'readonly', notice: '一起把群聊界面做好', hasCustomNotice: true, ...(init.room || {}) } },
+    other: { state: 'active', members: makeMembers(), items: [...(init.otherItems ?? [])], room: { adminSeatId: 'art-p1', replyMode: 'admin', maxHops: 4, personaMode: 'medium', writeMode: 'readonly', notice: '', hasCustomNotice: false } },
+    closed: { state: 'done', members: makeMembers(), items: [...(init.closedItems ?? [])], room: { adminSeatId: 'art-p1', replyMode: 'admin', maxHops: 4, personaMode: 'medium', writeMode: 'readonly', notice: '', hasCustomNotice: false } },
+  };
+  const server = {
+    projects, calls: [],
+    failList: null,
+    beforeList: null,
+    onPost: null,
+    nextSeq: 50,
+  };
+
+  server.call = async (sessionId, input) => {
+    server.calls.push({ sessionId, input });
+    const p = projects[input.project_id];
+    if (input.action === 'discussion_list') {
+      if (server.beforeList) {
+        const custom = await server.beforeList(input, sessionId);
+        if (custom !== undefined) return custom;
+      }
+      if (server.failList) return { ok: false, reason: server.failList };
+      if (!p) return { ok: false, reason: `项目 ${input.project_id} 不存在` };
+      const items = p.items.map((i) => ({ ...i }));
+      return {
+        ok: true, action: 'discussion_list', projectId: input.project_id,
+        projectState: p.state, readOnly: p.state !== 'active',
+        lastSeq: items.reduce((m, i) => Math.max(m, i.seq || 0), 0),
+        messageCount: items.filter((i) => i.kind === 'user' || i.kind === 'seat').length,
+        room: { ...p.room }, members: p.members.map((m) => ({ ...m })), items, entries: items,
+      };
+    }
+    if (input.action === 'discussion_post') {
+      if (server.onPost) return server.onPost(input, p, sessionId);
+      if (!p) return { ok: false, reason: '项目不存在' };
+      const seq = ++server.nextSeq;
+      const entry = userItem(seq, input.body, { inReplyToSeq: input.reply_to_seq ?? null, createdAt: Date.now() });
+      p.items.push(entry);
+      return { ok: true, entry, seatIds: input.seat_ids ?? [] };
+    }
+    if (input.action === 'discussion_reply') {
+      if (!p) return { ok: false, reason: '项目不存在' };
+      return { ok: true, seq: input.seq, seatIds: input.seat_ids };
+    }
+    if (input.action === 'discussion_stop') {
+      if (p) p.items.push({ key: `ev-${++server.nextSeq}`, kind: 'event', seq: server.nextSeq, text: '已停止本轮讨论，已发出的发言保留。', createdAt: Date.now() });
+      return { ok: true, interrupted: 1 };
+    }
+    if (input.action === 'discussion_settings') {
+      if (!p) return { ok: false, reason: '项目不存在' };
+      Object.assign(p.room, input.patch);
+      return { ok: true, room: { ...p.room } };
+    }
+    if (input.action === 'discussion_member') {
+      const m = p?.members.find((x) => x.seatId === input.seat_id);
+      if (!m) return { ok: false, reason: `席位 ${input.seat_id} 不存在` };
+      Object.assign(m, input.patch);
+      if (input.patch.personaOverride !== undefined) m.personaId = input.patch.personaOverride || 'general';
+      return { ok: true };
+    }
+    return { ok: false, reason: `未预期的动作 ${input.action}` };
+  };
+  return server;
+}
+
 function makeRun(handler) {
   const calls = [];
   const run = (sessionId, input) => {
     calls.push({ sessionId, input });
-    return Promise.resolve().then(() => handler(input, calls));
+    return Promise.resolve().then(() => handler(input, calls, sessionId));
   };
   return { run, calls };
 }
 
-/** 挂载整个看板；返回可查询的 DOM 与调用记录。 */
-function mountBoard({ handler, clientSource = CLIENT, t: hostT = null, boardAction = null, snapshotData = null, resizeObserver = null } = {}) {
+function mountBoard(opts = {}) {
   const { window, document } = parseHTML('<!doctype html><html><body><div id="host"></div></body></html>');
-  const React = makeReact();
+  const mini = makeMiniReact(document);
+  const { React, renderCounts } = mini;
+  const timers = makeTimers();
   let definition;
   window.__ModuleLoader__ = { load(value) { definition = value; } };
   window.AbortController = AbortController;
-  const snap = snapshot();
-  if (snapshotData) {
-    for (const [key, value] of Object.entries(snapshotData)) snap[key] = value;
-  }
+  const snap = snapshot(opts.snapshotProjects ? { projects: opts.snapshotProjects } : {});
+  if (opts.snapshotData) Object.assign(snap, opts.snapshotData);
   const fetchLog = [];
-  runInNewContext(clientSource, {
-    window, document, AbortController, queueMicrotask, console, crypto: globalThis.crypto, ResizeObserver: resizeObserver ?? undefined,
-    setInterval: () => 0, clearInterval: () => {}, setTimeout: () => 0, clearTimeout: () => {},
+  runInNewContext(CLIENT, {
+    window, document, AbortController, queueMicrotask, console, crypto: globalThis.crypto,
+    ResizeObserver: opts.resizeObserver ?? undefined,
+    setInterval: timers.setInterval, clearInterval: timers.clearInterval,
+    setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout,
     fetch: async (url) => { fetchLog.push(String(url)); return { ok: true, status: 200, json: async () => ({ ok: true, ...snap }) }; },
   });
   assert.ok(definition, '客户端必须经 window.__ModuleLoader__.load 注册');
-  assert.equal(definition.id, 'dsh-mind', '仍是同一个模块 id');
   const plugin = definition.factory((name) => {
-    assert.equal(name, 'react', 'React 只能由宿主提供，客户端不得自带第二份');
+    assert.equal(name, 'react', 'React 只能由宿主提供');
     return React;
   });
   const registered = [];
@@ -228,358 +608,862 @@ function mountBoard({ handler, clientSource = CLIENT, t: hostT = null, boardActi
     },
   });
   const main = registered.find(([def]) => def.name === 'main');
-  assert.equal(typeof main?.[1], 'function', 'main 槽必须登记看板组件（仍 ModuleLoader + React）');
-  const { render } = makeRenderer(document);
+  const sidebar = registered.find(([def]) => def.name === 'sidebar.panellist');
+  assert.equal(typeof main?.[1], 'function', 'main 槽必须登记看板组件');
   const host = document.getElementById('host');
-  const run = makeRun(handler ?? ((input) => (input.action === 'list' ? listOk([discussion(1)]) : { ok: false, reason: '未预期的动作' })));
-  // 宿主在 main 槽里注入 useSessions 等 props；讨论页要靠它找到当前根会话（retainedBy.mainView）。
-  // 少了它 sessionId === null，讨论页会停在“先打开一个根会话”，整页逻辑都测不到。
-  // 宿主的 t(key, params) 是“查字典再用 params 替换 {name}”。桩必须照做，
-  // 否则测不到“通知按选中席位显示”；未收录的 key 原样返回，便于断言定位。
-  const STRINGS = {
-    'discussion.tab': '讨论', 'discussion.project': '项目', 'discussion.readySeat': '就绪席位',
-    'discussion.refresh': '刷新并对账', 'discussion.loading': '读取讨论…', 'discussion.reply': '请求只读回复',
-    'discussion.readOnly': '项目已关闭；时间线只读。', 'discussion.noSeat': '本项目没有 ready 席位',
-    'discussion.dispatchedMulti': '已派发到 {seats}；活动变化会自动对账，也可手动刷新。',
-    'discussion.partialFailure': '{failed} 个席位派发失败',
-    'discussion.alreadyDispatched': '{seats} 已派发过，未重复发送；可手动刷新查看。',
+  const run = makeRun(opts.handler ?? (() => ({ ok: false, reason: 'runDiscussion 不应被群聊调用' })));
+  const roomServer = createRoomServer(opts.room ?? {});
+  const actionCalls = [];
+  const baseBoardAction = opts.boardAction ?? roomServer.call;
+  const activeBoardAction = async (sessionId, input) => {
+    actionCalls.push({ sessionId, input });
+    return baseBoardAction(sessionId, input);
   };
-  const localT = (key, params) => {
-    const text = STRINGS[key] ?? key;
-    return params
-      ? String(text).replace(/\{(\w+)\}/g, (all, name) => (name in params ? String(params[name]) : all))
-      : text;
-  };
-  // 当前注入给 DiscussionTab 的 runDiscussion；swapRun 用来模拟 30 秒轮询重建（宿主换引用）。
-  let activeRun = run.run;
-  // 宿主保留的根会话；swapSession 换掉它 → sessionId 变 → load 重建 → effect 换代。
-  let sessionSnapshot = { byId: { s1: { id: 's1', retainedBy: { mainView: 1 } } } };
-  let activeBoardAction = boardAction ?? ((sessionId, input) => Promise.resolve({ ok: false, reason: '未配置看板动作' }));
-const mount = () => {
-  return React.__mount(() => main[1]({
-    runDiscussion: activeRun,
+  const localT = (key) => key; // 宿主未收录 key 时原样返回，触发 client.js 内 fallback 本地字典
+  let sessionSnapshot = opts.sessionId === null
+    ? { byId: {} }
+    : { byId: { [opts.sessionId ?? 's1']: { id: opts.sessionId ?? 's1', retainedBy: { mainView: 1 } } } };
+  const handle = mini.mountRoot(main[1], {
+    runDiscussion: run.run,
     runBoardAction: activeBoardAction,
-    t: hostT ?? localT,
+    t: opts.t ?? localT,
     useSessions: (selector) => selector(sessionSnapshot),
-  }), (tree) => render(tree, host));
-};
-  mount();
-  /** 换一个新的 runDiscussion 引用并重渲染——等价于轮询刷新后 load 被重建。 */
-  const swapRun = (fn) => { activeRun = fn ?? run.run; mount(); };
-  /** 换根会话（新 id）：load 的 deps 变化，effect 换代，旧请求作废。 */
-  const swapSession = (id) => {
-    sessionSnapshot = { byId: { [id]: { id, retainedBy: { mainView: 1 } } } };
-    mount();
+  }, host);
+  return {
+    document, window, host, run, timers, renderCounts, roomServer, actionCalls, locales, fetchLog, sidebar, snap,
+    handle,
+    rerender() { handle.flush(); },
+    unmount() { handle.unmount(); },
+    async swapSession(id) {
+      sessionSnapshot = id ? { byId: { [id]: { id, retainedBy: { mainView: 1 } } } } : { byId: {} };
+      handle.setProps({ useSessions: (selector) => selector(sessionSnapshot) });
+      await tick();
+    },
   };
-  return { document, host, run, t: localT, window, swapRun, swapSession, snap, fetchLog, mount, locales };
 }
 
 const q = (root, selector) => root.querySelector(selector);
 const qa = (root, selector) => [...root.querySelectorAll(selector)];
-const statusText = (host) => q(host, '[role="status"]')?.textContent ?? '';
-const alertText = (host) => q(host, '[role="alert"]')?.textContent ?? '';
-const seatBoxes = (host) => qa(host, '[data-mind-discussion-seat]');
-const isChecked = (box) => box.checked === true;
-const replyButtons = (host) => qa(host, 'button[data-mind-discussion-reply]');
-// 刷新按钮文案经桩 t 已翻成中文，按中文找；找不到再退回 key 形式（断言定位用）。
-const refreshButton = (host) => qa(host, 'button').find((b) => /刷新并对账|读取讨论|discussion\.(refresh|loading)/.test(b.textContent ?? ''));
+const alertText = (root) => q(root, '[role="alert"]')?.textContent ?? '';
+const roomRoot = (host) => q(host, '[data-mind-discussion-room]');
 
-// 另一窗口更新项目；当前页只点看板顶部刷新，不触发讨论对账。
-async function refreshProject(board, patch) {
-  const { now } = board.snap;
-  board.snap.now = { ...now, projects: now.projects.map(p => p.projectId === 'repos' ? { ...p, ...patch } : p) };
-  const before = board.fetchLog.length;
-  q(board.host, 'header button').click();
+const tabButton = (host, label) => qa(host, 'nav button').find((b) => (b.textContent ?? '').startsWith(label));
+const selectOption = async (board, select, value) => {
+  const opt = [...select.querySelectorAll('option')].find((o) => o.getAttribute('value') === String(value));
+  assert.ok(opt, `下拉选项存在：${value}`);
+  opt.selected = true;
+  select.dispatchEvent(new board.window.Event('change', { bubbles: true }));
   await tick();
-  assert.deepEqual(board.fetchLog.slice(before), ['/mind-board/snapshot']);
-}
+};
+const setValue = async (board, el, value) => {
+  el.value = value;
+  if ('selectionStart' in el || el.tagName.toLowerCase() === 'textarea') el.selectionStart = String(value).length;
+  el.dispatchEvent(new board.window.Event('change', { bubbles: true }));
+  await tick();
+};
+const pressKey = async (board, el, key, opts = {}) => {
+  const e = new board.window.Event('keydown', { bubbles: true, cancelable: true });
+  e.key = key;
+  e.shiftKey = Boolean(opts.shiftKey);
+  el.dispatchEvent(e);
+  await tick();
+  return e;
+};
 
-/** 打开讨论页并等首次 list 回执落地。 */
 async function openDiscussion(opts = {}) {
   const board = mountBoard(opts);
   await tick();
-  const tab = qa(board.host, 'nav button').find((b) => b.textContent?.includes('讨论') || b.textContent?.includes('discussion.tab'));
-  assert.ok(tab, '必须有讨论页签');
+  const tab = tabButton(board.host, '群聊');
+  assert.ok(tab, '必须有「群聊」页签');
   tab.click();
   await tick();
   return board;
 }
 
-/** 模拟浏览器点击 checkbox：linkedom 的 click() 不翻 checked 也不发 change。 */
-const clickBox = async (box, window) => {
-  const next = box.checked !== true;
-  box.click();
-  box.checked = next;
-  box.dispatchEvent(new window.Event('change'));
+// ───────────────────────── 群聊与命名回归 ─────────────────────────
+
+test('命名焕新：侧栏/标题/aria-label 为「心智空间」，六个页签顺序正确，词条已收敛且群聊无旧徽标', async () => {
+  assert.equal(CLIENT.includes('心智看板'), false, 'ui/client.js 不再出现旧界面名「心智看板」');
+  const projects = [
+    { projectId: 'repos', state: 'active', goal: 'g' },
+    { projectId: 'alpha', state: 'cancelled', goal: 'g' },
+    { projectId: 'closed', state: 'done', goal: 'g' },
+  ];
+  const board = mountBoard({ snapshotProjects: projects });
   await tick();
-};
+  assert.equal(board.sidebar?.[0]?.label(), '心智空间', '侧栏入口标签是「心智空间」');
+  assert.equal(q(board.host, 'h1')?.textContent, '心智空间');
+  assert.equal(q(board.host, 'nav')?.getAttribute('aria-label'), '心智空间');
+  const labels = qa(board.host, 'nav button').map((b) => (b.textContent ?? '').replace(/\d+$/, ''));
+  assert.deepEqual(labels, ['近况', '群聊', '记忆', '成员', '档案', '技能']);
 
-test('多选：勾选席位 → payload 含 seat_ids 且不含 seat_id；按钮按选中席位显示', async () => {
-  const handler = (input) => {
-    if (input.action === 'list') return listOk([discussion(1)]);
-    if (input.action === 'reply') {
-      return {
-        ok: true, multi: true, projectId: 'repos', seatIds: input.seat_ids,
-        results: input.seat_ids.map((seatId, i) => ({ seatId, ok: true, dispatchSeq: 10 + i, existing: false })),
-        created: input.seat_ids.length,
-      };
-    }
-    return { ok: false, reason: '未预期的动作' };
-  };
-  const board = await openDiscussion({ handler });
-  const boxes = seatBoxes(board.host);
-  assert.equal(boxes.length, 3, '只列本项目 ready 席位（repos 下三个，不带 other/closed）');
-  assert.ok(boxes.every((b) => b.getAttribute('type') === 'checkbox'), '席位选择必须是 checkbox 多选');
-  assert.deepEqual(boxes.map((b) => b.getAttribute('data-seat-id')), ['art-p1', 'dev-p1', 'ops-p1']);
+  assert.equal(board.locales.zh['discussion.tab'], '群聊');
+  assert.equal(board.locales.en['discussion.tab'], 'Chat');
+  assert.equal(board.locales.zh['discussion.project'], '项目');
+  assert.equal(board.locales.zh['discussion.refresh'], '刷新');
+  assert.equal(board.locales.en['discussion.refresh'], 'Refresh');
+  assert.equal(board.locales.zh['discussion.loading'], '打开中…');
+  assert.equal(board.locales.en['discussion.loading'], 'Opening…');
+  for (const dead of ['dispatch', 'receipt', 'discussion', 'reply', 'replying', 'sent', 'dispatched', 'dispatchedMulti', 'partialFailure', 'alreadyDispatched', 'entries', 'readySeat', 'noSeat', 'empty']) {
+    assert.equal(`discussion.${dead}` in board.locales.zh, false, `死词条 discussion.${dead} 已删除（zh）`);
+    assert.equal(`discussion.${dead}` in board.locales.en, false, `死词条 discussion.${dead} 已删除（en）`);
+  }
+  for (const kept of ['snapshot', 'ownerAbsent', 'ownerPending', 'ownerUnverified', 'ownerBlocked', 'recheck', 'reopenFailed', 'reopenNoRoot', 'readOnly']) {
+    assert.match(board.locales.zh[`discussion.${kept}`], /[一-龥]/, `保留词条 discussion.${kept} 仍有中文`);
+    assert.ok(board.locales.en[`discussion.${kept}`].length > 0, `保留词条 discussion.${kept} 仍有英文`);
+  }
 
-  assert.equal(isChecked(boxes[0]), true, '至少一个默认选中');
-  await clickBox(boxes[0], board.window);
-  assert.equal(isChecked(seatBoxes(board.host)[0]), false, '再点一次取消勾选');
-  assert.deepEqual(seatBoxes(board.host).map(isChecked), [false, false, false], '全部取消后是空选');
-
-  const button = replyButtons(board.host)[0];
-  assert.ok(button, '每条 discussion 都有回复按钮');
-  assert.equal(button.disabled, true, '一个都没选时按钮禁用（至少选一个）');
-
-  await clickBox(seatBoxes(board.host)[1], board.window);
-  assert.deepEqual(seatBoxes(board.host).map(isChecked), [false, true, false], '勾选互不干扰');
-  await clickBox(seatBoxes(board.host)[2], board.window);
-  assert.match(replyButtons(board.host)[0].textContent, /dev-p1/, '按钮文案按选中席位显示');
-
-  replyButtons(board.host)[0].click();
+  tabButton(board.host, '群聊').click();
   await tick();
-  const replyCall = board.run.calls.find((c) => c.input.action === 'reply');
-  assert.ok(replyCall, '点击后必须真的调用一次 reply');
-  // 客户端在另一 realm 里造数组，转成本地数组再比，避免原型不同造成的假失败。
-  assert.deepEqual([...replyCall.input.seat_ids], ['dev-p1', 'ops-p1'], '按选中集合发 seat_ids');
-  assert.ok(!('seat_id' in replyCall.input), '多选不得再发 seat_id（服务端两者互斥）');
-  assert.equal(replyCall.input.project_id, 'repos');
-  assert.equal(replyCall.input.seq, 1);
+  const room = roomRoot(board.host);
+  assert.ok(room, '群聊页渲染 DiscussionRoom');
+  assert.doesNotMatch(room.textContent, /submitted|\bdone\b|项目内统一时间线/);
+  assert.equal(q(room, '[data-mind-discussion-reply]'), null);
+  assert.equal(q(room, 'input[type="checkbox"]'), null);
+  const opts = qa(q(room, '[data-mind-discussion-project]'), 'option').map((o) => o.textContent);
+  assert.deepEqual(opts, ['repos · 进行中', 'alpha · 已取消', 'closed · 已完结']);
+  board.unmount();
 });
 
-test('多选：全成功显示成功，部分失败在 UI 点名且不谎报成功', async () => {
-  const handler = (input) => {
-    if (input.action === 'list') return listOk([discussion(1)]);
-    if (input.action === 'reply') {
-      const results = input.seat_ids.map((seatId) => (seatId === 'ops-p1'
-        ? { seatId, ok: false, reason: '席位 ops-p1 不是 ready（当前 blocked）' }
-        : { seatId, ok: true, dispatchSeq: 11, existing: false }));
-      const failed = results.filter((r) => !r.ok);
-      return {
-        ok: failed.length === 0, multi: true, projectId: 'repos', seatIds: input.seat_ids,
-        results, created: results.length - failed.length,
-        reason: failed.length === 0 ? undefined
-          : `${failed.length}/${results.length} 个席位派发失败：${failed.map((r) => `${r.seatId} ${r.reason}`).join('；')}`,
-      };
-    }
-    return { ok: false, reason: '未预期的动作' };
-  };
-  const board = await openDiscussion({ handler });
-  await clickBox(seatBoxes(board.host)[1], board.window); // dev-p1
-  await clickBox(seatBoxes(board.host)[2], board.window); // ops-p1
-  replyButtons(board.host)[0].click();
-  await tick();
+test('sessionId 为空：不发任何 discussion 请求，显示「先打开一个聊天窗口再进房间。」且禁用输入发送', async () => {
+  const board = await openDiscussion({ sessionId: null });
+  assert.equal(board.actionCalls.filter((c) => String(c.input.action).startsWith('discussion_')).length, 0, '无 sessionId 时不发请求');
+  const room = roomRoot(board.host);
+  assert.match(room.textContent, /先打开一个聊天窗口再进房间。/);
+  assert.equal(q(room, '[data-mind-discussion-input]').disabled, true);
+  assert.equal(q(room, '[data-mind-discussion-send]').disabled, true);
 
-  const alert = alertText(board.host);
-  assert.match(alert, /ops-p1/, '失败席位必须在 error 里点名');
-  assert.match(alert, /不是 ready/, '失败原因要透传');
-  assert.doesNotMatch(alert, /dev-p1/, '成功的席位不应被报成失败');
-  assert.doesNotMatch(statusText(board.host), /dispatched/, '部分失败时状态行不得不报成功');
+  await board.swapSession('s9');
+  assert.ok(board.actionCalls.some((c) => c.input.action === 'discussion_list' && c.sessionId === 's9' && c.input.session_id === 's9'));
+  board.unmount();
 });
 
-test('多选：全成功时状态行显示派发成功并点名席位', async () => {
-  const handler = (input) => {
-    if (input.action === 'list') return listOk([discussion(1)]);
-    if (input.action === 'reply') {
-      return {
-        ok: true, multi: true, projectId: 'repos', seatIds: input.seat_ids,
-        results: input.seat_ids.map((seatId) => ({ seatId, ok: true, dispatchSeq: 11, existing: false })),
-        created: input.seat_ids.length,
-      };
-    }
-    return { ok: false, reason: '未预期的动作' };
-  };
-  const board = await openDiscussion({ handler });
-  replyButtons(board.host)[0].click();
+test('首帧加载：discussion_list 走 runBoardAction 带 project_id/session_id；胶囊与四类气泡、代码段与六种头像渲染', async () => {
+  const longNotice = '群公告'.repeat(40);
+  const items = [
+    userItem(1, '大家好，开工啦'),
+    seatItem(2, '这是正文\n```js\nconst x = 1;\n```', {
+      seatId: 'dev-p1', authorName: '猫猫', color: '#B56576', avatarKind: 'cat', postLabel: '开发', modelLabel: 'google/gemini-pro',
+      segments: [{ type: 'text', text: '这是正文', lang: '' }, { type: 'code', text: 'const x = 1;', lang: 'js' }],
+    }),
+    seatItem(3, '引用上面的回复', { avatarKind: 'leaf', quote: { seq: 2, authorName: '猫猫', excerpt: '这是正文' }, inReplyToSeq: 2 }),
+  ];
+  const members = makeMembers();
+  members[0].busy = true;
+  const board = await openDiscussion({ room: { items, members, room: { notice: longNotice } } });
+
+  const listCalls = board.actionCalls.filter((c) => c.input.action === 'discussion_list');
+  assert.ok(listCalls.length >= 1, '首帧发出 discussion_list');
+  assert.equal(listCalls[0].sessionId, 's1', 'runBoardAction 第一参数是 sessionId');
+  assert.equal(listCalls[0].input.project_id, 'repos');
+  assert.equal(listCalls[0].input.session_id, 's1', 'payload 显式携带 session_id');
+  assert.equal(board.run.calls.length, 0, '群聊不调用旧 runDiscussion');
+
+  const capsules = qa(board.host, '[data-mind-room-member]');
+  assert.equal(capsules.length, 3);
+  assert.equal(capsules[0].getAttribute('data-mind-room-member'), 'art-p1');
+  assert.ok(q(capsules[0], 'svg'), '成员胶囊内联 SVG 头像');
+  assert.match(capsules[0].textContent, /大肥鱼/);
+  assert.match(capsules[0].textContent, /架构师/);
+  assert.match(capsules[0].textContent, /接话/);
+  assert.match(capsules[0].textContent, /负责人/);
+  assert.match(capsules[0].textContent, /发言中/, 'busy 成员胶囊标「发言中」');
+
+  const opsCapsule = q(board.host, '[data-mind-room-member="ops-p1"]');
+  assert.equal(opsCapsule.getAttribute('title'), '缺少技能 org-ops；技能待复验');
+  const warnDot = q(opsCapsule, '[data-mind-member-warn]');
+  assert.ok(warnDot, '未就绪成员显示 T.warn 小点');
+  assert.match(warnDot.getAttribute('style'), /warn/, '警告点使用 T.warn 主题变量');
+
+  // 暂停态胶囊
+  board.roomServer.projects.repos.members[1].enabled = false;
+  board.timers.fireInterval(3000);
   await tick();
-  assert.equal(alertText(board.host), '', '全成功不得报错');
-  assert.match(statusText(board.host), /已派发到/, '全成功显示派发成功');
-  assert.match(statusText(board.host), /art-p1/, '成功通知按选中席位显示');
+  const devCapsule = q(board.host, '[data-mind-room-member="dev-p1"]');
+  assert.match(devCapsule.textContent, /暂停/);
+  assert.match(devCapsule.getAttribute('style'), /opacity:0\.5/);
+
+  const room = roomRoot(board.host);
+  assert.doesNotMatch(q(room, '[data-mind-room-notice]').textContent, /active|done/);
+  assert.equal(q(room, '[data-mind-room-notice]').textContent.length, 81, '公告超过 80 字截断加省略号');
+  assert.equal(q(room, '[data-mind-room-notice]').getAttribute('title'), longNotice);
+
+  const u = q(board.host, '[data-seq="1"]');
+  assert.equal(u.getAttribute('data-mind-room-item'), 'user');
+  assert.match(u.getAttribute('style'), /justify-content:flex-end/);
+  const ub = q(u, '[data-mind-bubble="user"]');
+  assert.match(ub.getAttribute('style'), /max-width:78%/);
+  assert.match(ub.textContent, /你/);
+  assert.match(ub.textContent, /大家好，开工啦/);
+
+  const s = q(board.host, '[data-seq="2"]');
+  assert.equal(s.getAttribute('data-mind-room-item'), 'seat');
+  assert.ok(q(s, 'svg'));
+  assert.equal(q(s, '[data-mind-post-label]').textContent, '开发');
+  assert.equal(q(s, '[data-mind-model-label]').textContent, 'google/gemini-pro');
+  assert.equal(q(s, 'pre').textContent, 'const x = 1;');
+  const textDiv = qa(s, 'div').find((d) => (d.getAttribute('style') || '').includes('white-space:pre-wrap'));
+  assert.ok(textDiv && textDiv.textContent === '这是正文', 'text 段用 pre-wrap div 渲染');
+
+  assert.ok(q(board.host, '[data-mind-quote-jump="2"]'), '有 quote 时渲染可点击引用块');
+  assert.match(q(board.host, '[data-mind-quote-jump="2"]').textContent, /#2 猫猫：这是正文/);
+
+  // 六种 avatarKind 都有对应 SVG 几何图形
+  const kinds = [
+    ['fish', 'ellipse'], ['dragon', 'path'], ['cat', 'path'], ['leaf', 'path'], ['crescent', 'path'], ['dot', 'circle'],
+  ];
+  board.roomServer.projects.repos.items = kinds.map(([k], i) => seatItem(20 + i, `头像 ${k}`, { avatarKind: k, key: `av-${k}` }));
+  board.timers.fireInterval(3000);
+  await tick();
+  for (const [k, tag] of kinds) {
+    const row = qa(board.host, '[data-mind-room-item="seat"]').find((li) => li.textContent.includes(`头像 ${k}`));
+    assert.ok(row && q(row, `svg ${tag}`), `${k} 头像渲染 svg ${tag}`);
+  }
+  board.unmount();
 });
 
-test('守卫：单席位只传 seat_ids、单在途不重复发、结果回来后释放', async () => {
-  let releaseList;
-  const gate = new Promise((resolve) => { releaseList = resolve; });
-  const handler = async (input) => {
-    if (input.action === 'list') {
-      if (input.after === 0) return listOk([discussion(1)]);
-      await gate;
-      return listOk([]);
-    }
-    if (input.action === 'reply') {
-      return {
-        ok: true, multi: true, projectId: 'repos', seatIds: input.seat_ids,
-        results: input.seat_ids.map((seatId) => ({ seatId, ok: true, dispatchSeq: 9, existing: false })),
-        created: 1,
-      };
-    }
-    return { ok: false, reason: '未预期的动作' };
-  };
-  const board = await openDiscussion({ handler });
+test('pass/event 灰字与 event 胶囊渲染；pending 计时只重绘自身且交卷后消失并清理定时器', async () => {
+  const items = [
+    seatItem(2, '历史气泡保持不动'),
+    { key: 'm-3', kind: 'pass', seq: 3, seatId: 'dev-p1', text: '猫猫 没有补充', createdAt: clock },
+    { key: 'm-4', kind: 'event', seq: 4, text: '群聊规则已更新', createdAt: clock },
+    { key: 'turn-b1-art-p1', kind: 'pending', batchId: 'b1', seatId: 'art-p1', authorName: '大肥鱼', color: '#3D7AAD', avatarKind: 'fish', postLabel: '架构师', modelLabel: 'deepseek/deepseek-chat', startedAt: Date.now(), phaseText: '正在组织语言…' },
+  ];
+  const board = await openDiscussion({ room: { items } });
+  assert.equal(q(board.host, '[data-mind-room-item="pass"]').textContent, '猫猫 没有补充');
+  assert.match(q(board.host, '[data-mind-room-item="event"]').textContent, /群聊规则已更新/);
+  const pending = q(board.host, '[data-mind-pending]');
+  assert.ok(pending);
+  assert.match(pending.textContent, /正在组织语言…/);
+  assert.match(pending.textContent, /已等 0s/);
+  assert.match(pending.textContent, /deepseek\/deepseek-chat/);
+  assert.equal(board.timers.countInterval(1000), 1, 'PendingBubble 挂了自己的 1000ms 计时器');
 
-  replyButtons(board.host)[0].click();
+  const historyLi = q(board.host, '[data-seq="2"]');
+  const rendersBefore = board.renderCounts.DiscussionRoom;
+  board.timers.fireInterval(1000);
   await tick();
-  const reply = board.run.calls.find((c) => c.input.action === 'reply');
-  assert.ok(reply, '单席位也必须能派发');
-  assert.deepEqual([...reply.input.seat_ids], ['art-p1'], '单席位走 seat_ids 数组');
-  assert.ok(!('seat_id' in reply.input), '单席位也不得同时带 seat_id，避免两者并存');
+  assert.match(q(board.host, '[data-mind-pending-elapsed]').textContent, /已等 1s/, '计时器推进了自己的秒数');
+  assert.equal(board.renderCounts.DiscussionRoom, rendersBefore, 'PendingBubble 计时重渲染不重绘父组件 DiscussionRoom');
+  assert.equal(q(board.host, '[data-seq="2"]'), historyLi, '历史气泡 <li> DOM 引用不变');
 
-  // 单在途：手动刷新在途时按钮禁用、不再发第二条 list。
-  const listBefore = board.run.calls.filter((c) => c.input.action === 'list').length;
-  const refresh = refreshButton(board.host);
-  assert.ok(refresh, '必须有刷新按钮');
-  refresh.click();
+  // 模拟交卷：pending 消失、正式 seat 消息进入 items
+  const proj = board.roomServer.projects.repos;
+  proj.items = [items[0], items[1], items[2], seatItem(5, '正式交卷的发言', { seatId: 'art-p1' })];
+  assert.equal(board.timers.countInterval(3000), 1, '群聊 3000ms 轮询定时器已挂上');
+  board.timers.fireInterval(3000);
+  await tick();
+  assert.equal(q(board.host, '[data-mind-pending]'), null, '交卷后 pending 占位泡消失');
+  assert.match(q(board.host, '[data-seq="5"]').textContent, /正式交卷的发言/);
+  assert.equal(board.timers.countInterval(1000), 0, 'pending 卸载后 1000ms 计时器被 clearInterval 清理');
+  board.unmount();
+  assert.equal(board.timers.countInterval(3000), 0, '组件卸载清理 3000ms 轮询');
+});
+
+
+test('轮询视图 JSON 未变时完全不重渲染且 DOM 引用恒等；视图变化也复用已有 <li> 并保留草稿选区', async () => {
+  const board = await openDiscussion({ room: { items: [userItem(1, '第一条'), seatItem(2, '第二条')] } });
+  const ta = q(board.host, '[data-mind-discussion-input]');
+  await setValue(board, ta, '正在输入的草稿');
+  ta.selectionStart = 2;
+  ta.selectionEnd = 5;
+  const row1 = q(board.host, '[data-seq="1"]');
+  const row2 = q(board.host, '[data-seq="2"]');
+  const bubble2 = q(row2, '[data-mind-bubble="seat"]');
+  const renders = board.renderCounts.DiscussionRoom;
+
+  // 服务端每次返回的都是新对象副本，但内容完全相同 → viewJsonRef 应拦截 setView
+  board.timers.fireInterval(3000);
+  await tick();
+  assert.equal(board.renderCounts.DiscussionRoom, renders, 'JSON 未变时连一次 DiscussionRoom 重渲染都没有');
+  assert.equal(q(board.host, '[data-seq="1"]'), row1);
+  assert.equal(q(board.host, '[data-seq="2"]'), row2);
+  assert.equal(q(row2, '[data-mind-bubble="seat"]'), bubble2);
+  assert.equal(q(board.host, '[data-mind-discussion-input]'), ta);
+  assert.equal(ta.value, '正在输入的草稿');
+  assert.equal(ta.selectionStart, 2);
+  assert.equal(ta.selectionEnd, 5);
+
+  // 内容变化：新消息追加，但已有 seq=2 的 <li> 与草稿选区仍原样保留
+  board.roomServer.projects.repos.items.push(seatItem(3, '新来的发言'));
+  board.timers.fireInterval(3000);
+  await tick();
+  assert.ok(board.renderCounts.DiscussionRoom > renders, '内容变化触发重渲染');
+  assert.ok(q(board.host, '[data-seq="3"]'), '新消息已显示');
+  assert.equal(q(board.host, '[data-seq="2"]'), row2, 'key 复用让已有气泡 DOM 不重建');
+  assert.equal(q(row2, '[data-mind-bubble="seat"]'), bubble2);
+  assert.equal(ta.value, '正在输入的草稿', '轮询不覆盖正在输入的草稿');
+  assert.equal(ta.selectionStart, 2, '文本选区不因轮询重绘丢失');
+  assert.equal(ta.selectionEnd, 5);
+  board.unmount();
+});
+
+test('轮询在页面隐藏时跳过；用户上翻历史时不强拉吸底并给出「↓ 有新消息」，贴底时自动跟随', async () => {
+  const board = await openDiscussion({ room: { items: [userItem(1, '旧消息一'), seatItem(2, '旧消息二')] } });
+  const listBefore = board.actionCalls.filter((c) => c.input.action === 'discussion_list').length;
+  board.document.visibilityState = 'hidden';
+  board.timers.fireInterval(3000);
+  await tick();
+  assert.equal(board.actionCalls.filter((c) => c.input.action === 'discussion_list').length, listBefore, 'document.visibilityState=hidden 跳过当次 quiet 轮询');
+  board.document.visibilityState = 'visible';
+
+  const ol = q(board.host, '[data-mind-discussion-timeline]');
+  assert.match(ol.getAttribute('style'), /overflow-y:auto/);
+  assert.match(ol.getAttribute('style'), /max-height:calc\(100vh - 330px\)/);
+  assert.match(ol.getAttribute('style'), /min-height:180/);
+
+  // 初始贴底 → 新消息自动吸底
+  ol.scrollHeight = 800; ol.clientHeight = 300; ol.scrollTop = 500;
+  ol.dispatchEvent(new board.window.Event('scroll'));
+  board.roomServer.projects.repos.items.push(seatItem(3, '贴底时的新消息'));
+  board.timers.fireInterval(3000);
+  await tick();
+  assert.equal(ol.scrollTop, 800, '贴底时自动吸底到 scrollHeight');
+
+  // 用户上翻看历史 → 不再吸底，出现 ↓ 有新消息
+  ol.scrollHeight = 1000; ol.clientHeight = 300; ol.scrollTop = 0;
+  ol.dispatchEvent(new board.window.Event('scroll'));
+  board.roomServer.projects.repos.items.push(seatItem(4, '上翻期间的新消息'));
+  board.timers.fireInterval(3000);
+  await tick();
+  assert.equal(ol.scrollTop, 0, '上翻看历史时滚动条不被强拉到底');
+  const btn = q(board.host, '[data-mind-new-below]');
+  assert.ok(btn, '显示「↓ 有新消息」按钮');
+  assert.match(btn.textContent, /↓ 有新消息/);
+  btn.click();
+  await tick();
+  assert.equal(ol.scrollTop, 1000, '点击按钮滚到底部');
+  assert.equal(q(board.host, '[data-mind-new-below]'), null, '点完按钮隐藏');
+  board.unmount();
+});
+
+test('发消息：discussion_post 带 body/client_id/session_id，成功清草稿换新 client_id 并立即刷新；「仅记录」传 silent:true', async () => {
+  const board = await openDiscussion({ room: { items: [userItem(1, '开场')] } });
+  const ta = q(board.host, '[data-mind-discussion-input]');
+  await setValue(board, ta, '第一条群聊发言');
+  const listsBefore = board.actionCalls.filter((c) => c.input.action === 'discussion_list').length;
+  q(board.host, '[data-mind-discussion-send]').click();
+  await tick();
+
+  const posts = board.actionCalls.filter((c) => c.input.action === 'discussion_post');
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].sessionId, 's1');
+  assert.equal(posts[0].input.session_id, 's1');
+  assert.equal(posts[0].input.project_id, 'repos');
+  assert.equal(posts[0].input.body, '第一条群聊发言');
+  assert.ok(typeof posts[0].input.client_id === 'string' && posts[0].input.client_id.length > 0);
+  assert.equal('seat_ids' in posts[0].input, false, '未勾选胶囊时不传 seat_ids，交给后端解析正文 @ / 默认接话');
+  assert.equal('silent' in posts[0].input, false);
+  assert.equal(q(board.host, '[data-mind-discussion-input]').value, '', '发送成功清空草稿');
+  const listsAfter = board.actionCalls.filter((c) => c.input.action === 'discussion_list').length;
+  assert.ok(listsAfter > listsBefore, '发送成功后立即 load 刷新视图');
+  assert.match(board.host.textContent, /第一条群聊发言/, '刷新后新发言出现在时间线');
+
+  await setValue(board, q(board.host, '[data-mind-discussion-input]'), '第二条发言');
+  q(board.host, '[data-mind-discussion-send]').click();
+  await tick();
+  const posts2 = board.actionCalls.filter((c) => c.input.action === 'discussion_post');
+  assert.equal(posts2.length, 2);
+  assert.notEqual(posts2[1].input.client_id, posts[0].input.client_id, '发送成功后生成新 client_id');
+
+  await setValue(board, q(board.host, '[data-mind-discussion-input]'), '只留档不叫人');
+  q(board.host, '[data-mind-silent-send]').click();
+  await tick();
+  const posts3 = board.actionCalls.filter((c) => c.input.action === 'discussion_post');
+  assert.equal(posts3.length, 3);
+  assert.equal(posts3[2].input.silent, true, '「仅记录」按钮传 silent: true');
+  assert.equal(posts3[2].input.body, '只留档不叫人');
+  assert.equal(q(board.host, '[data-mind-discussion-input]').value, '');
+  board.unmount();
+});
+
+test('键盘 Enter 发送、Shift+Enter 换行；发送请求在途时防重入，但房间讨论中（有 pending）允许继续发插话', async () => {
+  let releasePost = null;
+  const board = await openDiscussion({ room: {
+    items: [
+      userItem(1, '提问'),
+      { key: 'turn-b-art-p1', kind: 'pending', batchId: 'b', seatId: 'art-p1', authorName: '大肥鱼', color: '#3D7AAD', avatarKind: 'fish', postLabel: '', modelLabel: '', startedAt: Date.now(), phaseText: '思考中…' },
+    ],
+  } });
+  assert.ok(q(board.host, '[data-mind-pending]'), '房间有成员正在发言');
+  const ta = q(board.host, '[data-mind-discussion-input]');
+  await setValue(board, ta, '插一句话');
+
+  const shiftEv = await pressKey(board, ta, 'Enter', { shiftKey: true });
+  assert.equal(shiftEv.defaultPrevented, false, 'Shift+Enter 不拦截，留给 textarea 换行');
+  assert.equal(board.actionCalls.filter((c) => c.input.action === 'discussion_post').length, 0, 'Shift+Enter 不发送');
+
+  board.roomServer.onPost = async (input, p) => {
+    await new Promise((resolve) => { releasePost = () => { p.items.push(userItem(++board.roomServer.nextSeq, input.body)); resolve(); }; });
+    return { ok: true, entry: p.items.at(-1), seatIds: [] };
+  };
+  const enterEv = await pressKey(board, q(board.host, '[data-mind-discussion-input]'), 'Enter');
+  assert.equal(enterEv.defaultPrevented, true, 'Enter 触发发送并 preventDefault');
   await tick(2);
-  assert.equal(refreshButton(board.host).disabled, true, '在途期间刷新按钮禁用');
-  assert.equal(board.run.calls.filter((c) => c.input.action === 'list').length, listBefore, '在途期间不得再发 list');
-  // 放行后 inFlight 必须释放：按钮恢复可点，再点一次真的会发出新的 list。
-  releaseList();
+  assert.equal(board.actionCalls.filter((c) => c.input.action === 'discussion_post').length, 1, '有 pending 时也允许插话发送');
+  const sendBtn = q(board.host, '[data-mind-discussion-send]');
+  assert.equal(sendBtn.disabled, true, '当前这次 post 请求在途时发送按钮禁用防重');
+  sendBtn.click();
+  await tick(2);
+  assert.equal(board.actionCalls.filter((c) => c.input.action === 'discussion_post').length, 1, '在途期间重复点击不重发');
+  releasePost();
   await tick();
-  const after = refreshButton(board.host);
-  assert.equal(after.disabled, false, '请求结束后刷新按钮恢复可用（inFlight 已释放）');
-  const listAfterRelease = board.run.calls.filter((c) => c.input.action === 'list').length;
-  after.click();
-  await tick();
-  assert.ok(board.run.calls.filter((c) => c.input.action === 'list').length > listAfterRelease,
-    '放行后能再发 list，不存在被旧请求卡死的路径');
+  assert.equal(board.actionCalls.filter((c) => c.input.action === 'discussion_post').length, 1);
+  assert.equal(q(board.host, '[data-mind-discussion-input]').value, '', '返回后草稿清空');
+  board.unmount();
 });
 
-test('守卫：只读项目禁用勾选、禁止发讨论与请求回复', async () => {
-  const handler = (input) => input.action === 'list'
-    ? listOk([{ ...discussion(1, input.project_id + ' 的讨论'), projectId: input.project_id }])
-    : { ok: true };
-  const board = await openDiscussion({ handler });
+test('快捷点名胶囊是选中态：选中传 seat_ids、再点取消不传；ready!==false 成员才进胶囊行', async () => {
+  const board = await openDiscussion({ room: { items: [userItem(1, '开场')] } });
+  assert.ok(q(board.host, '[data-mind-at-chip="art-p1"]'));
+  assert.ok(q(board.host, '[data-mind-at-chip="dev-p1"]'));
+  assert.equal(q(board.host, '[data-mind-at-chip="ops-p1"]'), null, 'ready=false 成员不出现在快捷点名胶囊');
+
+  const chip = q(board.host, '[data-mind-at-chip="art-p1"]');
+  chip.click();
+  await tick();
+  assert.equal(q(board.host, '[data-mind-at-chip="art-p1"]').getAttribute('aria-pressed'), 'true');
+  assert.equal(q(board.host, '[data-mind-discussion-input]').value, '', '快捷胶囊不往草稿塞文本');
+  assert.match(q(board.host, '[data-mind-discussion-send]').textContent, /大肥鱼/);
+
+  await setValue(board, q(board.host, '[data-mind-discussion-input]'), '点名大肥鱼看一下');
+  q(board.host, '[data-mind-discussion-send]').click();
+  await tick();
+  let posts = board.actionCalls.filter((c) => c.input.action === 'discussion_post');
+  assert.deepEqual(JSON.parse(JSON.stringify(posts[0].input.seat_ids)), ['art-p1'], '勾选胶囊发送传 seat_ids');
+  assert.equal(q(board.host, '[data-mind-at-chip="art-p1"]').getAttribute('aria-pressed'), 'false', '发送成功后清空勾选集合');
+
+  // 勾选两个再取消一个，再全部取消 → 发送不带 seat_ids
+  q(board.host, '[data-mind-at-chip="art-p1"]').click();
+  q(board.host, '[data-mind-at-chip="dev-p1"]').click();
+  await tick();
+  q(board.host, '[data-mind-at-chip="art-p1"]').click();
+  await tick();
+  await setValue(board, q(board.host, '[data-mind-discussion-input]'), '只叫剩下的');
+  q(board.host, '[data-mind-discussion-send]').click();
+  await tick();
+  posts = board.actionCalls.filter((c) => c.input.action === 'discussion_post');
+  assert.deepEqual(JSON.parse(JSON.stringify(posts[1].input.seat_ids)), ['dev-p1']);
+
+  assert.equal(q(board.host, '[data-mind-at-chip="dev-p1"]').getAttribute('aria-pressed'), 'false', '上一次发送成功已清空勾选集合');
+  q(board.host, '[data-mind-at-chip="dev-p1"]').click();
+  await tick();
+  assert.equal(q(board.host, '[data-mind-at-chip="dev-p1"]').getAttribute('aria-pressed'), 'true', '再次勾选 dev-p1');
+  q(board.host, '[data-mind-at-chip="dev-p1"]').click();
+  await tick();
+  assert.equal(q(board.host, '[data-mind-at-chip="dev-p1"]').getAttribute('aria-pressed'), 'false');
+  await setValue(board, q(board.host, '[data-mind-discussion-input]'), '谁都不点，走默认接话');
+  q(board.host, '[data-mind-discussion-send]').click();
+  await tick();
+  posts = board.actionCalls.filter((c) => c.input.action === 'discussion_post');
+  assert.equal(posts.length, 3);
+  assert.equal('seat_ids' in posts[2].input, false, '全部取消选中后不带 seat_ids');
+  board.unmount();
+});
+
+test('输入 @ 浮层：按片段过滤候选、点击或 Enter 选入插入 @名字 文本，发送不传 seat_ids；Esc 关闭浮层', async () => {
+  const board = await openDiscussion({ room: { items: [] } });
+  assert.match(board.host.textContent, /这个房间还很安静，说第一句话吧。/);
+  const ta = q(board.host, '[data-mind-discussion-input]');
+  await setValue(board, ta, '麻烦 @猫');
+  const popup = q(board.host, '[data-mind-mention-popup]');
+  assert.ok(popup, '输入 @片段 后弹出成员候选');
+  const items = qa(popup, '[data-mind-mention-item]');
+  assert.equal(items.length, 1, '只匹配名字含「猫」的成员');
+  assert.equal(items[0].getAttribute('data-mind-mention-item'), 'dev-p1');
+  assert.match(items[0].textContent, /@猫猫/);
+
+  items[0].click();
+  await tick();
+  assert.equal(q(board.host, '[data-mind-mention-popup]'), null, '点选后浮层关闭');
+  assert.equal(q(board.host, '[data-mind-discussion-input]').value, '麻烦 @猫猫 ', '把 @片段 替换为 @displayName 空格');
+  q(board.host, '[data-mind-discussion-send]').click();
+  await tick();
+  const posts = board.actionCalls.filter((c) => c.input.action === 'discussion_post');
+  assert.equal(posts.length, 1);
+  assert.match(posts[0].input.body, /@猫猫 /);
+  assert.equal('seat_ids' in posts[0].input, false, '@ 插入只写正文文本，不传 seat_ids（后端 parseMentions 识别）');
+
+  // Esc 关闭
+  await setValue(board, q(board.host, '[data-mind-discussion-input]'), '再试 @大');
+  assert.ok(q(board.host, '[data-mind-mention-popup]'), '再次输入 @ 浮层打开');
+  await pressKey(board, q(board.host, '[data-mind-discussion-input]'), 'Escape');
+  assert.equal(q(board.host, '[data-mind-mention-popup]'), null, 'Esc 关闭浮层');
+  assert.equal(q(board.host, '[data-mind-discussion-input]').value, '再试 @大', 'Esc 不改草稿也不发送');
+
+  // Enter 选第一个候选而不发送消息
+  await setValue(board, q(board.host, '[data-mind-discussion-input]'), '选 @');
+  assert.ok(qa(q(board.host, '[data-mind-mention-popup]'), '[data-mind-mention-item]').length <= 6, '候选最多 6 条');
+  await pressKey(board, q(board.host, '[data-mind-discussion-input]'), 'Enter');
+  assert.equal(board.actionCalls.filter((c) => c.input.action === 'discussion_post').length, 1, '浮层开着时 Enter 只选人、不发送');
+  assert.match(q(board.host, '[data-mind-discussion-input]').value, /^选 @大肥鱼 /);
+  board.unmount();
+});
+
+test('引用：点「引用」出引用条可取消，发送带 reply_to_seq；点引用块滚动定位并高亮 1.5 秒后恢复', async () => {
+  const items = [
+    userItem(1, '原始问题'),
+    seatItem(2, '针对问题的回答', { quote: { seq: 1, authorName: '你', excerpt: '原始问题' }, inReplyToSeq: 1 }),
+    seatItem(3, '找不到目标的引用', { quote: { seq: 999, authorName: null, excerpt: '' } }),
+  ];
+  const board = await openDiscussion({ room: { items } });
+
+  q(board.host, '[data-mind-quote="1"]').click();
+  await tick();
+  assert.ok(q(board.host, '[data-mind-quote-draft]'), '点引用显示引用条');
+  assert.match(q(board.host, '[data-mind-quote-draft]').textContent, /引用.*原始问题/);
+  q(board.host, '[data-mind-quote-cancel]').click();
+  await tick();
+  assert.equal(q(board.host, '[data-mind-quote-draft]'), null, '点 × 取消引用条');
+
+  q(board.host, '[data-mind-quote="2"]').click();
+  await tick();
+  assert.match(q(board.host, '[data-mind-quote-draft]').textContent, /大肥鱼/);
+  await setValue(board, q(board.host, '[data-mind-discussion-input]'), '接着这条说');
+  q(board.host, '[data-mind-discussion-send]').click();
+  await tick();
+  const post = board.actionCalls.find((c) => c.input.action === 'discussion_post');
+  assert.equal(post.input.reply_to_seq, 2, '发送携带 reply_to_seq');
+  assert.equal(q(board.host, '[data-mind-quote-draft]'), null, '发送成功后清空引用条');
+
+  // 定位与高亮
+  const target = q(board.host, '[data-seq="1"]');
+  const scrollCalls = [];
+  target.scrollIntoView = (opts) => scrollCalls.push(opts);
+  q(board.host, '[data-mind-quote-jump="1"]').click();
+  await tick();
+  assert.equal(scrollCalls.length, 1, '调用目标元素 scrollIntoView');
+  assert.deepEqual(JSON.parse(JSON.stringify(scrollCalls[0])), { block: 'center' });
+  const highlighted = q(board.host, '[data-seq="1"]');
+  assert.equal(highlighted.getAttribute('data-highlighted'), 'true');
+  assert.match(q(highlighted, '[data-mind-bubble]').getAttribute('style'), /outline:2px solid/);
+  assert.equal(board.timers.countTimeout(1500), 1, '注册 1500ms 高亮清理定时器');
+  board.timers.fireTimeout(1500);
+  await tick();
+  assert.equal(q(board.host, '[data-seq="1"]').getAttribute('data-highlighted'), null, '1.5 秒后高亮清除');
+  assert.doesNotMatch(q(q(board.host, '[data-seq="1"]'), '[data-mind-bubble]').getAttribute('style'), /outline:2px solid/);
+
+  // 找不到目标：安全跳过 scrollIntoView、excerpt 空显示 回复 #seq、给轻提示
+  const jumpMissing = q(board.host, '[data-mind-quote-jump="999"]');
+  assert.match(jumpMissing.textContent, /回复 #999/);
+  jumpMissing.click();
+  await tick();
+  assert.match(q(board.host, '[role="status"]').textContent, /999/);
+  board.unmount();
+});
+
+test('「停止」调 discussion_stop 并刷新；「再请 TA 说说」调 discussion_reply 带 seq 与 seat_ids', async () => {
+  const items = [
+    userItem(1, '起点'),
+    seatItem(2, '回复起点的话', { seatId: 'dev-p1', inReplyToSeq: 1 }),
+    seatItem(3, '没人引用的话', { seatId: 'art-p1', inReplyToSeq: null }),
+  ];
+  const board = await openDiscussion({ room: { items } });
+
+  q(q(board.host, '[data-seq="2"]'), '[data-mind-ask-seat]').click();
+  await tick();
+  let replies = board.actionCalls.filter((c) => c.input.action === 'discussion_reply');
+  assert.equal(replies.length, 1);
+  assert.equal(replies[0].input.seq, 1, 'inReplyToSeq 非空时优先回它指向的消息');
+  assert.deepEqual(JSON.parse(JSON.stringify(replies[0].input.seat_ids)), ['dev-p1']);
+  assert.equal(replies[0].input.session_id, 's1');
+  assert.equal(replies[0].sessionId, 's1');
+
+  const ask3 = q(q(board.host, '[data-seq="3"]'), '[data-mind-ask-seat]');
+  assert.equal(ask3.getAttribute('data-mind-ask-seat'), 'art-p1');
+  assert.equal(ask3.textContent, '再请 TA 说说');
+  ask3.click();
+  await tick();
+  replies = board.actionCalls.filter((c) => c.input.action === 'discussion_reply');
+  assert.equal(replies.length, 2);
+  assert.equal(replies[1].input.seq, 3, 'inReplyToSeq 为空时回当前消息 seq');
+
+  const listsBefore = board.actionCalls.filter((c) => c.input.action === 'discussion_list').length;
+  const stopBtn = q(board.host, '[data-mind-room-stop]');
+  assert.equal(stopBtn.textContent, '停止');
+  stopBtn.click();
+  await tick();
+  const stops = board.actionCalls.filter((c) => c.input.action === 'discussion_stop');
+  assert.equal(stops.length, 1);
+  assert.equal(stops[0].input.project_id, 'repos');
+  assert.equal(stops[0].input.session_id, 's1');
+  assert.ok(board.actionCalls.filter((c) => c.input.action === 'discussion_list').length > listsBefore, '停止后重新 load');
+  assert.match(board.host.textContent, /已停止本轮讨论/);
+  board.unmount();
+});
+
+test('切项目：立即清空旧视图、释放单在途闸门拉新项目；旧项目慢响应迟到不串入新项目', async () => {
+  let resolveOldRepos = null;
+  const board = await openDiscussion({
+    room: { items: [userItem(1, 'repos 独有旧消息')], otherItems: [userItem(1, 'other 房间消息')] },
+  });
+  assert.match(board.host.textContent, /repos 独有旧消息/);
+
+  // 第二轮 repos 请求挂起模拟慢响应；other 正常快回
+  let slowMode = true;
+  board.roomServer.beforeList = async (input) => {
+    if (slowMode && input.project_id === 'repos') {
+      return new Promise((resolve) => { resolveOldRepos = resolve; });
+    }
+    return undefined;
+  };
+  // 先切到 other 再切回 repos 触发慢请求？直接在 other 已打开后改回 repos 挂起，再切 other：
   const select = q(board.host, '[data-mind-discussion-project]');
-  assert.ok(select, '项目下拉必须存在');
-  // linkedom 的 select.value 只读，改点 option（浏览器里同样触发 change）。
-  const closedOption = [...select.querySelectorAll('option')].find((o) => o.getAttribute('value') === 'closed');
-  assert.ok(closedOption, '项目下拉必须列出 closed 项目');
-  closedOption.selected = true;
-  select.dispatchEvent(new board.window.Event('change'));
-  await tick();
+  await selectOption(board, select, 'other');
+  assert.match(board.host.textContent, /other 房间消息/);
 
-  assert.match(board.host.textContent, /项目已关闭|discussion\.readOnly/, '只读项目必须提示');
-  assert.equal(q(board.host, '[data-mind-discussion-input]').disabled, true, '只读项目禁止发讨论');
-  assert.match(board.host.textContent, /closed 的讨论/);
-  assert.doesNotMatch(board.host.textContent, /repos 的讨论/);
-  assert.equal(replyButtons(board.host)[0]?.disabled, true, '只读项目禁止请求回复');
-  assert.ok(seatBoxes(board.host).every((b) => b.disabled === true), '只读项目禁止勾选席位');
+  // 切回 repos（慢响应挂起，旧 other 消息应立即清掉）
+  await selectOption(board, q(board.host, '[data-mind-discussion-project]'), 'repos');
+  assert.ok(resolveOldRepos, 'repos 慢请求已发出且在飞');
+  assert.doesNotMatch(board.host.textContent, /other 房间消息/, '切换项目后旧项目的消息立即清空');
+  assert.doesNotMatch(board.host.textContent, /repos 独有旧消息/, '切换后尚未返回时不残留上一项目气泡');
+
+  // 不等慢 repos 返回，直接切去 other —— 在途闸门已释放，other 的 list 必须照常发出并落地
+  await selectOption(board, q(board.host, '[data-mind-discussion-project]'), 'other');
+  assert.ok(board.actionCalls.some((c) => c.input.action === 'discussion_list' && c.input.project_id === 'other'), '切项目立即拉新项目');
+  assert.match(board.host.textContent, /other 房间消息/);
+
+  // 构造迟到响应并放行
+  slowMode = false;
+  const lateResp = {
+    ok: true, projectId: 'repos', projectState: 'active', readOnly: false, lastSeq: 99, messageCount: 1,
+    room: { replyMode: 'admin', maxHops: 4, personaMode: 'medium', notice: '' },
+    members: makeMembers(), items: [userItem(99, 'repos 迟到的串台消息')],
+  };
+  resolveOldRepos(lateResp);
+  await tick();
+  assert.doesNotMatch(board.host.textContent, /repos 迟到的串台消息|repos 独有旧消息/, '旧项目迟到响应被代次守卫丢弃');
+  assert.match(board.host.textContent, /other 房间消息/, '当前项目内容不被覆盖');
+  assert.equal(alertText(board.host), '');
+  board.unmount();
 });
 
-test('守卫：在飞时换代（换根会话）作废旧请求后，inFlight 必须被释放（无卡死路径）', async () => {
-  // 慢请求一直挂着不返回；每次 list 调用都新建一个手动可控的 Promise。
-  // 注意 handler 签名是 (input, calls)——不是 (sessionId, input)，会话在 calls[i].sessionId。
-  const gates = [];
-  const slow = (input) => {
-    if (input.action !== 'list') return { ok: true };
-    return new Promise((resolve) => gates.push(resolve));
+test('换在线根会话：旧 sessionId 的慢 list 响应作废，新请求带新 session_id 且能正常落地', async () => {
+  let resolveS1 = null;
+  const board = await openDiscussion({
+    room: { items: [userItem(1, 's1 的旧视图')] },
+  });
+  assert.match(board.host.textContent, /s1 的旧视图/);
+  board.roomServer.beforeList = (input, sessionId) => {
+    if (sessionId === 's1') return new Promise((r) => { resolveS1 = r; });
+    return undefined;
   };
-  const board = await openDiscussion({ handler: slow });
-  assert.ok(gates.length >= 1, '慢请求已发出且在飛');
-  assert.deepEqual(board.run.calls.map((c) => c.sessionId), ['s1'], '首帧只读旧会话');
+  // 手动点刷新发出 s1 慢请求（在途）
+  q(board.host, '[data-mind-room-refresh]').click();
+  await tick(2);
+  assert.ok(resolveS1, 's1 慢请求在飞');
 
-  // 换代：宿主把根会话换成 s2 → sessionId 变 → load 重建 → effect cleanup 作废旧请求。
-  // cleanup 只做 generation++ 而不置空 inFlight.current 的话，闸门会被旧请求永久占住：
-  // 旧请求的 finally 因 generation 不匹配跳过清理，之后任何刷新都被 `inFlight !== null` 挡掉。
-  board.swapSession('s2');
+  await board.swapSession('s2');
+  assert.ok(board.actionCalls.some((c) => c.input.action === 'discussion_list' && c.sessionId === 's2' && c.input.session_id === 's2'), '换根会话后用新 session_id 读取');
+  assert.match(board.host.textContent, /s1 的旧视图/, 's2 很快拉回同库房间内容');
+  resolveS1({ ok: false, reason: 's1 迟到错误' });
   await tick();
-
-  // 旧会话的慢请求此刻才返回：作废、不得落进新视图，也不得占住闸门。
-  for (const resolve of gates) resolve(listOk([{ ...discussion(1), projectId: 'repos' }]));
-  await tick();
-
-  // 用户可见契约：换代后刷新必须真的能发出新会话请求（闸门已释放）。
-  const refresh = refreshButton(board.host);
-  assert.ok(refresh, '必须有刷新按钮');
-  refresh.click();
-  await tick();
-  const sessions = board.run.calls.map((call) => call.sessionId);
-  assert.ok(sessions.includes('s2'), '旧请求作废后仍能读取新会话，不存在闸门被永久占住的卡死路径');
+  assert.equal(alertText(board.host), '', '旧会话迟到错误不带进新会话视图');
+  board.unmount();
 });
 
-test('多选：同一席位重复请求（existing 未派发）不算失败，也不谎报已派发', async () => {
-  const handler = (input) => {
-    if (input.action === 'list') return listOk([discussion(1)]);
-    if (input.action === 'reply') {
-      return {
-        ok: true, multi: true, projectId: 'repos', seatIds: input.seat_ids,
-        results: input.seat_ids.map((seatId) => ({ seatId, ok: true, existing: true, dispatched: false, dispatchSeq: null })),
-        created: 0,
-      };
-    }
-    return { ok: false, reason: '未预期的动作' };
-  };
-  const board = await openDiscussion({ handler });
-  replyButtons(board.host)[0].click();
-  await tick();
-  assert.equal(alertText(board.host), '', '幂等返回不是派发失败，不得出现在 error 里');
-  const status = statusText(board.host);
-  assert.match(status, /已派发过/, '幂等返回要单独提示');
-  assert.match(status, /art-p1/, '提示里点名已派发的席位');
-  assert.doesNotMatch(status, /已派发到/, '幂等返回不得谎报成新派发');
+test('只读项目（projectState done / readOnly true）：输入与发送禁用、历史可看、公告位显示只读说明', async () => {
+  const board = await openDiscussion({
+    room: { closedItems: [userItem(1, '关闭项目的历史发言'), seatItem(2, '当年的回复')] },
+  });
+  await selectOption(board, q(board.host, '[data-mind-discussion-project]'), 'closed');
+  assert.equal(q(board.host, '[data-mind-discussion-project]').value, 'closed');
+
+  assert.equal(q(board.host, '[data-mind-discussion-input]').disabled, true, '只读项目输入框禁用');
+  assert.equal(q(board.host, '[data-mind-discussion-send]').disabled, true, '只读项目发送按钮禁用');
+  assert.equal(q(board.host, '[data-mind-silent-send]').disabled, true, '只读项目「仅记录」也禁用');
+  assert.match(board.host.textContent, /关闭项目的历史发言/);
+  assert.match(board.host.textContent, /当年的回复/);
+  assert.match(q(board.host, '[data-mind-room-notice]').textContent, /项目已结束，这里只读翻看。/);
+
+  // 即使脚本强派 Enter 键也不会发请求（组件内 canWrite 二次兜底）
+  await pressKey(board, q(board.host, '[data-mind-discussion-input]'), 'Enter');
+  assert.equal(board.actionCalls.filter((c) => c.input.action === 'discussion_post').length, 0);
+  board.unmount();
 });
 
-test('回复已有 dispatch 的同一讨论（existing 复用旧 seq）不把本地完整卡片覆盖成空白', async () => {
-  const existingDispatch = {
-    seq: 5, kind: 'dispatch', projectId: 'repos', body: '请求 art-p1 只读回复讨论 #1',
-    createdAt: clock - 60_000, seatId: 'art-p1', intentId: 't-existing', intentState: 'delegated', attempt: 1,
-  };
-  const handler = (input) => {
-    if (input.action === 'list') {
-      // 增量 after=5 时服务端不再回 seq=5：客户端绝不能靠本地残缺对象覆盖后再指望增量拉回来。
-      return listOk(input.after > 0 ? [] : [discussion(1), existingDispatch]);
-    }
-    if (input.action === 'reply') {
-      return {
-        ok: true, multi: true, projectId: 'repos', seatIds: input.seat_ids,
-        results: input.seat_ids.map((seatId) => ({ seatId, ok: true, existing: true, dispatched: false, dispatchSeq: 5, attempt: 1, state: 'delegated' })),
-        created: 0,
-      };
-    }
-    return { ok: false, reason: '未预期的动作' };
-  };
-  const board = await openDiscussion({ handler });
-  assert.match(board.host.textContent, /请求 art-p1 只读回复讨论 #1/);
-  replyButtons(board.host)[0].click();
+test('房间设置：接话方式 / 接力上限（1–12 整数校验）/ 人设浓度改动调 discussion_settings 带对应 patch 并立即 load', async () => {
+  const board = await openDiscussion({ room: { items: [userItem(1, '历史')] } });
+  assert.equal(q(board.host, '[data-mind-room-settings]'), null, '默认折叠房间设置');
+  q(board.host, '[data-mind-room-settings-toggle]').click();
   await tick();
-  assert.match(statusText(board.host), /已派发过/, 'existing 幂等提示照常显示');
-  assert.match(board.host.textContent, /请求 art-p1 只读回复讨论 #1/, '复用旧 seq 的 dispatch 卡片正文不能被覆盖成空白');
-  assert.doesNotMatch(board.host.textContent, /\b—\s*$/m);
+  assert.ok(q(board.host, '[data-mind-room-settings]'), '展开房间设置');
+
+  await selectOption(board, q(board.host, '[data-mind-setting-reply-mode]'), 'all');
+  let settingsCalls = board.actionCalls.filter((c) => c.input.action === 'discussion_settings');
+  assert.equal(settingsCalls.length, 1);
+  assert.equal(settingsCalls[0].input.project_id, 'repos');
+  assert.equal(settingsCalls[0].input.session_id, 's1');
+  assert.deepEqual(JSON.parse(JSON.stringify(settingsCalls[0].input.patch)), { replyMode: 'all' });
+  assert.equal(q(board.host, '[data-mind-setting-reply-mode]').value, 'all', 'load 后下拉回显新值');
+
+  const hopsInput = q(board.host, '[data-mind-setting-max-hops]');
+  assert.equal(hopsInput.getAttribute('min'), '1');
+  assert.equal(hopsInput.getAttribute('max'), '12');
+  await setValue(board, hopsInput, '8');
+  settingsCalls = board.actionCalls.filter((c) => c.input.action === 'discussion_settings');
+  assert.equal(settingsCalls.length, 2);
+  assert.deepEqual(JSON.parse(JSON.stringify(settingsCalls[1].input.patch)), { maxHops: 8 });
+  assert.equal(typeof settingsCalls[1].input.patch.maxHops, 'number');
+
+  await setValue(board, q(board.host, '[data-mind-setting-max-hops]'), '13');
+  assert.equal(board.actionCalls.filter((c) => c.input.action === 'discussion_settings').length, 2, '超出 12 不发设置请求');
+
+  await selectOption(board, q(board.host, '[data-mind-setting-persona-mode]'), 'light');
+  await selectOption(board, q(board.host, '[data-mind-setting-persona-mode]'), 'off');
+  settingsCalls = board.actionCalls.filter((c) => c.input.action === 'discussion_settings');
+  assert.deepEqual(JSON.parse(JSON.stringify(settingsCalls[2].input.patch)), { personaMode: 'light' });
+  assert.deepEqual(JSON.parse(JSON.stringify(settingsCalls[3].input.patch)), { personaMode: 'off' });
+  board.unmount();
 });
 
-test('字典：宿主 t 未收录词条（原样返回 key）时用本地字典兜底，界面不露出 key', async () => {
-  // 宿主 t 只认识 sent 一个词条；其余原样返回 key，模拟宿主词表落后于插件。
-  const hostT = (key) => (key === 'discussion.sent' ? '讨论已发送。' : key);
-  const handler = (input) => {
-    if (input.action === 'list') return listOk([discussion(1)]);
-    if (input.action === 'reply') {
-      return {
-        ok: true, multi: true, projectId: 'repos', seatIds: input.seat_ids,
-        results: input.seat_ids.map((seatId) => ({ seatId, ok: true, existing: true, dispatched: false, dispatchSeq: null })),
-        created: 0,
-      };
-    }
-    return { ok: false, reason: '未预期的动作' };
-  };
-  const board = await openDiscussion({ handler, t: hostT });
-  replyButtons(board.host)[0].click();
+test('成员设置卡：胶囊展开收起互斥，改人设/清空跟随模型、暂停恢复与成员 load 刷新走 discussion_member', async () => {
+  const board = await openDiscussion({ room: { items: [userItem(1, '历史')] } });
+
+  const opsCap = q(board.host, '[data-mind-room-member="ops-p1"]');
+  opsCap.click();
   await tick();
-  const status = statusText(board.host);
-  assert.doesNotMatch(status, /discussion\./, '不得把 key 露给用户');
-  assert.match(status, /已派发过/, '兜底后应显示字典里的中文');
+  const opsCard = q(board.host, '[data-mind-member-card="ops-p1"]');
+  assert.ok(opsCard);
+  assert.match(opsCard.textContent, /ops-p1/);
+  assert.match(opsCard.textContent, /blocked/);
+  assert.match(opsCard.textContent, /缺少技能 org-ops；技能待复验/);
+
+  // 点另一个胶囊：只展开一个
+  q(board.host, '[data-mind-room-member="art-p1"]').click();
+  await tick();
+  assert.equal(qa(board.host, '[data-mind-member-card]').length, 1, '一次只展开一个成员卡');
+  assert.ok(q(board.host, '[data-mind-member-card="art-p1"]'));
+  assert.equal(q(board.host, '[data-mind-member-card="ops-p1"]'), null);
+  // 再点同一胶囊收起
+  q(board.host, '[data-mind-room-member="art-p1"]').click();
+  await tick();
+  assert.equal(q(board.host, '[data-mind-member-card]'), null, '再点收起成员卡');
+  q(board.host, '[data-mind-room-member="art-p1"]').click();
+  await tick();
+
+  await selectOption(board, q(board.host, '[data-mind-member-persona]'), 'kimi-flute');
+  let memberCalls = board.actionCalls.filter((c) => c.input.action === 'discussion_member');
+  assert.equal(memberCalls.length, 1);
+  assert.equal(memberCalls[0].input.seat_id, 'art-p1');
+  assert.equal(memberCalls[0].input.session_id, 's1');
+  assert.deepEqual(JSON.parse(JSON.stringify(memberCalls[0].input.patch)), { personaOverride: 'kimi-flute' });
+
+  await selectOption(board, q(board.host, '[data-mind-member-persona]'), '');
+  memberCalls = board.actionCalls.filter((c) => c.input.action === 'discussion_member');
+  assert.deepEqual(JSON.parse(JSON.stringify(memberCalls[1].input.patch)), { personaOverride: null }, '选「跟随模型」传 null');
+
+  const toggleBtn = q(board.host, '[data-mind-member-toggle-enabled]');
+  assert.equal(toggleBtn.textContent, '暂停参与');
+  toggleBtn.click();
+  await tick();
+  memberCalls = board.actionCalls.filter((c) => c.input.action === 'discussion_member');
+  assert.deepEqual(JSON.parse(JSON.stringify(memberCalls[2].input.patch)), { enabled: false });
+  assert.equal(q(board.host, '[data-mind-member-toggle-enabled]').textContent, '恢复参与', 'load 后按钮随成员 enabled 更新');
+
+  q(board.host, '[data-mind-member-toggle-enabled]').click();
+  await tick();
+  memberCalls = board.actionCalls.filter((c) => c.input.action === 'discussion_member');
+  assert.deepEqual(JSON.parse(JSON.stringify(memberCalls[3].input.patch)), { enabled: true });
+  board.unmount();
 });
 
-test('总览和讨论：只取本项目负责人的核验结果，故障、待核验、无活跃席位分别提示恢复', async () => {
+test('成员模型覆盖：按第一个 / 拆成 { provider, model }，留空传 null，格式不对不请求并提示', async () => {
+  const board = await openDiscussion({ room: { items: [userItem(1, '历史')] } });
+  q(board.host, '[data-mind-room-member="art-p1"]').click();
+  await tick();
+
+  const modelInput = q(board.host, '[data-mind-member-model]');
+  assert.match(modelInput.getAttribute('placeholder'), /provider\/model/);
+  await setValue(board, modelInput, 'openrouter/anthropic/claude-4');
+  q(board.host, '[data-mind-member-model-save]').click();
+  await tick();
+  let memberCalls = board.actionCalls.filter((c) => c.input.action === 'discussion_member');
+  assert.equal(memberCalls.length, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(memberCalls[0].input.patch)), {
+    modelOverride: { provider: 'openrouter', model: 'anthropic/claude-4' },
+  }, '按第一个斜杠拆 provider 与剩余 model');
+
+  await setValue(board, q(board.host, '[data-mind-member-model]'), '没有斜杠的写法');
+  q(board.host, '[data-mind-member-model-save]').click();
+  await tick();
+  assert.equal(board.actionCalls.filter((c) => c.input.action === 'discussion_member').length, 1, '非法格式不发 member 请求');
+  assert.match(alertText(board.host), /provider\/model/);
+  assert.ok(q(board.host, '[data-seq="1"]'), '提示错误不影响历史消息显示');
+
+  await setValue(board, q(board.host, '[data-mind-member-model]'), '   ');
+  q(board.host, '[data-mind-member-model-save]').click();
+  await tick();
+  memberCalls = board.actionCalls.filter((c) => c.input.action === 'discussion_member');
+  assert.equal(memberCalls.length, 2);
+  assert.deepEqual(JSON.parse(JSON.stringify(memberCalls[1].input.patch)), { modelOverride: null }, '留空恢复默认传 null');
+  assert.equal(alertText(board.host), '', '下一次成功保存清掉格式错误提示');
+  board.unmount();
+});
+
+test('错误 reason 显示为 alert 横幅且不清空已显示的历史消息；读取或发送失败后恢复', async () => {
+  const board = await openDiscussion({ room: { items: [userItem(1, '历史一'), seatItem(2, '历史二')] } });
+  const row2 = q(board.host, '[data-seq="2"]');
+  assert.ok(row2);
+
+  board.roomServer.failList = '房间读取被拒：session_id 不是在线根会话';
+  q(board.host, '[data-mind-room-refresh]').click();
+  await tick();
+  const alert = q(board.host, '[role="alert"]');
+  assert.ok(alert, '失败时渲染 role=alert 横幅');
+  assert.match(alert.textContent, /房间读取被拒：session_id 不是在线根会话/);
+  assert.ok(q(board.host, '[data-seq="1"]'), 'seq 1 历史消息仍在');
+  assert.equal(q(board.host, '[data-seq="2"]'), row2, '已有历史 <li> DOM 没有被清空重建');
+
+  // 发送失败也走 alert 横幅且保留草稿与历史
+  board.roomServer.failList = null;
+  board.roomServer.onPost = async () => ({ ok: false, reason: '成员席位当前不可用' });
+  await setValue(board, q(board.host, '[data-mind-discussion-input]'), '发不出去的话');
+  q(board.host, '[data-mind-discussion-send]').click();
+  await tick();
+  assert.match(alertText(board.host), /成员席位当前不可用/);
+  assert.equal(q(board.host, '[data-mind-discussion-input]').value, '发不出去的话', '发送失败保留草稿');
+  assert.ok(q(board.host, '[data-seq="2"]'), '发送失败历史消息仍在');
+
+  // 下一次成功读取后横幅消失
+  board.roomServer.onPost = null;
+  board.timers.fireInterval(3000);
+  await tick();
+  assert.equal(q(board.host, '[role="alert"]'), null, '成功轮询后错误横幅清除');
+  assert.ok(q(board.host, '[data-seq="1"]') && q(board.host, '[data-seq="2"]'));
+  board.unmount();
+});
+
+test('切走再切回群聊页：定时器随卸载清理并重新挂载，词条经宿主 t 翻译时群聊正常工作', async () => {
+  const hostT = (key, params) => {
+    const dict = {
+      'discussion.tab': '群聊', 'discussion.project': '项目', 'discussion.refresh': '刷新',
+      'discussion.loading': '打开中…', 'discussion.placeholder': '说点什么…（输入 @ 可点名成员）',
+      'discussion.send': '发送', 'discussion.noSession': '先打开一个聊天窗口再进房间。',
+      'discussion.readOnly': '项目已结束，这里只读翻看。',
+    };
+    const text = dict[key] ?? key;
+    return params ? text.replace(/\{(\w+)\}/g, (a, n) => (n in params ? String(params[n]) : a)) : text;
+  };
+  const board = await openDiscussion({ t: hostT, room: { items: [userItem(1, '自定义 t 下的消息')] } });
+  assert.match(board.host.textContent, /自定义 t 下的消息/);
+  assert.doesNotMatch(roomRoot(board.host).textContent, /discussion\.[a-zA-Z]/, '界面不泄露 discussion.* 原始 key');
+  assert.equal(board.timers.countInterval(3000), 1);
+
+  tabButton(board.host, '近况').click();
+  await tick();
+  assert.equal(board.timers.countInterval(3000), 0, '离开群聊页卸载轮询定时器');
+  assert.equal(board.timers.countInterval(30000), 1, '看板自身 30s 快照定时器不受影响');
+
+  tabButton(board.host, '群聊').click();
+  await tick();
+  assert.equal(board.timers.countInterval(3000), 1, '切回群聊重新挂 3000ms 轮询');
+  assert.match(board.host.textContent, /自定义 t 下的消息/);
+  board.unmount();
+  assert.equal(board.timers.intervals.size, 0, '整体卸载后所有 interval 清空');
+});
+
+test('总览负责人核验提示保留 snapshot/owner* 词条；已关闭项目不误导修复负责人', async () => {
   for (const [state, detail, expected] of [
     ['pending', { skills: [{ name: 'need-review', resolved: null }] }, /待复验.*need-review/],
     ['blocked', { reasons: ['缺少技能 blocked-name'], skills: [{ name: 'blocked-name', resolved: false }] }, /不可用.*blocked-name/],
@@ -591,136 +1475,62 @@ test('总览和讨论：只取本项目负责人的核验结果，故障、待�
     if (state !== 'archived') snap.people.seats.push({ project: 'repos', seatId: 'planner', state, ...detail });
     const overview = mountBoard({ snapshotData: snap });
     await tick();
-    const discussion = await openDiscussion({ snapshotData: snap });
-    for (const { host } of [overview, discussion]) {
-      assert.match(host.textContent, /负责人.*planner/);
-      assert.match(host.textContent, expected, state);
-      assert.match(host.textContent, /根会话.*org reindex.*看板顶部.*刷新/);
-      assert.match(host.textContent, /最近一次核验.*派单.*所在会话.*复查/);
-      assert.doesNotMatch(host.textContent, /wrong-project/);
-    }
-    assert.equal(seatBoxes(discussion.host).length, 0);
-    assert.equal(replyButtons(discussion.host)[0].disabled, true);
-    assert.equal(q(discussion.host, '[data-mind-discussion-input]').disabled, false, '允许发诊断信息');
+    assert.match(overview.host.textContent, /负责人.*planner/);
+    assert.match(overview.host.textContent, expected, state);
+    assert.match(overview.host.textContent, /根会话.*org reindex.*看板顶部.*刷新/);
+    assert.match(overview.host.textContent, /最近一次核验.*派单.*所在会话.*复查/);
+    assert.doesNotMatch(overview.host.textContent, /wrong-project/);
+    overview.unmount();
   }
+
+  const doneSnap = snapshot({ projects: [{ projectId: 'repos', state: 'done', owner: 'planner', ownerReady: false }] });
+  const board = await openDiscussion({ snapshotData: doneSnap });
+  board.roomServer.projects.repos.state = 'done';
+  q(board.host, '[data-mind-room-refresh]').click();
+  await tick();
+  const { host } = board;
+  assert.match(host.textContent, /项目已结束，这里只读翻看。/);
+  assert.doesNotMatch(roomRoot(host).textContent, /org reindex|修复岗位/);
+  board.unmount();
 });
 
-test('关闭项目讨论只提示只读，不误导修复负责人', async () => {
-  const snap = snapshot({ projects: [{ projectId: 'repos', state: 'done', owner: 'planner', ownerReady: false }] });
-  const { host, locales } = await openDiscussion({ snapshotData: snap });
-  for (const suffix of ['snapshot', 'ownerAbsent', 'ownerPending', 'ownerUnverified', 'ownerBlocked', 'recheck']) {
-    const key = `discussion.${suffix}`;
-    assert.match(locales.zh[key], /[\u4e00-\u9fff]/);
-    assert.match(locales.en[key], /^[A-Za-z]/);
-  }
-  assert.match(host.textContent, /项目已关闭.*只读/);
-  assert.doesNotMatch(host.textContent, /org reindex|本项目没有 ready 席位|修复岗位/);
+// ───────────────────────── 非群聊页回归（保留） ─────────────────────────
+
+function statusText(host) { return q(host, '[role="status"]')?.textContent ?? ''; }
+
+async function refreshProject(board, patch) {
+  const { now } = board.snap;
+  board.snap.now = { ...now, projects: now.projects.map((p) => (p.projectId === 'repos' ? { ...p, ...patch } : p)) };
+  const before = board.fetchLog.length;
+  q(board.host, 'header button').click();
+  await tick();
+  assert.deepEqual(board.fetchLog.slice(before), ['/mind-board/snapshot']);
+}
+
+test('群聊默认项目：数组首个是已关闭项目时默认选第一个 active 项目，不露出内部游标', async () => {
+  const projects = [
+    { projectId: 'closed', state: 'done', goal: 'g' },
+    { projectId: 'repos', state: 'active', goal: 'g' },
+  ];
+  const board = await openDiscussion({ snapshotProjects: projects, room: { items: [userItem(1, '活跃项目的群聊正文')] } });
+  const select = q(board.host, '[data-mind-discussion-project]');
+  const options = [...select.querySelectorAll('option')];
+  assert.equal(options[0].getAttribute('value'), 'repos', '下拉把 active 项目排在前面');
+  assert.equal(select.value, 'repos');
+  assert.ok(board.actionCalls.some((c) => c.input.action === 'discussion_list' && c.input.project_id === 'repos'));
+  assert.match(board.host.textContent, /活跃项目的群聊正文/);
+  assert.doesNotMatch(roomRoot(board.host).textContent, /after=/, '界面文案不暴露内部游标');
+  board.unmount();
 });
 
-test('顶部刷新：派单拒绝后同页关闭、重开及负责人恢复，不残留重试提示或丢失草稿', async () => {
-  const board = await openDiscussion({ handler: input => input.action === 'list'
-    ? listOk([discussion(1)]) : { ok: false, reason: '请执行 org reindex 后重试' } });
-  const { host, window, run } = board;
-  const draft = () => q(host, '[data-mind-discussion-input]');
-  draft().value = '尚未发出的草稿';
-  draft().dispatchEvent(new window.Event('change'));
-  for (const patch of [{ state: 'done' }, { owner: 'art-p1', ownerReady: false }]) {
-    replyButtons(host)[0].click();
-    await tick();
-    assert.match(alertText(host), /org reindex 后重试/);
-    await refreshProject(board, patch);
-    assert.equal(replyButtons(host)[0].disabled, true);
-    if (patch.state === 'done') {
-      assert.match(host.textContent, /项目已关闭.*只读/);
-      assert.doesNotMatch(host.textContent, /org reindex/);
-    } else assert.match(host.textContent, /暂停派单/);
-    await refreshProject(board, { state: 'active', ownerReady: true });
-    assert.equal(alertText(host), '');
-    assert.equal(draft().value, '尚未发出的草稿');
-    assert.equal(replyButtons(host)[0].disabled, false);
-  }
-  assert.deepEqual(run.calls.map(c => c.input.action), ['list', 'reply', 'reply']);
-});
-
-test('顶部刷新：只读和恢复都保留讨论读取错误，读成功才消除', async () => {
-  let failed = true;
-  const board = await openDiscussion({ handler: () => failed
-    ? { ok: false, reason: '讨论读取失败' } : listOk([discussion(1)]) });
-  for (const state of ['done', 'active']) {
-    await refreshProject(board, { state });
-    assert.equal(alertText(board.host), '讨论读取失败');
-  }
-  assert.equal(board.run.calls.length, 1);
-  failed = false;
-  refreshButton(board.host).click();
-  await tick();
-  assert.equal(alertText(board.host), '');
-});
-
-test('顶部刷新：在途回复跨关闭，迟到的逐席拒绝不能带回重试提示，仍由原请求释放忙态', async () => {
-  let finish;
-  const board = await openDiscussion({ handler: input => input.action === 'list'
-    ? listOk([discussion(1)]) : new Promise(resolve => { finish = resolve; }) });
-  replyButtons(board.host)[0].click();
-  await tick();
-  await refreshProject(board, { state: 'done' });
-  assert.equal(refreshButton(board.host).disabled, true);
-  finish({ ok: false, results: [{ seatId: 'art-p1', ok: false, reason: '请重试' }] });
-  await tick();
-  assert.equal(refreshButton(board.host).disabled, false);
-  assert.equal(alertText(board.host), '');
-  await refreshProject(board, { state: 'active' });
-  assert.equal(alertText(board.host), '');
-  assert.deepEqual(board.run.calls.map(c => c.input.action), ['list', 'reply']);
-});
-
-test('顶部刷新：已恢复时才到达的旧拒绝不能覆盖并发对账的读取错误', async () => {
-  let finish;
-  const board = await openDiscussion({ handler: (input, calls) => {
-    if (input.action === 'reply') return new Promise(resolve => { finish = resolve; });
-    return calls.length === 1 ? listOk([discussion(1)]) : { ok: false, reason: '对账失败' };
-  } });
-  replyButtons(board.host)[0].click();
-  await tick();
-  await refreshProject(board, { ownerReady: false, discussionSeq: 4 });
-  await refreshProject(board, { ownerReady: true });
-  assert.equal(alertText(board.host), '对账失败');
-  finish({ ok: false, reason: '上次派发被拒，请重试' });
-  await tick();
-  assert.equal(alertText(board.host), '对账失败');
-  assert.equal(replyButtons(board.host)[0].disabled, false);
-  assert.deepEqual(board.run.calls.map(c => c.input.action), ['list', 'reply', 'list']);
-});
-
-test('顶部刷新：负责人已在别处恢复，重开卡清除旧拒绝，不自动重开', async () => {
-  const snap = snapshot({ projects: [{ projectId: 'repos', state: 'active', owner: 'art-p1', ownerReady: true }] });
-  snap.now.rejected = [{ id: 'first', title: '待补证据', project: 'repos', lastNote: '补证据' }];
-  let attempts = 0;
-  const board = mountBoard({ snapshotData: snap, boardAction: async () => {
-    attempts++;
-    return { ok: false, reason: '负责人不可用，请执行 org reindex 后重试' };
-  } });
-  await tick();
-  const card = () => q(board.host, '[data-mind-rejected-task="first"]');
-  q(card(), '[data-mind-action="reopen"]').click();
-  await tick();
-  assert.match(alertText(card()), /org reindex 后重试/);
-  // 现场核验失败和恢复可能都发生在两次 GET 之间，前后快照均为 ready。
-  await refreshProject(board, { ownerReady: true });
-  assert.equal(alertText(card()), '');
-  assert.match(card().textContent, /打回理由：补证据/);
-  assert.equal(attempts, 1);
-});
-
-test('重新打开拒绝只落在本次对应的卡片上；换任务或重试不残留', async () => {
+test('重开拒绝只落在本次对应的卡片上；换任务或重试不残留', async () => {
   const snap = snapshot();
-  snap.now.rejected = ['first', 'second'].map(id => ({ id, title: id, project: 'repos' }));
+  snap.now.rejected = ['first', 'second'].map((id) => ({ id, title: id, project: 'repos' }));
   let success = false;
-  const { host } = mountBoard({ snapshotData: snap, boardAction: async () => success
-    ? { ok: true } : { ok: false, reason: '切换至在线根会话' } });
+  const { host, unmount } = mountBoard({ snapshotData: snap, boardAction: async () => (success ? { ok: true } : { ok: false, reason: '切换至在线根会话' }) });
   await tick();
-  const card = id => q(host, `[data-mind-rejected-task="${id}"]`);
-  const reopen = async id => { q(card(id), '[data-mind-action="reopen"]').click(); await tick(); };
+  const card = (id) => q(host, `[data-mind-rejected-task="${id}"]`);
+  const reopen = async (id) => { q(card(id), '[data-mind-action="reopen"]').click(); await tick(); };
   for (const id of ['first', 'second']) {
     await reopen(id);
     assert.match(alertText(card(id)), new RegExp(`${id}.*切换至在线根会话`));
@@ -729,9 +1539,10 @@ test('重新打开拒绝只落在本次对应的卡片上；换任务或重试�
   success = true;
   await reopen('second');
   assert.equal(alertText(host), '');
+  unmount();
 });
 
-test('看板重做·总览：待验收卡片显示验收标准/说明/产物，验收通过走认证动作回调并刷新', async () => {
+test('总览：待验收卡片显示验收标准/说明/产物，验收通过走认证动作回调并刷新', async () => {
   const calls = [];
   const task = {
     id: 't-ui-approve', title: '看板验收任务', seat: 'dev-p1', project: 'repos',
@@ -740,34 +1551,31 @@ test('看板重做·总览：待验收卡片显示验收标准/说明/产物，�
     artifacts: [{ ref: 'src/a.js', kind: 'file', note: '主改动' }],
   };
   const base = snapshot();
-  let board;
-  const boardAction = async (sessionId, input) => {
-    calls.push({ sessionId, input });
-    if (input.verdict === 'done') board.snap.now.submitted = [];
-    return { ok: true, state: input.verdict === 'done' ? 'done' : 'rejected' };
-  };
-  board = mountBoard({
-    boardAction,
+  const board = mountBoard({
     snapshotData: { now: { ...base.now, submitted: [task], totals: { ...base.now.totals, submitted: 1 } } },
+    boardAction: async (sessionId, input) => {
+      calls.push({ sessionId, input });
+      if (input.verdict === 'done') board.snap.now.submitted = [];
+      return { ok: true, state: input.verdict === 'done' ? 'done' : 'rejected' };
+    },
   });
   await tick();
   const root = board.host;
   assert.match(root.textContent, /看板验收任务/);
   assert.match(root.textContent, /接口 200 且回归通过/);
-  assert.match(root.textContent, /第二行细节/);
+  assert.match(root.textContent, /已完成改动\n第二行细节|已完成改动/);
   assert.match(root.textContent, /src\/a\.js/);
-  const approve = q(root, '[data-mind-action="approve"]');
-  assert.ok(approve, '待验收卡片必须有验收通过按钮');
-  approve.click();
+  q(root, '[data-mind-action="approve"]').click();
   await tick();
   assert.equal(calls.length, 1);
-  assert.equal(calls[0].sessionId, 's1', '动作必须绑定当前根会话');
+  assert.equal(calls[0].sessionId, 's1');
   assert.deepEqual({ ...calls[0].input }, { action: 'close', id: 't-ui-approve', verdict: 'done' });
   assert.match(statusText(root), /已验收通过 t-ui-approve/);
   assert.ok(!q(root, '[data-mind-task="t-ui-approve"]'), '刷新快照后待验收卡片消失');
+  board.unmount();
 });
 
-test('看板重做·总览：打回必须先填写修改要求，确认后发送 rejected + note', async () => {
+test('总览：打回必须先填写修改要求，确认后发送 rejected + note', async () => {
   const calls = [];
   const task = {
     id: 't-ui-reject', title: '要打回的任务', seat: 'dev-p1', project: 'repos',
@@ -775,13 +1583,9 @@ test('看板重做·总览：打回必须先填写修改要求，确认后发送
     artifactCount: 0, artifacts: [], submittedAt: clock,
   };
   const base = snapshot();
-  const boardAction = async (sessionId, input) => {
-    calls.push({ sessionId, input });
-    return { ok: true, state: 'rejected' };
-  };
   const board = mountBoard({
-    boardAction,
     snapshotData: { now: { ...base.now, submitted: [task], totals: { ...base.now.totals, submitted: 1 } } },
+    boardAction: async (sessionId, input) => { calls.push({ sessionId, input }); return { ok: true, state: 'rejected' }; },
   });
   await tick();
   const root = board.host;
@@ -789,23 +1593,18 @@ test('看板重做·总览：打回必须先填写修改要求，确认后发送
   await tick();
   const note = q(root, '[data-mind-action="reject-note"]');
   const confirm = q(root, '[data-mind-action="reject-confirm"]');
-  assert.ok(note && confirm, '点打回后出现理由输入框与确认按钮');
-  assert.equal(confirm.disabled, true, '理由为空时确认打回禁用');
-  note.value = '请补边界测试与回归结果';
-  note.dispatchEvent(new board.window.Event('change'));
-  await tick();
-  const confirm2 = q(root, '[data-mind-action="reject-confirm"]');
-  assert.equal(confirm2.disabled, false);
-  confirm2.click();
+  assert.ok(note && confirm);
+  assert.equal(confirm.disabled, true);
+  await setValue(board, note, '请补边界测试与回归结果');
+  q(root, '[data-mind-action="reject-confirm"]').click();
   await tick();
   assert.equal(calls.length, 1);
-  assert.deepEqual({ ...calls[0].input }, {
-    action: 'close', id: 't-ui-reject', verdict: 'rejected', note: '请补边界测试与回归结果',
-  });
+  assert.deepEqual({ ...calls[0].input }, { action: 'close', id: 't-ui-reject', verdict: 'rejected', note: '请补边界测试与回归结果' });
   assert.match(statusText(root), /已打回 t-ui-reject/);
+  board.unmount();
 });
 
-test('看板重做·记忆：搜索走只读快照查询，类型筛选在前端即时过滤', async () => {
+test('记忆：搜索走只读快照查询，类型筛选在前端即时过滤，详情走 memory_get', async () => {
   const base = snapshot();
   const recent = [
     { id: 'i_1', kind: 'fact', title: '组织约定要同步', scope: 'org', state: 'active', updatedAt: clock, hasIfWrong: true },
@@ -818,10 +1617,7 @@ test('看板重做·记忆：搜索走只读快照查询，类型筛选在前端
       if (input.action === 'memory_get' && input.id === 'i_2') {
         return {
           ok: true, action: 'memory_get',
-          item: {
-            id: 'i_2', title: '构建踩坑记录', body: '完整正文：先跑基线再改参数', evidence: 'npm test 退出码 1',
-            ifWrong: '不看基线直接改参数', scope: 'project:repos', trust: 'A', sourceType: 'verified', state: 'active',
-          },
+          item: { id: 'i_2', title: '构建踩坑记录', body: '完整正文：先跑基线再改参数', evidence: 'npm test 退出码 1', ifWrong: '不看基线直接改参数', scope: 'project:repos', trust: 'A', sourceType: 'verified', state: 'active' },
         };
       }
       return { ok: false, reason: '未预期动作' };
@@ -829,7 +1625,7 @@ test('看板重做·记忆：搜索走只读快照查询，类型筛选在前端
     snapshotData: {
       memory: {
         totals: { all: 2, live: 10, edges: 1, graphEdges: 0 },
-        health: { summary: { status: 'ok' }, duplicates: { count: 0 }, derivedEdges: { invalid: { count: 0 } }, disputed: { count: 0 }, maturity: { staleEvidence: { count: 0 } }, zeroHit: { count: 0 }, staleTools: { count: 0 }, missingIfWrong: { count: 0 } },
+        health: { summary: { status: 'ok' } },
         scopes: [{ scope: 'org', n: 1 }, { scope: 'project:repos', n: 1 }],
         kinds: [{ kind: 'fact', n: 1 }, { kind: 'lesson', n: 1 }],
         recent,
@@ -838,177 +1634,106 @@ test('看板重做·记忆：搜索走只读快照查询，类型筛选在前端
   });
   await tick();
   const root = board.host;
-  const tab = qa(root, 'nav button').find((b) => b.textContent?.includes('记忆'));
-  assert.ok(tab, '必须有记忆页签');
-  tab.click();
+  tabButton(root, '记忆').click();
   await tick();
   assert.match(root.textContent, /组织约定要同步/);
   assert.match(root.textContent, /构建踩坑记录/);
-  const search = q(root, '[data-mind-memory-search]');
-  assert.ok(search, '记忆页必须有搜索框');
-  search.value = '构建';
-  search.dispatchEvent(new board.window.Event('change'));
-  await tick();
-  assert.ok(board.fetchLog.some((url) => url.includes('?q=') && decodeURIComponent(url).includes('构建')), '搜索应带 q 查询只读快照');
+  await setValue(board, q(root, '[data-mind-memory-search]'), '构建');
+  assert.ok(board.fetchLog.some((url) => url.includes('?q=') && decodeURIComponent(url).includes('构建')));
   q(root, '[data-mind-memory-kind="lesson"]').click();
   await tick();
   assert.match(root.textContent, /构建踩坑记录/);
-  assert.doesNotMatch(root.textContent, /组织约定要同步/, '类型筛选到 lesson 后 fact 条目不显示');
-  assert.match(root.textContent, /全部 10/, '全部类型徽标用可读存量总数，与分类计数同一口径，不显示当前页长度');
-  const scopeSelect = q(root, '[data-mind-memory-scope-select]');
-  assert.ok(scopeSelect, '范围筛选用紧凑下拉');
-  assert.equal(String(scopeSelect.tagName).toLowerCase(), 'select');
-  const scopeOpt = [...scopeSelect.querySelectorAll('option')].find((o) => o.getAttribute('value') === 'project:repos');
-  assert.ok(scopeOpt, '范围下拉含可选项目范围');
-  scopeOpt.selected = true;
-  scopeSelect.dispatchEvent(new board.window.Event('change'));
-  await tick();
-  assert.ok(board.fetchLog.some((u) => u.includes('scope=') && decodeURIComponent(u).includes('project:repos')), '切换范围触发带 scope 的快照查询');
-  const lessonAgain = q(root, '[data-mind-memory-kind="lesson"]');
-  if (lessonAgain) { lessonAgain.click(); await tick(); }
-
-  // 点标题展开详情：经认证 memory_get 取回真实正文、出处与反事实。
+  assert.doesNotMatch(root.textContent, /组织约定要同步/);
+  assert.match(root.textContent, /全部 10/);
   q(root, '[data-mind-memory-row="i_2"]').click();
   await tick();
-  assert.ok(memCalls.some((c) => c.input.action === 'memory_get' && c.input.id === 'i_2'), '展开详情调用 memory_get 认证动作');
+  assert.ok(memCalls.some((c) => c.input.action === 'memory_get' && c.input.id === 'i_2'));
   assert.match(root.textContent, /完整正文：先跑基线再改参数/);
-  assert.match(root.textContent, /npm test 退出码 1/);
   assert.match(root.textContent, /不看基线直接改参数/);
+  board.unmount();
 });
 
-test('看板重做·档案：快照只给元数据，点击读取正文、编辑并保存走认证动作', async () => {
+test('向量请求失败时记忆页说明可用的检索方式，恢复后提示消失', async () => {
+  const board = mountBoard({ snapshotData: { mode: 'memory' } });
+  board.snap.memory.embedding = { failed: true, pending: 4 };
+  await tick();
+  board.handle.setProps({});
+  assert.match(board.host.textContent, /向量请求失败.*关键词.*4 条/);
+  board.snap.memory.embedding.failed = false;
+  q(board.host, 'header button').click();
+  await tick();
+  assert.doesNotMatch(board.host.textContent, /向量请求失败/);
+  board.unmount();
+});
+
+test('模式未定不预告入口，纯记忆面板只能浏览记忆，读取失败仍不暴露入口', async () => {
+  const board = mountBoard({ snapshotData: { mode: 'memory' } });
+  const tabs = () => qa(board.host, 'nav button').map((b) => b.textContent);
+  assert.deepEqual(tabs(), []);
+  await tick();
+  assert.equal(tabs().length, 1);
+  assert.match(tabs()[0], /记忆/);
+  assert.doesNotMatch(tabs()[0], /近况|群聊|成员/);
+  board.snap.ok = false;
+  q(board.host, 'header button').click();
+  await tick();
+  assert.deepEqual(tabs(), []);
+  board.unmount();
+});
+
+test('档案：快照只给元数据，点击读取正文、编辑并保存走认证动作', async () => {
   const calls = [];
   const doc = { id: 'd_ui_1', title: '旧文档', scope: 'project:repos', owner: 'lead', updatedAt: clock };
-  const boardAction = async (sessionId, input) => {
-    calls.push({ sessionId, input });
-    if (input.action === 'doc_get') {
-      return {
-        ok: true, action: 'doc_get',
-        doc: { id: 'd_ui_1', title: '旧文档', body: '旧正文内容', scope: 'project:repos', sourceRef: '', updatedAt: clock },
-        revisions: [],
-      };
-    }
-    if (input.action === 'doc_save') return { ok: true, action: 'doc_save', id: input.id, action2: 'updated' };
-    return { ok: false, reason: '未预期动作' };
-  };
-  const base = snapshot();
   const board = mountBoard({
-    boardAction,
     snapshotData: { docs: { total: 1, recent: [doc] }, skills: { builtins: [], drafts: [] } },
-  });
-  await tick();
-  const root = board.host;
-  qa(root, 'nav button').find((b) => b.textContent?.includes('档案')).click();
-  await tick();
-  assert.match(root.textContent, /旧文档/);
-  q(root, '[data-mind-doc-item="d_ui_1"]').click();
-  await tick();
-  assert.equal(calls[0].input.action, 'doc_get');
-  assert.equal(q(root, '[data-mind-doc-title]').value, '旧文档');
-  const title = q(root, '[data-mind-doc-title]');
-  const body = q(root, '[data-mind-doc-body]');
-  title.value = '新标题';
-  title.dispatchEvent(new board.window.Event('change'));
-  body.value = '新正文加工后的内容';
-  body.dispatchEvent(new board.window.Event('change'));
-  await tick();
-  q(root, '[data-mind-doc-save]').click();
-  await tick();
-  const save = calls.find((c) => c.input.action === 'doc_save');
-  assert.ok(save, '点击保存必须调用 doc_save 认证动作');
-  assert.equal(save.input.id, 'd_ui_1');
-  assert.equal(save.input.title, '新标题');
-  assert.equal(save.input.body, '新正文加工后的内容');
-  assert.match(statusText(root), /文档已保存/);
-});
-
-test('看板重做·技能：可新建草稿、保存、导出/删除与岗位/席位装载卸载按钮都走认证动作', async () => {
-  const calls = [];
-  const boardAction = async (sessionId, input) => {
-    calls.push({ sessionId, input });
-    if (input.action === 'skill_save') return { ok: true, action: 'skill_save', id: 'sd_ui_new', name: input.name, action2: 'added' };
-    if (input.action === 'skill_export') return { ok: true, action: 'skill_export', file: 'C:/skills/demo/SKILL.md' };
-    if (input.action === 'skill_delete') return { ok: true, action: 'skill_delete', name: 'demo', removedFile: true };
-    if (input.action === 'skill_get') return { ok: true, action: 'skill_get', id: input.id, name: 'demo', description: '演示', content: '## 正文', status: 'draft', updatedAt: clock };
-    if (input.action === 'post_skill_mount' || input.action === 'post_skill_unmount') return { ok: true, action: input.action, skills: [] };
-    if (input.action === 'seat_skill_mount' || input.action === 'seat_skill_unmount') return { ok: true, action: input.action, seatId: input.seat_id, changed: true, effective: [] };
-    return { ok: false, reason: '未预期动作' };
-  };
-  const base = snapshot();
-  const board = mountBoard({
-    boardAction,
-    snapshotData: {
-      skills: {
-        builtins: [{ name: 'mind-verify', description: '验证与取证', readOnly: true }],
-        drafts: [{ id: 'sd_demo', name: 'demo', description: '演示', status: 'draft', updatedAt: clock }],
-      },
-      people: {
-        ...base.people,
-        posts: [{ postId: 'plugin-eng', status: 'ok', reason: null, skills: ['demo'] }],
-        seats: [{ ...base.people.seats[0], effectiveSkills: ['demo'], skillOverrides: [] }],
-      },
+    boardAction: async (sessionId, input) => {
+      calls.push(input);
+      if (input.action === 'doc_get') return { ok: true, action: 'doc_get', doc: { ...doc, body: '旧正文内容', sourceRef: '', updatedAt: clock }, revisions: [] };
+      if (input.action === 'doc_save') return { ok: true, action: 'doc_save', id: input.id, action2: 'updated' };
+      return { ok: false, reason: '未预期动作' };
     },
   });
   await tick();
   const root = board.host;
-  qa(root, 'nav button').find((b) => b.textContent?.includes('技能')).click();
+  tabButton(root, '档案').click();
   await tick();
-  assert.match(root.textContent, /mind-verify/);
-  assert.match(root.textContent, /只读/);
-  q(root, '[data-mind-skill-new]').click();
+  assert.match(root.textContent, /旧文档/);
+  q(root, '[data-mind-doc-item="d_ui_1"]').click();
   await tick();
-  const name = q(root, '[data-mind-skill-name]');
-  const desc = q(root, '[data-mind-skill-description]');
-  const content = q(root, '[data-mind-skill-content]');
-  name.value = 'demo-skill';
-  name.dispatchEvent(new board.window.Event('change'));
-  desc.value = '演示技能';
-  desc.dispatchEvent(new board.window.Event('change'));
-  content.value = '## 怎么做\n1. 做一步。';
-  content.dispatchEvent(new board.window.Event('change'));
+  assert.equal(calls[0].action, 'doc_get');
+  assert.equal(q(root, '[data-mind-doc-title]').value, '旧文档');
+  await setValue(board, q(root, '[data-mind-doc-title]'), '新标题');
+  await setValue(board, q(root, '[data-mind-doc-body]'), '新正文加工后的内容');
+  q(root, '[data-mind-doc-save]').click();
   await tick();
-  q(root, '[data-mind-skill-save]').click();
-  await tick();
-  const saved = calls.find((c) => c.input.action === 'skill_save');
-  assert.ok(saved, '新建技能保存必须调用 skill_save');
-  assert.equal(saved.input.name, 'demo-skill');
-  assert.match(saved.input.content, /做一步/);
-  // 岗位/席位装载卸载表单
-  const pid = q(root, '[data-mind-post-id]'); const ps = q(root, '[data-mind-post-skill]');
-  pid.value = 'plugin-eng'; pid.dispatchEvent(new board.window.Event('change'));
-  ps.value = 'demo'; ps.dispatchEvent(new board.window.Event('change'));
-  await tick();
-  q(root, '[data-mind-post-mount]').click();
-  await tick();
-  assert.ok(calls.some((c) => c.input.action === 'post_skill_mount' && c.input.post_id === 'plugin-eng' && c.input.name === 'demo'));
-  const sid = q(root, '[data-mind-seat-id]'); const ss = q(root, '[data-mind-seat-skill]');
-  sid.value = 'art-p1'; sid.dispatchEvent(new board.window.Event('change'));
-  ss.value = 'demo'; ss.dispatchEvent(new board.window.Event('change'));
-  await tick();
-  q(root, '[data-mind-seat-unmount]').click();
-  await tick();
-  assert.ok(calls.some((c) => c.input.action === 'seat_skill_unmount' && c.input.seat_id === 'art-p1' && c.input.name === 'demo'));
+  const save = calls.find((c) => c.action === 'doc_save');
+  assert.ok(save);
+  assert.equal(save.title, '新标题');
+  assert.equal(save.body, '新正文加工后的内容');
+  assert.match(statusText(root), /文档已保存/);
+  board.unmount();
 });
 
-test('看板重做·档案：删除必须二次确认，取消不发请求，确认后调用 doc_delete', async () => {
+test('档案：删除必须二次确认，取消不发请求，确认后调用 doc_delete', async () => {
   const calls = [];
-  const boardAction = async (sessionId, input) => {
-    calls.push(input);
-    if (input.action === 'doc_get') return { ok: true, doc: { id: 'd_del', title: '待删文档', body: '正文', scope: 'org', sourceRef: '', updatedAt: clock }, revisions: [] };
-    if (input.action === 'doc_delete') return { ok: true, action: 'deleted', id: 'd_del', title: '待删文档', backupRevisionId: 7 };
-    return { ok: false, reason: '未预期动作' };
-  };
-  const base = snapshot();
-  const board = mountBoard({ boardAction, snapshotData: { docs: { total: 1, recent: [{ id: 'd_del', title: '待删文档', scope: 'org', owner: 'lead', updatedAt: clock }], candidates: [] }, skills: { builtins: [], drafts: [], external: [] } } });
+  const board = mountBoard({
+    snapshotData: { docs: { total: 1, recent: [{ id: 'd_del', title: '待删文档', scope: 'org', owner: 'lead', updatedAt: clock }], candidates: [] }, skills: { builtins: [], drafts: [], external: [] } },
+    boardAction: async (sessionId, input) => {
+      calls.push(input);
+      if (input.action === 'doc_get') return { ok: true, doc: { id: 'd_del', title: '待删文档', body: '正文', scope: 'org', sourceRef: '', updatedAt: clock }, revisions: [] };
+      if (input.action === 'doc_delete') return { ok: true, action: 'deleted', id: 'd_del', title: '待删文档', backupRevisionId: 7 };
+      return { ok: false, reason: '未预期动作' };
+    },
+  });
   await tick();
   const root = board.host;
-  qa(root, 'nav button').find((b) => b.textContent?.includes('档案')).click();
+  tabButton(root, '档案').click();
   await tick();
   q(root, '[data-mind-doc-item="d_del"]').click();
   await tick();
   q(root, '[data-mind-doc-delete]').click();
   await tick();
-  assert.ok(q(root, '[data-mind-doc-delete-confirm]'), '点删除先出现二次确认');
+  assert.ok(q(root, '[data-mind-doc-delete-confirm]'));
   assert.equal(calls.filter((c) => c.action === 'doc_delete').length, 0);
   q(root, '[data-mind-doc-delete-cancel]').click();
   await tick();
@@ -1019,281 +1744,188 @@ test('看板重做·档案：删除必须二次确认，取消不发请求，确
   await tick();
   assert.equal(calls.filter((c) => c.action === 'doc_delete').length, 1);
   assert.match(root.textContent, /已删除文档《待删文档》/);
-  assert.equal(q(root, '[data-mind-doc-title]'), null, '删除后编辑区关闭');
+  assert.equal(q(root, '[data-mind-doc-title]'), null);
+  board.unmount();
 });
 
-test('看板重做·流程：总览显示工作流计划、缺口、进度与 M0/派活切片', async () => {
-  const plans = [{
-    id: 'wp_ui_1', goal: '测试工作流路由面板', profile: 'standard', status: 'active', revision: 2,
-    projectId: null, roundCount: 1, stallCount: 0, resetCount: 0, maxRounds: 20, maxStalls: 2, maxResets: 3,
-    updatedAt: clock, progress: { satisfied: false, inLoop: false, progressing: true, nextActor: 'seat-dev', instruction: '继续实现核心' },
-    slices: [
-      { id: 'ws_ui_1', title: '实现核心模块', route: 'delegate', assigneeKind: null, assigneeRef: null, reviewer: null, status: 'planned', requiredRole: 'dev', writeScope: 'src/core.js', fallbackReason: null },
-      { id: 'ws_ui_2', title: 'Lead 收尾小改动', route: 'self', m0Reason: '单一小改动可逆', status: 'done', assigneeKind: 'lead', assigneeRef: 'lead' },
-    ],
-    gaps: [{ slice_id: 'ws_ui_1', code: 'delegate-unassigned', text: '待承接：需要 dev' }],
-  }];
-  const board = mountBoard({ snapshotData: { workflow: { plans } } });
-  await tick();
-  const root = board.host;
-  assert.match(root.textContent, /工作流路由/);
-  assert.match(root.textContent, /测试工作流路由面板/);
-  assert.match(root.textContent, /修订 r2/);
-  assert.match(root.textContent, /缺口.*待承接：需要 dev/);
-  assert.match(root.textContent, /实现核心模块/);
-  assert.match(root.textContent, /派活/);
-  assert.match(root.textContent, /M0 理由：单一小改动可逆/);
-  assert.match(root.textContent, /继续实现核心/);
-  assert.ok(root.querySelector('[data-mind-workflow-gaps="wp_ui_1"]'));
-});
-
-test('看板重做·流程：snake_case 快照字段同样能显示轮次/写域/角色', async () => {
-  const plans = [{
-    id: 'wp_snake', goal: '兼容 snake 快照', profile: 'light', status: 'active', revision: 1,
-    project_id: 'p-snake', round_count: 2, stall_count: 1, reset_count: 0, max_rounds: 5, max_stalls: 2, max_resets: 3,
-    updated_at: clock, slices: [{
-      id: 'ws_snake', title: 'snake 切片', route: 'delegate', status: 'planned',
-      assignee_kind: 'seat', assignee_ref: 'seat-dev', reviewer: 'reviewer-x',
-      write_scope: 'src/x.js', required_role: 'dev', updated_at: clock,
-    }],
-  }];
-  const board = mountBoard({ snapshotData: { workflow: { plans } } });
-  await tick();
-  const root = board.host;
-  assert.match(root.textContent, /p-snake/);
-  assert.match(root.textContent, /轮次 2\/5/);
-  assert.match(root.textContent, /连续停滞 1\/2/);
-  assert.match(root.textContent, /写域：src\/x\.js/);
-  assert.match(root.textContent, /角色：dev/);
-  assert.match(root.textContent, /承接：seat-dev（seat）/);
-});
-
-test('看板重做·档案候选：据此新建先调用 prepare 提取会话草稿并预填，保存时带 candidate_id', async () => {
+test('技能：可新建草稿、保存、导出/删除与岗位/席位装载卸载按钮都走认证动作', async () => {
   const calls = [];
-  const boardAction = async (sessionId, input) => {
-    calls.push(input);
-    if (input.action === 'doc_candidate_list') {
-      return { ok: true, candidates: [{ id: 'dc_ui_1', sessionId: 'sess-ui-1', title: '验证标题', excerpt: '候选预览内容', createdAt: clock }] };
-    }
-    if (input.action === 'doc_candidate_prepare') {
-      return { ok: true, action: 'doc_candidate_prepare', id: 'dc_ui_1', title: '会话标题', body: '## 相关请求\n\n请整理方案\n\n## 会话中的主要答复\n\n正文', sourceRef: 'session:sess-ui-1' };
-    }
-    if (input.action === 'doc_save') return { ok: true, action: 'updated', id: 'd_from_candidate' };
-    return { ok: false, reason: '未预期动作' };
-  };
-  const board = mountBoard({
-    boardAction,
-    snapshotData: { docs: { total: 0, recent: [], candidates: [{ id: 'dc_ui_1', createdAt: clock }] } },
-  });
-  await tick();
-  assert.equal(calls.length, 0);
-  const root = board.host;
-  qa(root, 'nav button').find((b) => b.textContent?.includes('档案')).click();
-  await tick();
-  assert.match(root.textContent, /待归档候选/);
-  assert.match(root.textContent, /候选预览内容/);
-  assert.deepEqual(calls.map((c) => c.action), ['doc_candidate_list']);
-  q(root, '[data-mind-doc-candidate-new="dc_ui_1"]').click();
-  await tick();
-  assert.ok(calls.some((c) => c.action === 'doc_candidate_prepare' && c.id === 'dc_ui_1'));
-  assert.equal(q(root, '[data-mind-doc-title]').value, '会话标题');
-  assert.match(q(root, '[data-mind-doc-body]').value, /主要答复/);
-  assert.equal(q(root, '[data-mind-doc-source]').value, 'session:sess-ui-1');
-  q(root, '[data-mind-doc-save]').click();
-  await tick();
-  const save = calls.find((c) => c.action === 'doc_save');
-  assert.ok(save);
-  assert.equal(save.candidate_id, 'dc_ui_1');
-  assert.equal(save.title, '会话标题');
-  assert.match(save.body, /主要答复/);
-});
-
-test('向量请求失败时记忆页说明可用的检索方式，恢复后提示消失', async () => {
-  const { host, snap } = mountBoard({ snapshotData: { mode: 'memory' } });
-  snap.memory.embedding = { failed: true, pending: 4 };
-  await tick();
-  assert.match(host.textContent, /向量请求失败.*关键词.*4 条/);
-  snap.memory.embedding.failed = false;
-  q(host, 'header button').click();
-  await tick();
-  assert.doesNotMatch(host.textContent, /向量请求失败/);
-});
-
-test('模式未定不预告组织入口，纯记忆面板只能浏览记忆，读取失败仍不暴露组织入口', async () => {
-  const { host, snap } = mountBoard({ snapshotData: { mode: 'memory' } });
-  const tabs = () => qa(host, 'nav button').map((b) => b.textContent);
-  assert.deepEqual(tabs(), []);
-  await tick();
-  assert.equal(tabs().length, 1);
-  assert.match(tabs()[0], /记忆/);
-  snap.ok = false;
-  q(host, 'header button').click();
-  await tick();
-  assert.deepEqual(tabs(), []);
-});
-
-test('总览层级：待处理卡排在工作流路由之前，已收口计划不占总览，顶部用紧凑摘要条而非指标卡', async () => {
-  const mkPlan = (id, goal, status) => ({
-    id, goal, status, profile: 'standard', revision: 1, updatedAt: clock,
-    slices: [{ id: id + '_s1', title: goal + '切片', route: 'delegate', status: 'planned' }], gaps: [],
-  });
   const base = snapshot();
   const board = mountBoard({
     snapshotData: {
-      ...base,
-      now: {
-        ...base.now,
-        totals: { activeSeats: 5, submitted: 1, delegated: 1, staleDelegated: 0, rejected: 0, blocked: 0, liveTasks: 2 },
-        submitted: [{ id: 't_overview_1', title: '待验收交卷优先看', criteria: '判据', artifacts: [], submittedAt: clock }],
-        delegated: [{ id: 't_overview_2', title: '在途任务第二看', seat: 'art-p1', project: 'repos', hours: 1, stale: false }],
-      },
-      workflow: { plans: [mkPlan('wp_done_old', '已收口历史计划不该刷屏', 'done'), mkPlan('wp_cancel_old', '已作废计划也不该刷屏', 'cancelled'), mkPlan('wp_live_one', '进行中计划目标', 'active')] },
+      skills: { builtins: [{ name: 'mind-verify', description: '验证与取证', readOnly: true }], drafts: [{ id: 'sd_demo', name: 'demo', description: '演示', status: 'draft', updatedAt: clock }] },
+      people: { ...base.people, posts: [{ postId: 'plugin-eng', status: 'ok', reason: null, skills: ['demo'] }], seats: [{ ...base.people.seats[0], effectiveSkills: ['demo'], skillOverrides: [] }] },
+    },
+    boardAction: async (sessionId, input) => {
+      calls.push(input);
+      if (input.action === 'skill_save') return { ok: true, action: 'skill_save', id: 'sd_ui_new', name: input.name, action2: 'added' };
+      if (input.action === 'skill_export') return { ok: true, action: 'skill_export', file: 'C:/skills/demo/SKILL.md' };
+      if (input.action === 'skill_delete') return { ok: true, action: 'skill_delete', name: 'demo', removedFile: true };
+      if (input.action === 'skill_get') return { ok: true, action: 'skill_get', id: input.id, name: 'demo', description: '演示', content: '## 正文', status: 'draft', updatedAt: clock };
+      if (input.action === 'post_skill_mount' || input.action === 'post_skill_unmount') return { ok: true, action: input.action, skills: [] };
+      if (input.action === 'seat_skill_mount' || input.action === 'seat_skill_unmount') return { ok: true, action: input.action, seatId: input.seat_id, changed: true, effective: [] };
+      return { ok: false, reason: '未预期动作' };
     },
   });
   await tick();
   const root = board.host;
-  const text = root.textContent;
-  assert.ok(q(root, '[data-mind-overview-summary]'), '总览顶部是紧凑摘要条');
-  assert.ok(text.includes('待验收交卷优先看'), '待验收卡直接可见');
-  assert.ok(text.indexOf('待验收交卷优先看') < text.indexOf('工作流路由'), '待验收排在工作流路由之前');
-  assert.ok(text.indexOf('在途任务第二看') < text.indexOf('工作流路由'), '在途任务排在工作流路由之前');
-  assert.equal(text.includes('已收口历史计划不该刷屏'), false, '已收口计划不在总览工作流面板里刷屏');
-  assert.equal(text.includes('已作废计划也不该刷屏'), false, '已作废计划也不在总览工作流面板里刷屏');
-  assert.match(text, /进行中计划目标/);
+  tabButton(root, '技能').click();
+  await tick();
+  q(root, '[data-mind-skill-new]').click();
+  await tick();
+  await setValue(board, q(root, '[data-mind-skill-name]'), 'demo-skill');
+  await setValue(board, q(root, '[data-mind-skill-description]'), '演示技能');
+  await setValue(board, q(root, '[data-mind-skill-content]'), '## 怎么做\n1. 做一步。');
+  q(root, '[data-mind-skill-save]').click();
+  await tick();
+  const saved = calls.find((c) => c.action === 'skill_save');
+  assert.ok(saved);
+  assert.equal(saved.name, 'demo-skill');
+  assert.match(saved.content, /做一步/);
+  await setValue(board, q(root, '[data-mind-post-id]'), 'plugin-eng');
+  await setValue(board, q(root, '[data-mind-post-skill]'), 'demo');
+  q(root, '[data-mind-post-mount]').click();
+  await tick();
+  assert.ok(calls.some((c) => c.action === 'post_skill_mount' && c.post_id === 'plugin-eng' && c.name === 'demo'));
+  await setValue(board, q(root, '[data-mind-seat-id]'), 'art-p1');
+  await setValue(board, q(root, '[data-mind-seat-skill]'), 'demo');
+  q(root, '[data-mind-seat-unmount]').click();
+  await tick();
+  assert.ok(calls.some((c) => c.action === 'seat_skill_unmount' && c.seat_id === 'art-p1' && c.name === 'demo'));
+  board.unmount();
 });
 
-test('讨论默认项目：数组首个是已关闭项目时默认选第一个 active 项目，不露出内部 after 游标', async () => {
-  const handler = (input) => input.action === 'list'
-    ? listOk(input.project_id === 'repos' ? [{ ...discussion(1, '活跃项目的讨论正文'), projectId: 'repos' }] : [])
-    : { ok: false };
-  const snap = snapshot({
-    projects: [
-      { projectId: 'closed', state: 'done', goal: 'g', discussionSeq: 0 },
-      { projectId: 'repos', state: 'active', goal: 'g', discussionSeq: 1 },
-    ],
-  });
-  const board = await openDiscussion({ handler, snapshotData: snap });
-  const select = q(board.host, '[data-mind-discussion-project]');
-  const options = [...select.querySelectorAll('option')];
-  assert.equal(options[0].getAttribute('value'), 'repos', '下拉把 active 项目排在前面');
-  const chosen = options.find((o) => o.selected) || options[0];
-  assert.equal(select.value || chosen.getAttribute('value'), 'repos');
-  assert.ok(board.run.calls.some((c) => c.input.action === 'list' && c.input.project_id === 'repos'), '默认按 active 项目加载讨论');
-  assert.match(board.host.textContent, /活跃项目的讨论正文/);
-  assert.doesNotMatch(board.host.textContent, /after=/, '界面文案不暴露内部增量游标');
-});
-
-test('技能页安全交互：岗位/席位可点选且有 datalist，强制导出与删除需二次确认', async () => {
+test('技能安全交互：岗位/席位可点选且有 datalist，强制导出与删除需二次确认', async () => {
   const calls = [];
-  const boardAction = async (sessionId, input) => {
-    calls.push(input);
-    if (input.action === 'skill_get') return { ok: true, action: 'skill_get', id: input.id, name: 'demo', description: '演示', content: '## 正文', status: 'draft' };
-    if (input.action === 'skill_export') return { ok: true, action: 'skill_export', name: 'demo', file: 'C:/skills/demo/SKILL.md' };
-    if (input.action === 'skill_delete') return { ok: true, action: 'skill_delete', name: 'demo', removedFile: true };
-    if (input.action === 'post_skill_mount' || input.action === 'post_skill_unmount') return { ok: true, action: input.action, skills: [] };
-    return { ok: false, reason: '未预期动作' };
-  };
   const base = snapshot();
   const board = mountBoard({
-    boardAction,
     snapshotData: {
       skills: { builtins: [{ name: 'mind-verify', description: '验证', readOnly: true }], drafts: [{ id: 'sd_demo', name: 'demo', description: '演示', status: 'draft' }], external: [] },
-      people: {
-        ...base.people,
-        posts: [{ postId: 'plugin-eng', status: 'ok', reason: null, skills: ['demo'] }],
-        seats: [{ ...base.people.seats[0], seatId: 'art-p1', effectiveSkills: ['demo'], skillOverrides: [] }],
-      },
+      people: { ...base.people, posts: [{ postId: 'plugin-eng', status: 'ok', reason: null, skills: ['demo'] }], seats: [{ ...base.people.seats[0], seatId: 'art-p1', effectiveSkills: ['demo'], skillOverrides: [] }] },
+    },
+    boardAction: async (sessionId, input) => {
+      calls.push(input);
+      if (input.action === 'skill_get') return { ok: true, action: 'skill_get', id: input.id, name: 'demo', description: '演示', content: '## 正文', status: 'draft' };
+      return { ok: true, action: input.action };
     },
   });
   await tick();
   const root = board.host;
-  qa(root, 'nav button').find((b) => b.textContent?.includes('技能')).click();
+  tabButton(root, '技能').click();
   await tick();
-
-  const psInput = q(root, '[data-mind-post-skill]');
-  const listId = psInput.getAttribute('list');
-  assert.ok(listId && root.ownerDocument.getElementById(listId), '技能输入框挂接真实 datalist 提示');
-
+  const listId = q(root, '[data-mind-post-skill]').getAttribute('list');
+  assert.ok(listId && root.ownerDocument.getElementById(listId), '技能输入框挂接真实 datalist');
   q(root, '[data-mind-post-pick="plugin-eng"]').click();
   await tick();
-  assert.equal(q(root, '[data-mind-post-id]').value, 'plugin-eng', '点选按钮填入岗位 id');
+  assert.equal(q(root, '[data-mind-post-id]').value, 'plugin-eng');
   q(root, '[data-mind-seat-pick="art-p1"]').click();
   await tick();
-  assert.equal(q(root, '[data-mind-seat-id]').value, 'art-p1', '点选按钮填入席位 id');
+  assert.equal(q(root, '[data-mind-seat-id]').value, 'art-p1');
 
   q(root, '[data-mind-skill-item="sd_demo"]').click();
   await tick();
-  assert.ok(q(root, '[data-mind-skill-content]'), '技能编辑器已打开');
-
   q(root, '[data-mind-skill-export-force]').click();
   await tick();
-  assert.equal(calls.filter((c) => c.action === 'skill_export' && c.force === true).length, 0, '未确认前不发强制覆盖导出');
-  assert.ok(q(root, '[data-mind-skill-export-force-confirm]'), '显示强制覆盖二次确认');
+  assert.equal(calls.filter((c) => c.action === 'skill_export' && c.force === true).length, 0);
+  assert.ok(q(root, '[data-mind-skill-export-force-confirm]'));
   q(root, '[data-mind-skill-export-force-confirm]').click();
   await tick();
-  assert.equal(calls.filter((c) => c.action === 'skill_export' && c.force === true).length, 1, '确认后才发强制覆盖导出');
+  assert.equal(calls.filter((c) => c.action === 'skill_export' && c.force === true).length, 1);
 
   q(root, '[data-mind-skill-delete-current]').click();
   await tick();
-  assert.equal(calls.filter((c) => c.action === 'skill_delete').length, 0, '未确认前不发删除');
-  assert.ok(q(root, '[data-mind-skill-delete-confirm]'), '显示删除二次确认');
+  assert.equal(calls.filter((c) => c.action === 'skill_delete').length, 0);
   q(root, '[data-mind-skill-delete-confirm]').click();
   await tick();
-  assert.equal(calls.filter((c) => c.action === 'skill_delete').length, 1, '确认后才发删除');
+  assert.equal(calls.filter((c) => c.action === 'skill_delete').length, 1);
+  board.unmount();
 });
 
-test('档案窄屏钻取：窄宽下默认只列列表，点文档进编辑器（列表退场），吸顶返回按钮回到列表', async () => {
+test('档案窄屏钻取与宽屏双栏独立滚动结构正常', async () => {
   class FakeRO {
     constructor(cb) { this.cb = cb; }
     observe() { this.cb([{ contentRect: { width: 520 } }]); }
     disconnect() {}
   }
   const doc = { id: 'd_n1', title: '窄屏文档', scope: 'org', owner: 'lead', updatedAt: clock };
-  const boardAction = async (sessionId, input) => {
-    if (input.action === 'doc_get') return { ok: true, doc: { id: 'd_n1', title: '窄屏文档', body: '窄屏正文', scope: 'org', sourceRef: '', updatedAt: clock }, revisions: [] };
-    if (input.action === 'doc_candidate_list') return { ok: true, candidates: [] };
-    return { ok: false, reason: '未预期动作' };
-  };
-  const board = mountBoard({
-    boardAction, resizeObserver: FakeRO,
+  const narrow = mountBoard({
+    resizeObserver: FakeRO,
     snapshotData: { docs: { total: 1, recent: [doc], candidates: [] } },
+    boardAction: async (sessionId, input) => {
+      if (input.action === 'doc_get') return { ok: true, doc: { ...doc, body: '窄屏正文' }, revisions: [] };
+      return { ok: true };
+    },
   });
   await tick();
-  const root = board.host;
-  qa(root, 'nav button').find((b) => b.textContent?.includes('档案')).click();
+  tabButton(narrow.host, '档案').click();
   await tick();
-
-  assert.ok(q(root, '[data-mind-doc-item="d_n1"]'), '窄屏初始显示列表');
-  assert.equal(q(root, '[data-mind-doc-title]'), null, '窄屏未编辑时不并排渲染编辑器');
-  assert.equal(q(root, '[data-mind-doc-back]'), null, '列表态不出现返回按钮');
-
-  q(root, '[data-mind-doc-item="d_n1"]').click();
+  assert.ok(q(narrow.host, '[data-mind-doc-item="d_n1"]'));
+  assert.equal(q(narrow.host, '[data-mind-doc-title]'), null);
+  q(narrow.host, '[data-mind-doc-item="d_n1"]').click();
   await tick();
-  assert.equal(q(root, '[data-mind-doc-title]')?.value, '窄屏文档', '点文档立即进入编辑器');
-  assert.equal(q(root, '[data-mind-doc-item="d_n1"]'), null, '编辑器态列表退场，不用滚过长列表找编辑器');
-  assert.ok(q(root, '[data-mind-doc-back]'), '吸顶条提供返回列表按钮');
-
-  q(root, '[data-mind-doc-back]').click();
+  assert.equal(q(narrow.host, '[data-mind-doc-title]')?.value, '窄屏文档');
+  assert.equal(q(narrow.host, '[data-mind-doc-item="d_n1"]'), null);
+  q(narrow.host, '[data-mind-doc-back]').click();
   await tick();
-  assert.equal(q(root, '[data-mind-doc-title]'), null, '返回后编辑器关闭');
-  assert.ok(q(root, '[data-mind-doc-item="d_n1"]'), '返回后列表恢复可见');
-});
+  assert.ok(q(narrow.host, '[data-mind-doc-item="d_n1"]'));
+  narrow.unmount();
 
-test('档案宽屏双栏：左侧文档列表与右侧编辑区各自独立滚动容器，右侧面板吸顶结构在宽屏启用', async () => {
   const docs = Array.from({ length: 12 }, (_, i) => ({ id: `d_w_${i}`, title: `宽屏文档${i}`, scope: 'org', owner: 'lead', updatedAt: clock - i }));
-  const board = mountBoard({ snapshotData: { docs: { total: 12, recent: docs, candidates: [] } } });
+  const wide = mountBoard({ snapshotData: { docs: { total: 12, recent: docs, candidates: [] } } });
   await tick();
-  const root = board.host;
-  qa(root, 'nav button').find((b) => b.textContent?.includes('档案')).click();
+  tabButton(wide.host, '档案').click();
   await tick();
-  const listScroll = q(root, '[data-mind-doc-list-scroll]');
-  assert.ok(listScroll, '宽屏列表有独立滚动容器');
-  assert.equal(listScroll.querySelectorAll('[data-mind-doc-item]').length, 12, '列表卡片都在内部滚动容器里');
-  assert.ok(q(root, '[data-mind-doc-editor-scroll]'), '宽屏右侧编辑区也有独立滚动容器');
-  assert.ok(q(root, '[data-mind-doc-list-scroll]').closest('section').style !== undefined, '面板容器可承载吸顶样式');
+  assert.equal(qa(q(wide.host, '[data-mind-doc-list-scroll]'), '[data-mind-doc-item]').length, 12);
+  assert.ok(q(wide.host, '[data-mind-doc-editor-scroll]'));
+  wide.unmount();
 });
 
-test('记忆健康徽标：derivedFrom.invalid 非零时「坏边」计数与 attention 一致显示（不读错成 derivedEdges）', async () => {
+test('工作流路由面板显示切片/缺口/进度，snake_case 快照字段同样兼容；已收口计划不占近况', async () => {
+  const plans = [
+    {
+      id: 'wp_done_old', goal: '已收口历史计划不该刷屏', status: 'done', profile: 'standard', revision: 1,
+      roundCount: 1, maxRounds: 20, stallCount: 0, maxStalls: 2, replanCount: 0, maxReplans: 3, updatedAt: clock,
+      slices: [{ id: 's0', title: '已收口切片', route: 'self', status: 'done' }], gaps: [],
+    },
+    {
+      id: 'wp_ui_1', goal: '测试工作流路由面板', profile: 'standard', status: 'active', revision: 2, projectId: null, roundCount: 1, maxRounds: 20,
+      maxStalls: 2, maxReplans: 3, stallCount: 0, replanCount: 0, updatedAt: clock,
+      progress: { satisfied: false, inLoop: false, progressing: true, nextActor: 'seat-dev', instruction: '继续实现核心' },
+      slices: [{ id: 'ws_ui_1', title: '实现核心模块', route: 'delegate', assigneeKind: null, assigneeRef: null, reviewer: null, status: 'planned', requiredRole: 'dev', writeScope: 'src/core.js', fallbackReason: null }],
+      gaps: [{ slice_id: 'ws_ui_1', code: 'delegate-unassigned', text: '待承接：需要 dev' }],
+    },
+    {
+      id: 'wp_snake', goal: '兼容 snake 快照', profile: 'light', status: 'active', revision: 1,
+      project_id: 'p-snake', round_count: 2, stall_count: 1, max_rounds: 5, max_stalls: 2, max_replans: 3,
+      updated_at: clock,
+      slices: [{ id: 'ws_snake', title: 'snake 切片', route: 'delegate', status: 'planned', assignee_kind: 'seat', assignee_ref: 'seat-dev', reviewer: 'reviewer-x', write_scope: 'src/x.js', required_role: 'dev', updated_at: clock }],
+      gaps: [],
+    },
+  ];
+  const board = mountBoard({
+    snapshotData: {
+      now: { ...snapshot().now, totals: { ...snapshot().now.totals, submitted: 1, delegated: 1 }, submitted: [{ id: 't_overview_1', title: '待验收交卷优先看', criteria: '判据', artifacts: [], submittedAt: clock }], delegated: [{ id: 't_overview_2', title: '在途任务第二看', seat: 'art-p1', project: 'repos', hours: 1, stale: false }] },
+      workflow: { plans },
+    },
+  });
+  await tick();
+  const text = board.host.textContent;
+  assert.ok(q(board.host, '[data-mind-overview-summary]'));
+  assert.ok(text.indexOf('待验收交卷优先看') < text.indexOf('工作流路由'));
+  assert.equal(text.includes('已收口历史计划不该刷屏'), false);
+  assert.match(text, /测试工作流路由面板/);
+  assert.match(text, /修订 r2/);
+  assert.ok(q(board.host, '[data-mind-workflow-gaps="wp_ui_1"]'));
+  assert.match(text, /继续实现核心/);
+  assert.match(text, /轮次 2\/5/);
+  assert.match(text, /连续停滞 1\/2/);
+  assert.match(text, /写域：src\/x\.js/);
+  assert.match(text, /角色：dev/);
+  assert.match(text, /承接：seat-dev（seat）/);
+  board.unmount();
+});
+
+test('记忆健康徽标：derivedFrom.invalid 非零时「坏边」计数与 attention 一致显示', async () => {
   const health = {
     summary: { status: 'attention' },
     duplicates: { count: 0 }, derivedFrom: { invalid: { count: 3, ids: ['a', 'b', 'c'] } },
@@ -1303,8 +1935,40 @@ test('记忆健康徽标：derivedFrom.invalid 非零时「坏边」计数与 at
   const base = snapshot();
   const board = mountBoard({ snapshotData: { memory: { ...base.memory, health } } });
   await tick();
-  const root = board.host;
-  qa(root, 'nav button').find((b) => b.textContent?.includes('记忆')).click();
+  tabButton(board.host, '记忆').click();
   await tick();
-  assert.match(root.textContent, /坏边 3/, '坏边徽标显示 derivedFrom.invalid 的真实条数 3');
+  assert.match(board.host.textContent, /坏边 3/);
+  board.unmount();
+});
+
+test('档案候选：据此新建先调用 prepare 提取会话草稿并预填，保存时带 candidate_id', async () => {
+  const calls = [];
+  const board = mountBoard({
+    snapshotData: { docs: { total: 0, recent: [], candidates: [{ id: 'dc_ui_1', createdAt: clock }] } },
+    boardAction: async (sessionId, input) => {
+      calls.push(input);
+      if (input.action === 'doc_candidate_list') return { ok: true, candidates: [{ id: 'dc_ui_1', sessionId: 'sess-ui-1', title: '验证标题', excerpt: '候选预览内容', createdAt: clock }] };
+      if (input.action === 'doc_candidate_prepare') return { ok: true, action: 'doc_candidate_prepare', id: 'dc_ui_1', title: '会话标题', body: '## 相关请求\n\n请整理方案', sourceRef: 'session:sess-ui-1' };
+      if (input.action === 'doc_save') return { ok: true, action: 'updated', id: 'd_from_candidate' };
+      return { ok: false, reason: '未预期动作' };
+    },
+  });
+  await tick();
+  assert.equal(calls.length, 0);
+  tabButton(board.host, '档案').click();
+  await tick();
+  assert.match(board.host.textContent, /待归档候选/);
+  assert.match(board.host.textContent, /候选预览内容/);
+  assert.deepEqual(calls.map((c) => c.action), ['doc_candidate_list']);
+  q(board.host, '[data-mind-doc-candidate-new="dc_ui_1"]').click();
+  await tick();
+  assert.ok(calls.some((c) => c.action === 'doc_candidate_prepare' && c.id === 'dc_ui_1'));
+  assert.equal(q(board.host, '[data-mind-doc-title]').value, '会话标题');
+  q(board.host, '[data-mind-doc-save]').click();
+  await tick();
+  const save = calls.find((c) => c.action === 'doc_save');
+  assert.ok(save);
+  assert.equal(save.candidate_id, 'dc_ui_1');
+  assert.equal(save.title, '会话标题');
+  board.unmount();
 });

@@ -1,0 +1,503 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+
+import { openIndex } from '../src/db.js';
+import { openSeat } from '../src/org.js';
+import { openProject } from '../src/projects.js';
+import { getGroupMember, saveGroupMember } from '../src/room-store.js';
+import { createRoomService, parseMentions, roomReadOnlyGuard } from '../src/room.js';
+
+function setupProject(db, id = 'p', seats = ['owner', 'b', 'c']) {
+  for (const sid of seats) openSeat(db, { seat_id: sid, post_id: 'plugin-eng', project_id: id });
+  openProject(db, { project_id: id, goal: `项目 ${id} 目标`, owner_seat_id: seats[0], now: 1 });
+  db.exec(`INSERT INTO b_evolve(key,value,updated_at) VALUES('posts.scanned',1,1),('skills.seen',1,1)
+    ON CONFLICT(key) DO UPDATE SET value=1;
+    INSERT INTO b_posts(post_id,status,skills,scanned_at) VALUES('plugin-eng','ok','[]',1)
+    ON CONFLICT(post_id) DO NOTHING;`);
+}
+
+function fakeBridge() {
+  const calls = { start: [], continue: [], selectModel: [], interrupt: [] };
+  let handlers = null;
+  let msgSeq = 0;
+  return {
+    calls,
+    bridge: {
+      subscribe(h) { handlers = h; return () => { handlers = null; }; },
+      async startSession(opts) {
+        calls.start.push(opts);
+        const result = new Promise(() => {}); // 默认由测试手动 emitEnd 驱动结束
+        return { childId: opts.childId, result };
+      },
+      async continueSession(opts) { calls.continue.push(opts); return { messageId: `m-${++msgSeq}` }; },
+      async selectModel(childId, model) { calls.selectModel.push({ childId, model }); return model; },
+      interrupt(childId) { calls.interrupt.push(childId); },
+      isBusy: () => false,
+    },
+    emitEnd(sessionId, text, reasonKind = 'completed', eventSeq, extra = {}) {
+      handlers?.onTurnEnd({
+        sessionId, text, reasonKind,
+        eventSeq: eventSeq ?? (1000 + ++msgSeq), errorCode: null, httpStatus: null, ...extra,
+      });
+    },
+    handlers: () => handlers,
+  };
+}
+
+async function settleDispatch(svc, projectId) {
+  for (let i = 0; i < 4; i++) {
+    await new Promise((r) => setImmediate(r));
+    await svc.whenDispatched(projectId);
+  }
+}
+
+function newSvc(db, fb, deps = {}) {
+  const svc = createRoomService({
+    db, bridge: fb.bridge,
+    deps: {
+      postNameFor: () => '插件工程',
+      modelForSeat: (seatId) => ({ provider: 'prov-ds', model: seatId === 'owner' ? 'deepseek-v4' : 'gpt-5' }),
+      ...deps,
+    },
+  });
+  svc.attach();
+  return svc;
+}
+
+test('parseMentions：中文别名后接汉字、带空格别名、英文边界、邮箱不误中、自 @ 排除、幻觉名进 unknown', () => {
+  const aliases = [
+    { seatId: 's-ds', names: ['大肥鱼', '肥鱼'] },
+    { seatId: 's-cl', names: ['Claude 姐姐'] },
+    { seatId: 's-kimi', names: ['Kimi'] },
+    { seatId: 's-self', names: ['自己人'] },
+  ];
+  const r = parseMentions('mail@a.com 请 @大肥鱼帮忙看看，再叫 @Claude 姐姐，顺便 @Kimi 和 @Kimi2 以及 @自己人 @阿间', aliases, { excludeSeatId: 's-self' });
+  assert.deepEqual(r.seatIds, ['s-ds', 's-cl', 's-kimi']);
+  assert.deepEqual(r.unknown, ['Kimi2', '阿间']);
+});
+
+test('roomReadOnlyGuard 只放行五种只读/技能工具，拦截写与工单工具', () => {
+  const guard = roomReadOnlyGuard();
+  for (const name of ['read', 'read_image', 'glob', 'grep', 'skill']) {
+    assert.equal(guard({ name, arguments: {} }), undefined, name);
+  }
+  for (const name of ['write', 'edit', 'bash', 'pwsh', 'intent', 'org', 'discussion', 'remember']) {
+    assert.equal(typeof guard({ name, arguments: {} }), 'string', name);
+  }
+});
+
+test('默认管理员接话：即时返回用户气泡与占位泡，turn/end 自动落成员消息、清占位、无 dispatch/receipt', async () => {
+  const db = openIndex(':memory:');
+  try {
+    setupProject(db, 'p', ['owner', 'b']);
+    const fb = fakeBridge();
+    const svc = newSvc(db, fb);
+    const r = await svc.postMessage('p', { body: '方案 A 怎么样？', client_id: 'c1', session_id: 'root-win-1' });
+    assert.equal(r.ok, true, r.reason);
+    assert.equal(fb.calls.start.length, 1);
+    assert.equal(fb.calls.start[0].parentSessionId, 'root-win-1');
+    assert.equal(fb.calls.start[0].model.model, 'deepseek-v4');
+
+    let view = svc.listView('p');
+    assert.deepEqual(view.items.map((i) => i.kind), ['user', 'pending']);
+    assert.equal(view.items[0].authorName, '你');
+    assert.equal(view.items[1].authorName, '大肥鱼');
+
+    const childSid = fb.calls.start[0].childId;
+    assert.match(fb.calls.start[0].text, /群公告/);
+    assert.match(fb.calls.start[0].text, /只读/);
+    assert.match(fb.calls.start[0].text, /说话风格设定/);
+    assert.equal(view.members.find((m) => m.seatId === 'owner').displayName, '大肥鱼');
+    assert.match(fb.calls.start[0].text, /\[用户\]（#1）：方案 A 怎么样？/);
+
+    fb.emitEnd(childSid, '我认为 A 可行，先小步验证。', 'completed', 101);
+    view = svc.listView('p');
+    assert.deepEqual(view.items.map((i) => i.kind), ['user', 'seat']);
+    assert.equal(view.items[1].authorName, '大肥鱼');
+    assert.equal(view.items[1].body, '我认为 A 可行，先小步验证。');
+    assert.equal(view.items[1].inReplyToSeq, 1);
+    assert.deepEqual(view.items[1].quote, { seq: 1, authorName: '你', excerpt: '方案 A 怎么样？' });
+    assert.equal(view.items[1].meta, undefined, 'view 的 items 已是视图字段，不另带冗余 meta');
+    assert.equal(view.items[1].postLabel, '插件工程');
+    assert.equal(view.items[1].color, '#2F6FDB');
+
+    const gm = getGroupMember(db, 'p', 'owner');
+    assert.equal(gm.sessionId, childSid);
+    assert.equal(gm.lastSeenSeq, 1);
+
+    // client_id 重发幂等：不重复插消息也不重复派活
+    const dup = await svc.postMessage('p', { body: '方案 A 怎么样？', client_id: 'c1' });
+    assert.equal(dup.created, false);
+    assert.equal(svc.listView('p').messageCount, 2);
+    svc.dispose();
+  } finally { db.close(); }
+});
+
+test('续聊复用同一会话：简报 stamp 不变不重发，上下文快照只含未读他人发言且排除自己', async () => {
+  const db = openIndex(':memory:');
+  try {
+    setupProject(db, 'p', ['owner', 'b']);
+    const fb = fakeBridge();
+    const svc = newSvc(db, fb);
+    await svc.postMessage('p', { body: '第一问', seat_ids: ['owner'] });
+    await settleDispatch(svc, 'p');
+    const childSid = fb.calls.start[0].childId;
+    fb.emitEnd(childSid, '上一轮我的答复', 'completed', 201);
+    await settleDispatch(svc, 'p');
+
+    await svc.postMessage('p', { body: '第二问接着聊', seat_ids: ['owner'] });
+    await settleDispatch(svc, 'p');
+    assert.equal(fb.calls.start.length, 1, '不重复创建会话');
+    assert.equal(fb.calls.continue.length, 1, '走续聊');
+    const text = fb.calls.continue[0].text;
+    assert.doesNotMatch(text, /你的岗位作业规则|群聊规矩/, '简报未变不重复塞简报');
+    assert.match(text, /第二问接着聊/);
+    assert.doesNotMatch(text, /上一轮我的答复/, '快照排除成员自己的历史发言（在模型自身会话记忆里）');
+    svc.dispose();
+  } finally { db.close(); }
+});
+
+test('结构化 @ 只叫被点的；指定非 ready/跨项目席位整批拒发且不写消息', async () => {
+  const db = openIndex(':memory:');
+  try {
+    setupProject(db, 'p', ['owner', 'b', 'c']);
+    setupProject(db, 'p2', ['other']);
+    const fb = fakeBridge();
+    const svc = newSvc(db, fb);
+    await svc.postMessage('p', { body: '只叫 b', seat_ids: ['b'] });
+    await settleDispatch(svc, 'p');
+    assert.equal(fb.calls.start.length, 1);
+    assert.ok(fb.calls.start[0].label.startsWith(svc.listView('p').members.find((m) => m.seatId === 'b').displayName));
+    assert.equal(svc.listView('p').items.find((i) => i.kind === 'pending').seatId, 'b');
+
+    const bad = await svc.postMessage('p', { body: '坏点名', seat_ids: ['other'] });
+    assert.equal(bad.ok, false);
+    assert.match(bad.reason, /不在项目|属于/);
+    assert.equal(svc.listView('p').items.some((i) => i.body === '坏点名'), false, '整批拒发不留半条用户消息');
+
+    const crossReady = await svc.postMessage('p', { body: 'x', seat_ids: ['b', 'missing'] });
+    assert.equal(crossReady.ok, false);
+    assert.equal(svc.listView('p').items.some((i) => i.body === 'x'), false);
+    svc.dispose();
+  } finally { db.close(); }
+});
+
+test('AI @ 接力串行传递上下文；max_hops 到顶只做一次收口且收口回复里的 @ 不再触发接力', async () => {
+  const db = openIndex(':memory:');
+  try {
+    setupProject(db, 'p', ['甲', '乙', '丙']);
+    const fb = fakeBridge();
+    const svc = newSvc(db, fb, { modelForSeat: () => ({ provider: 'p', model: 'deepseek-x' }) });
+    for (const [sid, name] of [['甲', '甲'], ['乙', '乙'], ['丙', '丙']]) svc.updateMember('p', sid, { displayNameOverride: name, personaOverride: null });
+    svc.updateSettings('p', { maxHops: 1, adminSeatId: '甲' });
+
+    // 设 personaMode off 不行（会改掉 displayNameOverride 为岗位名），这里用 override 名「甲/乙/丙」即可稳定 @。
+    await svc.postMessage('p', { body: '开聊', seat_ids: ['甲'] });
+    await settleDispatch(svc, 'p');
+    const sidJia = fb.calls.start[0].childId;
+
+    fb.emitEnd(sidJia, '我的初步看法。@乙 你怎么看？', 'completed', 301);
+    await settleDispatch(svc, 'p');
+    assert.equal(fb.calls.start.length, 2, '@乙 自动拉起了乙');
+    const promptB = fb.calls.start[1].text;
+    assert.match(promptB, /我的初步看法。/, '串行下乙能看到甲刚落群的话');
+    const sidYi = fb.calls.start[1].childId;
+
+    fb.emitEnd(sidYi, '我补充一点。@丙 再补充？', 'completed', 302);
+    await settleDispatch(svc, 'p');
+    // maxHops=1：乙的普通接力跳数已为 1，丙的普通接力应转为对最后发言者乙的一次收口（走续聊）
+    assert.equal(fb.calls.start.length, 2);
+    assert.equal(fb.calls.continue.length, 1);
+    const closingText = fb.calls.continue[0].text;
+    assert.match(closingText, /绝对不要 @ 任何成员/);
+
+    fb.emitEnd(sidYi, '总结：共识是 X，分歧是 Y。@甲 你怎么看？', 'completed', 303);
+    await settleDispatch(svc, 'p');
+    assert.equal(fb.calls.start.length + fb.calls.continue.length, 3, '收口后 @ 不再触发任何新回合');
+
+    const view = svc.listView('p');
+    const speakers = view.items.filter((i) => i.kind === 'seat').map((i) => i.authorName);
+    assert.deepEqual(speakers, ['甲', '乙', '乙'], '收口回合由最后发言者乙收口');
+    assert.equal(view.items.some((i) => i.kind === 'event'), false, '没有幻觉 @ 事件噪音（收口里 @甲 不触发也不报错）');
+    svc.dispose();
+  } finally { db.close(); }
+});
+
+test('同席位自动出场最多 2 次护栏能终止互相 @ 循环', async () => {
+  const db = openIndex(':memory:');
+  try {
+    setupProject(db, 'p', ['甲', '乙']);
+    const fb = fakeBridge();
+    const svc = newSvc(db, fb);
+    svc.updateMember('p', '甲', { displayNameOverride: '甲' });
+    svc.updateMember('p', '乙', { displayNameOverride: '乙' });
+    const st0 = svc.updateSettings('p', { maxHops: 12, adminSeatId: '甲' });
+    assert.equal(st0.ok, true, st0.reason);
+
+    await svc.postMessage('p', { body: '开始互 @', seat_ids: ['甲'] });
+    await settleDispatch(svc, 'p');
+    let seq = 1;
+    // 按当前在跑的席位轮流回复「@对方」，直到不再派新回合
+    for (let step = 0; step < 15; step++) {
+      const view = svc.listView('p');
+      const pending = view.items.find((i) => i.kind === 'pending');
+      if (!pending) break;
+      const sid = getGroupMember(db, 'p', pending.seatId).sessionId;
+      const other = pending.seatId === '甲' ? '乙' : '甲';
+      fb.emitEnd(sid, `回应一下，@${other}`, 'completed', 500 + (++seq));
+      await settleDispatch(svc, 'p');
+    }
+    const view = svc.listView('p');
+    assert.equal(view.items.some((i) => i.kind === 'pending'), false, '循环被次数护栏终止、没有卡死在 pending');
+    assert.ok(view.items.filter((i) => i.kind === 'seat').length <= 5, `总发言数有界，实际 ${view.items.filter((i) => i.kind === 'seat').length}`);
+    svc.dispose();
+  } finally { db.close(); }
+});
+
+test('[PASS] 落 pass 灰字、不进他人上下文、不触发 @ 接力；未知 @ 落提示 event', async () => {
+  const db = openIndex(':memory:');
+  try {
+    setupProject(db, 'p', ['owner', 'b']);
+    const fb = fakeBridge();
+    const svc = newSvc(db, fb);
+    await svc.postMessage('p', { body: '说说', seat_ids: ['owner'] });
+    await settleDispatch(svc, 'p');
+    const ownerSid = fb.calls.start[0].childId;
+    fb.emitEnd(ownerSid, '[PASS]', 'completed', 601);
+    await settleDispatch(svc, 'p');
+
+    let view = svc.listView('p');
+    assert.ok(view.items.some((i) => i.kind === 'pass' && i.text.endsWith('没有补充')));
+
+    await svc.postMessage('p', { body: '再问乙 @不存在的人', seat_ids: ['b'] });
+    await settleDispatch(svc, 'p');
+    const bPrompt = fb.calls.start[1].text;
+    assert.doesNotMatch(bPrompt, /（#2）/, 'pass 行的 #seq 不进入他人上下文快照');
+    assert.doesNotMatch(bPrompt, /\[用户\][^\n]*\[PASS\]/, '没有 pass 正文被当发言注入');
+
+    const bSid = fb.calls.start[1].childId;
+    fb.emitEnd(bSid, '我觉得还行。@幻觉名字 你也说说', 'completed', 602);
+    await settleDispatch(svc, 'p');
+    view = svc.listView('p');
+    assert.ok(view.items.some((i) => i.kind === 'event' && i.text.includes('幻觉名字') && i.text.includes('没匹配')), '未命中 @ 给可见提示不静默丢');
+    assert.equal(view.items.filter((i) => i.kind === 'seat').length, 1, '幻觉 @ 没有触发新发言');
+    svc.dispose();
+  } finally { db.close(); }
+});
+
+test('用户插话：不打断当前说话者、作废旧自动队列；当前轮说完后先跑用户新队列', async () => {
+  const db = openIndex(':memory:');
+  try {
+    setupProject(db, 'p', ['owner', 'b']);
+    const fb = fakeBridge();
+    const svc = newSvc(db, fb);
+    await svc.postMessage('p', { body: '先叫 owner', seat_ids: ['owner'] });
+    await settleDispatch(svc, 'p');
+    const ownerSid = fb.calls.start[0].childId;
+    // owner 说完并 @b（b 入队），在 b 还没开始或 owner 正在说时测试插话：
+    // 先在 owner 仍在跑时插话点名 b：
+    await svc.postMessage('p', { body: '插一句，直接让 b 说', seat_ids: ['b'] });
+    assert.equal(fb.calls.interrupt.length, 0, '插话不中断正在说话的人');
+    fb.emitEnd(ownerSid, 'owner 把话说话完', 'completed', 701);
+    await settleDispatch(svc, 'p');
+
+    // 之后应跑 b（用户插话指定），prompt 里包含 owner 刚说完的话
+    assert.equal(fb.calls.start.length, 2);
+    assert.match(fb.calls.start[1].text, /owner 把话说话完/);
+    assert.match(fb.calls.start[1].text, /插一句/);
+    svc.dispose();
+  } finally { db.close(); }
+});
+
+test('停止：interrupt 在途会话、清占位、迟到 aborted 不写正文；错误 turn/end 写灰字提示且不泄密', async () => {
+  const db = openIndex(':memory:');
+  try {
+    setupProject(db, 'p', ['owner']);
+    const fb = fakeBridge();
+    const svc = newSvc(db, fb);
+    await svc.postMessage('p', { body: '开始', seat_ids: ['owner'] });
+    await settleDispatch(svc, 'p');
+    const sid = fb.calls.start[0].childId;
+
+    const st = svc.stop('p');
+    assert.equal(st.interrupted, 1);
+    assert.deepEqual(fb.calls.interrupt, [sid]);
+    assert.equal(svc.listView('p').items.some((i) => i.kind === 'pending'), false);
+
+    fb.emitEnd(sid, '半句被掐断的话', 'aborted', 801);
+    assert.equal(svc.listView('p').items.some((i) => i.body === '半句被掐断的话'), false);
+
+    // 重新发起一轮然后模拟 429 错误终止
+    await svc.postMessage('p', { body: '再试一次', seat_ids: ['owner'] });
+    await settleDispatch(svc, 'p');
+    fb.emitEnd(sid, '', 'error', 802, { httpStatus: 429, errorCode: 'RATE_LIMIT' });
+    const view = svc.listView('p');
+    assert.equal(view.items.some((i) => i.kind === 'seat' && i.body.includes('rate') === false && i.body === ''), false);
+    assert.ok(view.items.some((i) => i.kind === 'event' && i.text.includes('429') && i.text.includes('没说成')));
+    svc.dispose();
+  } finally { db.close(); }
+});
+
+test('模型覆盖 modelOverride：续聊前 selectModel 一次后缓存，人设跟随新模型切换', async () => {
+  const db = openIndex(':memory:');
+  try {
+    setupProject(db, 'p', ['owner']);
+    const fb = fakeBridge();
+    const svc = newSvc(db, fb, { modelForSeat: () => ({ provider: 'prov', model: 'gpt-5' }) });
+    // 首次用覆盖模型 deepseek → 新建会话带 agentOptions model=deepseek，人设大肥鱼
+    svc.updateMember('p', 'owner', { modelOverride: { provider: 'prov', model: 'deepseek-v4' } });
+    assert.equal(svc.listView('p').members[0].displayName, '大肥鱼');
+
+    await svc.postMessage('p', { body: '你好', seat_ids: ['owner'] });
+    await settleDispatch(svc, 'p');
+    const sid = fb.calls.start[0].childId;
+    assert.equal(fb.calls.start[0].model.model, 'deepseek-v4');
+    fb.emitEnd(sid, '我在', 'completed', 901, { model: { provider: 'prov', model: 'deepseek-v4' } });
+    await settleDispatch(svc, 'p');
+    assert.equal(svc.listView('p').items.find((i) => i.kind === 'seat').displayName, undefined, 'item 字段名为 authorName');
+    assert.equal(svc.listView('p').items.find((i) => i.kind === 'seat').authorName, '大肥鱼');
+
+    // 切换覆盖模型到 GPT → 人设变龙娘，续聊前先 selectModel 一次，再下轮不再重复 selectModel
+    svc.updateMember('p', 'owner', { modelOverride: { provider: 'prov', model: 'gpt-5' } });
+    assert.equal(svc.listView('p').members[0].displayName, '龙娘');
+    await svc.postMessage('p', { body: '换模型顶班', seat_ids: ['owner'] });
+    await settleDispatch(svc, 'p');
+    assert.equal(fb.calls.selectModel.length, 1);
+    fb.emitEnd(sid, '顶班就位', 'completed', 902, { model: { provider: 'prov', model: 'gpt-5' } });
+    await settleDispatch(svc, 'p');
+    assert.equal(svc.listView('p').items.filter((i) => i.kind === 'seat').at(-1).authorName, '龙娘');
+
+    await svc.postMessage('p', { body: '再聊一句', seat_ids: ['owner'] });
+    await settleDispatch(svc, 'p');
+    assert.equal(fb.calls.selectModel.length, 1, '同一模型覆盖不重复 selectModel');
+    svc.dispose();
+  } finally { db.close(); }
+});
+
+test('插件重载恢复：新实例内存为空也能按 DB session_id 认出在途子会话并落正文；简报重启重发一次', async () => {
+  const db = openIndex(':memory:');
+  try {
+    setupProject(db, 'p', ['owner']);
+    const fb1 = fakeBridge();
+    const svc1 = newSvc(db, fb1);
+    await svc1.postMessage('p', { body: '第一句', seat_ids: ['owner'] });
+    await settleDispatch(svc1, 'p');
+    const sid = fb1.calls.start[0].childId;
+    fb1.emitEnd(sid, '第一句答复', 'completed', 1001);
+    await settleDispatch(svc1, 'p');
+    svc1.dispose(); // 模拟插件卸载
+
+    // 新 bridge 实例模拟重载后宿主重新订阅
+    const fb2 = fakeBridge();
+    const svc2 = newSvc(db, fb2);
+    await svc2.postMessage('p', { body: '重载后第二句', seat_ids: ['owner'] });
+    await settleDispatch(svc2, 'p');
+    assert.equal(fb2.calls.start.length, 0);
+    assert.equal(fb2.calls.continue.length, 1, '重载后仍按持久 session_id 续聊原会话');
+    assert.match(fb2.calls.continue[0].text, /群聊规矩/, '内存 stamp 清空后重发简报对齐规则');
+    assert.equal(fb2.handlers().isManagedSession(sid), true);
+
+    fb2.emitEnd(sid, '第二句答复', 'completed', 1002);
+    assert.equal(svc2.listView('p').items.filter((i) => i.kind === 'seat').length, 2);
+    svc2.dispose();
+  } finally { db.close(); }
+});
+
+test('同一 eventSeq 的 turn/end 重放：不双写消息也不重复触发 @ 接力', async () => {
+  const db = openIndex(':memory:');
+  try {
+    setupProject(db, 'p', ['owner', 'b']);
+    const fb = fakeBridge();
+    const svc = newSvc(db, fb);
+    await svc.postMessage('p', { body: '开聊', seat_ids: ['owner'] });
+    await settleDispatch(svc, 'p');
+    const ownerSid = fb.calls.start[0].childId;
+
+    fb.emitEnd(ownerSid, '观点。@b 你也看看（用 seat 别名）', 'completed', 4242);
+    await settleDispatch(svc, 'p');
+    // 再重放一次完全相同的 turn/end（同 sessionId、同 eventSeq）
+    fb.emitEnd(ownerSid, '观点。@b 你也看看（用 seat 别名）', 'completed', 4242);
+    await settleDispatch(svc, 'p');
+
+    const view = svc.listView('p');
+    assert.equal(view.items.filter((i) => i.kind === 'seat').length, 1, '同一 eventSeq 重放只落一条成员消息');
+    assert.equal(view.items.filter((i) => i.kind === 'pending').length, 1, '@b 接力只排队了一次，没有因重放变两条');
+
+    // 让在跑的 b 说完把队列彻底排空：b 只能再说这一次，后面不能再冒出被重放塞进队列的多余回合
+    const callsBeforeDrain = fb.calls.start.length + fb.calls.continue.length;
+    fb.emitEnd(getGroupMember(db, 'p', 'b').sessionId, 'b 说完了', 'completed', 4243);
+    await settleDispatch(svc, 'p');
+    assert.equal(svc.listView('p').items.filter((i) => i.kind === 'pending').length, 0, '排空后没有残留队列回合');
+    assert.equal(fb.calls.start.length + fb.calls.continue.length, callsBeforeDrain, '只有 b 的一次回合启动，无重放产生的额外启动');
+    assert.equal(svc.listView('p').items.filter((i) => i.kind === 'seat').length, 2);
+    svc.dispose();
+  } finally { db.close(); }
+});
+
+test('成员正文里 @自己 不会唤起自己再跑一轮', async () => {
+  const db = openIndex(':memory:');
+  try {
+    setupProject(db, 'p', ['owner', 'b']);
+    const fb = fakeBridge();
+    const svc = newSvc(db, fb);
+    await svc.postMessage('p', { body: '自检', seat_ids: ['owner'] });
+    await settleDispatch(svc, 'p');
+    const ownerSid = fb.calls.start[0].childId;
+    // owner 显示名为大肥鱼，正文写 @大肥鱼 与 @owner（两种自己的别名）
+    fb.emitEnd(ownerSid, '我自己的补充 @大肥鱼 和 @owner', 'completed', 4301);
+    await settleDispatch(svc, 'p');
+    const view = svc.listView('p');
+    assert.equal(view.items.some((i) => i.kind === 'pending'), false, '自 @ 不进入接力队列');
+    assert.equal(view.items.filter((i) => i.kind === 'seat').length, 1);
+    svc.dispose();
+  } finally { db.close(); }
+});
+
+test('暂停参与（enabled=false）的成员不被 AI @ 接力拉起，但用户显式点名仍可叫', async () => {
+  const db = openIndex(':memory:');
+  try {
+    setupProject(db, 'p', ['owner', 'b']);
+    const fb = fakeBridge();
+    const svc = newSvc(db, fb);
+    assert.equal(svc.updateMember('p', 'b', { enabled: false }).ok, true);
+
+    await svc.postMessage('p', { body: '叫 owner', seat_ids: ['owner'] });
+    await settleDispatch(svc, 'p');
+    const ownerSid = fb.calls.start[0].childId;
+    const bDisplay = svc.listView('p').members.find((m) => m.seatId === 'b').displayName;
+    fb.emitEnd(ownerSid, `建议让 @${bDisplay} 说说`, 'completed', 4401);
+    await settleDispatch(svc, 'p');
+    assert.equal(svc.listView('p').items.some((i) => i.kind === 'pending'), false, 'AI 接力不拉起暂停成员');
+    assert.equal(svc.listView('p').items.filter((i) => i.kind === 'seat').length, 1);
+
+    // 用户显式点名 b 仍能叫（enabled 只约束 AI 自动接力）
+    await svc.postMessage('p', { body: '我明确叫 b 说', seat_ids: ['b'] });
+    await settleDispatch(svc, 'p');
+    assert.ok(svc.listView('p').items.some((i) => i.kind === 'pending' && i.seatId === 'b'), '用户显式点名可叫暂停成员');
+    svc.dispose();
+  } finally { db.close(); }
+});
+
+test('用户一次显式点名超过 maxHops 的人数仍全部叫到（maxHops 只限 AI 自动接力跳数）', async () => {
+  const db = openIndex(':memory:');
+  try {
+    setupProject(db, 'p', ['s1', 's2', 's3', 's4', 's5']);
+    const fb = fakeBridge();
+    const svc = newSvc(db, fb);
+    assert.equal(svc.updateSettings('p', { maxHops: 2 }).ok, true);
+
+    await svc.postMessage('p', { body: '五位都来说说', seat_ids: ['s1', 's2', 's3', 's4', 's5'] });
+    await settleDispatch(svc, 'p');
+    // 依次让当前在跑的席位回一句（不 @ 任何人，纯显式首轮串行）
+    for (let i = 0; i < 6; i++) {
+      const pending = svc.listView('p').items.find((it) => it.kind === 'pending');
+      if (!pending) break;
+      fb.emitEnd(getGroupMember(db, 'p', pending.seatId).sessionId, `${pending.seatId} 发言`, 'completed', 5000 + i);
+      await settleDispatch(svc, 'p');
+    }
+    const speakers = svc.listView('p').items.filter((i) => i.kind === 'seat').map((i) => i.seatId);
+    assert.deepEqual(speakers, ['s1', 's2', 's3', 's4', 's5'], '5 个显式点名的席位全部发言，不被 maxHops=2 截断');
+    assert.equal(svc.listView('p').items.some((i) => i.kind === 'event'), false, '没有误触到顶收口事件');
+    svc.dispose();
+  } finally { db.close(); }
+});

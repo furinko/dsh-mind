@@ -9,6 +9,7 @@
  */
 import { DatabaseSync } from 'node:sqlite';
 import { DDL_DISCUSSION, DDL_DISCUSSION_V15 } from './discussion-store.js';
+import { ensureRoomTables } from './room-store.js';
 
 /**
  * 当前 schema 版本。**合并后重排过梯子**：
@@ -19,11 +20,13 @@ import { DDL_DISCUSSION, DDL_DISCUSSION_V15 } from './discussion-store.js';
  * - 24 检索分词修订：中文 bigram、拉丁词/标识符整词；重算 search_text 并重建 FTS
  * - 25 文档旧版本、席位级技能覆盖
  * - 26 Work Plan 路由账本：计划 / 切片 / 路由事件（Lead 工作路由与动态升级）
+ * - 27 归档候选 title / excerpt 两列
+ * - 28 群聊房间设置与群成员表；讨论时间线补 author_name / meta
  *
  * 讨论时间线的 v16 库可能已有讨论表却没有 embedding 列。
  * 若把 embedding 迁移留在 v15，这类库会跳过它，缺失两列。
  */
-export const SCHEMA_VERSION = 27;
+export const SCHEMA_VERSION = 28;
 
 /**
  * 文档层（v19）：长文知识，与 `b_items` 分开存。
@@ -288,6 +291,7 @@ function ensureExtraTables(db) {
   db.exec(DDL_WORK_ROUTE_EVENTS);
   db.exec(DDL_REPLAY_PENDING);
   db.exec(DDL_COMMISSIONS);
+  ensureRoomTables(db);
 }
 
 /** scope 的种类。`org` 全局；`project` 项目内；`seat` 席位私有；`post` 岗位级（跨项目）。 */
@@ -647,6 +651,8 @@ const ALL_TABLES = [
   // v26：Work Plan 路由账本（计划 / 切片 / 路由事件）
   'b_work_plans', 'b_work_slices', 'b_work_route_events',
   'b_commissions', 'b_commission_jobs',
+  // v28：群聊房间设置与群成员
+  'b_group_members', 'b_group_rooms',
 ];
 
 /**
@@ -869,6 +875,7 @@ export const REQUIRED_SCHEMA_OBJECTS = [
   'table:b_doc_revisions', 'table:b_seat_skill_overrides',
   // v26 Work Plan 路由账本
   'table:b_work_plans', 'table:b_work_slices', 'table:b_work_route_events',
+  'table:b_group_members', 'table:b_group_rooms',
   // 索引（`b_items_live` 被 `catalog()` 的 INDEXED BY 点名，缺了必炸）
   'index:b_items_scope', 'index:b_items_live', 'index:b_items_pinned', 'index:b_items_cold',
   'index:b_edges_to', 'index:b_intents_state', 'index:b_intents_project',
@@ -881,6 +888,7 @@ export const REQUIRED_SCHEMA_OBJECTS = [
   'index:b_doc_revisions_doc', 'index:b_seat_skill_overrides_seat',
   'index:b_work_plans_updated', 'index:b_work_plans_status',
   'index:b_work_slices_plan', 'index:b_work_route_events_plan',
+  'index:b_group_members_session',
   // 触发器：FTS 同步靠它们；缺了不报错，但检索会静默停在旧内容
   'trigger:b_items_ai', 'trigger:b_items_ad', 'trigger:b_items_au',
   'trigger:b_docs_ai', 'trigger:b_docs_ad', 'trigger:b_docs_au',
@@ -1026,6 +1034,10 @@ function ensureSchema(db) {
     migrateFrom26(db);                 // v27：归档候选 title/excerpt（幂等补列）
     current = 27;
   }
+  if (current === 27) {
+    migrateFrom27(db);                 // v28：群聊两表与讨论 author_name/meta（幂等）
+    current = 28;
+  }
   if (current === SCHEMA_VERSION) {
     // 版本号**只在梯子走完之后写一次**，各级迁移自己不写：
     // 否则中途抛错会留下"版本已涨、结构没迁"的库，下一次启动直接跳过那一级。
@@ -1097,9 +1109,22 @@ function migrateFrom26(db) {
   if (!cols.has('excerpt')) db.exec('ALTER TABLE b_doc_candidates ADD COLUMN excerpt TEXT');
 }
 
+/** v28：讨论行补 author_name/meta，并建群聊房间与群成员两张表（幂等）。 */
+function migrateFrom27(db) {
+  const hasTable = Boolean(db.prepare(
+    "SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'b_project_discussion'",
+  ).get());
+  if (hasTable) {
+    const cols = new Set(db.prepare('PRAGMA table_info(b_project_discussion)').all().map((r) => r.name));
+    if (!cols.has('author_name')) db.exec('ALTER TABLE b_project_discussion ADD COLUMN author_name TEXT');
+    if (!cols.has('meta')) db.exec('ALTER TABLE b_project_discussion ADD COLUMN meta TEXT');
+  }
+  ensureRoomTables(db);
+}
+
 /**
  * 幂等补齐讨论时间线表与索引（只补这一张，见 ensureSchema 的版本线说明）。
- * 已有表缺 attempt 列（v15 形状）时先补列、去掉旧唯一索引，再建当前 DDL。
+ * 已有表缺 attempt（v15 形状）或 author_name/meta（v28 之前）列时先补列、去掉旧唯一索引，再建当前 DDL。
  */
 function ensureDiscussionSchema(db) {
   const hasTable = Boolean(db.prepare(
@@ -1109,10 +1134,12 @@ function ensureDiscussionSchema(db) {
   if (hasTable) {
     const cols = db.prepare('PRAGMA table_info(b_project_discussion)').all().map((r) => r.name);
     const hasAttempt = cols.includes('attempt');
+    const hasAuthorName = cols.includes('author_name');
+    const hasMeta = cols.includes('meta');
     const hasIndex = Boolean(db.prepare(
       "SELECT 1 AS x FROM sqlite_master WHERE type = 'index' AND name = 'b_project_discussion_intent_attempt'",
     ).get());
-    if (hasAttempt && hasIndex) needsWrite = false;
+    if (hasAttempt && hasAuthorName && hasMeta && hasIndex) needsWrite = false;
   }
   if (!needsWrite) return;
   db.exec('BEGIN IMMEDIATE');
@@ -1120,6 +1147,8 @@ function ensureDiscussionSchema(db) {
     if (hasTable) {
       const cols = db.prepare('PRAGMA table_info(b_project_discussion)').all().map((r) => r.name);
       if (!cols.includes('attempt')) db.exec('ALTER TABLE b_project_discussion ADD COLUMN attempt INTEGER');
+      if (!cols.includes('author_name')) db.exec('ALTER TABLE b_project_discussion ADD COLUMN author_name TEXT');
+      if (!cols.includes('meta')) db.exec('ALTER TABLE b_project_discussion ADD COLUMN meta TEXT');
       db.exec('DROP INDEX IF EXISTS b_project_discussion_intent_kind');
     }
     db.exec(DDL_DISCUSSION);

@@ -28,6 +28,8 @@ import { createTempDir } from './helpers/temp-dir.js';
 function fakeHost(extraServices = {}) {
   const tools = new Map();
   const handlers = new Map();
+  const listenerLists = new Map();
+  const onDisposers = [];
   const effects = [];
   const logs = [];
   const sections = [];
@@ -39,6 +41,9 @@ function fakeHost(extraServices = {}) {
       },
     },
     ...extraServices,
+  };
+  const emitAll = (ev, ...args) => {
+    for (const fn of [...(listenerLists.get(ev) ?? [])]) fn(...args);
   };
   const ctx = {
     profileDir: '.',
@@ -57,12 +62,35 @@ function fakeHost(extraServices = {}) {
     },
     on(ev, fn) {
       handlers.set(ev, fn);
-      return () => handlers.delete(ev);
+      if (!listenerLists.has(ev)) listenerLists.set(ev, []);
+      const list = listenerLists.get(ev);
+      list.push(fn);
+      let active = true;
+      const dispose = () => {
+        if (!active) return;
+        active = false;
+        const idx = list.indexOf(fn);
+        if (idx !== -1) list.splice(idx, 1);
+        if (handlers.get(ev) === fn) {
+          if (list.length) handlers.set(ev, list[list.length - 1]);
+          else handlers.delete(ev);
+        }
+      };
+      onDisposers.push(dispose);
+      return dispose;
     },
     effect(fn) { effects.push(fn()); return fn; },
     logger: { info: (m) => logs.push(m), warn: (m) => logs.push(m) },
   };
-  return { ctx, tools, handlers, effects, logs, sections, services };
+  const unload = async () => {
+    for (const dispose of [...effects].reverse()) {
+      try { await dispose?.(); } catch { /* 忽略重复清理 */ }
+    }
+    for (const dispose of onDisposers.splice(0)) {
+      try { dispose(); } catch { /* 忽略重复清理 */ }
+    }
+  };
+  return { ctx, tools, handlers, listenerLists, emitAll, unload, effects, logs, sections, services };
 }
 
 const bootedHosts = [];
@@ -264,15 +292,31 @@ test('生产入口：apply 同步执行看板注册，并把 disposer 交给 eff
   assert.deepEqual(disposed.sort(), ['/mind-board/action', '/mind-board/snapshot'], '两条路由各自的 disposer 都已交给 effect 并在卸载时调用');
 });
 
-test('生产入口：discussion 工具与 mind-discussion 命令共用操作，且不新增无鉴权写路由', async t => {
+test('生产入口：discussion 工具与 mind-discussion 命令共用房间操作，且不新增无鉴权写路由', async t => {
   const commands = [];
   const routes = [];
-  const postsDir = mkPostsDir([{ id: 'plugin-eng' }]);
+  const postsDir = mkPostsDir([{ id: 'plugin-eng', skills: [] }]);
+  const rootAgent = { ...ROOT_LEAD.agent, status: 'idle', inbox: { remove() { return true; }, clear() {} } };
+  const startCalls = [];
+  const subagents = {
+    startActivation(spec) {
+      startCalls.push(spec);
+      return { childId: spec.childId, result: new Promise(() => {}) };
+    },
+    async prompt() { return { messageId: 'm-1' }; },
+    selectModel() {}, interrupt() {},
+  };
   const h = boot({ postsDir, services: {
-    skills: { get: async () => undefined },
+    skills: { get: async () => undefined, snapshot: async () => ({ complete: true, skills: [] }) },
+    agents: { get: (id) => (id === rootAgent.session.id ? rootAgent : undefined), list: () => [rootAgent] },
+    subagents,
+    tools: { setRoot() {}, get: () => ({ name: 'skill' }), checkGuards: () => undefined },
     commands: { register(def) { commands.push(def); return () => {}; } },
     webServer: { register(route) { routes.push(route); return () => {}; } },
   } });
+  t.after(async () => {
+    for (const dispose of [...(h.effects ?? [])].reverse()) { try { await dispose?.(); } catch { /* 忽略重复清理 */ } }
+  });
   assert.equal(commands.length, 2, 'apply 返回前必须同步注册 Host 命令：讨论 + 看板写操作');
   assert.deepEqual(commands.map((c) => c.name), ['mind-discussion', 'mind-board']);
   const discussionCommand = commands.find((c) => c.name === 'mind-discussion');
@@ -283,8 +327,9 @@ test('生产入口：discussion 工具与 mind-discussion 命令共用操作，�
   // 上面的非法项目必须失败；用 org 的真实生产入口建出席位与项目后再发。
   await h.tools.get('org').execute({ action: 'open', seat_id: 'owner', post_id: 'plugin-eng', project_id: 'p' }, ROOT_LEAD);
   await h.tools.get('org').execute({ action: 'project_open', project_id: 'p', goal: '验证共享讨论操作', owner_seat_id: 'owner' }, ROOT_LEAD);
-  const posted = await discussion.execute({ action: 'post', project_id: 'p', body: '工具发来的讨论' }, ROOT_LEAD);
+  const posted = await discussion.execute({ action: 'post', project_id: 'p', body: '工具发来的讨论', silent: true }, ROOT_LEAD);
   assert.equal(posted.ok, true, posted.reason);
+  assert.equal(posted.entry.kind, 'message');
 
   const invoke = async (input, agent = ROOT_LEAD.agent) => {
     const result = await discussionCommand.handler({
@@ -292,44 +337,81 @@ test('生产入口：discussion 工具与 mind-discussion 命令共用操作，�
     });
     return { kind: result.kind, value: JSON.parse(result.text) };
   };
-  const fromCommand = await invoke({ action: 'post', project_id: 'p', body: 'GUI 命令发来的讨论', client_id: 'gui-1' });
+  const fromCommand = await invoke({ action: 'post', project_id: 'p', body: 'GUI 命令发来的讨论', client_id: 'gui-1', silent: true });
   assert.equal(fromCommand.kind, 'success');
   assert.equal(fromCommand.value.entry.seq, 2);
-  const listed = await discussion.execute({ action: 'list', project_id: 'p', after: 0 }, ROOT_LEAD);
+  const replayCommand = await invoke({ action: 'post', project_id: 'p', body: 'GUI 命令发来的讨论', client_id: 'gui-1', silent: true });
+  assert.equal(replayCommand.value.created, false, '命令与工具共用同一幂等存储');
+
+  const listed = await discussion.execute({ action: 'list', project_id: 'p' }, ROOT_LEAD);
   assert.deepEqual(listed.entries.map((e) => e.body), ['工具发来的讨论', 'GUI 命令发来的讨论']);
-  const incremental = await invoke({ action: 'list', project_id: 'p', after: 1 });
-  assert.deepEqual(incremental.value.entries.map((e) => e.seq), [2]);
+  assert.deepEqual(listed.entries, listed.items);
+  const fromCmdList = await invoke({ action: 'list', project_id: 'p' });
+  assert.equal(fromCmdList.kind, 'success');
+  assert.deepEqual(fromCmdList.value.entries, listed.entries, '工具 list 与命令 list 返回同一房间视图');
+
+  // 经命令 reply 请 owner 接话 → startActivation 创建子会话 → 假 turn/end 自动落成员 message 行。
+  const reply = await invoke({ action: 'reply', project_id: 'p', seq: 1, seat_id: 'owner' });
+  assert.equal(reply.kind, 'success', reply.value.reason);
+  assert.equal(reply.value.ok, true, reply.value.reason);
+  assert.equal(startCalls.length, 1);
+  const childId = startCalls[0].childId;
+  const childSession = { id: childId, header: { id: childId, origin: 'subagent' } };
+  h.emitAll('session/event', childSession, { seq: 10, type: 'turn/start', data: {} });
+  h.emitAll('session/event', childSession, {
+    seq: 11, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '成员在群里的回复' }] } },
+  });
+  h.emitAll('session/event', childSession, { seq: 12, type: 'turn/end', data: { reason: { kind: 'completed' } } });
+  for (let i = 0; i < 3; i++) await new Promise((r) => setImmediate(r));
+
+  const afterReply = await discussion.execute({ action: 'list', project_id: 'p' }, ROOT_LEAD);
+  const seatItems = afterReply.items.filter((i) => i.kind === 'seat');
+  assert.deepEqual(seatItems.map((i) => [i.body, i.inReplyToSeq]), [['成员在群里的回复', 1]]);
 
   const child = { session: { id: 'child', header: { origin: 'subagent' } } };
   assert.equal((await discussion.execute({ action: 'post', project_id: 'p', body: '越权' }, { agent: child })).ok, false);
   assert.equal((await invoke({ action: 'post', project_id: 'p', body: '越权' }, child)).value.ok, false);
   assert.deepEqual(routes.map((r) => [r.kind, r.path]), [
     ['exact', '/mind-board/snapshot'], ['exact', '/mind-board/action'],
-  ], '讨论写入仍走认证命令；看板动作走 auth:required 的 webServer 路由');
+  ], '讨论写入仍走认证命令与房间服务；看板动作走 auth:required 的 webServer 路由');
 });
 
-test('生产入口：讨论读写走认证 /mind-board/action（经 apply 接线，不写 slash 命令日志），子代理异常 turn/end 落真实错误码', async (t) => {
+test('生产入口：讨论读写走认证 /mind-board/action（经 apply 走生产 roomService 与 subagents，不走 tools.execute）', async (t) => {
   const dir = createTempDir('mind-board-disc-http-');
   const dbFile = join(dir, 'mind.db');
   const routes = [];
-  const postsDir = mkPostsDir([{ id: 'plugin-eng' }]);
-  const rootAgent = { session: { id: 'root-live-http', header: { cwd: dir } } };
+  const postsDir = mkPostsDir([{ id: 'plugin-eng', skills: [] }]);
+  const rootAgent = { id: 'root-live-http', session: { id: 'root-live-http', header: { cwd: dir } }, status: 'idle' };
   const toolBatches = [];
+  const startCalls = [];
+  const promptCalls = [];
   const toolsService = {
     setRoot() {},
+    get: () => ({ name: 'skill' }),
+    checkGuards: () => undefined,
     async execute(batch) {
       toolBatches.push(batch);
       return { results: batch.calls.map((c) => ({ callId: c.id, result: { isError: false, value: { kind: 'activation', name: 'a-1' } } })) };
     },
   };
+  const subagents = {
+    startActivation(spec) {
+      startCalls.push(spec);
+      return { childId: spec.childId, result: new Promise(() => {}) };
+    },
+    async prompt(payload, signal) { promptCalls.push({ payload, signal }); return { messageId: 'pm-1' }; },
+    selectModel() {}, interrupt() {},
+  };
+  let commandCalls = 0;
   const h = boot({
     db: dbFile,
     postsDir,
     services: {
-      skills: { get: async () => undefined },
-      commands: { register() { return () => {}; } },
+      skills: { get: async () => undefined, snapshot: async () => ({ complete: true, skills: [] }) },
+      commands: { register() { return () => {}; }, execute() { commandCalls += 1; } },
       webServer: { register(route) { routes.push(route); return () => {}; } },
       agents: { get: (id) => (id === rootAgent.session.id ? rootAgent : undefined), list: () => [rootAgent] },
+      subagents,
       tools: toolsService,
     },
   });
@@ -351,33 +433,55 @@ test('生产入口：讨论读写走认证 /mind-board/action（经 apply 接线
     return JSON.parse(out.body);
   };
 
-  const posted = await callHttp({ action: 'discussion_post', session_id: rootAgent.session.id, project_id: 'p-http', body: 'HTTP 发言' });
+  const posted = await callHttp({
+    action: 'discussion_post', session_id: rootAgent.session.id, project_id: 'p-http', body: 'HTTP 发言', seat_ids: ['dev-http'],
+  });
   assert.equal(posted.ok, true, posted.reason);
+  assert.equal(posted.entry.kind, 'message');
   assert.equal(posted.entry.actorSessionId, rootAgent.session.id);
+  assert.equal(posted.entry.authorName, '你');
+  for (let i = 0; i < 3; i++) await new Promise((r) => setImmediate(r));
+  assert.equal(startCalls.length, 1, 'discussion_post 点名席位走 subagents.startActivation');
+  assert.equal(startCalls[0].parent, rootAgent, 'startActivation 的 parent 是 mock 在线根 Agent 对象');
+  assert.equal(startCalls[0].delivery, 'caller');
+  assert.equal(startCalls[0].toolStep, undefined, '群聊启动不伪造 toolStep');
+  const devChildId = startCalls[0].childId;
+
+  // 成员回合结束：后端监听 session/event 自动写 message 行。
+  const devSession = { header: { id: devChildId, origin: 'subagent' }, id: devChildId, snapshotEvents: () => [] };
+  h.emitAll('session/event', devSession, { seq: 100, type: 'turn/start', data: {} });
+  h.emitAll('session/event', devSession, {
+    seq: 101, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'dev-http 在群里的回答' }] } },
+  });
+  h.emitAll('session/event', devSession, { seq: 102, type: 'turn/end', data: { reason: { kind: 'completed' } } });
+  for (let i = 0; i < 3; i++) await new Promise((r) => setImmediate(r));
+
+  // 再 reply：dev-http 已有会话走 prompt 续聊；owner 首次走 startActivation。
   const replied = await callHttp({
     action: 'discussion_reply', session_id: rootAgent.session.id, project_id: 'p-http', seq: posted.entry.seq, seat_ids: ['dev-http'],
   });
   assert.equal(replied.ok, true, replied.reason);
-  assert.equal(toolBatches.length, 1, '经 HTTP 路由 discussion_reply 走生产 invokeSubagent 派发');
-  assert.equal(toolBatches[0].agent, rootAgent, '派给 subagent 工具的 agent 必须是宿主在线根 Agent 对象');
+  for (let i = 0; i < 3; i++) await new Promise((r) => setImmediate(r));
+  assert.equal(promptCalls.length, 1, '已有会话的 discussion_reply 走 subagents.prompt 续聊');
+  assert.equal(promptCalls[0].payload.childSessionId, devChildId);
+  assert.equal(promptCalls[0].payload.delivery, 'queue');
+  assert.equal(toolBatches.length, 0, '整个群聊流程 tools.execute 0 次（不走 subagent 工具）');
+  assert.equal(commandCalls, 0, '不写 slash 命令通道');
 
   const side = new DatabaseSync(dbFile);
   try {
-    // 子代理绑定会话后，模拟运行期模型 429 额度错误 turn/end（未交卷）
-    const taskId = replied.results[0].intentId;
-    side.prepare("UPDATE b_intents SET child_session_id = 'child-err-1' WHERE id = ?").run(taskId);
-    const emit = h.handlers.get('session/event');
-    emit({ header: { id: 'child-err-1', origin: 'subagent' }, id: 'child-err-1' }, {
-      seq: 1, type: 'turn/end', data: { reason: { kind: 'error', error: { code: 'RATE_LIMIT', status: 429, message: 'raw secret body should not persist' } } },
-    });
-    const errRow = side.prepare('SELECT last_error, state FROM b_intents WHERE id = ?').get(taskId);
-    assert.equal(errRow.state, 'delegated', '运行期错误不伪造状态迁移');
-    assert.match(errRow.last_error, /429/);
-    assert.doesNotMatch(errRow.last_error, /raw secret body/);
-    const listed = await callHttp({ action: 'discussion_list', session_id: rootAgent.session.id, project_id: 'p-http' });
-    const dEntry = listed.entries.find((e) => e.kind === 'dispatch');
-    assert.match(dEntry.intentLastError ?? '', /429/);
+    const memberRow = side.prepare('SELECT session_id FROM b_group_members WHERE project_id = ? AND seat_id = ?').get('p-http', 'dev-http');
+    assert.equal(memberRow?.session_id, devChildId, 'b_group_members 写入持久 session_id');
+    const msgRows = side.prepare("SELECT kind, body, seat_id, in_reply_to_seq FROM b_project_discussion WHERE kind NOT IN ('message')").all();
+    assert.deepEqual(msgRows, [], '讨论表只有 message 行，无旧 dispatch/receipt 行');
+    const seatMsg = side.prepare("SELECT body, seat_id, in_reply_to_seq FROM b_project_discussion WHERE seat_id = ?").get('dev-http');
+    assert.deepEqual([seatMsg.body, seatMsg.in_reply_to_seq], ['dev-http 在群里的回答', posted.entry.seq]);
+    assert.equal(side.prepare('SELECT COUNT(*) AS n FROM b_intents').get().n, 0, '群聊不在 b_intents 建讨论工单');
   } finally { side.close(); }
+
+  const listed = await callHttp({ action: 'discussion_list', session_id: rootAgent.session.id, project_id: 'p-http' });
+  assert.equal(listed.ok, true);
+  assert.ok(listed.items.some((i) => i.kind === 'seat' && i.body === 'dev-http 在群里的回答'));
 });
 
 test('生产入口：intent 工具 delegate 支持模型参数，requeue 把停稳的 delegated 工单退回重派', async (t) => {
@@ -481,100 +585,153 @@ test('生产入口：mind-board 命令经认证身份验收通过/打回/重开�
   assert.match(JSON.parse(badJson.text).reason, /需要 JSON/);
 });
 
-test('生产入口：讨论子代理首条任务入队即装只读 guard，普通子代理不受影响', async (t) => {
-  // 席位 ready 依赖岗位卡：必须自带 posts 目录，不能靠本机 ~/.dsh/mind-data/posts
-  // （CI 上没有那份目录，席位会落成 unverified，reply 直接被拒）。
+test('生产入口：普通 delegated 工单关联子会话异常 turn/end 落真实错误码且不写敏感原文', async (t) => {
+  const dir = createTempDir('mind-intent-err-turn-');
+  const dbFile = join(dir, 'mind.db');
+  const h = boot({ db: dbFile });
+  t.after(async () => {
+    for (const dispose of [...(h.effects ?? [])].reverse()) { try { await dispose?.(); } catch { /* 忽略重复清理 */ } }
+  });
+  const side = new DatabaseSync(dbFile);
+  try {
+    side.prepare(`INSERT INTO b_intents(id,title,criteria,state,child_session_id,created_at,last_activity_at)
+      VALUES('t-err-429','异常任务','x','delegated','child-err-1',1,1)`).run();
+    h.emitAll('session/event', { header: { id: 'child-err-1', origin: 'subagent' }, id: 'child-err-1', snapshotEvents: () => [] }, {
+      seq: 1, type: 'turn/end', data: { reason: { kind: 'error', error: { code: 'RATE_LIMIT', status: 429, message: 'raw secret body should not persist' } } },
+    });
+    const errRow = side.prepare('SELECT last_error, state FROM b_intents WHERE id = ?').get('t-err-429');
+    assert.equal(errRow.state, 'delegated', '运行期错误不伪造状态迁移');
+    assert.match(errRow.last_error, /429/);
+    assert.match(errRow.last_error, /RATE_LIMIT/);
+    assert.doesNotMatch(errRow.last_error, /raw secret body/);
+  } finally { side.close(); }
+});
+
+test('生产入口：群聊成员子会话装 roomReadOnlyGuard，普通子代理不受影响，卸载后不再拦截', async (t) => {
   const postsDir = mkPostsDir([{ id: 'plugin-eng', skills: [] }]);
-  const h = boot({ postsDir });
-  h.services.skills = {};
-  await h.refreshPosts();                                             // 等异步扫描落下 b_posts
+  const rootAgent = {
+    ...ROOT_LEAD.agent, status: 'idle',
+    inbox: { removed: [], cleared: 0, remove(id) { this.removed.push(id); return true; }, clear() { this.cleared += 1; } },
+  };
+  const startCalls = [];
+  const subagents = {
+    startActivation(spec) {
+      startCalls.push(spec);
+      return { childId: spec.childId, result: new Promise(() => {}) };
+    },
+    async prompt() { return { messageId: 'm-1' }; },
+    selectModel() {}, interrupt() {},
+  };
+  const h = boot({
+    postsDir,
+    services: {
+      skills: { get: async () => undefined, snapshot: async () => ({ complete: true, skills: [] }) },
+      agents: { get: (id) => (id === rootAgent.session.id ? rootAgent : undefined), list: () => [rootAgent] },
+      subagents,
+      tools: { setRoot() {}, get: () => ({ name: 'skill' }), checkGuards: () => undefined },
+    },
+  });
+  await h.refreshPosts(); // 等异步扫描落下 b_posts
   const org = h.tools.get('org');
   await org.execute({ action: 'open', seat_id: 'reader', post_id: 'plugin-eng', project_id: 'p' }, ROOT_LEAD);
-  await org.execute({ action: 'project_open', project_id: 'p', goal: '验证只读回复', owner_seat_id: 'reader' }, ROOT_LEAD);
-  const calls = [];
-  const dispatchPayloads = [];
-  h.services.tools = {
-    async execute(input) {
-      const results = input.calls.map((call) => {
-        assert.equal(typeof call.arguments, 'string');
-        dispatchPayloads.push(JSON.parse(call.arguments));
-        return { callId: call.id, result: { isError: false, value: { kind: 'activation', name: 'readonly-child' } } };
-      });
-      calls.push(input);
-      return { results };
-    },
-  };
+  await org.execute({ action: 'project_open', project_id: 'p', goal: '验证群聊只读 guard', owner_seat_id: 'reader' }, ROOT_LEAD);
+
+  const posted = await h.tools.get('discussion').execute({
+    action: 'post', project_id: 'p', body: '只读讨论正文', seat_ids: ['reader'], session_id: rootAgent.session.id,
+  }, { ...ROOT_LEAD, signal: new AbortController().signal });
+  assert.equal(posted.ok, true, posted.reason);
+  assert.equal(startCalls.length, 1);
+  const childSid = startCalls[0].childId;
+
   const guards = [];
+  let guardDisposed = 0;
   const child = {
-    id: 'readonly-child',
-    session: { id: 'readonly-child', header: { origin: 'subagent' } },
+    id: childSid,
+    session: { id: childSid, header: { origin: 'subagent' } },
     ctx: {
-      tools: { guard(fn) { guards.push(fn); return () => {}; } },
+      tools: {
+        guard(fn) {
+          guards.push(fn);
+          return () => {
+            guardDisposed += 1;
+            const idx = guards.indexOf(fn);
+            if (idx !== -1) guards.splice(idx, 1);
+          };
+        },
+      },
       effect(fn) { return fn; },
     },
   };
-  const posted = await h.tools.get('discussion').execute({ action: 'post', project_id: 'p', body: '只读讨论正文' }, ROOT_LEAD);
-  const reply = await h.tools.get('discussion').execute({
-    action: 'reply', project_id: 'p', seq: posted.entry.seq, seat_id: 'reader',
-  }, ROOT_LEAD);
-  assert.equal(reply.ok, true, reply.reason);
-  assert.equal(calls.length, 1);
-  assert.equal(typeof calls[0].calls[0].arguments, 'string');
-  assert.deepEqual(Object.keys(dispatchPayloads[0]).sort(), ['description', 'prompt']);
-  const inbox = h.handlers.get('agent/inbox/inserted');
-  assert.ok(inbox, '必须利用宿主已有首条任务入队事件接线');
-  inbox({ agent: child, message: { content: dispatchPayloads[0].prompt ? [{ type: 'text', text: dispatchPayloads[0].prompt }] : [] } });
-  assert.equal(guards.length, 1, '只有携带真实 discussion intent 的 child 装 guard');
-  const guard = guards[0];
-  assert.equal(guard({ name: 'read', arguments: {} }), undefined);
-  assert.equal(guard({ name: 'org', arguments: { action: 'bind', id: reply.intentId } }), undefined);
-  assert.equal(guard({ name: 'intent', arguments: { action: 'submit', id: reply.intentId } }), undefined);
-  assert.match(guard({ name: 'intent', arguments: { action: 'submit', id: 'other-intent' } }), /只读/);
-  assert.match(guard({ name: 'write', arguments: {} }), /只读/);
-  assert.match(guard({ name: 'remember', arguments: {} }), /只读/);
-  assert.match(guard({ name: 'intent', arguments: { action: 'close' } }), /只读/);
-  assert.match(guard({ name: 'org', arguments: { action: 'unbind' } }), /只读/);
-  assert.match(guard({ name: 'run_code', arguments: {} }), /只读/);
+  const inboxEvents = h.listenerLists.get('agent/inbox/inserted') ?? [];
+  assert.ok(inboxEvents.length >= 2, '群聊桥接与主索引都订阅了 agent/inbox/inserted');
 
-  // 绑定责任席位时把宿主 child id 写回既有历史字段，供重载/冷恢复重建 guard。
-  const token = /交卷凭据：([^（\s]+)/.exec(dispatchPayloads[0].prompt)?.[1];
-  assert.ok(token);
-  const restored = {
-    ...child, id: 'restored-child', session: { id: 'restored-child', header: { origin: 'subagent' } },
-  };
-  const bound = await h.tools.get('org').execute({
-    action: 'bind', seat_id: 'reader', id: reply.intentId, token,
-  }, { agent: restored });
-  assert.equal(bound.ok, true, bound.reason);
-  const created = h.handlers.get('agent/created');
-  assert.ok(created, '创建/恢复也必须有 guard 接线，不能只等下一条 inbox');
-  created({ agent: restored, source: 'resume' });
-  assert.equal(guards.length, 2, '持久 child→intent 关系必须恢复 guard');
-
-  // 尚未绑定的冷恢复可从宿主 pending inbox 找回首条任务，不需要伪造会话关系。
-  const cold = {
-    ...child, id: 'cold-child', session: { id: 'cold-child', header: { origin: 'subagent' } },
-    inbox: { nextTurn: [{ content: [{ type: 'text', text: dispatchPayloads[0].prompt }] }], nextStep: [] },
-  };
-  created({ agent: cold, source: 'resume' });
-  assert.equal(guards.length, 3);
-  let removed = null;
-  const failedAgent = {
-    ...child, id: 'no-guard', session: { id: 'no-guard', header: { origin: 'subagent' } },
-    inbox: { remove(id) { removed = id; return true; } }, ctx: { tools: {} },
-  };
-  inbox({
-    agent: failedAgent,
-    message: { id: 'message-no-guard', content: [{ type: 'text', text: dispatchPayloads[0].prompt }] },
+  // 首条群任务入队（或句柄创建）即装 guard：放行只读/技能，拒绝写、工单、群聊发言等副作用工具。
+  h.emitAll('agent/inbox/inserted', {
+    agent: child,
+    message: { id: 'm-room-1', content: startCalls[0].prompt },
   });
-  assert.equal(removed, 'message-no-guard', 'emit 会吞异常；必须在 wake 前撤回不受控讨论消息');
-  const failedTask = await h.tools.get('intent').execute({ action: 'show', id: reply.intentId }, ROOT_LEAD);
-  assert.equal(failedTask.state, 'open', 'guard 安装失败必须复用派发回滚，不能保持 delegated 假在途');
+  assert.equal(guards.length, 1, '只有受管群成员会话装 roomReadOnlyGuard');
+  const guard = guards[0];
+  for (const name of ['read', 'skill', 'grep']) assert.equal(guard({ name, arguments: {} }), undefined, name);
+  for (const name of ['write', 'edit', 'bash', 'intent', 'org', 'discussion', 'remember']) {
+    assert.match(guard({ name, arguments: {} }) ?? '', /只读/, name);
+  }
+  // 同一句柄重复入队/created 不重复装 guard（按句柄去重）。
+  h.emitAll('agent/created', { agent: child });
+  h.emitAll('agent/inbox/inserted', { agent: child, message: { id: 'm-room-2', content: startCalls[0].prompt } });
+  assert.equal(guards.length, 1);
 
-  const beforeOrdinary = guards.length;
-  const ordinary = { ...child, id: 'ordinary-child' };
-  inbox({ agent: ordinary, message: { content: [{ type: 'text', text: '普通任务，不含 discussion intent' }] } });
-  assert.equal(guards.length, beforeOrdinary, '普通子代理不得因另一个讨论任务被误限权');
+  // 成员 settled 回执精确 remove（以 senderSessionId 识别受管会话），绝不清空 root inbox。
+  h.emitAll('agent/inbox/inserted', {
+    agent: rootAgent,
+    message: { id: 'settled-room-1', source: { kind: 'subagent-settled', senderSessionId: childSid } },
+  });
+  assert.deepEqual(rootAgent.inbox.removed, ['settled-room-1']);
+  assert.equal(rootAgent.inbox.cleared, 0);
+
+  // guard 装不上的新句柄：inbox 消息按 id 撤回，不 clear。
+  let removedFail = null;
+  let clearFail = 0;
+  const noGuardChild = {
+    id: `${childSid}-handle2`, session: { id: childSid, header: { origin: 'subagent' } },
+    inbox: { remove(id) { removedFail = id; return true; }, clear() { clearFail += 1; } },
+    ctx: { tools: {} },
+  };
+  h.emitAll('agent/inbox/inserted', {
+    agent: noGuardChild,
+    message: { id: 'msg-no-guard', content: startCalls[0].prompt },
+  });
+  assert.equal(removedFail, 'msg-no-guard');
+  assert.equal(clearFail, 0);
+
+  // 普通子代理不受影响：不装 guard，settled 也不被撤。
+  const ordinaryGuards = [];
+  const ordinaryRemoved = [];
+  const ordinary = {
+    id: 'ordinary-child', session: { id: 'ordinary-child', header: { origin: 'subagent' } },
+    inbox: { remove(id) { ordinaryRemoved.push(id); return true; }, clear() {} },
+    ctx: { tools: { guard(fn) { ordinaryGuards.push(fn); return () => {}; } } },
+  };
+  h.emitAll('agent/created', { agent: ordinary });
+  h.emitAll('agent/inbox/inserted', { agent: ordinary, message: { id: 'ord-1', content: [{ type: 'text', text: '普通任务' }] } });
+  h.emitAll('agent/inbox/inserted', {
+    agent: ordinary,
+    message: { id: 'ord-settle', source: { kind: 'subagent-settled', senderSessionId: 'ordinary-child' } },
+  });
+  assert.equal(ordinaryGuards.length, 0, '普通子代理不得因群聊任务被误限权');
+  assert.deepEqual(ordinaryRemoved, [], '普通子代理 settled 不被撤');
+
+  // 插件卸载：释放已装 guard、退订桥接监听；之后同会话新句柄不再被装 guard。
+  await h.unload();
+  assert.ok(guardDisposed >= 1 && guards.length === 0, '卸载时释放已装 guard');
+  assert.equal(h.handlers.size, 0, '卸载后全部事件监听退订');
+  const lateChild = {
+    id: `${childSid}-late`, session: { id: childSid, header: { origin: 'subagent' } },
+    ctx: { tools: { guard(fn) { guards.push(fn); return () => {}; } } },
+  };
+  h.emitAll('agent/created', { agent: lateChild });
+  h.emitAll('agent/inbox/inserted', { agent: lateChild, message: { id: 'late-1', content: [] } });
+  assert.equal(guards.length, 0, '卸载后不再给新句柄安装 guard');
 });
 
 test('生产入口：recall 工具把 MATURITY_WEIGHT 传下去了（以前它只在优先级测试里被读，从未作用于任何真实路径）', async () => {

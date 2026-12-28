@@ -609,6 +609,8 @@ const settle = () => new Promise((resolve) => setTimeout(resolve, 25));
 function fakeMindHost(options = {}) {
   const tools = new Map();
   const handlers = new Map();
+  const listenerLists = new Map();
+  const onDisposers = [];
   const sections = [];
   const effects = [];
   const routes = new Map();
@@ -623,6 +625,7 @@ function fakeMindHost(options = {}) {
   }
   if (options.skills !== undefined) services.skills = options.skills;
   if (options.agents !== undefined) services.agents = options.agents;
+  if (options.subagents !== undefined) services.subagents = options.subagents;
   if (options.webServer === true) {
     services.webServer = {
       register(route) {
@@ -641,6 +644,9 @@ function fakeMindHost(options = {}) {
       },
     };
   }
+  const emitAll = (event, ...args) => {
+    for (const fn of [...(listenerLists.get(event) ?? [])]) fn(...args);
+  };
   const ctx = {
     get(name) {
       if (options.getThrows) throw new Error(`cannot get property "${name}" without inject`);
@@ -656,7 +662,22 @@ function fakeMindHost(options = {}) {
     on(event, handler) {
       sequence.push({ kind: 'on', event });
       handlers.set(event, handler);
-      return () => handlers.delete(event);
+      if (!listenerLists.has(event)) listenerLists.set(event, []);
+      const list = listenerLists.get(event);
+      list.push(handler);
+      let active = true;
+      const dispose = () => {
+        if (!active) return;
+        active = false;
+        const idx = list.indexOf(handler);
+        if (idx !== -1) list.splice(idx, 1);
+        if (handlers.get(event) === handler) {
+          if (list.length) handlers.set(event, list[list.length - 1]);
+          else handlers.delete(event);
+        }
+      };
+      onDisposers.push(dispose);
+      return dispose;
     },
     inject(names, callback) {
       sequence.push({ kind: 'inject', names: [...names] });
@@ -675,7 +696,10 @@ function fakeMindHost(options = {}) {
       warn: (message) => warnings.push(message),
     },
   };
-  return { ctx, tools, handlers, sections, effects, routes, commands, logs, warnings, sequence, injected, services };
+  return {
+    ctx, tools, handlers, listenerLists, onDisposers, emitAll, sections, effects, routes, commands,
+    logs, warnings, sequence, injected, services,
+  };
 }
 
 /** 隔离环境：每个用例独立 %TEMP% 子目录与进程环境，t.after 负责释放并恢复 env，目录由共享 helper 在文件结束时统一删。 */
@@ -705,6 +729,9 @@ function bootProduction(t, options = {}) {
     const entries = host.effects.splice(0);
     for (const entry of entries.reverse()) {
       try { await entry.dispose?.(); } catch { /* 测试清理，不掩盖主断言 */ }
+    }
+    for (const dispose of host.onDisposers.splice(0)) {
+      try { dispose(); } catch { /* 忽略重复清理 */ }
     }
   };
   t.after(async () => {
@@ -736,6 +763,9 @@ test('host-p3 生产入口：apply 经适配层同步挂看板双路由；GET/HE
   assert.equal(typeof actionRoute.handler, 'function');
   assert.deepEqual(h.sequence, [
     { kind: 'effect', label: 'mind-resources' },
+    { kind: 'on', event: 'session/event' },
+    { kind: 'on', event: 'agent/inbox/inserted' },
+    { kind: 'on', event: 'agent/created' },
     { kind: 'effect', label: 'mind-discussion-command' },
     { kind: 'effect', label: 'mind-board-command' },
     { kind: 'effect', label: 'mind-board-route' },
@@ -746,7 +776,9 @@ test('host-p3 生产入口：apply 经适配层同步挂看板双路由；GET/HE
     { kind: 'on', event: 'agent/disposed' },
     { kind: 'on', event: 'session/event' },
     { kind: 'on', event: 'skills/change' },
-  ], '效果、事件与 agents 注入的注册顺序保持原样');
+  ], '效果、事件（含 roomService 桥接的 3 个订阅）与 agents 注入的注册顺序保持真实接线顺序');
+  assert.equal(h.effects.length, 4, 'mind-resources + 两条命令 + 看板路由共 4 个 effect，房间服务挂进 mind-resources 不新增 effect');
+  assert.equal([...h.listenerLists.values()].reduce((n, list) => n + list.length, 0), 9, '群聊桥接 3 条 + index.js 6 条事件监听');
 
   const snapshot = async (method, url = '/mind-board/snapshot') => {
     const out = { status: null, headers: null, body: undefined, ended: false };
@@ -830,6 +862,8 @@ test('host-p3 生产入口：apply 经适配层同步挂看板双路由；GET/HE
 
   await h.unload();
   assert.equal(h.routes.size, 0, '卸载后两条路由都被 disposer 移除');
+  assert.equal(h.handlers.size, 0, '卸载后全部事件监听被清理');
+  assert.equal([...h.listenerLists.values()].reduce((n, list) => n + list.length, 0), 0);
 });
 
 for (const variant of ['missing', 'soft-get-throws', 'register-throws']) {
@@ -865,287 +899,200 @@ for (const variant of ['missing', 'soft-get-throws', 'register-throws']) {
   });
 }
 
-test('host-p3 生产入口：讨论只读 guard 安装/放行/拒绝/释放/失败撤回与恢复', async (t) => {
-  const h = bootProduction(t, { posts: [{ id: 'plugin-eng', name: '插件工程师', identity: '我是插件工程师。', rules: ['交付前跑验证。'] }] });
-  h.services.skills = {};
-  await settle();
-  const org = h.tools.get('org');
-  const discussion = h.tools.get('discussion');
-  const intent = h.tools.get('intent');
-  assert.equal((await org.execute({ action: 'open', seat_id: 'reader', post_id: 'plugin-eng', project_id: 'p' }, ROOT_LEAD)).ok, true);
-  assert.equal((await org.execute({ action: 'project_open', project_id: 'p', goal: '验证 P3 只读接线', owner_seat_id: 'reader' }, ROOT_LEAD)).ok, true);
-
-  const dispatchPayloads = [];
-  h.services.tools = {
-    async execute(input) {
-      return {
-        results: input.calls.map((call) => {
-          dispatchPayloads.push(JSON.parse(call.arguments));
-          return { callId: call.id, result: { isError: false, value: { kind: 'activation', name: 'readonly-child' } } };
-        }),
+function makeRoomMemberHandle(sessionId, { guardThrows = false, noGuard = false } = {}) {
+  const policies = [];
+  const removed = [];
+  let cleared = 0;
+  let guardDisposed = 0;
+  const tools = noGuard ? {} : {
+    guard(policy) {
+      if (guardThrows) throw new Error('member guard unavailable');
+      policies.push(policy);
+      return () => {
+        guardDisposed += 1;
+        const idx = policies.indexOf(policy);
+        if (idx !== -1) policies.splice(idx, 1);
       };
     },
   };
-  const posted = await discussion.execute({ action: 'post', project_id: 'p', body: '只读讨论正文' }, ROOT_LEAD);
-  assert.equal(posted.ok, true, posted.reason);
-  let seatCounter = 0;
-  const newReply = async () => {
-    const seatId = `reader-${++seatCounter}`;
-    assert.equal((await org.execute({ action: 'open', seat_id: seatId, post_id: 'plugin-eng', project_id: 'p' }, ROOT_LEAD)).ok, true);
-    const before = dispatchPayloads.length;
-    const reply = await discussion.execute({ action: 'reply', project_id: 'p', seq: posted.entry.seq, seat_id: seatId }, ROOT_LEAD);
-    assert.equal(reply.ok, true, reply.reason);
-    assert.equal(dispatchPayloads.length, before + 1);
-    const dispatch = dispatchPayloads[dispatchPayloads.length - 1];
-    const token = /交卷凭据：([^（\s]+)/.exec(dispatch.prompt)?.[1];
-    assert.ok(token);
-    return { seatId, intentId: reply.intentId, prompt: dispatch.prompt, token };
+  const agent = {
+    id: sessionId,
+    session: { id: sessionId, header: { origin: 'subagent' } },
+    inbox: {
+      nextTurn: [], nextStep: [],
+      remove(id) { removed.push(id); return true; },
+      clear() { cleared += 1; },
+    },
+    ctx: { tools },
   };
-  const dispatchMessage = (id, prompt) => ({ id, content: [{ type: 'text', text: prompt }] });
+  return {
+    agent, policies, removed,
+    cleared: () => cleared,
+    guardDisposed: () => guardDisposed,
+    activeGuards: () => policies.length,
+  };
+}
+
+test('host-p3 生产入口：群聊成员只读 guard 安装/放行拒绝/settled 精确撤回/失败撤回/卸载清理', async (t) => {
+  const rootAgent = {
+    id: 'root-room-p3', status: 'idle', inbox: { remove() { return true; }, clear() {} },
+    session: { id: 'root-room-p3', header: { cwd: '/fixture-workspace' }, surface: { nodes: [] } },
+  };
+  rootAgent.session.eventAt = () => undefined;
+  const startCalls = [];
+  const subagents = {
+    startActivation(spec) {
+      startCalls.push(spec);
+      return { childId: spec.childId, result: new Promise(() => {}) };
+    },
+    async prompt() { return { messageId: 'm-continue' }; },
+    selectModel() {}, interrupt() {},
+  };
+  const h = bootProduction(t, {
+    posts: [{ id: 'plugin-eng', name: '插件工程师', identity: '我是插件工程师。', rules: ['交付前跑验证。'] }],
+    skills: { async snapshot() { return { complete: true, skills: [] }; }, async get() { return undefined; } },
+    agents: {
+      get: (id) => (id === rootAgent.session.id ? rootAgent : undefined),
+      list: () => [rootAgent],
+    },
+    subagents,
+  });
+  h.services.tools = { get: () => ({ name: 'skill' }), checkGuards: () => undefined };
+  await settle();
+  const org = h.tools.get('org');
+  const discussion = h.tools.get('discussion');
+  const rootExec = { agent: rootAgent, signal: new AbortController().signal };
+  assert.equal((await org.execute({ action: 'open', seat_id: 'reader', post_id: 'plugin-eng', project_id: 'p' }, rootExec)).ok, true);
+  assert.equal((await org.execute({ action: 'open', seat_id: 'peer', post_id: 'plugin-eng', project_id: 'p' }, rootExec)).ok, true);
+  assert.equal((await org.execute({ action: 'project_open', project_id: 'p', goal: '验证群聊只读 guard', owner_seat_id: 'reader' }, rootExec)).ok, true);
+
+  const posted = await discussion.execute({
+    action: 'post', project_id: 'p', body: '群聊讨论：请只读评估', seat_ids: ['reader'], session_id: rootAgent.session.id,
+  }, rootExec);
+  assert.equal(posted.ok, true, posted.reason);
+  assert.equal(posted.entry.kind, 'message');
+  assert.equal(startCalls.length, 1, '经生产 group-bridge 调 subagents.startActivation');
+  assert.equal(startCalls[0].delivery, 'caller');
+  assert.equal(startCalls[0].parent, rootAgent);
+  const childSid = startCalls[0].childId;
+
+  // 1. agent/created 即给受管成员句柄装 guard；同句柄 inbox 重复入队不重复装。
+  const member = makeRoomMemberHandle(childSid);
+  h.emitAll('agent/created', { agent: member.agent });
+  assert.equal(member.policies.length, 1, '受管群成员创建句柄即装 guard');
+  h.emitAll('agent/inbox/inserted', {
+    agent: member.agent,
+    message: { id: 'm-first', content: [{ type: 'text', text: startCalls[0].prompt[0].text }] },
+  });
+  assert.equal(member.policies.length, 1, '同一 Agent 句柄 WeakSet 去重不重复装');
+  const guard = member.policies[0];
+  for (const name of ['read', 'skill', 'grep', 'glob', 'read_image']) {
+    assert.equal(guard({ name, arguments: {} }), undefined, `应放行只读工具 ${name}`);
+  }
+  for (const name of ['write', 'edit', 'bash', 'intent', 'org', 'discussion', 'remember']) {
+    assert.match(guard({ name, arguments: {} }) ?? '', /只读/, `应拒绝非只读工具 ${name}`);
+  }
+
+  // 冷句柄（错过 created）在首条 inbox 入队时同样装上 guard。
+  const memberCold = makeRoomMemberHandle(childSid);
+  h.emitAll('agent/inbox/inserted', {
+    agent: memberCold.agent,
+    message: { id: 'm-cold', content: [{ type: 'text', text: '继续' }] },
+  });
+  assert.equal(memberCold.policies.length, 1, '新句柄在 inbox/inserted 时补装 guard');
+
+  // 2. 成员 settled 回执按 senderSessionId 精确 remove，绝不 clear；普通子代理不装 guard 也不撤 settled。
+  const settledMsg = {
+    id: 'settled-msg-1',
+    source: { kind: 'subagent-settled', senderSessionId: childSid },
+    content: [{ type: 'text', text: '子代理完成摘要' }],
+  };
+  h.emitAll('agent/inbox/inserted', { agent: member.agent, message: settledMsg });
+  assert.ok(member.removed.includes('settled-msg-1'), '受管成员 settled 消息被精确撤回');
+  assert.equal(member.cleared(), 0, '绝不 clear 整个 inbox');
+
+  const ordinary = makeRoomMemberHandle('ordinary-subagent-p3');
+  h.emitAll('agent/created', { agent: ordinary.agent });
+  h.emitAll('agent/inbox/inserted', {
+    agent: ordinary.agent,
+    message: { id: 'ord-1', content: [{ type: 'text', text: '普通子代理任务' }] },
+  });
+  h.emitAll('agent/inbox/inserted', {
+    agent: ordinary.agent,
+    message: { id: 'ord-settle', source: { kind: 'subagent-settled', senderSessionId: 'ordinary-subagent-p3' } },
+  });
+  assert.equal(ordinary.policies.length, 0, '非群成员子代理不装群聊 guard');
+  assert.deepEqual(ordinary.removed, [], '非群成员 settled 不被误撤');
+
+  // 3. guard 安装失败：inbox 路径只按消息 id remove（不 clear），并上报 guard 错误日志。
+  const failHandle = makeRoomMemberHandle(childSid, { guardThrows: true });
+  assert.doesNotThrow(() => h.emitAll('agent/inbox/inserted', {
+    agent: failHandle.agent,
+    message: { id: 'msg-guard-fail', content: [{ type: 'text', text: '轮到你发言' }] },
+  }));
+  assert.deepEqual(failHandle.removed, ['msg-guard-fail'], 'guard 装不上必须撤回该条入队消息');
+  assert.equal(failHandle.cleared(), 0, 'guard 失败撤回绝不清空整个 inbox');
+  assert.ok(h.logs.some((m) => m.includes('群聊子会话 guard 安装失败') && m.includes('member guard unavailable')));
+
+  // 4. 插件卸载：roomService.dispose 释放桥接订阅与已装 guard，后续事件不再给新句柄装 guard。
+  const disposedBeforeUnload = member.guardDisposed();
+  await h.unload();
+  assert.ok(member.guardDisposed() > disposedBeforeUnload, '卸载触发 guard disposer 释放已装守卫');
+  assert.equal(member.activeGuards(), 0);
+  assert.equal(h.handlers.size, 0, '卸载后宿主事件监听全部退订');
+  const afterUnload = makeRoomMemberHandle(childSid);
+  h.emitAll('agent/created', { agent: afterUnload.agent });
+  h.emitAll('agent/inbox/inserted', { agent: afterUnload.agent, message: { id: 'after-unload', content: [] } });
+  assert.equal(afterUnload.policies.length, 0, '卸载后不再给成员句柄装 guard');
+  assert.deepEqual(afterUnload.removed, [], '卸载后不再拦截 settled/入队消息');
+});
+
+test('host-p3 生产入口：旧 P9 兼容 guard 仍保护带旧派单句式在途任务', async (t) => {
+  const h = bootProduction(t, { posts: [{ id: 'plugin-eng', name: '插件工程师', identity: '卡', rules: [] }] });
+  const side = new DatabaseSync(h.dbFile);
+  try {
+    for (const id of ['t-legacy-p9', 't-legacy-fail']) {
+      side.prepare(`INSERT INTO b_intents(id,title,criteria,state,project_id,created_at,last_activity_at)
+        VALUES(?,?,?,'delegated','p',1,1)`).run(id, '旧在途任务', '有依据');
+      side.prepare(`INSERT INTO b_project_discussion(project_id,seq,kind,intent_id,in_reply_to_seq,attempt,created_at)
+        VALUES('p',?,'dispatch',?,1,1,1)`).run(id === 't-legacy-p9' ? 1 : 2, id);
+    }
+  } finally { side.close(); }
 
   const inbox = h.handlers.get('agent/inbox/inserted');
-  const created = h.handlers.get('agent/created');
   const disposedEvent = h.handlers.get('agent/disposed');
-  assert.equal(typeof inbox, 'function');
-  assert.equal(typeof created, 'function');
-  assert.equal(typeof disposedEvent, 'function');
+  const legacyPrompt = (id) => `旧版任务说明\n你被派了一件事：任务 id ${id}；要做：旧在途任务；判据：有依据\n交卷凭据：tok-${id}`;
 
-  // ── 安装：首条任务入队即装；保留 tools 为 this；放行只读与当前任务必要动作，拒绝写与越权动作。
-  const first = await newReply();
-  const firstGuards = [];
-  let firstDisposed = 0;
-  const firstAgentEffects = [];
-  const firstTools = {
-    guard(policy) { firstGuards.push({ policy, tools: this }); return () => { firstDisposed += 1; }; },
-  };
-  const firstCtx = {
-    tools: firstTools,
-    effect(fn, label) { const entry = { label, cleanup: fn() }; firstAgentEffects.push(entry); return entry.cleanup; },
-  };
-  const child = { id: 'readonly-child', session: { id: 'readonly-child', header: { origin: 'subagent' } }, ctx: firstCtx };
-  const root = { session: { id: 'review', header: {} }, ctx: firstCtx };
-  inbox({ agent: root, message: dispatchMessage('review-copy', first.prompt) });
-  assert.equal(firstGuards.length, 0, '根会话引用旧派单不会变成只读讨论子代理');
-  inbox({ agent: child, message: dispatchMessage('first-dispatch', first.prompt) });
-  assert.equal(firstGuards.length, 1, '携带真实 discussion intent 的 child 安装一次 guard');
-  assert.equal(firstGuards[0].tools, firstTools, 'guard 在目标 Agent 自己的 tools 上调用');
-  const guard = firstGuards[0].policy;
-  for (const allowed of [
-    { name: 'read', arguments: { path: 'src/index.js' } },
-    { name: 'read_image', arguments: {} },
-    { name: 'glob', arguments: {} },
-    { name: 'grep', arguments: {} },
-    { name: 'org', arguments: { action: 'list' } },
-    { name: 'org', arguments: { action: 'bind', id: first.intentId } },
-    { name: 'intent', arguments: { action: 'list' } },
-    { name: 'intent', arguments: { action: 'show', id: first.intentId } },
-    { name: 'intent', arguments: { action: 'submit', id: first.intentId } },
-    { name: 'intent', arguments: { action: 'team_links', id: first.intentId } },
-    { name: 'discussion', arguments: { action: 'list' } },
-  ]) {
-    assert.equal(guard(allowed), undefined, `应放行 ${allowed.name} ${allowed.arguments.action ?? ''}`);
-  }
-  for (const denied of [
-    { name: 'write', arguments: {} },
-    { name: 'remember', arguments: {} },
-    { name: 'run_code', arguments: {} },
-    { name: 'org', arguments: { action: 'bind', id: 'other-intent' } },
-    { name: 'org', arguments: { action: 'unbind' } },
-    { name: 'intent', arguments: { action: 'close' } },
-    { name: 'intent', arguments: { action: 'submit', id: 'other-intent' } },
-    { name: 'discussion', arguments: { action: 'reply' } },
-  ]) {
-    assert.match(guard(denied), /只读模式.*拒绝/, `应拒绝 ${denied.name} ${denied.arguments.action ?? ''}`);
-  }
-  assert.equal(firstAgentEffects.length, 1);
-  assert.equal(firstAgentEffects[0].label, 'mind-discussion-readonly');
-  inbox({ agent: child, message: dispatchMessage('duplicate-dispatch', first.prompt) });
-  assert.equal(firstGuards.length, 1, '同一会话重复入队不重复安装');
+  // 新群聊消息不含旧派单句式：即使经主 inbox 监听也不触发旧 guard。
+  const groupLike = makeRoomMemberHandle('group-not-legacy');
+  inbox({ agent: groupLike.agent, message: { id: 'g-1', content: [{ type: 'text', text: '你是项目「p」群里的成员，请只读讨论' }] } });
+  assert.equal(groupLike.policies.length, 0);
 
-  // 释放路径 1：Agent 自己的 effect 清理函数释放 guard，重复释放幂等。
-  firstAgentEffects[0].cleanup();
-  assert.equal(firstDisposed, 1);
-  disposedEvent({ agent: child });
-  assert.equal(firstDisposed, 1, '已由 Agent effect 释放后 disposed 不重复释放');
+  const legacy = makeRoomMemberHandle('legacy-child-p9');
+  inbox({ agent: legacy.agent, message: { id: 'l-1', content: [{ type: 'text', text: legacyPrompt('t-legacy-p9') }] } });
+  assert.equal(legacy.policies.length, 1, '旧派单句式 + dispatch 链接仍装旧只读 guard');
+  const oldGuard = legacy.policies[0];
+  assert.equal(oldGuard({ name: 'read', arguments: {} }), undefined);
+  assert.equal(oldGuard({ name: 'intent', arguments: { action: 'submit', id: 't-legacy-p9' } }), undefined);
+  assert.match(oldGuard({ name: 'intent', arguments: { action: 'submit', id: 't-other' } }) ?? '', /只读/);
+  assert.match(oldGuard({ name: 'write', arguments: {} }) ?? '', /只读/);
+  inbox({ agent: legacy.agent, message: { id: 'l-2', content: [{ type: 'text', text: legacyPrompt('t-legacy-p9') }] } });
+  assert.equal(legacy.policies.length, 1, '同一旧任务会话重复入队不重复安装');
+  disposedEvent({ agent: legacy.agent });
+  assert.equal(legacy.activeGuards(), 0, 'agent/disposed 释放旧 guard');
 
-  // 释放路径 2：agent/disposed 释放 guard。
-  const secondGuards = [];
-  let secondDisposed = 0;
-  const secondAgent = {
-    id: 'readonly-child-2', session: { id: 'readonly-child-2', header: { origin: 'subagent' } },
-    ctx: {
-      tools: { guard(policy) { secondGuards.push(policy); return () => { secondDisposed += 1; }; } },
-      effect(fn) { return fn(); },
-    },
-  };
-  inbox({ agent: secondAgent, message: dispatchMessage('second-dispatch', first.prompt) });
-  assert.equal(secondGuards.length, 1);
-  disposedEvent({ agent: secondAgent });
-  assert.equal(secondDisposed, 1);
-  disposedEvent({ agent: secondAgent });
-  assert.equal(secondDisposed, 1, 'disposed 清理幂等');
-
-  // 释放路径 3：插件卸载经 host.effect 登记的清理函数释放 guard。
-  let thirdDisposed = 0;
-  const thirdAgent = {
-    id: 'readonly-child-3', session: { id: 'readonly-child-3', header: { origin: 'subagent' } },
-    ctx: {
-      tools: { guard(policy) { return () => { thirdDisposed += 1; }; } },
-      effect(fn) { return fn(); },
-    },
-  };
-  inbox({ agent: thirdAgent, message: dispatchMessage('third-dispatch', first.prompt) });
-  const pluginGuardCleanups = h.effects.filter((entry) => entry.label === 'mind-discussion-readonly');
-  assert.equal(pluginGuardCleanups.length, 3, '三个已接线会话各登记一条插件级清理');
-  pluginGuardCleanups[2].dispose();
-  assert.equal(thirdDisposed, 1);
-  pluginGuardCleanups[2].dispose();
-  assert.equal(thirdDisposed, 1, '插件级清理重复调用幂等');
-
-  // ── 失败撤回与回滚：每个失败场景用独立任务，验证从 delegated 回滚为 open。
-  // F1：guard 缺失 → 回滚 intent，remove 命中即止。
-  const f1 = await newReply();
-  assert.equal((await intent.execute({ action: 'show', id: f1.intentId }, ROOT_LEAD)).state, 'delegated');
-  const removedF1 = [];
-  let clearedF1 = 0;
-  const agentF1 = {
-    id: 'no-guard-a', session: { id: 'no-guard-a', header: { origin: 'subagent' } }, ctx: { tools: {} },
-    inbox: { remove(id) { removedF1.push(id); return true; }, clear() { clearedF1 += 1; } },
-  };
-  let warnedAt = h.warnings.length;
-  assert.doesNotThrow(() => inbox({ agent: agentF1, message: dispatchMessage('msg-f1', f1.prompt) }));
-  assert.deepEqual(removedF1, ['msg-f1']);
-  assert.equal(clearedF1, 0, 'remove 命中后不再 clear');
-  assert.ok(h.warnings.slice(warnedAt).some((message) => message.includes('讨论只读 guard 安装失败') && message.includes('tools.guard')));
-  assert.equal((await intent.execute({ action: 'show', id: f1.intentId }, ROOT_LEAD)).state, 'open', 'guard 安装失败必须回滚 delegated');
-
-  // F2：guard 调用抛错 → remove 返回假值兜底 clear；原错进 warn 与回滚原因。
-  const f2 = await newReply();
-  assert.equal((await intent.execute({ action: 'show', id: f2.intentId }, ROOT_LEAD)).state, 'delegated');
-  const removedF2 = [];
-  let clearedF2 = 0;
-  let clearThisF2 = null;
-  const inboxF2 = { remove(id) { removedF2.push(id); return false; }, clear() { clearedF2 += 1; clearThisF2 = this; } };
-  const agentF2 = {
-    id: 'guard-throws', session: { id: 'guard-throws', header: { origin: 'subagent' } },
-    ctx: { tools: { guard() { throw new Error('guard unavailable'); } } }, inbox: inboxF2,
-  };
-  warnedAt = h.warnings.length;
-  assert.doesNotThrow(() => inbox({ agent: agentF2, message: dispatchMessage('msg-f2', f2.prompt) }));
-  assert.deepEqual(removedF2, ['msg-f2']);
-  assert.equal(clearedF2, 1, 'remove 未命中时用 clear 兜底');
-  assert.equal(clearThisF2, inboxF2, 'clear 保留 inbox 作为 this');
-  assert.ok(h.warnings.slice(warnedAt).some((message) => message.includes('guard unavailable')));
-  assert.equal((await intent.execute({ action: 'show', id: f2.intentId }, ROOT_LEAD)).state, 'open');
-
-  // F3：guard 已装但 Agent 生命周期登记抛错 → 立即撤销 guard，再回滚 intent 并撤回消息。
-  const f3 = await newReply();
-  assert.equal((await intent.execute({ action: 'show', id: f3.intentId }, ROOT_LEAD)).state, 'delegated');
-  let disposedF3 = 0;
-  const removedF3 = [];
-  const agentF3 = {
-    id: 'effect-throws', session: { id: 'effect-throws', header: { origin: 'subagent' } },
-    ctx: { tools: { guard() { return () => { disposedF3 += 1; }; } }, effect() { throw new Error('agent effect down'); } },
-    inbox: { remove(id) { removedF3.push(id); return true; } },
-  };
-  warnedAt = h.warnings.length;
-  assert.doesNotThrow(() => inbox({ agent: agentF3, message: dispatchMessage('msg-f3', f3.prompt) }));
-  assert.equal(disposedF3, 1, '生命周期登记失败必须释放已安装的 guard');
-  assert.deepEqual(removedF3, ['msg-f3']);
-  assert.ok(h.warnings.slice(warnedAt).some((message) => message.includes('agent effect down')));
-  assert.equal((await intent.execute({ action: 'show', id: f3.intentId }, ROOT_LEAD)).state, 'open');
-
-  // F4：guard 安装失败后撤回本身抛错 → handler 不崩，记 warn；原语义不调用 clear。
-  const f4 = await newReply();
-  let clearedF4 = 0;
-  const agentF4 = {
-    id: 'withdraw-throws', session: { id: 'withdraw-throws', header: { origin: 'subagent' } }, ctx: { tools: {} },
-    inbox: { remove() { throw new Error('remove down'); }, clear() { clearedF4 += 1; } },
-  };
-  warnedAt = h.warnings.length;
-  assert.doesNotThrow(() => inbox({ agent: agentF4, message: dispatchMessage('msg-f4', f4.prompt) }));
-  assert.equal(clearedF4, 0);
-  const withdrawWarnings = h.warnings.slice(warnedAt);
-  assert.ok(withdrawWarnings.some((message) => message.includes('讨论只读 guard 安装失败')));
-  assert.ok(withdrawWarnings.some((message) => message.includes('讨论消息撤回失败：remove down')));
-  assert.equal((await intent.execute({ action: 'show', id: f4.intentId }, ROOT_LEAD)).state, 'open');
-
-  // 普通子代理：没有 discussion 派单句式，不装 guard、不误伤。
-  const ordinaryGuards = [];
-  const ordinary = {
-    id: 'ordinary-child', session: { id: 'ordinary-child', header: { origin: 'subagent' } },
-    ctx: { tools: { guard(policy) { ordinaryGuards.push(policy); return () => {}; } } },
-  };
-  inbox({ agent: ordinary, message: dispatchMessage('ordinary-msg', '你被派了一件事：请做普通任务。') });
-  assert.equal(ordinaryGuards.length, 0);
-
-  // ── agent/created 恢复：持久 child→intent 关系（含 agent.ctx.effect 保留 this）与冷恢复 nextStep。
-  const restored = await newReply();
-  const restoredGuards = [];
-  const restoredTools = { guard(policy) { restoredGuards.push({ policy, tools: this }); return () => {}; } };
-  const restoredEffectCalls = [];
-  const restoredAgent = {
-    id: 'restored-child', session: { id: 'restored-child', header: { origin: 'subagent' } },
-    ctx: {
-      tools: restoredTools,
-      effect(fn, label) { restoredEffectCalls.push({ self: this, label, cleanup: fn() }); return () => {}; },
-    },
-  };
-  const bound = await org.execute({ action: 'bind', seat_id: restored.seatId, id: restored.intentId, token: restored.token }, { agent: restoredAgent });
-  assert.equal(bound.ok, true, bound.reason);
-  assert.doesNotThrow(() => created({ agent: restoredAgent, source: 'resume' }));
-  assert.equal(restoredGuards.length, 1);
-  assert.equal(restoredGuards[0].tools, restoredTools);
-  assert.match(restoredGuards[0].policy({ name: 'write', arguments: {} }), /只读模式/);
-  assert.equal(restoredGuards[0].policy({ name: 'read', arguments: {} }), undefined);
-  assert.equal(restoredEffectCalls.length, 1);
-  assert.equal(restoredEffectCalls[0].self, restoredAgent.ctx, 'agent.ctx.effect 保留 agent.ctx 为 this');
-  assert.equal(restoredEffectCalls[0].label, 'mind-discussion-readonly');
-
-  const coldGuards = [];
-  const coldAgent = {
-    id: 'cold-child', session: { id: 'cold-child', header: { origin: 'subagent' } },
-    ctx: { tools: { guard(policy) { coldGuards.push(policy); return () => {}; } } },
-    inbox: { nextTurn: [{ content: [{ type: 'text', text: '普通待办，不含派单句式' }] }], nextStep: [{ content: [{ type: 'text', text: restored.prompt }] }] },
-  };
-  assert.doesNotThrow(() => created({ agent: coldAgent, source: 'resume' }));
-  assert.equal(coldGuards.length, 1, '冷恢复从 nextStep 待处理消息找回 dispatch intent');
-  assert.match(coldGuards[0]({ name: 'remember', arguments: {} }), /只读模式/);
-
-  // agent/created 恢复时 guard 安装抛错：原错外传（串行闸阻断），并留下 warn。
-  const brokenAgent = {
-    id: 'broken-restore', session: { id: 'broken-restore', header: { origin: 'subagent' } },
-    ctx: { tools: { guard() { throw new Error('restore guard down'); } } },
-    inbox: { nextTurn: [{ content: [{ type: 'text', text: restored.prompt }] }], nextStep: [] },
-  };
-  warnedAt = h.warnings.length;
-  assert.throws(() => created({ agent: brokenAgent, source: 'resume' }), /restore guard down/, 'agent/created 抛错仍阻断创建/恢复');
-  assert.ok(h.warnings.slice(warnedAt).some((message) => message.includes('讨论子代理恢复只读 guard 失败') && message.includes('restore guard down')));
-
-  // ── agents 注入回调：只扫描适配层 listAgents 的返回；agents 晚到/替换即时反映，list 抛错按 [] 不炸回调。
-  assert.equal(h.injected.length, 1);
-  const injected = h.injected[0];
-  assert.deepEqual(injected.names, ['agents']);
-  assert.equal(injected.ran, false);
-  const injectedReply = await newReply();
-  const injectedGuards = [];
-  const injectedAgent = {
-    id: 'injected-child', session: { id: 'injected-child', header: { origin: 'subagent' } },
-    ctx: { tools: { guard(policy) { injectedGuards.push(policy); return () => {}; } } },
-  };
-  assert.equal((await org.execute({ action: 'bind', seat_id: injectedReply.seatId, id: injectedReply.intentId, token: injectedReply.token }, { agent: injectedAgent })).ok, true);
-  assert.doesNotThrow(() => injected.callback());
-  assert.equal(injectedGuards.length, 0, 'agents 服务尚未出现时扫描为空，不崩');
-  h.services.agents = { list() { return [injectedAgent]; } };
-  assert.doesNotThrow(() => injected.callback());
-  assert.equal(injectedGuards.length, 1, 'agents 晚到后注入回调恢复只读 guard');
-  assert.match(injectedGuards[0]({ name: 'write', arguments: {} }), /只读模式/);
-  h.services.agents = { list() { throw new Error('agents list down'); } };
-  assert.doesNotThrow(() => injected.callback(), 'list 抛错由适配器归一为 []，不炸注入回调');
-
-  // 重复 created 不重复装 guard（幂等）。
-  created({ agent: injectedAgent, source: 'resume' });
-  assert.equal(injectedGuards.length, 1);
+  // 旧 guard 安装失败：回滚 delegated 工单为 open 并撤回该条消息。
+  const broken = makeRoomMemberHandle('legacy-broken-p9', { noGuard: true });
+  assert.doesNotThrow(() => inbox({
+    agent: broken.agent,
+    message: { id: 'l-fail', content: [{ type: 'text', text: legacyPrompt('t-legacy-fail') }] },
+  }));
+  assert.deepEqual(broken.removed, ['l-fail']);
+  const side2 = new DatabaseSync(h.dbFile);
+  try {
+    assert.equal(side2.prepare('SELECT state FROM b_intents WHERE id = ?').get('t-legacy-fail').state, 'open', '安装失败回滚旧 delegated 工单');
+  } finally { side2.close(); }
+  assert.ok(h.warnings.some((m) => m.includes('讨论只读 guard 安装失败')));
 });
 
 test('host-p3 生产入口：session/event 与 skills/change 经适配层订阅，保留折叠、失效标记与重扫、关闭后不抛', async (t) => {
@@ -1162,9 +1109,14 @@ test('host-p3 生产入口：session/event 与 skills/change 经适配层订阅�
     },
   });
   await settle();
-  assert.deepEqual([...h.handlers.keys()], [
+  assert.deepEqual(h.sequence.filter((s) => s.kind === 'on').map((s) => s.event), [
+    'session/event', 'agent/inbox/inserted', 'agent/created',
     'agent/inbox/claimed', 'agent/inbox/inserted', 'agent/created', 'agent/disposed', 'session/event', 'skills/change',
-  ], '事件订阅经适配层且顺序不变');
+  ], '事件订阅经适配层且顺序包含群聊桥接的 3 条订阅');
+  assert.deepEqual([...h.handlers.keys()], [
+    'session/event', 'agent/inbox/inserted', 'agent/created', 'agent/inbox/claimed', 'agent/disposed', 'skills/change',
+  ], 'handlers 索引键按首次注册顺序去重排列');
+  assert.equal(h.listenerLists.get('session/event').length, 2, 'session/event 同时挂着房间桥接与主索引两条监听');
   const eventHandler = h.handlers.get('session/event');
   const skillsHandler = h.handlers.get('skills/change');
   assert.equal(typeof eventHandler, 'function');
@@ -1211,4 +1163,6 @@ test('host-p3 生产入口：session/event 与 skills/change 经适配层订阅�
   assert.ok(h.warnings.slice(warningsBefore).some((message) => /技能/.test(message)), 'skills/change 关闭后失败要留日志');
   assert.doesNotThrow(() => eventHandler({ header: { id: 'p3-session' } }, { seq: 5, type: 'mind/item-asserted', data: { id: 'i_after_close' } }));
   assert.ok(h.warnings.slice(warningsBefore).some((message) => message.includes('replay failed')));
+  assert.equal(h.handlers.size, 0, '卸载后所有监听 disposer 均已执行');
+  assert.doesNotThrow(() => h.emitAll('session/event', { header: { id: 'p3-session' } }, { seq: 6, type: 'turn/end', data: { reason: { kind: 'completed' } } }));
 });

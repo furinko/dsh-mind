@@ -14,8 +14,11 @@ import { maturity } from '../src/maturity.js';
 import { openSeat } from '../src/org.js';
 import { openProject } from '../src/projects.js';
 import { executeDiscussion } from '../src/discussions.js';
+import { listDiscussionEntries } from '../src/discussion-store.js';
+import { createRoomService } from '../src/room.js';
 
 const db = openIndex(':memory:');
+let roomService = null;
 const lookup = (id) => db.prepare('SELECT state, outcome FROM b_items WHERE id = ?').get(id);
 
 /** 先确认写入成功，再允许调用方使用 id；拒绝原因必须直接成为失败信息。 */
@@ -135,31 +138,90 @@ try {
   assert.ok(supersedes, '旧条与新条必须有独立的 supersedes 图边');
   console.log('[8] supersede ok，旧条状态 superseded，新条 id', s.id);
 
-  // ⑨ Project 讨论：真实共享操作写内存库，项目内 seq 与 after 增量契约必须成立。
+  // ⑨ Project 群聊：统一门面经 roomService 写内存库；成员回合结束自动写回正文，seq/client_id/after 契约成立。
   openSeat(db, { seat_id: 'owner', post_id: 'plugin-eng', project_id: 'chatDemo' });
   openProject(db, { project_id: 'chatDemo', goal: '验证讨论 smoke', owner_seat_id: 'owner' });
-  const caller = { agent: { session: { id: 'smoke-root', header: {} } } };
+  db.exec(`INSERT INTO b_evolve(key,value,updated_at) VALUES('posts.scanned',1,1),('skills.seen',1,1)
+    ON CONFLICT(key) DO UPDATE SET value=1;
+    INSERT INTO b_posts(post_id,status,skills,scanned_at) VALUES('plugin-eng','ok','[]',1)
+    ON CONFLICT(post_id) DO NOTHING;`);
+
+  let onTurnEnd = null;
+  let eventSeq = 100;
+  const started = [];
+  roomService = createRoomService({
+    db,
+    bridge: {
+      subscribe(handlers) { onTurnEnd = handlers.onTurnEnd; return () => { onTurnEnd = null; }; },
+      async startSession(opts) {
+        started.push(opts);
+        return { childId: opts.childId, result: new Promise(() => {}) };
+      },
+      async continueSession() { return { messageId: 'smoke-continue' }; },
+      async selectModel(childId, model) { return model; },
+      interrupt() {},
+      isBusy: () => false,
+      defaultModel: () => ({ provider: 'smoke', model: 'smoke-model' }),
+    },
+    deps: {
+      postNameFor: () => '插件工程',
+      modelForSeat: () => ({ provider: 'smoke', model: 'smoke-model' }),
+      hasSkills: () => true,
+    },
+  });
+  roomService.attach();
+  const settle = async () => {
+    for (let i = 0; i < 4; i++) {
+      await new Promise((r) => setImmediate(r));
+      await roomService.whenDispatched('chatDemo');
+    }
+  };
+
+  const caller = { sessionId: 'smoke-root', boardOwner: true };
+  const env = { roomService };
   const posted = await executeDiscussion(db, {
     action: 'post', project_id: 'chatDemo', body: '讨论 smoke 持久化消息', client_id: 'smoke-post-1',
-  }, {}, caller);
+  }, env, caller);
   assert.equal(posted.ok, true, posted.reason);
   assert.equal(posted.entry.seq, 1);
+  assert.equal(posted.created, true);
+  await settle();
+  assert.equal(started.length, 1, '默认接话人必须真实收到一次群聊子会话调用');
+
   const duplicate = await executeDiscussion(db, {
     action: 'post', project_id: 'chatDemo', body: '讨论 smoke 持久化消息', client_id: 'smoke-post-1',
-  }, {}, caller);
+  }, env, caller);
   assert.equal(duplicate.created, false);
+  assert.equal(duplicate.entry.seq, 1);
+  assert.equal(started.length, 1, 'client_id 重发不能重复写库或重复派席位');
+
+  onTurnEnd({
+    sessionId: started[0].childId, text: '收到 smoke 回复', reasonKind: 'completed',
+    eventSeq: ++eventSeq, errorCode: null, httpStatus: null,
+  });
+  await settle();
+
   const timeline = await executeDiscussion(db, {
-    action: 'list', project_id: 'chatDemo', after: 0,
-  }, {}, caller);
-  assert.deepEqual(timeline.entries.map((entry) => [entry.seq, entry.kind, entry.body]), [
-    [1, 'discussion', '讨论 smoke 持久化消息'],
+    action: 'list', project_id: 'chatDemo',
+  }, env, caller);
+  assert.equal(timeline.ok, true, timeline.reason);
+  assert.deepEqual(timeline.items.filter((i) => i.kind === 'user' || i.kind === 'seat').map((i) => [i.kind, i.body]), [
+    ['user', '讨论 smoke 持久化消息'],
+    ['seat', '收到 smoke 回复'],
   ]);
-  const emptyTail = await executeDiscussion(db, {
-    action: 'list', project_id: 'chatDemo', after: timeline.nextAfter,
-  }, {}, caller);
+  assert.ok(!timeline.items.some((i) => i.kind === 'dispatch' || i.kind === 'receipt'), '群聊不再产生工单卡');
+
+  const tail = listDiscussionEntries(db, { projectId: 'chatDemo', after: 1 });
+  assert.deepEqual(tail.entries.map((entry) => [entry.seq, entry.kind, entry.body]), [
+    [2, 'message', '收到 smoke 回复'],
+  ]);
+  assert.equal(tail.nextAfter, 2);
+  const emptyTail = listDiscussionEntries(db, { projectId: 'chatDemo', after: tail.nextAfter });
   assert.deepEqual(emptyTail.entries, []);
-  console.log('[9] Project discussion seq=1，client_id 幂等，after=1 增量为空');
+  assert.equal(emptyTail.nextAfter, 2);
+  console.log('[9] 群聊用户+成员自动回写落库 seq=1..2，client_id 幂等不重复派单，after=2 增量为空');
 } finally {
+  if (roomService) roomService.dispose();
   db.close();
 }
 

@@ -22,7 +22,8 @@ function host(t) {
   const agent = { id: 'root', session: { id: 'root', header: { cwd: 'old' } } };
   const definition = { name: 'skill', host: 'independent' };
   const exec = { agent, signal: new AbortController().signal, toolStep: { declares: t => t === definition } };
-  const calls = [], events = {}, tools = {}, routes = {}, commands = {}, disposers = [];
+  const calls = [], events = {}, eventLists = {}, tools = {}, routes = {}, commands = {}, disposers = [];
+  const subagentCalls = { starts: [], prompts: [] };
   const sections = {};
   const state = { complete: true, items: [summary('dsh-doc'), summary('runtime-one', 'runtime'),
     summary('local-one', 'user-dsh')], loads: [], snapshots: [] };
@@ -43,7 +44,19 @@ function host(t) {
   };
   const services = {
     skills,
-    agents: { get: id => id === agent.session.id ? agent : undefined },
+    agents: { get: id => id === agent.session.id ? agent : undefined, list: () => [agent] },
+    subagents: {
+      startActivation(spec) {
+        subagentCalls.starts.push(spec);
+        return { childId: spec.childId, result: new Promise(() => {}) };
+      },
+      async prompt(payload, signal) {
+        subagentCalls.prompts.push({ payload, signal });
+        return { messageId: `pm-${subagentCalls.prompts.length}` };
+      },
+      selectModel() {},
+      interrupt() {},
+    },
     systemPrompt: { section(section) { sections[section.name] = section.text; } },
     workingDirectory: { host: () => undefined, ensure: async () => dir, get: () => dir },
     tools: { setRoot() {}, get: () => definition, checkGuards() {}, async execute(batch) {
@@ -54,7 +67,11 @@ function host(t) {
     commands: { register(command) { commands[command.name] = command.handler; } },
   };
   apply({ get: n => services[n], tools: { register(tool) { tools[tool.name] = tool; } },
-    on(n, handler) { events[n] = handler; }, effect(fn) { disposers.push(fn()); } });
+    on(n, handler) {
+      events[n] = handler;
+      (eventLists[n] ??= []).push(handler);
+    }, effect(fn) { disposers.push(fn()); } });
+  const emitAll = (n, ...args) => { for (const fn of [...(eventLists[n] ?? [])]) fn(...args); };
   const db = new DatabaseSync(process.env.MIND_INDEX_DB);
   t.after(() => {
     db.close();
@@ -83,7 +100,7 @@ function host(t) {
     return value;
   };
   const catalog = (ctx = exec) => sections['mind:catalog'](ctx);
-  return { db, dir, services, skills, state, calls, org, owner, exec, intent, discussion, command, action, scan, board, events, catalog };
+  return { db, dir, services, skills, state, calls, subagentCalls, org, owner, exec, intent, discussion, command, action, scan, board, events, emitAll, catalog };
 }
 
 test('按项目查席位和负责人，只验证目标项目，未知项目不回退到全组织', async t => {
@@ -318,8 +335,9 @@ test('已开项目：Owner 现场失效，其他 ready 席位不得代派；诊�
   assert.equal((await dispatch(running.id)).ok, true);
   const row = id => x.db.prepare('SELECT * FROM b_intents WHERE id=?').get(id);
   x.state.items = [];
-  const message = await x.discussion({ action: 'post', body: '故障记录' });
-  assert.ok(message.ok);
+  // 新群聊 silent 纯留言不点席位、不查席位技能，允许落库；点名席位/回复则走现场 seatReadyError 拦截。
+  const message = await x.discussion({ action: 'post', body: '故障记录', silent: true });
+  assert.ok(message.ok, message.reason);
   assert.ok((await x.discussion({ action: 'list' })).ok);
   assert.equal((await x.intent(open)).ok, false);
   for (const id of [explicit.id, inherited.id]) {
@@ -328,11 +346,23 @@ test('已开项目：Owner 现场失效，其他 ready 席位不得代派；诊�
     assert.match(r.reason, /负责人.*dsh-doc.*reindex/);
     assert.deepEqual([row(id).state, row(id).submit_token, row(id).seat_id], ['open', null, null]);
   }
+  const namedPost = await x.discussion({ action: 'post', body: 'owner 失效时点名也不许代派', seat_ids: ['dev'] });
+  assert.equal(namedPost.ok, false);
+  assert.match(namedPost.reason, /负责人.*dsh-doc.*reindex/);
+  assert.equal(x.db.prepare("SELECT COUNT(*) n FROM b_project_discussion WHERE body = 'owner 失效时点名也不许代派'").get().n, 0,
+    '拒发时不写用户消息行');
+
   for (const target of [{ seat_id: 'dev' }, { seat_ids: ['dev'] }]) {
     const reply = { action: 'reply', seq: message.entry.seq, ...target };
-    assert.equal((await x.discussion(reply)).ok, false);
+    const toolRes = await x.discussion(reply);
+    assert.equal(toolRes.ok, false);
+    assert.match(toolRes.reason, /负责人.*dsh-doc.*reindex/);
     assert.match((await x.command({ ...reply, project_id: 'fixture' }, 'mind-discussion')).reason, /负责人.*reindex/);
   }
+  const httpReply = await x.action({ action: 'discussion_reply', project_id: 'fixture', seq: message.entry.seq, seat_id: 'dev', session_id: 'root' });
+  assert.equal(httpReply.ok, false, '认证 HTTP 路由 discussion_reply 同样被负责人现场失效拦截');
+  assert.equal(x.subagentCalls.starts.length, 0, 'owner 失效时不得调用 subagents.startActivation');
+  assert.equal(x.subagentCalls.prompts.length, 0, 'owner 失效时不得调用 subagents.prompt');
   assert.equal(x.calls.length, 1);
   assert.equal(x.db.prepare('SELECT COUNT(*) n FROM b_intents').get().n, 3);
   assert.equal((await x.board()).now.projects[0].ownerReady, false);
@@ -362,7 +392,7 @@ test('已开项目：Owner 现场失效，其他 ready 席位不得代派；诊�
   assert.equal(x.calls.length, 3);
 });
 
-test('组合根：派单与讨论透传本轮步骤，命令不伪造步骤；无 signal 不预占', async t => {
+test('组合根：派单透传步骤与 signal；群聊走 startActivation/prompt 不伪造 toolStep，启动失败不落幽灵 session_id', async t => {
   const x = host(t);
   assert.ok((await x.org(bootstrap)).ok);
   const { id } = await x.intent({ action: 'open', title: '派发', criteria: '一次', project_id: 'fixture' });
@@ -374,19 +404,68 @@ test('组合根：派单与讨论透传本轮步骤，命令不伪造步骤；�
   assert.deepEqual([row.state, row.seat_id, row.submit_token, row.last_error], ['open', null, null, null]);
   assert.equal(x.calls.length, 0);
   assert.ok((await x.intent(dispatch)).ok);
-  for (const command of [false, true]) {
-    const { entry } = await x.discussion({ action: 'post', body: '请回复' });
-    const reply = { action: 'reply', project_id: 'fixture', seq: entry.seq, seat_id: 'owner' };
-    const result = command ? await x.command(reply, 'mind-discussion') : await x.discussion(reply);
-    assert.equal(result.ok, true, result.reason);
-  }
-  assert.equal(x.calls.length, 3);
-  for (const [i, batch] of x.calls.entries()) {
-    assert.equal(batch.toolStep, i < 2 ? x.exec.toolStep : undefined);
-    assert.equal(batch.agent, x.exec.agent);
-    assert.equal(batch.signal, x.exec.signal);
-    assert.equal(batch.calls[0].type, 'tool-call');
-  }
+  assert.equal(x.calls.length, 1);
+  assert.equal(x.calls[0].toolStep, x.exec.toolStep);
+  assert.equal(x.calls[0].agent, x.exec.agent);
+  assert.equal(x.calls[0].signal, x.exec.signal);
+  assert.equal(x.calls[0].calls[0].type, 'tool-call');
+
+  // 新群聊首次 startActivation、续聊 prompt；不经过 tools.execute 的 subagent 工具，也不伪造 toolStep。
+  const { entry } = await x.discussion({ action: 'post', body: '请回复' });
+  assert.equal(x.subagentCalls.starts.length, 1, '首次派席位走 subagents.startActivation');
+  const spec = x.subagentCalls.starts[0];
+  assert.equal(spec.delivery, 'caller');
+  assert.equal(spec.parent, x.exec.agent, 'parent 是宿主在线根 Agent 对象');
+  assert.equal(spec.toolStep, undefined, 'startActivation 不伪造 toolStep');
+  assert.ok(Array.isArray(spec.prompt) && spec.prompt[0].type === 'text');
+  const childId = spec.childId;
+  assert.equal(x.db.prepare('SELECT session_id FROM b_group_members WHERE seat_id=?').get('owner').session_id, childId);
+
+  // 子会话 turn/end 写回正文后释放话筒，下一条经 mind-discussion 命令请求续聊。
+  x.emitAll('session/event', { header: { id: childId, origin: 'subagent' }, id: childId }, { seq: 1, type: 'turn/start', data: {} });
+  x.emitAll('session/event', { header: { id: childId, origin: 'subagent' }, id: childId }, {
+    seq: 2, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '成员已收到' }] } },
+  });
+  x.emitAll('session/event', { header: { id: childId, origin: 'subagent' }, id: childId }, {
+    seq: 3, type: 'turn/end', data: { reason: { kind: 'completed' } },
+  });
+  for (let i = 0; i < 3; i++) await new Promise(resolve => setImmediate(resolve));
+
+  const reply = { action: 'reply', project_id: 'fixture', seq: entry.seq, seat_id: 'owner' };
+  const viaCommand = await x.command(reply, 'mind-discussion');
+  assert.equal(viaCommand.ok, true, viaCommand.reason);
+  for (let i = 0; i < 3; i++) await new Promise(resolve => setImmediate(resolve));
+  assert.equal(x.subagentCalls.starts.length, 1, '续聊不重复 startActivation');
+  assert.equal(x.subagentCalls.prompts.length, 1, '续聊走 subagents.prompt');
+  assert.equal(x.subagentCalls.prompts[0].payload.childSessionId, childId);
+  assert.equal(x.subagentCalls.prompts[0].payload.delivery, 'queue');
+  assert.equal(x.subagentCalls.prompts[0].payload.toolStep, undefined);
+  assert.equal(x.calls.length, 1, '群聊派席位/续聊均不调用 tools.execute 派 subagent');
+  const listed = await x.discussion({ action: 'list' });
+  assert.ok(listed.items.some(item => item.kind === 'seat' && item.body === '成员已收到'));
+
+  // 结束 owner 续聊回合释放串行话筒，让后续 peer-fail 能立即进入启动。
+  x.emitAll('session/event', { header: { id: childId, origin: 'subagent' }, id: childId }, { seq: 4, type: 'turn/start', data: {} });
+  x.emitAll('session/event', { header: { id: childId, origin: 'subagent' }, id: childId }, {
+    seq: 6, type: 'turn/end', data: { reason: { kind: 'completed' } },
+  });
+  for (let i = 0; i < 3; i++) await new Promise(resolve => setImmediate(resolve));
+
+  // 新席位首次 startSession 抛错：不预占脏 session_id，失败落 event 提示而非成员正文。
+  const madePost = await x.org({ action: 'post_create', post_id: 'worker', name: '成员', identity: '负责协作。', rules: ['给出依据。'], skills: [] });
+  assert.equal(madePost.ok, true, madePost.reason);
+  const openedPeer = await x.org({ action: 'open', seat_id: 'peer-fail', post_id: 'worker', project_id: 'fixture' });
+  assert.equal(openedPeer.ok, true, openedPeer.reason);
+  x.services.subagents.startActivation = () => { throw new Error('startSession 宿主拒绝'); };
+  const failPost = await x.discussion({ action: 'post', body: '叫新席位', seat_ids: ['peer-fail'] });
+  assert.equal(failPost.ok, true, failPost.reason);
+  for (let i = 0; i < 6; i++) await new Promise(resolve => setImmediate(resolve));
+  assert.equal(x.db.prepare('SELECT session_id FROM b_group_members WHERE seat_id=?').get('peer-fail')?.session_id ?? null, null,
+    'startSession 抛错时不写幽灵 session_id');
+  assert.equal(x.db.prepare("SELECT COUNT(*) n FROM b_project_discussion WHERE kind='message' AND seat_id='peer-fail'").get().n, 0);
+  const eventBodies = x.db.prepare("SELECT body FROM b_project_discussion WHERE kind='event'").all().map(r => r.body);
+  assert.ok(eventBodies.some(b => b.includes('没说成') && b.includes('startSession 宿主拒绝')), JSON.stringify(eventBodies));
+  assert.equal(x.calls.length, 1);
 });
 
 test('讨论单席及多席：目标待复验必须点名席位、技能与补救，拒绝时不建单', async t => {
@@ -398,7 +477,7 @@ test('讨论单席及多席：目标待复验必须点名席位、技能与补�
     if (name === 'runtime-one') throw Error('unavailable');
     return x.skills.get(name, view);
   } };
-  const { entry } = await x.discussion({ action: 'post', body: '检查' });
+  const { entry } = await x.discussion({ action: 'post', body: '检查', silent: true });
   for (const target of [{ seat_id: 'peer' }, { seat_ids: ['owner', 'peer'] }]) {
     const reply = { action: 'reply', seq: entry.seq, ...target };
     for (const result of [await x.discussion(reply), await x.command({ ...reply, project_id: 'fixture' }, 'mind-discussion')]) {
@@ -406,7 +485,10 @@ test('讨论单席及多席：目标待复验必须点名席位、技能与补�
       assert.match(result.reason, /席位 peer.*待复验.*runtime-one.*根会话.*org reindex/);
     }
   }
+  assert.equal(x.db.prepare('SELECT COUNT(*) n FROM b_project_discussion').get().n, 1, '被拒 reply 不新增消息行');
   assert.equal(x.calls.length, 0);
+  assert.equal(x.subagentCalls.starts.length, 0, '席位待复验拒绝时不派群聊子会话');
+  assert.equal(x.subagentCalls.prompts.length, 0);
   assert.equal(x.db.prepare('SELECT COUNT(*) n FROM b_intents').get().n, 0);
 });
 

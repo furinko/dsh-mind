@@ -37,6 +37,9 @@ export const AUTHORITY_TABLES = Object.freeze([
   'b_work_route_events',
   'b_commissions',
   'b_commission_jobs',
+  // v28：群聊房间设置与群成员持久会话
+  'b_group_members',
+  'b_group_rooms',
 ]);
 
 const HELP = `用法：

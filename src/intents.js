@@ -262,8 +262,8 @@ export function submitIntent(db, input = {}) {
       if (!r.changes) throw new IntentWriteConflict(
         `任务 ${key} 的状态在判定与写入之间被改了（并发交卷？），本次未写入`,
       );
-      // 讨论回复不是成员手工再发一条消息：交卷状态、attempt 与时间线游标同事务成立。
-      // 普通任务没有 dispatch 链接时这是 O(主键/索引) 的 no-op，不改变任何既有语义。
+      // 仅兼容旧 P9 讨论工单（b_project_discussion 里有对应 dispatch 行时才投影回执游标）；
+      // 普通任务与现行群聊房间（成员会话直写 message 行、无 dispatch 行）走这里都是 no-op。
       projectDiscussionReceipt(db, { intentId: key, attempt, now });
       return { ok: true, id: key, state: 'submitted', auth, attempt };
     });

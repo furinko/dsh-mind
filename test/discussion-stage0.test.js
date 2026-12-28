@@ -9,8 +9,9 @@ import {
 } from '../src/intents.js';
 import { executeDiscussion } from '../src/discussions.js';
 import {
-  DISPATCH_PENDING_NOTE, appendDiscussionInTx, withDiscussionTx,
+  DISPATCH_PENDING_NOTE, appendDiscussionInTx, withDiscussionTx, listDiscussionEntries,
 } from '../src/discussion-store.js';
+import { createRoomService } from '../src/room.js';
 import { discussionReadOnlyGuard } from '../src/discussion-readonly.js';
 import { invokeSubagent } from '../src/host/delegate.js';
 import { executeBoardAction } from '../src/board-actions.js';
@@ -56,17 +57,20 @@ test('last_error 在交卷与关闭时清理；receipt 不投影红字，固定�
   const db = openIndex(':memory:');
   try {
     fixtureProject(db);
-    const env = discussionEnv(fakeTools([]));
-    const posted = await executeDiscussion(db, { action: 'post', project_id: 'p', body: '话题' }, env, ROOT);
-    const replied = await executeDiscussion(db, {
-      action: 'reply', project_id: 'p', seq: posted.entry.seq, seat_id: 'p-dev',
-    }, env, ROOT);
-    assert.equal(replied.ok, true, replied.reason);
-    const taskId = replied.intentId;
-    // 模拟历史旧行残留的固定提示
+    const opened = openIntent(db, { title: '话题回复任务', criteria: '给出回复', projectId: 'p', callerIsLead: true, now: 1 });
+    const delegated = await delegateIntent(db, {
+      id: opened.id, seatId: 'p-dev', callerIsLead: true, hasSkills: true,
+      delegate: async () => ({ ok: true }),
+    });
+    assert.equal(delegated.ok, true, delegated.reason);
+    const taskId = opened.id;
+    appendDiscussionInTx(db, { projectId: 'p', kind: 'discussion', body: '话题', now: 1 });
+    appendDiscussionInTx(db, {
+      projectId: 'p', kind: 'dispatch', seatId: 'p-dev', intentId: taskId, inReplyToSeq: 1, attempt: 1, now: 2,
+    });
     db.prepare('UPDATE b_intents SET last_error = ? WHERE id = ?').run(DISPATCH_PENDING_NOTE, taskId);
 
-    let list = await executeDiscussion(db, { action: 'list', project_id: 'p' }, env, ROOT);
+    let list = listDiscussionEntries(db, { projectId: 'p' });
     const dispatchEntry = list.entries.find((e) => e.kind === 'dispatch');
     assert.equal(dispatchEntry.intentLastError, null, '未回传会话 id 的提示不是报错，不能当红字投给前端');
     assert.equal(dispatchEntry.intentState, 'delegated');
@@ -75,30 +79,36 @@ test('last_error 在交卷与关闭时清理；receipt 不投影红字，固定�
     assert.equal(submitIntent(db, { id: taskId, result: '成员回复正文', token: tok }).ok, true);
     assert.equal(db.prepare('SELECT last_error FROM b_intents WHERE id = ?').get(taskId).last_error, null,
       'submitIntent 成功即清理上一次投递残留的 last_error');
-    list = await executeDiscussion(db, { action: 'list', project_id: 'p' }, env, ROOT);
+    list = listDiscussionEntries(db, { projectId: 'p' });
     const receipt = list.entries.find((e) => e.kind === 'receipt');
     assert.equal(receipt.intentState, 'submitted');
+    assert.equal(receipt.body, '成员回复正文');
     assert.equal(receipt.intentLastError, null, 'receipt 绝不挂工单 last_error 红字');
 
     // 即使交卷后又有非空 last_error 且工单回到 rejected / open（返工途中），旧 receipt 也不染红
     for (const st of ['rejected', 'open', 'submitted']) {
       db.prepare('UPDATE b_intents SET state = ?, last_error = ? WHERE id = ?').run(st, '旧投递提示', taskId);
-      list = await executeDiscussion(db, { action: 'list', project_id: 'p' }, env, ROOT);
+      list = listDiscussionEntries(db, { projectId: 'p' });
       assert.equal(list.entries.find((e) => e.kind === 'receipt').intentLastError, null, `${st} 态下 receipt 不得挂红字`);
     }
     db.prepare("UPDATE b_intents SET state = 'submitted' WHERE id = ?").run(taskId);
 
     assert.equal(closeIntent(db, { id: taskId, verdict: 'done', callerIsLead: true }).ok, true);
     assert.equal(db.prepare('SELECT last_error FROM b_intents WHERE id = ?').get(taskId).last_error, null);
-    list = await executeDiscussion(db, { action: 'list', project_id: 'p' }, env, ROOT);
+    list = listDiscussionEntries(db, { projectId: 'p' });
     assert.equal(list.entries.find((e) => e.kind === 'dispatch').intentLastError, null);
 
-    // 未化解的真实投递失败（state=open）仍在 dispatch 上可见
-    const second = await executeDiscussion(db, {
-      action: 'reply', project_id: 'p', seq: posted.entry.seq, seat_id: 'p-owner',
-    }, { ...env, invokeSubagent: async () => ({ ok: false, error: '真实投递失败原因' }) }, ROOT);
-    assert.equal(second.ok, false);
-    const failedList = await executeDiscussion(db, { action: 'list', project_id: 'p' }, env, ROOT);
+    // 未化解的真实投递失败（delegate 失败回滚 open 并记 last_error）仍在 dispatch 投影上可见。
+    const secondOpen = openIntent(db, { title: '第二次任务', criteria: 'x', projectId: 'p', callerIsLead: true, now: 3 });
+    const failed = await delegateIntent(db, {
+      id: secondOpen.id, seatId: 'p-owner', callerIsLead: true, hasSkills: true,
+      delegate: async () => ({ ok: false, error: '真实投递失败原因' }),
+    });
+    assert.equal(failed.ok, false);
+    appendDiscussionInTx(db, {
+      projectId: 'p', kind: 'dispatch', seatId: 'p-owner', intentId: secondOpen.id, inReplyToSeq: 1, attempt: 1, now: 4,
+    });
+    const failedList = listDiscussionEntries(db, { projectId: 'p' });
     const failedDispatch = failedList.entries.filter((e) => e.kind === 'dispatch').at(-1);
     assert.equal(failedDispatch.intentLastError, '真实投递失败原因');
   } finally { db.close(); }
@@ -125,7 +135,7 @@ test('receipt 按各自 attempt 的 verdict/note 投影，旧回执不被后续 
     assert.equal(submitIntent(db, { id: opened.id, result: '第二版', callerSessionId: 'sess-c' }).ok, true);
     assert.equal(closeIntent(db, { id: opened.id, verdict: 'done', callerIsLead: true }).ok, true);
 
-    const entries = (await executeDiscussion(db, { action: 'list', project_id: 'p' }, {}, ROOT)).entries;
+    const entries = listDiscussionEntries(db, { projectId: 'p' }).entries;
     const receipts = entries.filter((e) => e.kind === 'receipt');
     assert.equal(receipts.length, 2);
     assert.equal(receipts[0].intentState, 'rejected', '旧 attempt=1 的 receipt 不能随工单最终 done 显示成 done');
@@ -179,44 +189,127 @@ test('delegateIntent 支持可选模型参数并透传到官方 subagent 工具�
   } finally { db.close(); }
 });
 
-test('讨论 reply 透传模型参数；executeBoardAction 的 discussion_* 走同一 executeDiscussion 与权限', async () => {
+function makeRoomWithFakeBridge(db, { modelForSeat } = {}) {
+  const calls = { start: [], continue: [], selectModel: [] };
+  let handlers = null;
+  let seq = 0;
+  const bridge = {
+    hasSkills: () => true,
+    resolveRootSessionId: (preferred) => preferred ?? 'root-1',
+    subscribe(h) { handlers = h; return () => { handlers = null; }; },
+    async startSession(opts) { calls.start.push(opts); return { childId: opts.childId, result: new Promise(() => {}) }; },
+    async continueSession(opts) { calls.continue.push(opts); return { messageId: `m-${++seq}` }; },
+    async selectModel(childId, model) { calls.selectModel.push({ childId, model }); },
+    interrupt() {},
+  };
+  const roomService = createRoomService({
+    db, bridge,
+    deps: {
+      postNameFor: () => '插件工程',
+      modelForSeat: modelForSeat ?? (() => ({ provider: 'prov-a', model: 'deepseek-v4' })),
+    },
+  });
+  roomService.attach();
+  return {
+    roomService, calls,
+    emitEnd(sessionId, text, eventSeq) {
+      handlers?.onTurnEnd({ sessionId, text, reasonKind: 'completed', eventSeq: eventSeq ?? (++seq + 500), errorCode: null, httpStatus: null });
+    },
+  };
+}
+
+async function settleRoom(roomService, projectId = 'p') {
+  for (let i = 0; i < 4; i++) {
+    await new Promise((r) => setImmediate(r));
+    await roomService.whenDispatched(projectId);
+  }
+}
+
+test('讨论模型覆盖经 discussion_member 生效并传到 startSession/续聊 selectModel；executeBoardAction 共用门面与权限', async () => {
   const db = openIndex(':memory:');
+  const { roomService, calls, emitEnd } = makeRoomWithFakeBridge(db);
   try {
     fixtureProject(db);
-    const calls = [];
-    const env = discussionEnv(fakeTools(calls));
+    const env = { ...discussionEnv(fakeTools([])), roomService };
+    const beforeMember = await executeBoardAction(db, {
+      action: 'discussion_list', project_id: 'p', session_id: 'root-1',
+    }, ROOT, env);
+    const devBefore = beforeMember.members.find((m) => m.seatId === 'p-dev');
+    assert.equal(devBefore.modelLabel, 'deepseek-v4');
+
+    const override = await executeBoardAction(db, {
+      action: 'discussion_member', project_id: 'p', seat_id: 'p-dev',
+      model_override: { provider: 'p2', model: 'm2' }, session_id: 'root-1',
+    }, ROOT, env);
+    assert.equal(override.ok, true, override.reason);
+    assert.deepEqual(override.member.modelOverride, { provider: 'p2', model: 'm2' });
+
     const posted = await executeBoardAction(db, {
-      action: 'discussion_post', project_id: 'p', body: '经认证路由发的讨论', session_id: 'root-1', client_id: 'c-http-1',
+      action: 'discussion_post', project_id: 'p', body: '经认证路由发的讨论', seat_ids: ['p-dev'],
+      session_id: 'root-1', client_id: 'c-http-1',
     }, ROOT, env);
     assert.equal(posted.ok, true, posted.reason);
-    assert.equal(posted.entry.actorSessionId, 'root-1', '经 HTTP 发讨论记真实根会话 id');
+    assert.equal(posted.entry.actorSessionId, 'root-1', '经认证看板发讨论记真实根会话 id');
+    assert.equal(posted.entry.authorName, '你');
+    assert.equal(posted.entry.kind, 'message');
+    await settleRoom(roomService);
+    assert.equal(calls.start.length, 1, '新群聊派席位走 roomService 的 bridge.startSession');
+    assert.deepEqual(calls.start[0].model, { provider: 'p2', model: 'm2' }, '下一回合 startSession 收到 model_override');
 
+    const memberAfter = roomService.listView('p').members.find((m) => m.seatId === 'p-dev');
+    assert.equal(memberAfter.modelLabel, 'm2');
+    assert.notEqual(memberAfter.displayName, devBefore.displayName, '人设/显示名随模型人设匹配变化');
+
+    // 完成首回合后改模型：续聊前先 selectModel 切到新模型，再 continueSession。
+    const sid = calls.start[0].childId;
+    emitEnd(sid, '第一轮回复', 6001);
+    await settleRoom(roomService);
+    const override2 = await executeBoardAction(db, {
+      action: 'discussion_member', project_id: 'p', seat_id: 'p-dev',
+      patch: { modelOverride: { provider: 'p3', model: 'claude-sonnet-5' } }, session_id: 'root-1',
+    }, ROOT, env);
+    assert.equal(override2.ok, true, override2.reason);
     const replied = await executeBoardAction(db, {
-      action: 'discussion_reply', project_id: 'p', seq: posted.entry.seq, seat_ids: ['p-dev'],
-      provider: 'prov-b', model: 'model-y',
+      action: 'discussion_reply', project_id: 'p', seq: posted.entry.seq, seat_ids: ['p-dev'], session_id: 'root-1',
     }, ROOT, env);
     assert.equal(replied.ok, true, replied.reason);
-    const toolArgs = JSON.parse(calls[0].calls[0].arguments);
-    assert.equal(toolArgs.provider, 'prov-b');
-    assert.equal(toolArgs.model, 'model-y');
+    await settleRoom(roomService);
+    assert.equal(calls.selectModel.length, 1, '续聊模型变化时先 selectModel');
+    assert.deepEqual(calls.selectModel[0], { childId: sid, model: { provider: 'p3', model: 'claude-sonnet-5' } });
+    assert.equal(calls.continue.length, 1);
+    assert.equal(calls.start.length, 1, '已有持久会话不重复 startSession');
+    assert.equal(roomService.listView('p').members.find((m) => m.seatId === 'p-dev').personaId, 'claude-sister');
 
     const listed = await executeBoardAction(db, {
-      action: 'discussion_list', project_id: 'p', after: 0, session_id: 'root-1',
+      action: 'discussion_list', project_id: 'p', session_id: 'root-1',
     }, ROOT, env);
     assert.equal(listed.ok, true);
-    assert.deepEqual(listed.entries.map((e) => e.kind), ['discussion', 'dispatch']);
+    assert.deepEqual(listed.entries, listed.items);
+    assert.deepEqual(listed.entries.filter((e) => e.kind === 'user' || e.kind === 'seat').map((e) => e.kind), ['user', 'seat']);
 
-    const denied = await executeBoardAction(db, {
-      action: 'discussion_post', project_id: 'p', body: '子代理冒名',
-    }, CHILD, env);
-    assert.equal(denied.ok, false);
-  } finally { db.close(); }
+    const badModel = await executeBoardAction(db, {
+      action: 'discussion_member', project_id: 'p', seat_id: 'p-dev', model_override: 'not-an-object',
+    }, ROOT, env);
+    assert.equal(badModel.ok, false);
+
+    for (const badArgs of [CHILD, { ...CHILD, boardOwner: false }]) {
+      const denied = await executeBoardAction(db, {
+        action: 'discussion_post', project_id: 'p', body: '子代理冒名', board_owner: true,
+      }, badArgs, env);
+      assert.equal(denied.ok, false, 'HTTP body 自报 board_owner / 非根会话都不能提权');
+    }
+  } finally {
+    roomService.dispose();
+    db.close();
+  }
 });
 
 test('HTTP 认证路由的 discussion_* 解析在线根 Agent，拒绝未知/子代理 session_id，且不写命令通道', async () => {
   const db = openIndex(':memory:');
   fixtureProject(db);
   const routes = [];
+  let commandCalls = 0;
+  const { roomService } = makeRoomWithFakeBridge(db);
   const liveRoot = { session: { id: 'root-live-9', header: {} } };
   const liveChild = { session: { id: 'child-live-1', header: { origin: 'subagent' } } };
   const ctx = {
@@ -224,13 +317,14 @@ test('HTTP 认证路由的 discussion_* 解析在线根 Agent，拒绝未知/子
       if (name === 'webServer') return { register: (route) => { routes.push(route); return () => {}; } };
       if (name === 'agents') return { get: (id) => (id === liveRoot.session.id ? liveRoot : id === liveChild.session.id ? liveChild : undefined) };
       if (name === 'skills') return { get: async () => undefined };
+      if (name === 'commands') return { execute: () => { commandCalls += 1; } };
       return undefined;
     },
   };
   const opts = {
     registerRoutes: (rs) => { for (const r of rs) routes.push(r); return { registered: true }; },
     getService: (n) => ctx.get(n),
-    discussionEnv: discussionEnv(fakeTools([])),
+    discussionEnv: { roomService },
   };
   assert.equal(registerBoardRoute(db, opts).registered, true);
   const actionRoute = routes.find((r) => r.path === BOARD_ACTION_PATH);
@@ -244,21 +338,41 @@ test('HTTP 认证路由的 discussion_* 解析在线根 Agent，拒绝未知/子
 
   try {
     const posted = await call({
-      action: 'discussion_post', session_id: liveRoot.session.id, project_id: 'p', body: '从 HTTP 路由发言',
+      action: 'discussion_post', session_id: liveRoot.session.id, project_id: 'p', body: '从 HTTP 路由发言', silent: true,
     });
     assert.equal(posted.status, 200);
     assert.equal(posted.json.ok, true, posted.json.reason);
     assert.equal(posted.json.entry.actorSessionId, liveRoot.session.id);
+    assert.equal(posted.json.entry.authorName, '你');
+
+    const replied = await call({
+      action: 'discussion_reply', session_id: liveRoot.session.id, project_id: 'p', seq: posted.json.entry.seq, seat_id: 'p-dev',
+    });
+    assert.equal(replied.status, 200);
+    assert.equal(replied.json.ok, true, replied.json.reason);
+    await settleRoom(roomService);
+
+    const listed = await call({ action: 'discussion_list', session_id: liveRoot.session.id, project_id: 'p' });
+    assert.equal(listed.json.ok, true);
+    assert.ok(listed.json.items.some((i) => i.kind === 'user' && i.body === '从 HTTP 路由发言'));
 
     const badSession = await call({ action: 'discussion_list', session_id: 'missing-sid', project_id: 'p' });
     assert.equal(badSession.json.ok, false);
     assert.match(badSession.json.reason, /根会话/);
     const childSession = await call({ action: 'discussion_list', session_id: liveChild.session.id, project_id: 'p' });
     assert.equal(childSession.json.ok, false);
+    const childPost = await call({ action: 'discussion_post', session_id: liveChild.session.id, project_id: 'p', body: '冒名' });
+    assert.equal(childPost.json.ok, false);
+    assert.match(childPost.json.reason, /根会话/);
     // 非 discussion/retry 普通看板动作沿用原合成身份，不强制要求 session_id
     const normalBoard = await call({ action: 'doc_list' });
     assert.equal(normalBoard.json.ok, true);
-  } finally { db.close(); }
+    assert.equal(commandCalls, 0, '讨论走房间服务，不写 slash 命令通道');
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM b_intents').get().n, 0);
+  } finally {
+    roomService.dispose();
+    db.close();
+  }
 });
 
 test('requeueIntent：delegated 退回 open 的安全闸（Lead、停稳确认、CAS、旧会话交卷权限失效）', async () => {

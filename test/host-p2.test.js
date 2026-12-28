@@ -1050,8 +1050,14 @@ test('host-p2 静态不变式：注册、日志、命令与清理调用点已从
   for (const token of ['env.get', 'host/delegate.js', 'invokeSubagent }']) {
     assert.equal(discussionsSource.includes(token), false, `src/discussions.js 仍含：${token}`);
   }
-  assert.ok(discussionsSource.includes('env.hasSkills()'), '讨论层能力只来自 env.hasSkills()');
-  assert.ok(discussionsSource.includes('env.invokeSubagent('), '讨论层派活只来自 env.invokeSubagent 端口');
+  assert.match(discussionsSource, /env\?\.roomService/, '讨论门面统一委托 env.roomService（群聊房间服务）');
+  for (const token of ['invokeSubagent', 'openIntent', 'delegateIntent', 'submitIntent', 'host.invokeSubagent']) {
+    assert.equal(discussionsSource.includes(token), false, `src/discussions.js 门面不得直调旧派单/工单路径：${token}`);
+  }
+  const roomSource = readFileSync(new URL('../src/room.js', import.meta.url), 'utf8');
+  assert.match(roomSource, /hasSkillsNow\(\)/, '房间引擎在房间层统一检查 hasSkills 能力');
+  assert.match(indexSource, /env\.roomService\s*=\s*roomService/, '组合根把唯一 roomService 挂到 env');
+  assert.match(indexSource, /seatReadyError:/, '组合根为房间席位核验注入现场 seatReadyError');
   // skills.js 只保留纯数据（5 张卡 + 来源常量）。
   assert.equal(Object.keys(SKILLS).length, 5);
   assert.equal(SKILL_SOURCE, 'runtime');

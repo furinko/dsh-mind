@@ -51,8 +51,8 @@ function looseCheck(value, label = 'output') {
   assert.deepEqual(roundTrip, value, `${label} 必须是可无损 JSON 往返的普通对象`);
 }
 
-test('Schema v27：新库含 Work Plan 三张表与索引，结构清单对齐', (t) => {
-  assert.equal(SCHEMA_VERSION, 27);
+test('Schema 当前版本：新库含 Work Plan 三张表与索引，结构清单对齐', (t) => {
+  assert.ok(SCHEMA_VERSION >= 27);
   const db = memoryDb(t);
   const names = db.prepare("SELECT type, name FROM sqlite_master WHERE name NOT LIKE 'sqlite!_%' ESCAPE '!'")
     .all().map((r) => `${r.type}:${r.name}`);
@@ -64,10 +64,10 @@ test('Schema v27：新库含 Work Plan 三张表与索引，结构清单对齐',
     assert.ok(names.includes(want), `缺 ${want}`);
     assert.ok(REQUIRED_SCHEMA_OBJECTS.includes(want), `REQUIRED_SCHEMA_OBJECTS 缺 ${want}`);
   }
-  assert.equal(Number(db.prepare('PRAGMA user_version').get().user_version), 27);
+  assert.equal(Number(db.prepare('PRAGMA user_version').get().user_version), SCHEMA_VERSION);
 });
 
-test('v25 → v27 迁移：旧库补齐路由账本三张表、保留原数据，重开通过结构证明', (t) => {
+test('v25 → 当前版本迁移：旧库补齐路由账本三张表、保留原数据，重开通过结构证明', (t) => {
   const dir = createTempDir('mind-workflow-mig-');
   const file = join(dir, 'idx.db');
   let db = openIndex(file);
@@ -86,7 +86,7 @@ test('v25 → v27 迁移：旧库补齐路由账本三张表、保留原数据�
 
   db = openIndex(file);
   try {
-    assert.equal(Number(db.prepare('PRAGMA user_version').get().user_version), 27);
+    assert.equal(Number(db.prepare('PRAGMA user_version').get().user_version), SCHEMA_VERSION);
     for (const table of ['b_work_plans', 'b_work_slices', 'b_work_route_events']) {
       assert.ok(db.prepare("SELECT 1 AS x FROM sqlite_master WHERE type='table' AND name=?").get(table), `迁移后缺表 ${table}`);
     }
@@ -104,7 +104,7 @@ test('v25 → v27 迁移：旧库补齐路由账本三张表、保留原数据�
   // 再开一次：版本相同分支执行 ensureExtraTables + assertStructure，缺项才不会被放过。
   db = openIndex(file);
   try {
-    assert.equal(Number(db.prepare('PRAGMA user_version').get().user_version), 27);
+    assert.equal(Number(db.prepare('PRAGMA user_version').get().user_version), SCHEMA_VERSION);
     assert.equal(Number(db.prepare('SELECT COUNT(*) AS n FROM b_items').get().n), 1);
     assert.equal(Number(db.prepare('SELECT COUNT(*) AS n FROM b_work_plans').get().n), 1);
   } finally {

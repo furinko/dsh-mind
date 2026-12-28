@@ -1,5 +1,5 @@
 /**
- * 心智看板 · 宿主半 —— 快照与页面路由（**只读**）。
+ * 心智空间（原「心智看板」）宿主半 —— 只读快照路由 + 认证动作路由（`/mind-board/action`）。
  *
  * 数据源只有一处：dsh-mind 自己的索引库（本插件打开的那一个，`db`）。
  * 这个模块不打开第二个连接、不写任何一行——它拿到的 `db` 就是 `apply()` 里那个。
@@ -449,7 +449,7 @@ export function registerBoardRoute(db, opts = {}) {
       // 认证由 webServer auth:'required' + peer.principal==='owner' 完成。
       // 讨论读写与退回重派需要真实根 Agent 调 subagent 工具：按 session_id 解析在线根会话，
       // 同时把它的真实会话 id 记入审计，不用合成 mind-board-web id 冒名。
-      const isDiscussion = /^discussion_(list|post|reply)$/.test(input?.action ?? '');
+      const isDiscussion = /^discussion_(list|post|reply|stop|settings|member)$/.test(input?.action ?? '');
       const useLiveRoot = isDiscussion || input?.action === 'retry';
       const sessionHint = useLiveRoot
         ? (typeof input?.session_id === 'string' ? input.session_id.trim() : '')
@@ -475,6 +475,7 @@ export function registerBoardRoute(db, opts = {}) {
       const result = await executeBoardAction(db, input, {
         agent: callAgent,
         ...(signal ? { signal } : {}),
+        ...(useLiveRoot ? { boardOwner: true } : {}),
       }, env);
       send(200, result);
     },

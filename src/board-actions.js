@@ -1,5 +1,5 @@
 /**
- * 心智看板的认证读写操作（经宿主认证接口或命令调用）。
+ * 心智空间的认证读写操作（经宿主认证接口或命令调用）。
  *
  * 授权只读宿主注入的调用方身份（`args2.agent`），不接受输入自报。
  * 业务状态机全在各自模块：这里只收窄入口与错误形状，不复制第二套判定。
@@ -60,7 +60,7 @@ export function executeBoardAction(db, input = {}, args2 = {}, env = {}) {
     // ── 讨论读写与卡死工单退回重派：与 agent 工具/命令共用同一领域函数，不复制 SQL 或权限 ──
     if (action.startsWith('discussion_')) {
       const sub = action.slice('discussion_'.length);
-      if (!['list', 'post', 'reply'].includes(sub)) {
+      if (!['list', 'post', 'reply', 'stop', 'settings', 'member'].includes(sub)) {
         return { ok: false, action, reason: `未知讨论动作：${sub}` };
       }
       return executeDiscussion(db, { ...input, action: sub }, env, args2);

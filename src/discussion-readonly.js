@@ -1,4 +1,7 @@
-/** Project 讨论回复的 Agent 级只读策略。 */
+/**
+ * 旧 P9 讨论回复（带 `intent submit` 工单）的兼容只读策略：仅保护升级前已在途的旧 P9 工单。
+ * 现行群聊房间（`src/room.js`）成员用同文件无关的 `roomReadOnlyGuard()`，由 `host/group-bridge.js` 按句柄安装。
+ */
 
 /** 从官方派单首条消息提取 intent id；没有完整生产句式时不猜。 */
 export function discussionIntentFromMessage(message) {
