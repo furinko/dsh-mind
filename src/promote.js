@@ -74,10 +74,29 @@ export function promote(db, { ids, target, reason: why, actor, patch = {}, now =
   const missing = ids.filter((id, i) => !olds[i]);
   if (missing.length) return { ok: false, reason: `条目不存在：${missing.join(', ')}` };
 
+  const INHERIT_COLUMNS = {
+    kind: 'kind', title: 'title', body: 'body', sourceType: 'source_type',
+    evidence: 'evidence', ifWrong: 'if_wrong', sourceRef: 'source_ref',
+  };
+  const merged = { ...patch };
+  for (const [field, col] of Object.entries(INHERIT_COLUMNS)) {
+    if (merged[field] !== undefined && merged[field] !== null && merged[field] !== '') continue;
+    const vals = olds.map((r) => r[col] ?? null);
+    if (vals.every((v) => v === vals[0]) && vals[0] !== null && vals[0] !== '') merged[field] = vals[0];
+  }
+  if (merged.supports === undefined || merged.supports === null) {
+    const lists = olds.map((r) => { try { return JSON.parse(r.supports || '[]'); } catch { return []; } });
+    const first = JSON.stringify(lists[0]);
+    if (lists.every((l) => JSON.stringify(l) === first)) merged.supports = lists[0];
+  }
+  if (merged.pinned === undefined && olds.every((r) => Number(r.pinned) === Number(olds[0].pinned))) {
+    merged.pinned = Boolean(olds[0].pinned);
+  }
+
   db.exec('BEGIN');
   try {
     const res = write(db, {
-      ...patch,
+      ...merged,
       skipDedup: true,
       scope: target,
       derivedFrom: ids,

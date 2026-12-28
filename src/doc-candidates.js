@@ -84,6 +84,32 @@ export function proposeCandidate(db, { sessionId, reason, title = null, excerpt 
   return { ok: true, id };
 }
 
+/**
+ * 目录层的会话级候选提醒（纯查询，不写库）。
+ * afterCreatedAt 为 null 表示本进程内首次渲染该会话：只取当前最大 created_at 作基线，不催已有存量；
+ * 之后只报 created_at 大于游标的 open 候选并推进游标，同一候选只报一次。
+ */
+export function docCandidateNotice(db, sessionId, afterCreatedAt = null) {
+  if (!sessionId) return { text: '', cursor: Number(afterCreatedAt ?? 0) };
+  if (afterCreatedAt === null || afterCreatedAt === undefined) {
+    const base = db.prepare(
+      'SELECT COALESCE(MAX(created_at), 0) AS mx FROM b_doc_candidates WHERE session_id = ?',
+    ).get(sessionId);
+    return { text: '', cursor: Number(base.mx) };
+  }
+  const after = Number(afterCreatedAt) || 0;
+  const row = db.prepare(`
+    SELECT COUNT(*) AS n, COALESCE(MAX(created_at), 0) AS mx FROM b_doc_candidates
+    WHERE session_id = ? AND status = 'open' AND created_at > ?
+  `).get(sessionId, after);
+  const n = Number(row?.n ?? 0);
+  if (!n) return { text: '', cursor: after };
+  return {
+    text: `## 待归档文档\n本会话新增 ${n} 篇候选（\`document\` op=candidates 查看）`,
+    cursor: Number(row.mx),
+  };
+}
+
 /** 看板和显式请求全局的根会话可省略 sessionId。按会话过滤必须在截断前完成。 */
 export function listCandidates(db, { limit = 5, sessionId = null } = {}) {
   return db.prepare(`

@@ -30,9 +30,9 @@ import { createCommissions } from './commissions.js';
 import { bindDelivery, bindOrder } from './commission-scope.js';
 import { openIntent, closeIntent, reopenIntent, setIntentBlocked,
   getIntent, listIntents, delegateIntent, authorizeIntentRead, rollbackDelegatedIntent, INTENT_STATES } from './intents.js';
-import { openProject, listProjects, closeProject, reopenProject, listProjectEvents, recordHandoff } from './projects.js';
+import { openProject, listProjects, closeProject, reopenProject, listProjectEvents, recordHandoff, HANDOFF_SUMMARY_MAX, HANDOFF_NEXT_ACTION_MAX } from './projects.js';
 import { writeDoc, searchDocs, getDoc, docCount } from './docs.js';
-import { createDocTracker, proposeCandidate, listCandidates, markSessionDocumented, textOfEvent } from './doc-candidates.js';
+import { createDocTracker, proposeCandidate, listCandidates, markSessionDocumented, textOfEvent, docCandidateNotice } from './doc-candidates.js';
 import { composeCandidateDraft } from './session-digest.js';
 import { actorOf, promote, rollbackPromotion, markNotApplicable, reviewCandidates } from './promote.js';
 import { visibleUserText } from './turn-context.js';
@@ -347,7 +347,8 @@ function promoteTool(db, env = {}) {
   return {
     name: 'promote',
     description: '把若干条提升到更宽的 scope（post 由成员自己定，project 由 owner 定，org 只有 Lead），'
-      + '或撤回一次提升，或标记「这条不适用于我这个席位」。升级必须给 reason（它为什么在目标范围内通用）。',
+      + '或撤回一次提升，或标记「这条不适用于我这个席位」。升级必须给 reason（它为什么在目标范围内通用）。'
+      + '未填的 kind/title/body/sourceType/evidence/ifWrong/supports 在来源条目一致时自动继承，多条来源不一致的字段须显式给。',
     parameters: {
       type: 'object',
       properties: {
@@ -361,6 +362,8 @@ function promoteTool(db, env = {}) {
         sourceType: { type: 'string', enum: SOURCE_TYPES },
         evidence: { type: 'string' },
         sourceRef: { type: 'string' },
+        ifWrong: { type: 'string', description: 'promote 可选：覆盖继承的反事实' },
+        supports: { type: 'array', items: { type: 'string' }, description: 'promote 可选：覆盖继承的关联任务数组' },
         id: { type: 'string', description: 'rollback：要撤回的提升条目' },
         itemId: { type: 'string', description: 'not_applicable：哪条不适用于我' },
       },
@@ -383,10 +386,11 @@ function promoteTool(db, env = {}) {
         }
         const result = promote(db, {
           ids: args.ids, target: args.target, reason: args.reason, actor,
-          patch: {
-            kind: args.kind, title: args.title, body: args.body,
-            sourceType: args.sourceType, evidence: args.evidence, sourceRef: args.sourceRef,
-          },
+          patch: Object.fromEntries(
+            ['kind', 'title', 'body', 'sourceType', 'evidence', 'sourceRef', 'ifWrong', 'supports']
+              .filter((k) => args[k] !== undefined)
+              .map((k) => [k, args[k]]),
+          ),
         });
         if (result.ok) env.embed?.schedule?.([result.id]);
         return result;
@@ -582,7 +586,7 @@ function memoryTools(db, env, collaboration) {
           kind: { type: 'string', enum: KINDS },
           title: { type: 'string', description: '一行 ≤60 字，必须自包含（不许"这个""它"）' },
           body: { type: 'string', description: '正文，可省' },
-          sourceType: { type: 'string', enum: SOURCE_TYPES },
+          sourceType: { type: 'string', enum: SOURCE_TYPES, description: '来源类型（必填）：用户原话 user-stated、实测验证 verified、直接观察 observed' },
           evidence: { type: 'string', description: '逐字原文，≤50 字' },
           ifWrong: {
             type: 'string',
@@ -590,14 +594,14 @@ function memoryTools(db, env, collaboration) {
               + '填不出这一句，说明这条大概率不重要，那就别记。',
           },
           sourceRef: { type: 'string', description: '定位：文件路径 / 命令 / URL' },
-          scope: { type: 'string', description: 'org | project:<项目> | seat:<项目>/<席位> | post:<岗位>（lesson 必填）' },
+          scope: { type: 'string', description: 'org（通用偏好写 org） | project:<项目> | seat:<项目>/<席位> | post:<岗位>（lesson 必填）' },
           owner: { type: 'string' },
           pinned: {
             type: 'boolean',
             description: '用户明确说"这条别忘 / 很重要 / 钉住"时才给 true。'
               + '目录优先显示当前可见的钉住条目，最多三条。',
           },
-          supports: { type: 'array', items: { type: 'string' } },
+          supports: { type: 'array', items: { type: 'string' }, description: '关联任务 ID 数组，无关联也要传 []（必填）' },
           derivedFrom: { type: 'array', items: DERIVED_FROM_ITEM_SCHEMA },
           outcome: { type: 'string', enum: ['success', 'failure', 'corrected'] },
           precondition: { type: 'string' },
@@ -615,22 +619,23 @@ function memoryTools(db, env, collaboration) {
             items: {
               type: 'object',
               properties: {
-                kind: { type: 'string', enum: KINDS },
-                title: { type: 'string' },
+                kind: { type: 'string', enum: KINDS, description: '必填，条目类型' },
+                title: { type: 'string', description: '一行 ≤60 字，必须自包含（不许"这个""它"）；也可用别名 claim' },
                 claim: { type: 'string', description: 'title 的别名（旧叫法）' },
                 body: { type: 'string' },
-                sourceType: { type: 'string', enum: SOURCE_TYPES },
-                evidence: { type: 'string' },
-                ifWrong: { type: 'string' },
+                sourceType: { type: 'string', enum: SOURCE_TYPES, description: '来源类型（必填）：用户原话 user-stated、实测验证 verified、直接观察 observed' },
+                evidence: { type: 'string', description: '逐字原文 ≤50 字，长定位放 sourceRef（必填）' },
+                ifWrong: { type: 'string', description: '反事实（必填）：这条若是错的，哪个具体行为会不同' },
                 sourceRef: { type: 'string' },
-                scope: { type: 'string' },
+                scope: { type: 'string', description: 'org（通用偏好写 org） | project:<项目> | seat:<项目>/<席位> | post:<岗位>；lesson 必填' },
                 scopeKind: { type: 'string', description: 'org | project | seat（旧叫法）' },
                 scopeId: { type: 'string' },
                 pinned: { type: 'boolean', description: '同单条：用户明确说"别忘"时才给 true' },
-                supports: { type: 'array', items: { type: 'string' } },
+                supports: { type: 'array', items: { type: 'string' }, description: '关联任务 ID 数组，无关联也要传 []（必填）' },
                 derivedFrom: { type: 'array', items: DERIVED_FROM_ITEM_SCHEMA },
                 outcome: { type: 'string', enum: ['success', 'failure', 'corrected'] },
               },
+              required: ['kind', 'sourceType', 'evidence', 'ifWrong', 'supports'],
             },
           },
         },
@@ -816,8 +821,8 @@ function collaborationTools(db, indexPath, env, host, commissions) {
             description: 'post_create 用：引用的技能 id 列表（只存 id；解析与待复验由扫描器负责）',
           },
           project_id: { type: 'string', description: 'list / project_list 可按项目筛选' },
-          summary: { type: 'string', description: 'project_handoff 用：当前完成状态与已验证结论' },
-          next_action: { type: 'string', description: 'project_handoff 用：下一次续接可直接推进的动作' },
+          summary: { type: 'string', description: `project_handoff 用：当前完成状态与已验证结论，≤${HANDOFF_SUMMARY_MAX} 字（证据明细放 source_ref、contract 或 document）` },
+          next_action: { type: 'string', description: `project_handoff 用：下一次续接可直接推进的动作，≤${HANDOFF_NEXT_ACTION_MAX} 字` },
           source_ref: { type: 'string', description: 'project_handoff 用：交接对应的提交/文件/命令定位' },
           contract: {
             type: 'object',
@@ -1308,6 +1313,7 @@ function collaborationTools(db, indexPath, env, host, commissions) {
  * 宿主的装配入口。
  * @param {any} ctx - cordis Context
  * @param {{mode?:'full'|'memory'}} [config]
+ * @returns {(() => Promise<void>) & { initial?: Promise<void> }} | null 岗位卡重扫句柄（memory 模式为 null）
  */
 export function apply(ctx, { mode = 'full' } = {}) {
   const host = createHostAdapter(ctx);
@@ -1373,7 +1379,7 @@ export function apply(ctx, { mode = 'full' } = {}) {
     } else {
       log.info('[mind] 语义通道未配置（MIND_EMBED_ENDPOINT/MODEL 为空），召回走词面');
     }
-    registerMind(host, db, indexPath, embeddingScheduler, mode, lifetime.signal);
+    return registerMind(host, db, indexPath, embeddingScheduler, mode, lifetime.signal);
   } catch (error) {
     // 装配同步失败也走同一条清理路径；宿主随后再卸载不会重复关库。
     const warn = (e) => log.warn(`[mind] 装配回滚失败：${e?.message ?? e}`);
@@ -1399,6 +1405,7 @@ function registerMind(host, db, indexPath, embeddingScheduler, mode, signal) {
   const docTracker = createDocTracker();
   // 仅保留当轮用户原话的检索片段，供提示装配读取。
   const lastUserText = new Map();
+  const docCandidateCursors = new Map();
   function noteQuery(id, text) {
     const query = visibleUserText(text);
     if (id && query) lastUserText.set(id, query);
@@ -1499,9 +1506,18 @@ function registerMind(host, db, indexPath, embeddingScheduler, mode, signal) {
           const header = context?.agent?.session?.header;
           const isRoot = Boolean(sessionId && header && header.origin !== 'subagent');
           const projectHint = projectOfCwd(header?.cwd);
+          let docNotice = '';
+          if (sessionId) {
+            try {
+              const after = docCandidateCursors.has(sessionId) ? docCandidateCursors.get(sessionId) : null;
+              const notice = docCandidateNotice(db, sessionId, after);
+              docCandidateCursors.set(sessionId, notice.cursor);
+              docNotice = notice.text;
+            } catch { docNotice = ''; }
+          }
           return sessionBlock(db, {
             memoryOnly: !collaboration, hasSkills: live, sessionId, isRoot, projectHint,
-            query: lastUserText.get(sessionId),
+            query: lastUserText.get(sessionId), docCandidateNotice: docNotice,
             results: collaboration && requiresSkillScope(env, context) ? catalogSkillResults(env, context, skillEpoch(db)) : undefined,
             isSessionLive: (id) => host.isSessionLive(id),
           });
@@ -1611,6 +1627,7 @@ function registerMind(host, db, indexPath, embeddingScheduler, mode, signal) {
       skillEpoch(db).delete(payload?.agent?.session);
       const id = payload?.agent?.session?.id ?? payload?.agent?.id ?? null;
       lastUserText.delete(id);
+      docCandidateCursors.delete(id);
       docTracker.forget(id);
       const dispose = readOnlyGuards.get(id);
       if (dispose) { readOnlyGuards.delete(id); dispose(); }
@@ -1678,13 +1695,14 @@ function registerMind(host, db, indexPath, embeddingScheduler, mode, signal) {
       log.warn(`[mind] 技能失效标记失败：${e?.message ?? e}`);
     }
     try {
-      void refreshPosts();             // 只发起一次重扫，避免无 scope 的复验覆盖当前结论
+      return refreshPosts();           // 经串行队列重扫，不与在跑扫描并发覆盖
     } catch (e) {
       log.warn(`[mind] 岗位卡重扫启动失败：${e?.message ?? e}`);
     }
   });
 
   log.info(`[mind] ready · mode=${mode} · ${JSON.stringify(stats(db))}`);
+  return refreshPosts;
 }
 
 function registerCollaboration(host, db, env) {
@@ -1746,8 +1764,9 @@ function registerCollaboration(host, db, env) {
   /**
    * 扫岗位卡目录 → 落 `b_posts` + 重写席位技能引用。
    * **只在这里（启动 / skills/change 之后）做文件 IO 与 await**；装配期只读库。
+   * 串行入队：并发触发只排队不重叠，调用方 await 返回的 Promise 即等它前面的重扫一并完成。
    */
-  const refreshPosts = async () => {
+  const runPostsScan = async () => {
     try {
       const r = await indexPosts(db, { skills: skillView(env) });
       log.info(
@@ -1759,7 +1778,13 @@ function registerCollaboration(host, db, env) {
       log.warn(`[mind] 岗位卡扫描失败：${e?.message ?? e}`);
     }
   };
-  void refreshPosts();
+  let postsScanTail = null;
+  const refreshPosts = () => {
+    const run = postsScanTail ? postsScanTail.then(runPostsScan) : runPostsScan();
+    postsScanTail = run;
+    return run;
+  };
+  refreshPosts.initial = refreshPosts();
 
   return refreshPosts;
 }

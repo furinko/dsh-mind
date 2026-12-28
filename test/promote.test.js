@@ -135,3 +135,91 @@ test('候选：同岗位不同项目 → post 目标，成员自己看得到', (
   assert.equal(view[0].target, 'post:art');
   db.close();
 });
+
+test('生产入口 promote 工具：偏好升 org 继承字段、原条 superseded，rollback 可撤回', async () => {
+  const { apply } = await import('../src/index.js');
+  const { createTempDir } = await import('./helpers/temp-dir.js');
+  const { DatabaseSync } = await import('node:sqlite');
+  const { join } = await import('node:path');
+  const prevDb = process.env.MIND_INDEX_DB;
+  const tools = new Map();
+  const effects = [];
+  for (const key of ['MIND_EMBED_ENDPOINT', 'MIND_EMBED_MODEL', 'MIND_EMBED_KEY']) delete process.env[key];
+  process.env.MIND_INDEX_DB = join(createTempDir('mind-promote-e2e-'), 'mind.db');
+  delete process.env.MIND_POSTS_DIR;
+  const ctx = {
+    profileDir: '.',
+    get(name) {
+      if (name === 'systemPrompt') return { section() { return () => {}; } };
+      if (name === 'skills') return { get: async () => undefined };
+      return undefined;
+    },
+    tools: { register(def) { tools.set(def.name, def); return () => tools.delete(def.name); } },
+    on() { return () => {}; },
+    effect(fn) { const dispose = fn(); effects.push(dispose); return dispose; },
+    logger: { info() {}, warn() {} },
+  };
+  apply(ctx);
+  const root = { agent: { session: { id: 'promote-root', header: { id: 'promote-root' } } } };
+  try {
+    const remember = tools.get('remember');
+    const promoteTool = tools.get('promote');
+    const a = await remember.execute({
+      kind: 'preference', title: '跨项目测试沟通口径', body: '正文保留',
+      sourceType: 'user-stated', evidence: '用户原话', ifWrong: '继续啰嗦解释',
+      supports: [], scope: 'project:gameX', pinned: true,
+    }, root);
+    assert.equal(a.ok, true, a.reason);
+
+    const r = await promoteTool.execute({ op: 'promote', ids: [a.id], target: 'org', reason: '跨项目通用沟通方式' }, root);
+    assert.equal(r.ok, true, r.reason);
+    assert.equal(r.scope, 'org');
+
+    const recalled = await tools.get('recall').execute({ ids: [r.id] }, root);
+    const item = recalled.items.find((x) => x.id === r.id);
+    assert.ok(item, 'recall 能取回晋升后的 org 条目');
+    assert.equal(item.scope, 'org');
+    assert.equal(item.body, '正文保留');
+    assert.equal(item.ifWrong, '继续啰嗦解释');
+
+    const ro = new DatabaseSync(process.env.MIND_INDEX_DB, { readOnly: true });
+    try {
+      const row = ro.prepare('SELECT body, if_wrong, supports, pinned, source_type FROM b_items WHERE id = ?').get(r.id);
+      assert.equal(row.if_wrong, '继续啰嗦解释');
+      assert.equal(row.supports, '[]');
+      assert.equal(Number(row.pinned), 1);
+      assert.equal(row.source_type, 'user-stated');
+      const oldRow = ro.prepare('SELECT state FROM b_items WHERE id = ?').get(a.id);
+      assert.equal(oldRow.state, 'superseded');
+      const edge = ro.prepare("SELECT COUNT(*) AS n FROM b_edges WHERE from_id = ? AND to_id = ? AND kind = 'promotes'").get(a.id, r.id);
+      assert.equal(Number(edge.n), 1);
+    } finally { ro.close(); }
+
+    const rb = await promoteTool.execute({ op: 'rollback', id: r.id, reason: '测试撤回' }, root);
+    assert.equal(rb.ok, true, rb.reason);
+  } finally {
+    for (const dispose of [...effects].reverse()) {
+      try { await dispose?.(); } catch { /* 清理 */ }
+    }
+    if (prevDb === undefined) delete process.env.MIND_INDEX_DB; else process.env.MIND_INDEX_DB = prevDb;
+  }
+});
+
+test('promote 工具：多来源 ifWrong 不一致时不擅自挑一个，显式给 ifWrong 后放行', async () => {
+  const db = openIndex(':memory:');
+  const a = write(db, base({ kind: 'fact', title: '来源甲的结论', ifWrong: '甲错了改 A', scope: 'project:gameX' }));
+  const b = write(db, base({ kind: 'fact', title: '来源乙的结论', ifWrong: '乙错了改 B', scope: 'project:gameX' }));
+  const conflict = promote(db, {
+    ids: [a.id, b.id], target: 'org', reason: '合并验证', actor: lead,
+    patch: { title: '合并后的共同结论' },
+  });
+  assert.equal(conflict.ok, false);
+  assert.match(conflict.reason, /ifWrong/);
+
+  const ok = promote(db, {
+    ids: [a.id, b.id], target: 'org', reason: '合并验证', actor: lead,
+    patch: { title: '合并后的共同结论', ifWrong: '合并错了改 C' },
+  });
+  assert.equal(ok.ok, true, ok.reason);
+  db.close();
+});

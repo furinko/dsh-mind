@@ -1,6 +1,6 @@
 # 当前状态（v3）
 
-Updated: 2026-12-21（宿主适配器 Host-P0–P3 边界收口 + 测试临时目录零泄漏、边界加固与清理收尾 T3 + 宿主形状边界 P4 + 记忆写入 origin 闸门 M1 + 文档对齐之后）。**本文件只写代码与契约的现状；不记录任何本机运行数据——真库计数、本机路径、备份文件名、个人记忆 id 都不入库。历史见 git 与本地标签。**
+Updated: 2026-12-28（记忆/协作模式分离 + 负责人委托调度 + remember 字段/晋升继承/交接长度/候选提醒/重扫串行收口之后）。**本文件只写代码与契约的现状；不记录任何本机运行数据——真库计数、本机路径、备份文件名、个人记忆 id 都不入库。历史见 git 与本地标签。**
 
 ---
 
@@ -8,7 +8,7 @@ Updated: 2026-12-21（宿主适配器 Host-P0–P3 边界收口 + 测试临时�
 
 ```
 分支 main（只保留这一条；合并前的本地状态只用本地标签保存，不入库）
-版本 3.0.0-alpha.1 · 测试全部通过（2026-12-21 实测 771 条；含 FTS、席位作用域、openIndex 结构证明、备份对账、语义增量补算、看板动作、岗位卡创建、文档修订、技能装载、工作流账本、宿主适配器边界、宿主形状深层边界、记忆写入 origin 闸门、测试临时目录生命周期、脚本清理与 preflight CLI 自清回归）
+版本 3.0.0-alpha.1 · 测试全部通过（2026-12-28 实测 848 条；含 FTS、席位作用域、openIndex 结构证明、备份对账、语义增量补算、看板动作、岗位卡创建、文档修订、技能装载、工作流账本、负责人委托调度、宿主适配器边界、宿主形状深层边界、记忆写入 origin 闸门、remember 批量 schema 与晋升继承、交接长度上限、候选提醒游标、岗位卡重扫串行、测试临时目录生命周期与脚本清理回归）
 schema 目标 **v27**（讨论时间线 v15/v16 + 语义通道两列 v17 + 交接契约列 v18 + v19–v23 文档层/档案候选/负信号/访问台账/技能草稿 + v24 检索分词 + v25 文档修订表/席位技能覆盖表 + v26 工作流计划/切片/路由事件三张表 + v27 b_doc_candidates 增加 title/excerpt）
 工具面 15 个名字：13 个实装 + 2 个指路空壳
   实装 remember / recall / forget / correct / status / org / intent / discussion / document / promote / report / skill_mine / work_plan
@@ -18,6 +18,8 @@ schema 目标 **v27**（讨论时间线 v15/v16 + 语义通道两列 v17 + 交�
   `mind:workflow` 与 `mind:extract` 对子代理分流：`mind:workflow` 子代理为空串；`mind:extract` 子代理版不含 `report` 指令，保留召回与写记忆规则
   mind-memory（记忆怎么用）· mind-org（席位与派活）· mind-workflow（接需求走的标准流程）· mind-verify（验证与取证）· mind-change-safety（改动安全与边界）
   当前上下文由 mind:catalog 确定性提供；recall search/continue 由模型理解意图后按需调用
+模式：默认 full（记忆+协作）；config.mode='memory' 只注册 remember/recall/correct/forget/document 五个工具，提示段只有 mind:catalog 与 mind:extract（不含 mind:workflow 和 report 指令），只登记 mind-memory 一张技能，看板只读、不装配组织/工作流动作
+岗位卡重扫 refreshPosts：启动首趟同步起跑（时序同原实现）并挂 refreshPosts.initial，后续触发串行入队不重叠；apply() 返回 refreshPosts（memory 模式为 null），skills/change 回调返回该次入队的重扫 Promise
 宿主边界（Host-P0–P3）：Cordis 原始 ctx 访问只在 src/host/**；src/index.js 代码里 ctx 只剩 apply(ctx) 入参与 createHostAdapter(ctx)。createHostAdapter(ctx) 集中 18 项能力：工具/提示段/技能/Host 命令/路由注册、effect 与 Agent 生命周期、日志、服务软取 getService、事件 on/inject、派活 invokeSubagent、会话活性/Agent 列表、Agent 级只读 guard 与 inbox 读写撤回。board.js 只收适配层端口、不接触 ctx；discussion-readonly.js 只留纯解析与 guard 策略。派活协议唯一适配入口是 src/host/delegate.js；工具返回的 ContentBlock[] 契约在 src/host/tool-contract.js。
 残留耦合（未在本批迁移）：caller.js 读调用参数里的会话身份；skill-view.js 深层读 session/workingDirectory/tools/skills/toolExecHosts 的服务对象形状；看板动作与事件载荷仍读宿主对象字段。
 运行边界：工具与装配有自动化测试覆盖；真实宿主装载、真实 GUI 点击等本机验收结论只留本机，不写进仓库
@@ -45,14 +47,14 @@ schema 目标 **v27**（讨论时间线 v15/v16 + 语义通道两列 v17 + 交�
 | 切片 | 现在仍起作用的结论 |
 |---|---|
 | 文档层（v19） | `b_docs` + `b_docs_fts` 与断言分开存；`document` 工具 op=write/search/read/candidates；可见性沿用 `viewerScopes` |
-| 档案候选（v20） | 有用户请求后，按请求和助手正文的关键词、篇幅判断。宿主通知和代理转发不计入。提示及 `document op=candidates` 默认只显示本会话，根会话可传 `scope=org` 查看全部。主动写入文档成功会清除本轮累计，已有候选仅在展示时清理提醒，不批量回写。 |
+| 档案候选（v20） | 有用户请求后，按请求和助手正文的关键词、篇幅判断。宿主通知和代理转发不计入。提示及 `document op=candidates` 默认只显示本会话，根会话可传 `scope=org` 查看全部。主动写入文档成功会清除本轮累计，已有候选仅在展示时清理提醒，不批量回写。目录层提醒（`docCandidateNotice`）按会话内存游标只报 `created_at` 大于游标的 open 候选一次：首次渲染只记基线不报存量，报过即推进游标，重载后不重翻旧账，`agent/disposed` 清游标。 |
 | 技能沉淀（v23） | `skill_mine`：lesson/method → SKILL.md 草稿 → 确认后才写 `~/.dsh/skills/`，已存在拒绝覆盖 |
-| 跨 scope 升级（v21） | `promote` 三动作（升级/撤回/不适用）；post 由成员定、project 由 owner、org 仅 Lead；"不适用"是席位级负信号 |
+| 跨 scope 升级（v21） | `promote` 三动作（升级/撤回/不适用）；post 由成员定、project 由 owner、org 仅 Lead；"不适用"是席位级负信号。晋升未填的 `kind`/`title`/`body`/`sourceType`/`evidence`/`ifWrong`/`sourceRef`/`supports`/`pinned` 在来源条目一致时自动继承，多条来源不一致的字段须显式给（由 `write()` 校验拒绝）；工具 `execute` 生产入口升级/撤回/冲突有回归（修复工具 `patch` 漏传 `supports`/`ifWrong` 导致入口必拒） |
 | 语义通道（v17） | `embed.js` 可选：只认 `MIND_EMBED_ENDPOINT/MODEL`（可选 `MIND_EMBED_KEY` 鉴权），缺省完全走词面；命中与 bm25 用 RRF(k=60) 融合，不配 provider 时零开销。2026-12-15 用仓内种子集 + 本地 512 维中文模型实测（`eval.mjs --vector`，阈值 0.5）：Recall@5 0.882→**0.941**、MRR@10 0.853→**0.912**、paraphrase 6/8→**7/8**，误召回 0.333 不变、串项目 0；阈值 0.4 会把误召回升到 0.667，0.6 起收益消失，故保持 0.5。**向量新鲜度（2026-12-15）**：remember/correct/promote 成功后后台增量补算（`embedItems`）；合并改正文会清空旧向量，provider 等待期间内容再变则不写回过期响应；启动回填 + 每 5 分钟重试失败/遗漏（`createEmbeddingScheduler`）；失败不影响写入、查询退回词面并记日志，`status` 返回 `embedding{enabled,model,active,pending,lastSuccessAt,lastError,...}` 供观测 |
 | 访问台账（v22） | 召回命中留痕（同 item+session 一分钟一次）；`status` 报被多席位看过的条目；`recall cross_seat` 要 reason、只回标题、上限 5 |
 | 每轮标题层 | `turn-context.js` 只在**有用户原话**时给标题，收窄到当前项目 + org，太短或零命中不注入——与 memory-spec §六「top-20 每轮注入」不是同一件事 |
 | 节点汇报 / 巩固体检 | `report` 只按节点（立项/方案/交卷/验收/阻塞/结项）与待拍板清单，不做日报；`maintain` 装配时只读体检，`scripts/maintain.mjs` 管周期 |
-| 交接契约（v18） | `project_handoff` 可带五段 JSON（决策/假设/未决/风险/影响面），续接读回；同一 `b_projects` 行，不加五列 |
+| 交接契约（v18） | `project_handoff` 可带五段 JSON（决策/假设/未决/风险/影响面），续接读回；同一 `b_projects` 行，不加五列。`recordHandoff` 拒绝超长交接：`summary` ≤300 字、`next_action` ≤200 字（`HANDOFF_SUMMARY_MAX`/`HANDOFF_NEXT_ACTION_MAX`），超限不改旧交接，schema 描述同步写上限 |
 | 判重保护 | 标题里数值或拉丁词不同 ⇒ 判为两条断言，不合并（参数被改值不再被吞） |
 | 备份对账（2026-12-15） | `AUTHORITY_TABLES` 扩到 18 张：v19–v23 的 `b_docs` / `b_doc_candidates` / `b_not_applicable` / `b_access_log` / `b_skill_drafts`、v25 的 `b_doc_revisions` / `b_seat_skill_overrides` 与 v26 的 `b_work_plans` / `b_work_slices` / `b_work_route_events` 也源库与备份逐项比行数，缺表/缺一侧仍报错或明示"不适用"；`b_docs_fts` 是 `b_docs` 的派生索引，不单列 |
 | 工作流路由账本（2026-12-15） | 新增认证工具 `workflow`（仅根 Lead；2026-12-16 改名 `work_plan`）与账本：Work Plan（目标/档位/切片）+ 切片路由（self 需 M0 理由；delegate 需交付/写域/验收/角色）+ 路由事件；`assign` 只允许 seat/subagent 且校验独立评审；`complete` 要结果与证据、delegate 需独立 reviewer；`fallback` 显式记录降级并仍要独立评审；`escalate`/`add_slice` 支持动态升级并保留历史/revision；`progress` 记录 satisfied/in_loop/progressing，连续停滞触发自动 replan（有 max_stalls/max_resets，超限 blocked）；`promote` 支持 M2 立项；`close` 前校验切片完成与 gaps。内建 `mind-workflow` 改为“先判定→定边界→缺岗位/席位/子代理先创建→派单→独立验收”的顺序；看板总览新增只读「工作流路由」面板展示承接/评审/缺口/进度与降级 |
@@ -70,7 +72,7 @@ schema 目标 **v27**（讨论时间线 v15/v16 + 语义通道两列 v17 + 交�
 | 临时目录清理边界加固（T2，2026-12-21） | 静态扫描器改为 token + 别名不动点：覆盖成员链、重赋值、可选链、字符串下标、`.call`/`.apply`/`.bind`、`Reflect.apply`、解构、动态 import 与别名组合，并修复 `if (cond) /re/` 后的正则失同步；多行 finding 按源码字符偏移计算 `line`/`column`/`index`（7 个多行样本逐项断言）。`temp-dir.js` 退出清理先调度延迟重试，再用 try/catch/finally 写 stderr 诊断：诊断写失败不跳过延迟清理、不从 exit handler 抛出、不覆盖原始断言与退出码（Windows 只读 fd 实测 EBADF + SQLite 句柄阻挡子进程回归；非 Windows 显式 skip 不假绿）。`scripts/snapshot-baseline.mjs` 只读路径不建临时目录，copy 回退的 `mind-snapshot-*` 在成功、采集体抛错及复制/打开/integrity 失败时先关库再删除；`scripts/eval.mjs` 把 `mkdtemp`/`openIndex` 纳入 try/finally，关库与删目录各自兜底，正常摘要数字与阈值不变（含 `--min-recall=0.999` 退出 1）。防回归：新增 7 项守护（`temp-dir-lifecycle.test.js` +4、`snapshot-baseline.test.js` +3），全量 745 项测试后新增 `%TEMP%` 下 `mind-*` 目录为 0。原边界（扫描器参数/解构/逻辑赋值/for await 正则、`scripts/preflight-migrate.mjs` CLI 清理）已在下一行 T3 补齐；`verify-profile-install --selftest` 的临时根已有 finally 清理。 |
 | 临时目录清理收尾（T3，2026-12-21） | `scripts/preflight-migrate.mjs`：`stageCopy` 复制中途失败先递归删除已建 `mind-preflight-*` 再抛原始错误；CLI `main()` 用 `finally` 清理所有已建 `staged.destDir`（checked/refused/unreadable/torn/migration-error/意外抛错），保留原退出码与诊断、不删源库；库函数 `preflight()`/`stageCopy()` 成功契约不变（`preflight()` 仍返回 `staged` 由调用方托管）。扫描器补齐函数/箭头/方法参数、catch、for-of 解构别名，逻辑赋值 `??=`/`||=`/`&&=`，`for await (...)` 后正则同步，具名 `default`（含字符串键）导入、无插值模板模块路径、`import(...).then(回调形参)`；改用正向花括号上下文区分 class/object/block 方法定义，`;`/`}`/`{` 后及已闭合 `class` 后普通函数/if/裸块中的 ASI 裸调用不再被吞，私有/对象/类方法定义不误报；控制块 `{}` 后正则同步。防回归：新增 11 项自测（`preflight.test.js` +5、`temp-dir-lifecycle.test.js` +6），全量 756 项测试后新增 `%TEMP%` 下 `mind-*` 目录为 0。边界：扫描器仍是词法启发式非 AST（变量 shadowing、对象/数组包装、跨函数返回、动态属性名、下标成员别名、可选 `.then?.()`、未括号函数或带插值标签模板作为 `extends`、`catch/switch/function/class {}` 后正则等未完全覆盖）；CLI `torn`/`result=FAIL` 走同一 finally 但未逐条单测，`stageCopy` 清理失败诊断未单独注入。 |
 | 宿主形状边界 P4（2026-12-21） | `src/caller.js`、`src/skill-view.js` 整体迁入 `src/host/caller.js`、`src/host/skill-view.js`（旧文件删除；`index`/`board-actions`/`discussions`/`org`/`workflow` 共 8 行 import 改 `./host/**`；导出名/签名/行为与 package exports 不变）。原三处业务残留改经 host helper：`callerCwd(args2)` 供 `viewerOf` 派生 cwd 项目；`hasSkillSnapshot(env)` 供 org open 技能快照探测；`hasSkillResolver(skills)` 供 `refreshSkillRefs` 的 get/resolve 协议判定（原早退返回值与异常传播保持一致）。新增 `test/host-p4.test.js` 9 项与 `test/helpers/skill-alias-scan.js`：旧路径/旧 import 零引用；22 条非 host 深层形状规则 + 精确行指纹白名单仅剩 12 条/13 次允许命中（`db.js` SQL 注释 2、派活 `args2.agent` 透传 2、P3 prompt/事件载荷 9）；别名扫描覆盖 `env.get('skills')` 别名链、`??`/逻辑或包装、对象解构与下标访问，复核别名样本命中 5 条、安全样例 0 误报；负控注入旧 import、cwd、snapshot 与完整别名样本均先红后绿。全量 765 项测试后新增 `%TEMP%` 下 `mind-*` 目录 0。边界：静态深层形状与别名扫描均为词法/正则启发式而非 AST（参数遮蔽可误报，rest/跨函数/对象包装/`(env).get` 等未覆盖）；看板动作、事件/prompt 载荷、派活透传等 P3 已登记宿主形状仍在业务层。 |
-| 记忆写入 origin 闸门（M1，2026-12-21） | `src/index.js` 工具边界新增唯一业务字段白名单 `MEMORY_TOOL_FIELDS`、`pickToolFields()`（`Object.create(null)`）与 `rememberInputOf()`：`remember` 单条、批量 `items` 与 `correct` patch 一律按白名单收敛，`origin`（及内部 `id`/`skipDedup`/`now`）不再从工具入参透传；`origin:'event'` 不能豁免 `ifWrong`，缺 `ifWrong` 返回 `ok:false`/`rejected` 且原因含「缺 ifWrong」，合法 `ifWrong` 与不传 `origin` 行为/存储一致。兼容旧可写字段：批量保留旧 13 字段（含 `owner`，排除 `precondition`/`exception`/`steps`/`toolVersion`/`toolVerifyAt`），单条 `remember`/`correct` 保留 `toolVerifyAt` 并在 schema 声明可选 number；`src/replay.js` 显式 `origin:'event'` 与 `memory.write()` 直接契约不变；`promoteTool` 固定字段不接受用户 `origin`。新增 `test/memory-origin-gate.test.js` 6 项生产入口回归（单条/批量/更正/拒绝前后快照/replay/静态不变式与字段兼容）；恢复旧直传负控 4 项变红，字段 parity 探针与旧路径一致。全量 771 项后新增 `%TEMP%` 下 `mind-*` 目录 0。边界：静态不变式为词法/正则级；`id`/`skipDedup`/`now` 属主动收紧（原可被工具自报）；批量 `owner` 仍运行时透传未写批量 schema。 |
+| 记忆写入 origin 闸门（M1，2026-12-21） | `src/index.js` 工具边界新增唯一业务字段白名单 `MEMORY_TOOL_FIELDS`、`pickToolFields()`（`Object.create(null)`）与 `rememberInputOf()`：`remember` 单条、批量 `items` 与 `correct` patch 一律按白名单收敛，`origin`（及内部 `id`/`skipDedup`/`now`）不再从工具入参透传；`origin:'event'` 不能豁免 `ifWrong`，缺 `ifWrong` 返回 `ok:false`/`rejected` 且原因含「缺 ifWrong」，合法 `ifWrong` 与不传 `origin` 行为/存储一致。兼容旧可写字段：批量保留旧 13 字段（含 `owner`，排除 `precondition`/`exception`/`steps`/`toolVersion`/`toolVerifyAt`），单条 `remember`/`correct` 保留 `toolVerifyAt` 并在 schema 声明可选 number；`src/replay.js` 显式 `origin:'event'` 与 `memory.write()` 直接契约不变；`promoteTool` 固定字段不接受用户 `origin`。`remember` schema 另补齐单条 `sourceType`/`supports` 与批量各子字段说明，批量 `items.required` 固定为 `kind`/`sourceType`/`evidence`/`ifWrong`/`supports`（与 `write()` 硬闸逐项一致，不强制 `title` 以保留 `claim` 别名）；`REMEMBER_FIELDS` 与 `remember.scope` 描述引导跨项目通用偏好写 `org`（`project` 只写确属项目专属偏好）。新增 `test/memory-origin-gate.test.js` 6 项生产入口回归（单条/批量/更正/拒绝前后快照/replay/静态不变式与字段兼容）；恢复旧直传负控 4 项变红，字段 parity 探针与旧路径一致。全量 771 项后新增 `%TEMP%` 下 `mind-*` 目录 0。边界：静态不变式为词法/正则级；`id`/`skipDedup`/`now` 属主动收紧（原可被工具自报）；批量 `owner` 仍运行时透传未写批量 schema。 |
 
 > **不要在这个文件里追加新的流水节。** 每次施工的完整过程写在提交 message 里；
 > 这里只保留"现在是什么样"。要看某次为什么这么决定，用 `git log -S` 或 `git show`。
@@ -119,7 +121,7 @@ schema 目标 **v27**（讨论时间线 v15/v16 + 语义通道两列 v17 + 交�
 | 缺口 | 现在为什么不做 |
 |---|---|
 | **工具库的「用法卡」这半边** | `tools/` 下的脚本还没有一张把它们写成可复用做法的卡；五张技能卡管的是记忆 / 组织 / 流程 / 验证 / 改动安全的**规矩**，不是脚本用法 |
-| **知识库的形态没定义** | 已由 v19 文档层回答：整篇 PRD/方案/纪要走 `b_docs`（独立 FTS），一条断言仍走 `b_items`。**仍未做的**是"哪段该进文档"的判定——候选只按关键词/篇幅提醒，不自动成文 |
+| **知识库的形态没定义** | 已由 v19 文档层回答：整篇 PRD/方案/纪要走 `b_docs`（独立 FTS），一条断言仍走 `b_items`。**仍未做的**是"哪段该进文档"的判定——候选判定仍只按关键词/篇幅、不自动成文（目录层提醒频率已收敛为只报新候选一次，判定逻辑未变） |
 | 召回语义（默认仅词面 bigram，语义通道可选） | 语义通道已落地（v17，`embed.js`）但**默认关闭**：不配 `MIND_EMBED_ENDPOINT/MODEL`（及可选 `MIND_EMBED_KEY`）就完全走词面。缺的是真实 provider 上的增益与成本数据，不是代码骨架 |
 | 自动提炼与冲突归因 | P5 已有只读体检与可见待办；后台自动提炼、冲突归因和自动处置仍不实现，先让模型看到真实健康问题 |
 | 低信息输入的交接与澄清 | P8b 已独立复核，专用缺交接场景只问一个关键澄清；仍需积累自然缺交接项目、后续回答与其他措辞样本，不做句式路由 |

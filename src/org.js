@@ -770,7 +770,7 @@ function currentContextBlock(db, { projectHint, visible, scope, shownIds }) {
  *
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {{knownPosts?:Set<string>, hasSkills?:boolean, sessionId?:string|null, isRoot?:boolean,
- *   memoryOnly?:boolean, projectHint?:string|null, query?:string, isSessionLive?:(sessionId:string)=>boolean|undefined}} [opts]
+ *   memoryOnly?:boolean, projectHint?:string|null, query?:string, docCandidateNotice?:string, isSessionLive?:(sessionId:string)=>boolean|undefined}} [opts]
  * @returns {string}
  */
 export function sessionBlock(db, opts = {}) {
@@ -790,7 +790,7 @@ export function sessionBlock(db, opts = {}) {
   const scopes = viewerScopes(db, { member: mySeatIds[0], projects: projectHint ? [projectHint] : [] });
   const visible = new Set(scopes.map(({ kind, id }) => scopeKey(kind, id)));
   const prefs = renderPreferences(db, projectHint);
-  const docPending = sessionId ? renderDocCandidates(db, sessionId) : '';
+  const docPending = typeof opts.docCandidateNotice === 'string' ? opts.docCandidateNotice : '';
   const titles = turnHeadlines(db, { query: opts.query, projectHint, isRoot: opts.isRoot && !mySeatIds.length });
   // 记忆模式保留钉住、偏好、相关标题及档案提醒。无关席位和工单不参与提示装配。
   if (opts.memoryOnly) {
@@ -815,23 +815,6 @@ export function sessionBlock(db, opts = {}) {
   }
   const current = currentContextBlock(db, { projectHint, visible, scope, shownIds: tasks?.ids ?? [] });
   return [current, prefs, memory, seatText, tasks?.text, docPending, titles].filter(Boolean).join('\n\n');
-}
-
-/**
- * 待归档文档：只报数量，不列内容。
- *
- * 报内容会把目录层变成一屏清单；数量足够让模型想起来"该归档了"。
- */
-function renderDocCandidates(db, sessionId) {
-  try {
-    const n = Number(db.prepare(
-      "SELECT COUNT(*) AS n FROM b_doc_candidates WHERE status = 'open' AND session_id = ?",
-    ).get(sessionId).n);
-    if (!n) return '';
-    return `## 待归档文档\n本会话 ${n} 篇候选（\`document\` op=candidates 查看）`;
-  } catch {
-    return '';
-  }
 }
 
 /**

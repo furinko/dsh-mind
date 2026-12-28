@@ -23,6 +23,10 @@ import { seatProblem } from './org.js';
 /** 项目状态。done/cancelled 可由 Lead 带理由重开，历史通过事件表保留。 */
 export const PROJECT_STATES = ['active', 'done', 'cancelled'];
 
+/** 交接摘要与下一步的长度上限：目录层每轮全文注入，长证据与明细走 source_ref / contract / document。 */
+export const HANDOFF_SUMMARY_MAX = 300;
+export const HANDOFF_NEXT_ACTION_MAX = 200;
+
 /** 关闭项目的两种合法结论。 */
 export const CLOSE_VERDICTS = ['done', 'cancelled'];
 
@@ -191,6 +195,12 @@ export function recordHandoff(db, input = {}) {
   if (!projectId) throw new Error('recordHandoff 需要 projectId');
   if (!summary) throw new Error(`项目 ${projectId} 的 summary 必填且不能全为空白`);
   if (!nextAction) throw new Error(`项目 ${projectId} 的 nextAction 必填且不能全为空白`);
+  if (summary.length > HANDOFF_SUMMARY_MAX) {
+    throw new Error(`summary 超过 ${HANDOFF_SUMMARY_MAX} 字（当前 ${summary.length} 字）：交接摘要只写当前完成状态与已验证结论，证据明细放 source_ref、contract 或 document`);
+  }
+  if (nextAction.length > HANDOFF_NEXT_ACTION_MAX) {
+    throw new Error(`next_action 超过 ${HANDOFF_NEXT_ACTION_MAX} 字（当前 ${nextAction.length} 字）：只写下一步可直接推进的动作，长清单放文档后用 source_ref 指回`);
+  }
 
   const project = db.prepare(
     'SELECT owner_seat_id, state FROM b_projects WHERE project_id = ?',

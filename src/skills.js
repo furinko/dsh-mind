@@ -28,7 +28,7 @@ export const REMEMBER_FIELDS = [
   '- `evidence` 逐字摘录 ≤50 字，长定位放 `sourceRef`。',
   '- `ifWrong` 写明判断有误时会改变的具体行为。',
   '- `supports` 传关联任务 ID 数组，无关联也要传 []。',
-  '- `scope` 按适用面选 org（全局共享）、project:<项目>、post:<岗位> 或 seat:<项目>/<席位>。lesson 必须显式指定范围。',
+  '- `scope` 按适用面选 org（跨项目通用的沟通方式与做事原则）、project:<项目>、post:<岗位> 或 seat:<项目>/<席位>。通用偏好写 org，preference 只有确属某项目时才写 project:；lesson 必须显式指定范围。',
 ].join('\n');
 
 /** 每张卡的正文。key = 技能名。 */

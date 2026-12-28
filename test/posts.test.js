@@ -225,3 +225,53 @@ test('formatPostCard：规则用字符串或数组、技能为空都能生成可
   assert.deepEqual(parsed.skills, []);
   assert.match(text, /提交前跑 npm test。/);
 });
+
+test('生产入口 apply 返回的 refreshPosts 串行执行：并发触发不重叠跑技能核验', async () => {
+  const { apply } = await import('../src/index.js');
+  const dir = createTempDir('mind-posts-serial-');
+  writeFileSync(join(dir, 'art-lead.md'), card({ id: 'art-lead', skills: ['art-skill'] }));
+  const dbFile = join(dir, 'idx.db');
+  const seed = openIndex(dbFile);
+  const now = Date.now();
+  seed.prepare(`INSERT INTO b_seats(seat_id, post_id, project_id, roles, state, created_at, updated_at)
+    VALUES ('seat-s', 'art-lead', 'gameX', '[]', 'active', ?, ?)`).run(now, now);
+  seed.close();
+
+  let active = 0, maxActive = 0;
+  const logs = [];
+  const skills = {
+    get: async () => {
+      active++;
+      maxActive = Math.max(maxActive, active);
+      await new Promise((r) => setTimeout(r, 20));
+      active--;
+      return { name: 'art-skill' };
+    },
+  };
+  const tools = new Map();
+  const prevDb = process.env.MIND_INDEX_DB;
+  const prevPosts = process.env.MIND_POSTS_DIR;
+  process.env.MIND_INDEX_DB = dbFile;
+  process.env.MIND_POSTS_DIR = dir;
+  const effects = [];
+  const ctx = {
+    get: (name) => (name === 'skills' ? skills : name === 'systemPrompt' ? { section() { return () => {}; } } : undefined),
+    tools: { register(def) { tools.set(def.name, def); return () => tools.delete(def.name); } },
+    on() { return () => {}; },
+    effect(fn) { const d = fn(); effects.push(d); return d; },
+    logger: { info: (m) => logs.push(m), warn: (m) => logs.push(m) },
+  };
+  try {
+    const refreshPosts = apply(ctx);
+    await Promise.all([refreshPosts(), refreshPosts(), refreshPosts()]);
+    const scannedLogs = logs.filter((m) => typeof m === 'string' && m.startsWith('[mind] 岗位卡 1 张'));
+    assert.ok(scannedLogs.length >= 4, `启动 + 三次显式调用共至少 4 次扫描日志，实得 ${scannedLogs.length}`);
+    assert.equal(maxActive, 1, '技能核验绝不重叠并发（maxActive 必须等于 1）');
+  } finally {
+    for (const dispose of [...effects].reverse()) {
+      try { await dispose?.(); } catch { /* 清理 */ }
+    }
+    if (prevDb === undefined) delete process.env.MIND_INDEX_DB; else process.env.MIND_INDEX_DB = prevDb;
+    if (prevPosts === undefined) delete process.env.MIND_POSTS_DIR; else process.env.MIND_POSTS_DIR = prevPosts;
+  }
+});
