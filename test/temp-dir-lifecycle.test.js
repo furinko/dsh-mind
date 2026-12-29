@@ -248,32 +248,38 @@ test('子进程：主断言失败与清理失败并存 → 原始失败和清理
   assert.deepEqual(dirsWithPrefix(prefix), []);
 });
 
-test('子进程：断言失败时仍有未关 sqlite 句柄 → 退出后按确定路径重试清理，不遗留目录', async () => {
-  const prefix = 'mind-guard-child-open-handle-';
+test('子进程：SQLite 句柄未关时保留原始断言失败，POSIX 同步清理，Windows 退出后重试', async () => {
+  const prefix = `mind-guard-child-open-handle-${randomBytes(4).toString('hex')}-`;
   const { run, combined, dir } = runChild({
     name: 'open-handle', prefix,
     lines: [
       "const { DatabaseSync } = await import('node:sqlite');",
       "const db = new DatabaseSync(join(dir, 'locked.db'));",
       "db.exec('CREATE TABLE t(x); INSERT INTO t VALUES (1);');",
+      // 清理钩子已由 createTempDir 注册，让句柄保持打开直到该钩子执行完。
+      "process.once('exit', () => db.close());",
       "test('child fails with an open handle', () => {",
       "  assert.equal(1, 2, 'INTENTIONAL_FAIL_OPEN_HANDLE');",
       "});",
     ],
   });
   try {
-    assert.notEqual(run.status, 0);
+    assert.equal(run.status, 1, '子测试的断言失败必须以失败状态退出');
     assert.match(combined, /INTENTIONAL_FAIL_OPEN_HANDLE/, '原始失败信息保留');
-    assert.match(combined, /自动清理失败/, '同步清理被句柄挡住时要有可读诊断');
-    const deadline = Date.now() + 8000;
-    while (existsSync(dir) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 40));
-    assert.equal(existsSync(dir), false, '退出后清理进程必须按记录的确定路径删掉被锁目录');
+    if (process.platform === 'win32') {
+      assert.match(combined, /自动清理失败/, '同步清理被句柄挡住时要有可读诊断');
+      assert.match(combined, /退出后清理进程/, '应报告已安排退出后重试');
+      const deadline = Date.now() + 8000;
+      while (existsSync(dir) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 40));
+    } else {
+      // POSIX 允许删除仍被打开的文件。这里不等待后台重试。
+      assert.doesNotMatch(combined, /自动清理失败/, '同步删除成功时不应报告清理失败');
+    }
+    assert.equal(existsSync(dir), false, '清理后不得遗留本次创建的目录');
+    assert.deepEqual(dirsWithPrefix(prefix), []);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
-  const deadline = Date.now() + 2000;
-  while (dirsWithPrefix(prefix).length && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 25));
-  assert.deepEqual(dirsWithPrefix(prefix), []);
 });
 
 test('静态扫描器自证：直调、成员调用、import 别名与解构别名都必被认出；注释/字符串不算', () => {
