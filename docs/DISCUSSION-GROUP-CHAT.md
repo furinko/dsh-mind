@@ -70,13 +70,14 @@ Updated: 2026-12-28
 
 宿主对旧会话明确返回 `NOT_RESUMABLE` 时，丢弃旧指针并按原成员身份重建一次，保留成员设置、群记录和未决提议。超时或中断不重发。确认和拒绝只走认证用户的 `discussion_confirm` 和 `discussion_dismiss` 看板动作。模型工具、兼容命令、普通文本和引用均不能替用户授权。
 
-续聊取最近 30 条未读的他人发言。首次创建或丢弃会话后重建时，取最近 30 条有效发言，包括成员自己的历史答复。指定回复的消息及其直接引用即使已读、超窗或由本人发出，也会按当前项目和序号单独补齐。相同序号只发一次，保留当时署名，正文沿用清洗与长度限制。补读旧消息不会回退游标，系统事件和工单回执不进入对话。
+续聊取最近 30 条未读的他人发言。首次创建或丢弃会话后重建时，取最近 30 条有效发言，包括成员自己的历史答复。指定回复的消息及其直接引用即使已读、超窗或由本人发出，也会按当前项目和序号单独补齐。相同序号只发一次，保留当时署名，正文沿用清洗与长度限制。补读旧消息不会回退游标。系统事件、提议和工单回执不进入常规发言列表。明确引用本群提议或群聊工单回执时，会单独补入该卡片的摘要。
 
 实现集中在 `src/host/group-bridge.js`（所有宿主形状封装在 `src/host/` 内，经 `createGroupBridgeFromHost(host)` 接入；`room.js` 只见领域参数与回调，不见 `ctx`/`agent`/`inbox` 对象）：
 
 - 首回合 `subagents.startActivation({ provider:'spawn', childId, delivery:'caller', prompt:[{type:'text',text}], agentOptions? })`：指定 `childId`，首回合不往 Lead 发 `subagent-settled`；`act.result` 归一为恒 resolve `{ text, stopReason, diagnostic }`（仅作错误兜底，正常正文统一由 `turn/end` 单点写回，绝不双写）。
 - 续聊 `subagents.prompt({ childSessionId, delivery:'queue', content, requestId }, signal)`：干净 `source:{kind:'user'}`，不依赖发起窗口 `sender`。
-- **冷恢复 `subagent-settled` 拦截**：`agent/inbox/inserted` 同步窗口对受管群会话的 settled 通知调 `inbox.remove(message.id)`（`remove` 不存在时宁可跳过，**绝不调 `inbox.clear()`**）。真机实测：**零模型调用、零 `step/start`、零 `user/message` 提交，Lead 上下文不被污染**。已知无害簿记：宿主 emit 后无条件 `wakeDriver()`，根会话空闲（`next-turn`）撤回时会留一对无 `step` 的空壳 `turn/start`/`turn/end`（约 200ms，零 token），根会话忙时（`next-step`）撤回则无空 turn；不改宿主私有状态。
+- **撤回群内通知**。冷恢复的群聊子会话结束时，宿主可能向父会话发送 `subagent-settled`。在 `agent/inbox/inserted` 同步窗口内核实受管发送者和消息类型，只用 `inbox.remove(message.id)` 撤回这一条。缺少精确撤回能力时跳过，绝不清空队列。
+- **防止主会话空回复**。撤回成功后，宿主仍可能同步打开一轮，并在首步追加运行环境、工具模式和时间信息。仅对原本空闲、撤回后队列为空的根会话，按同一会话实例、代理句柄和同步 `turn/start` 绑定本轮。`agent/pre-step` 先等待其他插件完成检查。若首步没有领取消息、两个队列仍为空，且最终只剩 `runtime-context`、`ptc-mode` 或 `time-context`，则返回空消息列表。宿主可留下 `turn/start` 与 `turn/end`，无需进入模型。已有任务、真实输入、未知来源、拒绝或取消均按宿主原决定处理。
 - 正文捕获：按子会话维护缓冲，`turn/start` 重置为空，非空 `assistant/message` 更新；`turn/end` 按 `event.seq` 高水位去重后回调（带 `model/selection` 最近模型标签）。只有 `reasonKind==='completed'` 才写发言正文；落库正文保留原文，**拼给其他模型 prompt 的快照文本才经 `cleanPromptText` 清洗**（形似标签 `<...>` 换全角 `＜…＞`、去零宽字符，普通 `a < b` 不变），防伪造 `<system-reminder>`。
 - Guard 按 **agent 对象 `WeakSet`** 去重，在 `agent/created` 与 `agent/inbox/inserted` 里给每个新句柄重装（`tools.guard` 在 `agent.ctx` 上，冷恢复换新句柄必须重装）；`installGuard` 抛错时立刻 `inbox.remove` 撤回当前消息防裸跑并回调 `onGuardError`。
 - 换模型用 `subagents.selectModel(childId, model, { kind:'user' }, signal)`（同 `childId` 切模型不丢对话记忆，已实测）；停止用 `subagents.interrupt(childId, { kind:'user' })`（实测约 19ms 终止）。`cwd` 默认继承父会话目录（遵守宿主约束）。
@@ -110,7 +111,7 @@ Updated: 2026-12-28
 ## 7. 分期与验收纪律
 
 - **阶段 0（已完成并真机验证）**：认证 HTTP 替代 slash 命令、`last_error` 清理与红字过滤、`skill` guard 放行、`requeueIntent` 与总览 `retry`、模型参数支持、运行期 `b_intents` 错误落 `last_error`、早期 P9 探针数据在线备份后清理。
-- **阶段 0.5（已完成真机 spike）**：`startActivation(delivery:'caller')`、冷恢复记忆、精确撤回 settled 免模型唤醒、`selectModel` 切模型保记忆、`interrupt` 快速停止全部实测通过（要点已沉淀在 §4）。
+- **阶段 0.5** 覆盖 `startActivation(delivery:'caller')`、冷恢复记忆、按消息撤回通知、`selectModel` 切模型保记忆和 `interrupt` 快速停止。撤回后首步的判定见第 4 节。
 - **阶段 1（代码已落地；自动化门禁、真机后端链路与人设 A/B 已完成，最新 GUI 视觉版待刷新点击验收，以 `STATUS.md` 为准）**：v28 存储与备份对账、持久会话与增量简报、管理员接话与 `@` 护栏、`[PASS]`、插话与停止、模型人设与浓度开关、模型覆盖顶班、`DiscussionRoom` 与命名焕新（含外壳锁定内滚与零 `innerHTML` 轻量富文本）、单一 `executeDiscussion` 门面。schema v27→v28 幂等加表加列、保留旧行，升级前先做在线备份。
 - **阶段 2（部分落地）** 已实现群内提议、用户确认与普通工单联动。负责人自动验收、自动返工与工单自动恢复仍待讨论。
 - **阶段 3（可选）**：圆桌节奏模式（后端事实事件推进）、房间列表与未读提示、群纪要、隔离 worktree 并行写。

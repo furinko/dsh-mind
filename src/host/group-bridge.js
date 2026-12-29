@@ -9,6 +9,14 @@
 import { randomUUID } from 'node:crypto';
 
 const nonEmpty = (value) => value !== undefined && value !== null && value !== '';
+const passiveContext = new Set(['runtime-context', 'ptc-mode', 'time-context']);
+
+function inboxIsEmpty(agent) {
+  try {
+    const { nextStep, nextTurn } = agent.inbox;
+    return Array.isArray(nextStep) && !nextStep.length && Array.isArray(nextTurn) && !nextTurn.length;
+  } catch { return false; }
+}
 
 // 执行者需要正常编辑、绑定和交卷。只隔离代理之间的通信和转派，避免唤醒无关私聊。
 function workGuard(execution) {
@@ -168,6 +176,7 @@ export function createGroupBridge({ getService, on, installGuard, childBusy, lis
     let sessionModels = new Map();
     let lastEndSeq = new Map();
     let guardedAgents = new WeakSet();
+    const withdrawnWakes = new WeakMap();
 
     const reportGuardError = (sid, err) => {
       try {
@@ -201,9 +210,41 @@ export function createGroupBridge({ getService, on, installGuard, childBusy, lis
       }
     };
 
+    // 宿主 send 在插入事件后仍会同步打开 turn，随后才异步组装首步。
+    // 只认本次调用栈里的 turn/start。未唤醒的普通插入不能影响以后的轮次。
+    const trackWake = (agent) => {
+      const session = agent.session;
+      if (agent.status !== 'idle' || !session?.header || session.header.origin === 'subagent' || !inboxIsEmpty(agent)) return;
+      const wake = { agent, turn: null };
+      withdrawnWakes.set(session, wake);
+      queueMicrotask(() => {
+        if (wake.turn === null && withdrawnWakes.get(session) === wake) withdrawnWakes.delete(session);
+      });
+    };
+
+    const handlePreStep = async ({ agent, turn, step, messages, signal }, next) => {
+      const wake = !disposed && withdrawnWakes.get(agent?.session);
+      if (!wake || wake.agent !== agent) return next();
+      withdrawnWakes.delete(agent.session);
+      if (wake.turn === null || wake.turn !== turn || step !== 1 || messages?.length !== 0) return next();
+      // 让宿主及其它插件先完成检查。若有新输入、拒绝或未知来源，原样保留决定。
+      const decision = await next();
+      if (disposed || signal?.aborted || decision?.kind !== 'enter' || decision.startsRequestSeries
+          || !Array.isArray(decision.messages) || !decision.messages.length
+          || !decision.messages.every(m => passiveContext.has(m?.source?.kind)) || !inboxIsEmpty(agent)) return decision;
+      // 宿主为没有消息的首步正常结束 turn，不进入模型。
+      return { ...decision, messages: [] };
+    };
+
     const handleSessionEvent = (session, event) => {
       if (disposed) return;
       try {
+        if (event?.type === 'turn/start') {
+          const wake = withdrawnWakes.get(session);
+          if (wake?.turn === null && Number.isSafeInteger(event.data?.turn)) wake.turn = event.data.turn;
+        } else if (event?.type === 'turn/end') {
+          withdrawnWakes.delete(session);
+        }
         const sid = session?.header?.id ?? session?.id;
         if (!sid || !isManagedSession?.(sid)) return;
         const type = event?.type;
@@ -276,9 +317,7 @@ export function createGroupBridge({ getService, on, installGuard, childBusy, lis
           if (source.kind === 'subagent-settled' && shouldSuppressSettled?.(source, agent) !== true) return;
         }
         // 只按消息 id 精确撤回；remove 不可用时跳过，绝不清空队列误删其它排队消息。
-        if (typeof agent?.inbox?.remove === 'function') {
-          agent.inbox.remove(message.id);
-        }
+        if (typeof agent?.inbox?.remove === 'function' && agent.inbox.remove(message.id) === true) trackWake(agent);
       } catch { /* 撤回失败不外抛给宿主事件总线 */ }
     };
 
@@ -298,12 +337,13 @@ export function createGroupBridge({ getService, on, installGuard, childBusy, lis
     };
 
     try {
-      for (const [event, handler] of [
+      for (const [event, handler, options] of [
         ['session/event', handleSessionEvent],
         ['agent/inbox/inserted', handleInboxInserted],
         ['agent/created', handleAgentCreated],
+        ['agent/pre-step', handlePreStep, { prepend: true }],
       ]) {
-        const dispose = on(event, handler);
+        const dispose = on(event, handler, options);
         if (typeof dispose === 'function') disposers.push(dispose);
       }
       // 热重载不会重发 agent/created。
@@ -359,7 +399,7 @@ export function createGroupBridge({ getService, on, installGuard, childBusy, lis
 export function createGroupBridgeFromHost(host) {
   return createGroupBridge({
     getService: (name) => host.getService(name),
-    on: (ev, fn) => host.on(ev, fn),
+    on: (ev, fn, options) => host.on(ev, fn, options),
     installGuard: (agent, policy) => host.installAgentGuard(agent, policy),
     childBusy: (sid) => host.childBusy(sid),
     listAgents: () => host.listAgents(),

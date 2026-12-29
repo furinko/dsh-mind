@@ -659,8 +659,8 @@ function fakeMindHost(options = {}) {
         return () => tools.delete(def.name);
       },
     },
-    on(event, handler) {
-      sequence.push({ kind: 'on', event });
+    on(event, handler, options) {
+      sequence.push({ kind: 'on', event, ...(options && { options }) });
       handlers.set(event, handler);
       if (!listenerLists.has(event)) listenerLists.set(event, []);
       const list = listenerLists.get(event);
@@ -769,6 +769,7 @@ test('host-p3 生产入口：apply 经适配层同步挂看板双路由；GET/HE
     { kind: 'on', event: 'session/event' },
     { kind: 'on', event: 'agent/inbox/inserted' },
     { kind: 'on', event: 'agent/created' },
+    { kind: 'on', event: 'agent/pre-step', options: { prepend: true } },
     { kind: 'effect', label: 'mind-discussion-command' },
     { kind: 'effect', label: 'mind-board-command' },
     { kind: 'effect', label: 'mind-board-route' },
@@ -780,9 +781,9 @@ test('host-p3 生产入口：apply 经适配层同步挂看板双路由；GET/HE
     { kind: 'on', event: 'agent/disposed' },
     { kind: 'on', event: 'session/event' },
     { kind: 'on', event: 'skills/change' },
-  ], '效果、事件（含 roomService 桥接的 3 个订阅）与 agents 注入的注册顺序保持真实接线顺序');
+  ], '效果、事件（含 roomService 桥接的 4 个订阅）与 agents 注入的注册顺序保持真实接线顺序');
   assert.equal(h.effects.length, 5, 'mind-resources + 两条命令 + 看板路由 + 头像路由共 5 个 effect，房间服务挂进 mind-resources 不新增 effect');
-  assert.equal([...h.listenerLists.values()].reduce((n, list) => n + list.length, 0), 9, '群聊桥接 3 条 + index.js 6 条事件监听');
+  assert.equal([...h.listenerLists.values()].reduce((n, list) => n + list.length, 0), 10, '群聊桥接 4 条 + index.js 6 条事件监听');
 
   const snapshot = async (method, url = '/mind-board/snapshot') => {
     const out = { status: null, headers: null, body: undefined, ended: false };
@@ -886,7 +887,7 @@ for (const variant of ['missing', 'soft-get-throws', 'register-throws']) {
     const h = bootProduction(t, options);
     assert.equal(h.tools.size, 15, '看板降级不影响 15 个工具注册');
     assert.ok(h.logs.some((message) => message.includes('[mind] ready')));
-    assert.equal(h.handlers.size, 6, '看板降级不影响任何事件订阅');
+    assert.equal(h.handlers.size, 7, '看板降级不影响任何事件订阅');
     assert.deepEqual(h.injected.map((record) => record.names), [['agents']]);
     assert.ok(h.commands.size === 0 || h.commands.size === 2);
     if (variant === 'missing') {
@@ -1114,11 +1115,11 @@ test('host-p3 生产入口：session/event 与 skills/change 经适配层订阅�
   });
   await settle();
   assert.deepEqual(h.sequence.filter((s) => s.kind === 'on').map((s) => s.event), [
-    'session/event', 'agent/inbox/inserted', 'agent/created',
+    'session/event', 'agent/inbox/inserted', 'agent/created', 'agent/pre-step',
     'agent/inbox/claimed', 'agent/inbox/inserted', 'agent/created', 'agent/disposed', 'session/event', 'skills/change',
-  ], '事件订阅经适配层且顺序包含群聊桥接的 3 条订阅');
+  ], '事件订阅经适配层且顺序包含群聊桥接的 4 条订阅');
   assert.deepEqual([...h.handlers.keys()], [
-    'session/event', 'agent/inbox/inserted', 'agent/created', 'agent/inbox/claimed', 'agent/disposed', 'skills/change',
+    'session/event', 'agent/inbox/inserted', 'agent/created', 'agent/pre-step', 'agent/inbox/claimed', 'agent/disposed', 'skills/change',
   ], 'handlers 索引键按首次注册顺序去重排列');
   assert.equal(h.listenerLists.get('session/event').length, 2, 'session/event 同时挂着房间桥接与主索引两条监听');
   const eventHandler = h.handlers.get('session/event');

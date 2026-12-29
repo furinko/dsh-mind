@@ -37,7 +37,7 @@ const DEFAULT_SKILL_SOURCE = 'runtime';
  *   registerCommands: (commands: {label:string, definition:any}[]) => {registered:number, failed?:string[], reason?:string},
  *   effect: (fn: () => any, label?: string) => any,
  *   getService: (name: string) => any,
- *   on: (event: string, handler: (...args:any[])=>any) => any,
+ *   on: (event: string, handler: (...args:any[])=>any, options?: {prepend?:boolean}) => any,
  *   inject: (names: string[], callback: ()=>any) => any,
  *   registerRoutes: (routes: any[], label?: string) => {registered:boolean, reason?:string},
  *   installAgentGuard: (agent: any, policy: (execution:any)=>any) => any,
@@ -257,11 +257,12 @@ export function createHostAdapter(ctx) {
      * 缺 ctx.on 时显式抛错（事件订阅是记忆折叠与 guard 接线的必需能力，不能静默丢）。
      * @param {string} event
      * @param {(...args:any[])=>any} handler
+     * @param {{prepend?:boolean}} [options]
      * @returns {any}
      */
-    on(event, handler) {
+    on(event, handler, options) {
       if (typeof ctx?.on !== 'function') throw new Error('宿主无 on 事件订阅能力');
-      return ctx.on(event, handler);
+      return options === undefined ? ctx.on(event, handler) : ctx.on(event, handler, options);
     },
 
     /**

@@ -26,6 +26,11 @@ function makeBus({ nonFunctionDisposer = false } = {}) {
   return {
     on,
     emit,
+    preStep: (payload, next) => {
+      const handlers = [...(listeners.get('agent/pre-step') ?? [])];
+      assert.equal(handlers.length, 1);
+      return handlers[0](payload, next);
+    },
     removedEvents,
     count: (event) => listeners.get(event)?.size ?? 0,
   };
@@ -609,7 +614,7 @@ test('group-bridge subscribe：dispose 注销订阅、调用 guard disposer、�
 
   dispose();
   assert.equal(guardDisposed, 1, 'dispose 时清理已安装的 guard disposer');
-  assert.deepEqual(bus.removedEvents.sort(), ['agent/created', 'agent/inbox/inserted', 'session/event']);
+  assert.deepEqual(bus.removedEvents.sort(), ['agent/created', 'agent/inbox/inserted', 'agent/pre-step', 'session/event']);
 
   dispose();
   dispose();
@@ -670,4 +675,81 @@ test('group-bridge subscribe：model/selection 记录的模型随 turn/end 上�
   bus.emit('session/event', { header: { id: 's-model' } }, { type: 'turn/end', seq: 3, data: { reason: { kind: 'completed' } } });
   assert.equal(seen.length, 1);
   assert.deepEqual(seen[0].model, { provider: 'prov-z', model: 'model-z', reasoningEffort: 'high' });
+});
+
+function setupWake() {
+  const { bridge, bus } = setup();
+  const dispose = bridge.subscribe({
+    isManagedSession: id => id === 'room',
+    isWorkSession: id => id === 'work',
+    shouldSuppressSettled: () => true,
+  });
+  const { inbox } = makeAgentFixture('parent', { nextStep: [], nextTurn: [] }).agent;
+  const agent = { ...makeRoot(), status: 'idle', inbox };
+  const insert = (senderSessionId = 'room', kind = 'subagent-settled') =>
+    bus.emit('agent/inbox/inserted', { agent, message: { id: 'notice', source: { kind, senderSessionId } } });
+  const start = (turn = 3) => bus.emit('session/event', agent.session, { type: 'turn/start', data: { turn } });
+  const context = { kind: 'enter', messages: ['runtime-context', 'ptc-mode', 'time-context'].map(kind => ({ source: { kind } })) };
+  const step = (overrides, next = async () => context) =>
+    bus.preStep({ agent, turn: 3, step: 1, messages: [], ...overrides }, next);
+  return { insert, start, step, agent, context, dispose };
+}
+
+test('群聊回执撤回后，宿主同步唤起的空首步仅含环境信息时不进入模型', async () => {
+  for (const sender of ['room', 'work']) {
+    const h = setupWake();
+    h.insert(sender);
+    h.start();
+    // 宿主在 turn/start 与 pre-step 之间异步组装提示词。
+    await Promise.resolve();
+    let calls = 0;
+    const result = await h.step({}, async () => { calls++; return h.context; });
+    assert.equal(calls, 1);
+    assert.deepEqual(result, { kind: 'enter', messages: [] });
+    assert.equal(h.context.messages.length, 3, '不修改下游决定');
+    assert.equal(await h.step(), h.context, '同一标记只用一次');
+  }
+});
+
+test('群聊撤回不影响其它句柄、下一轮、忙碌中、撤回失败和没有同步唤醒的插入', async () => {
+  for (const variant of ['other', 'running', 'failed', 'queued', 'subagent', 'expired', 'turn', 'step', 'newHandle', 'noStart', 'missingQueue']) {
+    const h = setupWake();
+    if (variant === 'running') h.agent.status = 'running';
+    if (variant === 'failed') h.agent.inbox.remove = () => false;
+    if (variant === 'missingQueue') delete h.agent.inbox.nextTurn;
+    if (variant === 'queued') h.agent.inbox.nextStep.push({ id: 'pending' });
+    if (variant === 'subagent') h.agent.session.header.origin = 'subagent';
+    h.insert(variant === 'other' ? 'unmanaged' : 'room');
+    h.agent.status = 'running';
+    h.agent.inbox.nextStep.length = 0;
+    if (variant === 'expired') await Promise.resolve();
+    if (variant !== 'noStart') h.start();
+    const overrides = variant === 'turn' ? { turn: 4 } : variant === 'step' ? { step: 2 }
+      : variant === 'newHandle' ? { agent: { ...h.agent } } : {};
+    assert.equal(await h.step(overrides), h.context, variant);
+  }
+});
+
+test('群聊撤回遇到已领取消息、外部注入、守卫拒绝、取消、排队新输入或卸载，保留宿主决定', async () => {
+  const user = { source: { kind: 'user' } };
+  for (const variant of ['claimed', 'injected', 'unknown', 'reject', 'abort', 'nextTurn', 'nextStep', 'dispose', 'newSeries', 'empty']) {
+    const h = setupWake();
+    h.insert();
+    h.start();
+    const controller = new AbortController();
+    const decision = variant === 'reject' ? { kind: 'reject' } : h.context;
+    if (variant === 'injected') decision.messages.push(user);
+    if (variant === 'unknown') decision.messages.push({ source: { kind: 'other-plugin' } });
+    if (variant === 'newSeries') decision.startsRequestSeries = true;
+    if (variant === 'empty') decision.messages = [];
+    const result = await h.step({ messages: variant === 'claimed' ? [user] : [], signal: controller.signal }, async () => {
+      await Promise.resolve();
+      if (variant === 'abort') controller.abort();
+      if (variant === 'nextTurn' || variant === 'nextStep') h.agent.inbox[variant].push(user);
+      if (variant === 'dispose') h.dispose();
+      return decision;
+    });
+    assert.equal(result, decision, variant);
+    if (variant === 'nextTurn' || variant === 'nextStep') assert.deepEqual(h.agent.inbox[variant], [user]);
+  }
 });
