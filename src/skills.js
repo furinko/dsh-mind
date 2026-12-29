@@ -20,6 +20,9 @@
  */
 export const SKILL_SOURCE = 'runtime';
 
+// 派单首包和按需技能共用。先回顾具体发现，再决定有无必要发布。
+export const SUBMIT_REVIEW = '交卷前回顾。复现、修复、回归或新边界有价值就脱敏附 lesson，无增量填 no_new_lesson=true、no_new_reason 和 review_basis（摘自 result）。未通过须补交。';
+
 /** 记忆模式与协作模式都可能处理个人对话。org 可被其他成员读取。 */
 export const MEMORY_BOUNDARIES = [
   '讨论中的提议、追问和倾向不算决定。本次要求只在本次生效，明确约定长期适用才记为长期规则。',
@@ -34,8 +37,8 @@ export const REMEMBER_FIELDS = [
   '- `evidence` 逐字摘录 ≤50 字，长定位放 `sourceRef`。',
   '- `ifWrong` 写明判断有误时会改变的具体行为。',
   '- `supports` 传关联任务 ID 数组，无关联也要传 []。',
-  '- `scope` 选获准的最小范围 org、project:<项目>、post:<岗位> 或 seat:<项目>/<席位>。仅明确可共享的通用偏好由 Lead 写 org，项目偏好 preference 写 project。lesson 必须显式指定范围。',
-  '- 记忆和文档的写权限相同。根 Lead 可写全部，默认 org。子会话须有活跃绑定，默认写自己席位，也可写本岗位，项目范围限该项目负责人。工作目录不授予权限。',
+  '- `scope` 按谁下次需要来选。项目同岗交接写 project_post，同岗跨项目写 post:<岗位>，项目共识由负责人写 project:<项目>，明确可共享的通用偏好 preference 和组织约定由 Lead 写 org。lesson 必须显式指定范围。',
+  '- 记忆和文档都按活跃绑定授权。成员不指定范围仅写自己席位草稿 seat:<项目>/<席位>。工作目录不授予权限。Lead 共享时显式写范围，私聊原文不得共享。',
 ].join('\n');
 
 /** 每张卡的正文。key = 技能名。 */
@@ -170,11 +173,13 @@ remember { kind: "lesson", title: "…", derivedFrom: [{ id: "i_a", polarity: "s
 - 本次例外留在工单。项目共同决定交负责人核实，组织约定交 Lead 核实。通用方法须先去除来源项目和个人信息，无法脱敏就不分享。
 
 ## 派发与交卷
-- 长任务出现可复用的取舍、失败或修复时，用 \`intent checkpoint\` 带 id 和 note 简述现象、做法与检验。交卷可附 lesson，去掉项目细节和私人信息。已进工单的经验无需再抄一份到 remember。
+- 长任务出现可复用的取舍、失败或修复时，用 \`intent checkpoint\` 带 id 和 note 简述现象、做法与检验。已进工单的经验无需再抄一份到 remember。
+- ${SUBMIT_REVIEW}
 - 读完材料发现异常或新风险，动手前用 recall 的 query 查症状、关键机制和边界。随单候选已经覆盖就不用重复查询。定位工具的查询不能替代对技术问题的查阅。
 - 判断价值看下一位同事能否据此避免误判或改变验证方法。复现了故障、有修复前后对照，或发现旧方法的适用边界时，即使自己本来就会，仍要留下可迁移的新增做法。仅复用则登记采用，不能改个标题再投稿。
 - 同一做法若已有 canExtend 标记的经验，用 lesson.related_id 引用原编号。新增验证填 relation=same，新增步骤或适用边界填 relation=extension。话题相近、机制不同或结论相反时分开留证。
-- 已回顾且确实没有增量可填 no_new_lesson=true。没有本轮采用或进展记录时附 no_new_reason 简述为何仅适用本次或已被覆盖。未回顾或依据不足时由后台按设置补查，允许零条。新反馈仍会独立处理。
+- 只为有价值的新增做法查重，不必逐条查常识。仅有主题相似或拿不准时独立保留，日后有足够证据的同岗成员再判断。禁止记录时遵从限制。
+- 无新增也可交卷。no_new_reason 用 8–160 字说明不可迁移或已覆盖的原因，review_basis 逐字取本轮 result 的 4–80 字，短于 4 字用全文。若已登记有效的本轮采用，可只附 no_new_lesson=true。进展本身不代替回顾。
 - 派单或 recall 返回的岗位经验仅供核实。实际采用时随 submit 附 lesson_uses，每条给出 lessons 中的 exp- 编号、实际做法 application 及本轮 artifacts 中对应的 ref。普通记忆 i_ 编号和只看过的经验不要填。
 - 同一做法用主卡编号。补充 extensions 只预览标题和边界，先用 recall 的 query 查完整 exp- 编号并核实条件，采用补充就填它自己的编号。各自核验，单纯采用无需重复投稿。最多五条，lessonUsesSkipped 表示整批未登记，交付成功后无需重交。
 - 只有根 Lead 能建卡、开和归档席位、开立或重开项目、直接开单、派发、重开、标阻塞和关联 Team。\`intent open { project_id, title, criteria }\` 建单，\`intent delegate { id, seat_id }\` 派发。Team 只登记引用。

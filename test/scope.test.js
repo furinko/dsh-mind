@@ -38,7 +38,7 @@ test('recall 与 headlines 都调 viewerScopes（不是各自实现）', () => {
   }
 });
 
-test('viewerScopes 的行为：org + 各项目 + 本席位 + 本席位所属岗位', () => {
+test('viewerScopes 按活跃绑定组合项目岗位，不把其他可读项目与岗位交叉拼接', () => {
   const db = openIndex(':memory:');
   openSeat(db, { seat_id: 'art-p1', post_id: 'art-lead', project_id: 'p1' });
 
@@ -49,6 +49,7 @@ test('viewerScopes 的行为：org + 各项目 + 本席位 + 本席位所属岗�
     { kind: 'seat', id: 'p1/art-p1' },
     { kind: 'seat', id: 'art-p1' },
     { kind: 'post', id: 'art-lead' },
+    { kind: 'project_post', id: 'p1/art-lead' },
   ], '规范席位、旧短席位与岗位维度都必须由 b_seats 反查出来');
 
   // 没有席位时只有 org + 项目；不猜岗位

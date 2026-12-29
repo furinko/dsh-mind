@@ -1058,7 +1058,8 @@ test('真实注册路由和群卡联测，打回、返工、异常、第二次�
     const row = task();
     const worker = { agent: { session: { id: row.child_session_id, header: { origin: 'subagent' } } } };
     assert.ok((await x.org({ action: 'bind', id: row.id, token: row.submit_token, seat_id: 'peer' }, worker)).ok);
-    const r = await x.intent({ action: 'submit', id: row.id, result, artifacts: [{ ref: 'report.log' }] }, worker);
+    const r = await x.intent({ action: 'submit', id: row.id, result, artifacts: [{ ref: 'report.log' }],
+      no_new_lesson: true, no_new_reason: '仅复跑已有的界面用例', review_basis: result }, worker);
     assert.ok(r.ok, r.reason);
     await refresh();
     return (await x.board('list')).items.find(i => i.kind === 'receipt' && i.attempt === r.attempt).seq;
@@ -2919,6 +2920,11 @@ test('无主会话也能暂停自动整理，查看回顾并拆分、归并、�
     switch (input.action) {
       case 'private_status': return { ok: true, enabled: true, pending: 0, empty: 0, saved: 0, dismissed: 0 };
       case 'learning_status': return { ok: true, config: { ...config }, selected: route, preferred: route, routes: [route],
+        reviews: [
+          { id: 8, intent_id: 'job-a', attempt: 1, seat_id: 'peer', review_prompts: 0, outcome: 'member_lesson' },
+          { id: 9, intent_id: 'job-b', attempt: 2, seat_id: 'peer', review_prompts: 1, outcome: 'member_empty', reason: '本轮仅按原例核对' },
+        ],
+        gaps: [{ id: 12, intent_id: 'job-c', attempt: 1, seat_id: 'other' }],
         next: [{ ready: 1, total: 3 }], runs: [
           { status: 'done', model: 'merged', event_count: 3, lesson_count: 0, linked_count: 2 },
           { status: 'done', model: 'old', event_count: 4, lesson_count: 1, linked_count: null },
@@ -2945,6 +2951,10 @@ test('无主会话也能暂停自动整理，查看回顾并拆分、归并、�
   } });
   const root = board.host;
   const history = q(root, '[data-mind-learning-settings]').textContent;
+  const reviews = q(root, '[data-mind-member-reviews]').textContent;
+  assert.match(reviews, /job-a.*首次提交.*已提交经验/);
+  assert.match(reviews, /job-b.*提醒 1 次后补交.*无新增.*本轮仅按原例核对/);
+  assert.match(reviews, /job-c.*尚未完成回顾/);
   assert.match(history, /待回顾 3 条/);
   assert.match(history, /merged · 3 条记录 · 新增 0 · 归并 2/);
   assert.match(history, /old · 4 条记录 · 新增 1 · 归并未记录/);

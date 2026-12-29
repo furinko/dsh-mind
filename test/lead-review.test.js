@@ -133,6 +133,30 @@ test('换窗口只提示数量，按需读旧会话中的缺口，处理后不�
   assert.equal((await b.pending()).ok, false);
 });
 
+test('组织项目的 Lead 岗位沿用回执与受保护的存储，未显式指定范围不落入 org', async t => {
+  const x = fixture(t), a = x.root('first');
+  a.user('长期偏好，先给结论');
+  const item = { kind: 'preference', title: '汇报顺序', sourceType: 'user-stated', evidence: '先给结论',
+    ifWrong: '汇报会从过程开始', supports: [] };
+  assert.equal((await a.remember(item)).ok, false);
+  assert.equal((await a.remember({ ...item, scope: 'project_post' })).ok, false);
+  const saved = await a.remember({ scope: 'project_post', private_review: { ids: ['current'], memories: [entry('current')] } });
+  assert.equal(saved.scope, 'project_post:@org/Lead');
+  a.end();
+  const b = x.root('another'), request = { mode: 'project_post', query: '优先' };
+  assert.equal((await b.recall(request)).ok, false);
+  b.user('继续工作');
+  assert.equal((await b.recall({ ...request, member: 'lead' })).ok, false);
+  const read = await b.recall(request);
+  assert.equal(read.items[0].scope, saved.scope);
+  assert.equal(read.items[0].id, saved.saved[0]);
+  assert.equal((await b.private()).items[0].id, read.items[0].id);
+  assert.deepEqual((await b.recall({ ids: saved.saved })).items, []);
+  assert.equal(x.db.prepare('SELECT count(*) n FROM b_items').get().n, 0);
+  assert.equal((await x.tools.forget.execute({ id: saved.saved[0] }, b.exec)).ok, true);
+  assert.deepEqual((await b.recall(request)).items, []);
+});
+
 test('同窗口按积压条数或等待时间提醒，不逐句催办，不按工具调用次数计数', async t => {
   const x = fixture(t), a = x.root('direct');
   for (let i = 0; i < 4; i++) {

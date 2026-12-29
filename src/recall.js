@@ -297,6 +297,7 @@ function byQuery(db, q) {
   if (bis.length === 0) return [];
 
   const scopes = viewerScopes(db, q.viewer);
+  if (!scopes.length) return [];
 
   // `queryTerms` 返回的就是 **FTS5 片段**（bigram 已加引号，单字是 `x*`），这里只拼 OR
   const expr = bis.join(' OR ');

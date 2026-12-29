@@ -42,23 +42,26 @@ for (const [name, build, reason] of [
   ['部分字段缺失', u => [{ id: u.id }], /实际做法/],
   ['写入异常', u => [u], /未登记/],
 ]) {
-  test('群单交卷时采用声明整批跳过，保留交付、回执和后台补查机会 · ' + name, async t => {
+  test('无效采用不能替代回顾，修正后只落一次交付和回执 · ' + name, async t => {
     const x = await assignedMethod(t);
     if (name === '写入异常') x.db.exec(`CREATE TRIGGER broken_use AFTER INSERT ON b_lesson_uses
       BEGIN SELECT RAISE(FAIL, 'private-diagnostic'); END`);
     const res = await x.submit(build(x.use));
-    assert.ok(res.ok, res.reason);
-    assert.equal(res.state, 'submitted');
+    assert.ok(!res.ok && res.reviewRequired);
+    assert.equal(res.state, 'delegated');
     assert.equal(res.lessonUsesSkipped, true);
     assert.match(res.lessonUsesSkipReason, reason);
     assert.doesNotMatch(JSON.stringify(res), /private-diagnostic/);
-    assert.equal(res.lessonSkipped, true);
+    assert.equal(x.db.prepare('SELECT COUNT(*) n FROM b_attempts WHERE intent_id=?').get(x.id).n, 0);
+    assert.equal((await x.board('list')).items.filter(i => i.kind === 'receipt').length, 0);
+    const fixed = await x.submit(undefined, { no_new_reason: '单纯重复既有按钮用例', review_basis: '只保存一次' });
+    assert.ok(fixed.ok && fixed.review.prompts === 1);
     assert.equal(x.db.prepare('SELECT state FROM b_intents WHERE id=?').get(x.id).state, 'submitted');
     const attempt = x.db.prepare('SELECT * FROM b_attempts WHERE intent_id=?').get(x.id);
     assert.equal(attempt.result, '双击只保存一次');
     assert.equal(JSON.parse(attempt.artifacts)[0].ref, x.use.ref);
     assert.equal(x.db.prepare('SELECT COUNT(*) AS n FROM b_lesson_uses').get().n, 0);
-    assert.equal(x.db.prepare("SELECT reviewed_at FROM b_learning_events WHERE intent_id=? AND kind='submit'").get(x.id).reviewed_at, null);
+    assert.equal(x.db.prepare("SELECT outcome FROM b_learning_events WHERE intent_id=? AND kind='submit'").get(x.id).outcome, 'member_empty');
     assert.deepEqual((await x.board('list')).items.filter(i => i.kind === 'receipt').map(i => i.attempt), [1]);
   });
 }
@@ -164,7 +167,8 @@ test('群聊仅主动查阅不预送候选，执行成员仍可查到。归档�
   assert.ok((await x.org({ action: 'bind', id: r.id, token: row.submit_token, seat_id: 'peer' }, worker)).ok);
   const found = await x.tools.recall.execute({ query: '保存按钮' }, worker);
   assert.equal(found.lessons[0].id, exp);
-  const submitted = await x.intent({ action: 'submit', id: r.id, result: '双击只保存一次' }, worker);
+  const submitted = await x.intent({ action: 'submit', id: r.id, result: '双击只保存一次',
+    no_new_lesson: true, no_new_reason: '重复既有双击测试无新边界', review_basis: '只保存一次' }, worker);
   assert.ok(submitted.ok, submitted.reason);
   const receipt = (await x.board('list')).items.find(i => i.kind === 'receipt');
   assert.equal(receipt.authorName, '阿蓝');
@@ -267,7 +271,8 @@ test('群聊提议不派活，只有本人点原卡才派一次，工单交付�
   worker.agent.session.id = x.subagentCalls.starts[2].childId;
   const retry = x.db.prepare('SELECT submit_token FROM b_intents WHERE id=?').get(id);
   assert.ok((await x.org({ action: 'bind', id, token: retry.submit_token, seat_id: 'peer' }, worker)).ok);
-  assert.ok((await x.intent({ action: 'submit', id, result: '已补测键盘' }, worker)).ok);
+  assert.ok((await x.intent({ action: 'submit', id, result: '已补测键盘', no_new_lesson: true,
+    no_new_reason: '只补齐既有键盘验收步骤', review_basis: '补测键盘' }, worker)).ok);
   const receipts = (await x.board('list')).items.filter(i => i.kind === 'receipt');
   assert.deepEqual(receipts.map(e => [e.attempt, e.state, e.body]), [[1, 'rejected', '已通过双击测试'], [2, 'submitted', '已补测键盘']]);
 });
@@ -281,7 +286,8 @@ async function delivered(t) {
   const { submit_token: token, child_session_id: sid } = task();
   const worker = { agent: { session: { id: sid, header: { origin: 'subagent' } } } };
   assert.ok((await x.org({ action: 'bind', id, token, seat_id: 'owner' }, worker)).ok);
-  const submit = await x.intent({ action: 'submit', id, result: '双击通过', artifacts: [{ ref: 'report.log', note: '本轮验证' }] }, worker);
+  const submit = await x.intent({ action: 'submit', id, result: '双击通过', artifacts: [{ ref: 'report.log', note: '本轮验证' }],
+    no_new_lesson: true, no_new_reason: '沿用双击测试并无新增事实', review_basis: '双击通过' }, worker);
   assert.ok(submit.ok, submit.reason);
   const proposalCard = async () => (await x.board('list')).items.find(e => e.seq === proposal.seq);
   const receipts = async () => (await x.board('list')).items.filter(e => e.kind === 'receipt');
@@ -435,7 +441,8 @@ test('本人从原群打回后显式返工，复用工单与席位，逐轮留�
   const next = { agent: { session: { id: activation.childId, header: { origin: 'subagent' } } } };
   assert.ok((await x.org({ action: 'bind', id, token: task().submit_token, seat_id: 'owner' }, next)).ok);
   assert.equal((await x.intent({ action: 'submit', id, result: '完成', artifacts: [{ ref: task().submit_token }] }, next)).ok, false);
-  assert.ok((await x.intent({ action: 'submit', id, result: '回车、双击均通过' }, next)).ok);
+  assert.ok((await x.intent({ action: 'submit', id, result: '回车、双击均通过', no_new_lesson: true,
+    no_new_reason: '只补齐既有回车用例', review_basis: '双击均通过' }, next)).ok);
   const [old, current] = await receipts();
   assert.equal(old.stage, undefined);
   assert.equal(current.canReview, true);
@@ -567,7 +574,8 @@ test('群聊执行者首包前阻断私信，交付只回原群，普通代理�
   const bind = { action: 'bind', id: task.id, token, seat_id: 'peer' };
   assert.equal((await x.org(bind, x.child)).ok, false);
   assert.ok((await x.org(bind, { agent })).ok);
-  assert.ok((await x.intent({ action: 'submit', id: task.id, result: '正式回执' }, { agent })).ok);
+  assert.ok((await x.intent({ action: 'submit', id: task.id, result: '正式回执', no_new_lesson: true,
+    no_new_reason: '仅核对回执送达，没有新增判断', review_basis: '正式回执' }, { agent })).ok);
   const output = [{ type: 'text', text: '工作会话内部文字' }];
   x.emitAll('session/event', agent.session, { type: 'assistant/message', data: { message: { content: output } } });
   x.emitAll('session/event', agent.session, { type: 'turn/end', seq: 2, data: { reason: { kind: 'completed' } } });
@@ -1193,7 +1201,8 @@ test('已开项目：Owner 现场失效，其他 ready 席位不得代派；诊�
   assert.equal((await x.org({ action: 'project_list' })).projects[0].ownerReady, false);
   const child = { agent: { session: { id: 'child', header: { origin: 'subagent' } } } };
   assert.ok((await x.org({ action: 'bind', id: running.id, token: row(running.id).submit_token, seat_id: 'dev' }, child)).ok);
-  assert.ok((await x.intent({ action: 'submit', id: running.id, result: '故障原因已说明' }, child)).ok);
+  assert.ok((await x.intent({ action: 'submit', id: running.id, result: '故障原因已说明', no_new_lesson: true,
+    no_new_reason: '本次环境故障无独立复现条件', review_basis: '故障原因' }, child)).ok);
   assert.ok((await x.intent({ action: 'close', id: running.id, verdict: 'rejected', note: '补充' })).ok);
   x.state.snapshots.length = 0;
   assert.equal((await x.command({ action: 'reopen', id: running.id })).ok, false);

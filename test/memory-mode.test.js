@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { apply } from '../src/index.js';
-import { openIndex } from '../src/db.js';
+import { openIndex, projectPostId, projectPostParts, parseScope, LEAD_PROJECT_POST } from '../src/db.js';
 import { bindSeat, openSeat } from '../src/org.js';
 import { openProject } from '../src/projects.js';
 import { createTempDir } from './helpers/temp-dir.js';
@@ -305,6 +305,55 @@ function bootProject(mode) {
   } finally { db.close(); }
   return boot({ db: path, mode });
 }
+
+test('项目岗位的两个坐标独立编码，普通项目不能冒充常设组织的 Lead', () => {
+  const values = [['a/b','c'], ['a','b/c'], ['a%2Fb','c'], ['@org','Lead'], ['星/海', '研发']];
+  const ids = values.map(([project_id, post_id]) => {
+    const pair = { project_id, post_id };
+    const id = projectPostId(pair);
+    assert.deepEqual(projectPostParts(id), pair);
+    return id;
+  });
+  assert.equal(new Set(ids).size, values.length);
+  for (const s of [LEAD_PROJECT_POST,'project_post:a/b/c','project_post:a/','project_post:/b','project_post:a/%','project_post']) {
+    assert.throws(() => parseScope(s));
+  }
+});
+
+test('项目岗位随项目与岗位延续，原席位草稿、异岗、跨项目及换岗后互相隔离', async () => {
+  const h = bootProject('full');
+  const db = openIndex(h.dbFile);
+  try {
+    openSeat(db, { seat_id: 'second', post_id: 'art', project_id: 'alpha' });
+    bindSeat(db, { seat_id: 'second', sessionId: 'coworker' });
+    bindSeat(db, { seat_id: 'other', sessionId: 'elsewhere' });
+    const call = (who, tool, args) => h.tools.get(tool).execute(args, childCaller(who));
+    const write = (title, scope) => call('worker', 'remember', single(title, { scope }));
+    const work = await write('蓝色样板使用双层底色', 'project_post');
+    const draft = await write('席位个人临时判断', 'seat:alpha/artist');
+    const post = await write('跨项目颜料检查', 'post:art');
+    const doc = await call('worker', 'document', { op: 'write', scope: 'project_post', title: '底色', body: '样板规范' });
+    assert.ok(work.ok && draft.ok && post.ok && doc.ok);
+    const ids = [work.id, draft.id, post.id];
+    const result = await call('coworker', 'recall', { mode: 'project_post', ids });
+    assert.deepEqual(result.items.map(x => x.id), [work.id]);
+    assert.equal(result.items[0].scope, 'project_post:alpha/art');
+    assert.equal((await call('coworker', 'recall', { query: '双层底色' })).items[0].id, work.id);
+    assert.equal((await call('coworker', 'document', { op: 'read', id: doc.id })).doc.body, '样板规范');
+    assert.equal((await call('coworker', 'recall', { mode: 'project_post', member: 'other', ids })).ok, false);
+    for (const who of ['elsewhere','manager','nobody']) {
+      assert.deepEqual((await call(who, 'recall', { ids })).items.map(i => i.id), who === 'elsewhere' ? [post.id] : []);
+      assert.equal((await call(who, 'document', { op: 'read', id: doc.id })).ok, false);
+      assert.equal((await call(who, 'remember', single('覆盖他人', { scope: 'project_post:alpha/art' }))).ok, false);
+      assert.equal((await call(who, 'forget', { id: work.id })).ok, false);
+    }
+    assert.equal((await h.tools.get('remember').execute(single('越权范围', { scope: LEAD_PROJECT_POST }), ROOT_LEAD)).ok, false);
+    db.exec("UPDATE b_seats SET state='archived' WHERE seat_id='artist'");
+    assert.equal((await call('coworker', 'recall', { ids: [work.id] })).items[0].id, work.id);
+    db.exec("UPDATE b_seats SET post_id='pm' WHERE seat_id='second'");
+    assert.deepEqual((await call('coworker', 'recall', { ids })).items, []);
+  } finally { db.close(); }
+});
 
 test('未绑定子会话可读公共内容，不能借目录名看项目或改公共记忆与同名文档', async () => {
   for (const mode of ['full', 'memory']) {

@@ -3901,7 +3901,7 @@ window.__ModuleLoader__.load({
       const go = n => { setConfirm(null); setPage(n); };
       const entries = value?.action === (queue ? 'private_queue' : 'private_list') ? value.items : [];
       return h(Panel, { title: '私聊记忆', icon: 'memory',
-        subtitle: '仅你和私聊中的 Lead 可以查阅。私聊记忆不参与群聊检索、岗位推荐和向量服务。',
+        subtitle: '组织项目里的 Lead 岗位记忆。仅你和私聊中的 Lead 可以查阅，不参与群聊检索、岗位推荐和向量服务。',
         actions: [btn('刷新', load, { key: 'reload' }), btn('返回记忆检索', onBack, { key: 'back' })] },
       h('div', { style: learningRow },
         btn(queue ? '查看已记下的内容' : '查看待回顾消息', () => { go(0); setQueue(!queue); }, { 'data-mind-private-switch': true }),
@@ -3974,7 +3974,7 @@ window.__ModuleLoader__.load({
       }
       const btn = (text, onClick, options) => h(Button, { size: 'sm', disabled: busy, onClick, ...options }, text);
       return h(Panel, { title: '自动整理', icon: 'spark',
-        subtitle: '成员先整理，后台分批补查遗漏的交付和新增的进展、验收与反馈。',
+        subtitle: '成员在交卷前回顾。开关只控制后台补查，已回顾的交付与同次执行的进展不会重读。',
         actions: btn('刷新', load, { variant: 'ghost' }) },
       banner,
       config ? h(Card, { 'data-mind-learning-settings': true, style: { display: 'grid', gap: 12 } },
@@ -4019,6 +4019,16 @@ window.__ModuleLoader__.load({
               h('div', null, entry.situation), h('div', null, entry.method),
               h('div', null, '复验 · ' + entry.validation), h('div', null, '边界 · ' + entry.limits))),
             h('span', null, '试跑结果未写入真实项目或记忆。', btn('收起', () => setExample(null), { variant: 'ghost' })))) : null,
+        h('details', { style: learningText, 'data-mind-member-reviews': true },
+          h('summary', { style: { cursor: 'pointer', color: T.brand } }, '成员交卷回顾'),
+          h('div', null, '最近的回执按执行会话核对。提醒次数只统计交卷时缺少有效回顾的退回。'),
+          ...(value.gaps || []).map(r => h('div', { key: r.id, style: { color: T.warn, paddingTop: 6 } },
+            `${r.intent_id} 第 ${r.attempt} 轮 · ${r.seat_id} · 尚未完成回顾`)),
+          ...(value.reviews || []).map(r => h('div', { key: r.id, style: { paddingTop: 6 } },
+            `${r.intent_id} 第 ${r.attempt} 轮 · ${r.seat_id} · ${r.review_prompts ? '提醒 ' + r.review_prompts + ' 次后补交' : '首次提交'} · `,
+            r.outcome === 'member_lesson' ? '已提交经验' : r.adopted ? '沿用已有经验' : '无新增',
+            r.reason ? h('div', null, r.reason) : null)),
+          !value.reviews?.length && !value.gaps?.length ? '暂无成员回执' : null),
         h('details', { style: learningText },
           h('summary', { style: { cursor: 'pointer', color: T.brand } }, '查看待办和最近批次'),
           ...(value.next || []).map(r => h('div', { key: JSON.stringify([r.intent_id, r.attempt, r.seat_id]) },

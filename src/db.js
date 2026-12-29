@@ -27,11 +27,12 @@ import { LEARNING_DDL, LEARNING_TABLES } from './learning-schema.js';
  * - 31 岗位经验的同义与补充关系，保留原始候选和独立核验
  * - 32 群单每次派发的执行会话，自动整理批次的实际归并数
  * - 33 Lead 私聊消息定位、整理回执与仅限私聊查阅的记忆
+ * - 34 按执行会话核对交卷回顾，历史席位笔记不扩大可见范围
  *
  * 讨论时间线的 v16 库可能已有讨论表却没有 embedding 列。
  * 若把 embedding 迁移留在 v15，这类库会跳过它，缺失两列。
  */
-export const SCHEMA_VERSION = 33;
+export const SCHEMA_VERSION = 34;
 
 // 私聊进度只存不可变消息的定位和校验信息。正文仍以 DSH 历史为准。
 // 独立存放私有结论，避免落入公共目录、嵌入回填、项目快照或岗位经验的检索范围。
@@ -329,6 +330,17 @@ function ensureExtraTables(db) {
   db.exec(DDL_MIND_SETTINGS);
   db.exec(DDL_LEAD_REVIEW);
   db.exec(LEARNING_DDL);
+  // 旧记录没有可信的执行身份或提醒次数。保留 NULL，尤其不能把 NULL 当作首次自主提交。
+  const fields = db.prepare('PRAGMA table_info(b_learning_events)').all();
+  const extra = [['execution_key', 'TEXT'], ['review_prompts', 'INTEGER'], ['review_basis', 'TEXT']];
+  if (extra.some(([key]) => !fields.some(c => c.name === key))) {
+    withTransaction(db, () => {
+      const existing = db.prepare('PRAGMA table_info(b_learning_events)').all();
+      for (const [key, type] of extra) {
+        if (!existing.some(c => c.name === key)) db.exec(`ALTER TABLE b_learning_events ADD COLUMN ${key} ${type}`);
+      }
+    });
+  }
   if (!db.prepare('PRAGMA table_info(b_learning_runs)').all().some(c => c.name === 'linked_count')) {
     withTransaction(db, () => {
       if (!db.prepare('PRAGMA table_info(b_learning_runs)').all().some(c => c.name === 'linked_count')) {
@@ -338,8 +350,33 @@ function ensureExtraTables(db) {
   }
 }
 
-/** scope 的种类。`org` 全局；`project` 项目内；`seat` 席位私有；`post` 岗位级（跨项目）。 */
-export const SCOPE_KINDS = ['org', 'project', 'seat', 'post'];
+/** 四层长期记忆。seat 仍是原席位的草稿，不能自动向同岗开放。 */
+export const SCOPE_KINDS = ['org', 'project', 'project_post', 'post', 'seat'];
+
+// 私聊中的 Lead 属于组织常设项目。保留字不能由真实项目名生成，私有正文只经私聊回执读写。
+export const LEAD_PROJECT_POST = 'project_post:@org/Lead';
+const segment = value => value.replaceAll('%', '%25').replaceAll('/', '%2F').replaceAll('@', '%40');
+export function projectPostId(seat) {
+  if (!seat?.project_id || !seat.post_id) return null;
+  return segment(seat.project_id) + '/' + segment(seat.post_id);
+}
+
+export function projectPostParts(id) {
+  const parts = String(id).split('/');
+  if (parts.length !== 2) return null;
+  try {
+    const pair = { project_id: decodeURIComponent(parts[0]), post_id: decodeURIComponent(parts[1]) };
+    return projectPostId(pair) === id ? pair : null;
+  } catch { return null; }
+}
+
+// 只对有真实绑定的成员解析简写。普通根窗口不能经此入口访问私聊。
+export function resolveWriteScope(actor, scope) {
+  if (scope !== 'project_post') return scope;
+  const id = projectPostId(actor?.seats?.[0]);
+  if (!id) throw new Error('项目岗位记忆需要当前席位，Lead 私聊请用 private_review');
+  return scopeKey('project_post', id);
+}
 
 /**
  * 把外部字符串 scope 解析成 (scope_kind, scope_id) 两列。
@@ -359,6 +396,7 @@ export function parseScope(scope) {
   const head = s.slice(0, i);
   const id = s.slice(i + 1);
   if (!id) throw new Error(`scope 缺少 id: ${s}`);
+  if (head === 'project_post' && projectPostParts(id)) return { kind: head, id };
   if (head === 'project' || head === 'seat' || head === 'post') return { kind: head, id };
   if (head === 'member') return { kind: 'seat', id };   // 旧名，等价于席位私有
   throw new Error(`未知 scope 形态: ${s}`);
@@ -542,7 +580,7 @@ CREATE TABLE b_items (
   search_text  TEXT NOT NULL,
 
   owner        TEXT NOT NULL,
-  scope_kind   TEXT NOT NULL,               -- org | project | seat | post
+  scope_kind   TEXT NOT NULL,               -- org | project | project_post | post | seat
   scope_id     TEXT NOT NULL DEFAULT '',    -- 空串仅 org 用
 
   source_type  TEXT NOT NULL,
@@ -1105,6 +1143,9 @@ function ensureSchema(db) {
   }
   if (current === 32) {
     current = 33;                      // 从新消息开始，不回填既有私聊
+  }
+  if (current === 33) {
+    current = 34;                      // ensureExtraTables 只为新执行记录补列
   }
   if (current === SCHEMA_VERSION) {
     // 版本号**只在梯子走完之后写一次**，各级迁移自己不写：
@@ -2086,10 +2127,12 @@ export function defaultWriteScope(actor) {
 /** 写权限只认宿主身份与活跃绑定，不能从可见集、目录名或工具参数推导。 */
 export function canWriteScope(actor, { kind, id }) {
   if (!actor || !Array.isArray(actor.seats)) return false;
+  if (kind === 'project_post' && !projectPostParts(id)) return false;
   if (actor.lead === true) return true;
   return actor.seats.some((seat) => {
     if (kind === 'project') return seat.project_id === id && Number(seat.is_owner) === 1;
     if (kind === 'post') return seat.post_id === id;
+    if (kind === 'project_post') return projectPostId(seat) === id;
     if (kind === 'seat') return seatScopeIds(seat).includes(id);
     return false;
   });
@@ -2101,7 +2144,7 @@ export function canWriteScope(actor, { kind, id }) {
  * `recall` 与 `headlines` 以前各写一遍——两处各写一遍就是下一个"七次坑"。
  * 现在两边都调这个函数；装配期同步、零文件 IO。
  *
- * 一个席位能看见：`org` + 本项目 `project` + **本席位所属岗位** `post` + 本席位 `seat`。
+ * 席位看到通用、本项目、本岗位、本项目同岗记忆，以及自己的席位草稿。
  * `post` 由 `b_seats` 反查（一次点查），不让调用方多传参数——多一个参数就是多一处真相。
  *
  * @param {DatabaseSync} db
@@ -2145,6 +2188,8 @@ export function viewerScopes(db, viewer) {
     if (seat) {
       for (const id of seatScopeIds(seat)) add('seat', id);
       if (seat.post_id) add('post', seat.post_id);
+      const pair = projectPostId(seat);
+      if (pair) add('project_post', pair);
     } else {
       // 未知席位保留调用方给出的范围，让查询如实查不到，而不是猜一个项目前缀。
       add('seat', member);
@@ -2157,6 +2202,9 @@ export function viewerScopes(db, viewer) {
       ORDER BY id
     `).all();
     for (const row of posts) if (row.id) add('post', String(row.id));
+    for (const row of db.prepare("SELECT DISTINCT scope_id FROM b_items WHERE scope_kind='project_post'").all()) {
+      if (projectPostParts(row.scope_id)) add('project_post', row.scope_id);
+    }
     // **席位也要展开**：Lead 是组织级身份。只展开 project/post 会让席位私有经验
     // 在 query 和 ids 两条路径都不可见。与 member 分支一样，兼容规范形式和旧短形式。
     const seats = db.prepare(`
@@ -2169,7 +2217,7 @@ export function viewerScopes(db, viewer) {
       add('seat', seatIdOf(row.seat_id));
     }
   }
-  return scopes;
+  return viewer?.projectPostOnly ? scopes.filter(s => s.kind === 'project_post') : scopes;
 }
 
 /**

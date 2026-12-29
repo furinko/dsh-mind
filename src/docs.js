@@ -9,7 +9,7 @@
  * @module mind/docs
  */
 import { randomUUID } from 'node:crypto';
-import { canWriteScope, defaultWriteScope, indexTerms, parseScope, scopeKey, selectQueryTerms, viewerScopes, withTransaction } from './db.js';
+import { canWriteScope, defaultWriteScope, resolveWriteScope, indexTerms, parseScope, scopeKey, selectQueryTerms, viewerScopes, withTransaction } from './db.js';
 
 const TITLE_MAX = 200;
 
@@ -57,7 +57,8 @@ export function writeDoc(db, input = {}) {
   if (!title) throw new Error('文档标题不能为空');
   if (title.length > TITLE_MAX) throw new Error(`文档标题超过 ${TITLE_MAX} 字`);
   if (!body) throw new Error('文档正文不能为空');
-  const scope = parseScope(input.scope ?? defaultWriteScope(input.viewer?.actor));
+  const actor = input.viewer?.actor;
+  const scope = parseScope(resolveWriteScope(actor, input.scope ?? defaultWriteScope(actor)));
   // undefined = 调用方没给（覆盖时保留旧来源）；null / 空白字符串 = 显式清空；其余 = 新来源。
   const sourceRef = normalizedSourceRef(input.sourceRef);
   const createOnly = input.createOnly === true;

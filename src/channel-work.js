@@ -10,6 +10,7 @@ import { getGroupMember } from './room-store.js';
 import { liveReadiness, projectProblem, seatProblem } from './org.js';
 import { channelTransition } from './channel-transition.js';
 import { openIntent, delegateIntent, closeIntent, reopenIntent, REWORK_NOTE_MAX } from './intents.js';
+import { noteReviewDue } from './work-events.js';
 
 // 普通派单会唤醒父会话。群单只借用本次调用的根环境，正式回执统一由 submitIntent 投影。
 export function createChannelWorkers(db, bridge, env = {}) {
@@ -41,7 +42,9 @@ export function createChannelWorkers(db, bridge, env = {}) {
     return { id: row.id, writable: row.state === 'delegated' && row.child_session_id === sid };
   }
   function ended(sid, kind) {
-    if (!worker(sid)?.writable) return;
+    const activeWork = worker(sid);
+    if (!activeWork?.writable) return;
+    noteReviewDue(db, sid, activeWork.id);
     const why = ({ aborted: '已中止', 'max-tokens': '达到输出上限', refusal: '未继续执行',
       offline: '已离线', error: '异常结束' })[kind] ?? '已结束';
     db.prepare(`UPDATE b_intents SET last_error=?,last_activity_at=?

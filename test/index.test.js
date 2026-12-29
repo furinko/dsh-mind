@@ -1280,7 +1280,7 @@ test('【生产入口】第二个提示段 mind:extract：真的进了 prompt（
   assert.match(t, /ifWrong/, '必须点名 ifWrong（这是闸）');
   assert.match(t, /宁少勿多/, '必须带节流指令');
   assert.match(t, /evidence/, '必须要点名 evidence');
-  assert.match(t, /记忆：N 条/, '收尾要留一行"记忆：N 条"——把 0 拆成两个不同的 0');
+  assert.match(t, /intent submit.*回顾.*成功再结束/, '收尾以实际回顾回执为准');
   assert.match(t, /不必等用户确认/, '门槛要写明"自己验证过也算"（真机第一次读数就卡在这）');
   assert.match(t, /与现状不一致/, '"说法与现状不一致"是最容易判决的一类，必须在触发条件里');
   // 粒度是**元指令**，不是"一种情况"：必须在表头之前，且不占 `· ` 行。
@@ -2185,7 +2185,8 @@ test('生产入口：同一席位已换人，退回旧工单不能解绑新执�
     assert.equal(result.state, 'open', result.reason);
     assert.equal(db.prepare('SELECT session_id FROM b_seats WHERE seat_id=?').get(seat_id).session_id, 'new-worker');
     assert.equal((await show()).state, 'delegated');
-    assert.equal((await intent({ action: 'submit', id: current.id, result: '新图标' }, current.caller)).auth, 'session');
+    assert.equal((await intent({ action: 'submit', id: current.id, result: '新图标', no_new_lesson: true,
+      no_new_reason: '只交付单个图标，无新方法', review_basis: '新图标' }, current.caller)).auth, 'session');
   } finally { db.close(); }
 });
 
@@ -2393,7 +2394,8 @@ test('【生产入口】org bind / intent submit / intent delegate（共用一�
     assert.equal(one('SELECT child_session_id FROM b_intents WHERE id = ?', opened.id).child_session_id,
       'session-child-after-new-root');
     const submitted = await intent.execute(
-      { action: 'submit', id: opened.id, result: '新 root 中的责任席位交卷' }, child,
+      { action: 'submit', id: opened.id, result: '新 root 中的责任席位交卷', no_new_lesson: true,
+        no_new_reason: '本次验证会话身份，没有可迁移增量', review_basis: '责任席位交卷' }, child,
     );
     assert.equal(submitted.ok, true, submitted.reason);
     assert.equal(submitted.auth, 'session');

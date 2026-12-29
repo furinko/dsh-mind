@@ -18,7 +18,8 @@ const jobs = [
   { seat_id: 'writer', title: '实现导出主流程', write_scope: 'src/export.mjs', criteria: '导出主流程往返正确，且遵守全局离线约束' },
   { seat_id: 'reader', title: '实现读取适配', write_scope: 'src/read.mjs', criteria: '读取适配兼容边界输入，且不引入网络依赖' },
 ];
-const evidence = { result: '已运行正反例与全量套件，退出码 0', artifacts: [{ ref: 'deliver/out.mjs', kind: 'file' }] };
+const evidence = { result: '已运行正反例与全量套件，退出码 0', artifacts: [{ ref: 'deliver/out.mjs', kind: 'file' }],
+  no_new_lesson: true, no_new_reason: '复跑既有正反例，没有新增边界', review_basis: '已运行正反例' };
 const ok = (r) => { assert.equal(r.ok, true, r.reason); return r; };
 const countOf = (haystack, needle) => haystack.split(needle).length - 1;
 const tick = () => new Promise((resolve) => setImmediate(resolve));
@@ -163,7 +164,7 @@ test('【生产入口】mind:extract 对子代理不再下发 report 指令，�
   assert.match(subText, /## 何时召回和查档/, '子代理仍保留召回引导');
   assert.match(subText, /## 何时写记忆/, '子代理仍保留写记忆引导');
   assert.match(subText, /ifWrong/);
-  assert.match(subText, /记忆：N 条/);
+  assert.match(subText, /intent submit.*回顾.*成功再结束/);
   assert.ok(subText.length < rootText.length, '子代理版必须比根版更短');
 });
 
@@ -230,7 +231,8 @@ test('【生产入口】派单没命中时成员可主动查经验，采用须�
   const hints = prompt.split('\n').filter(line => /lesson|recall|checkpoint|已有经验/.test(line));
   assert.ok(hints.length <= 2 && hints.join('').length <= 230, '首包保留主动查阅、交付与回顾提示，归并细则只写在技能');
   assert.match(prompt, /mind-org/);
-  assert.doesNotMatch(prompt, /related_id|relation=|no_new_reason/);
+  assert.match(prompt, /no_new_reason.*review_basis.*result/);
+  assert.doesNotMatch(prompt, /related_id|relation=/);
   const submit = lesson_uses => h.act('second', { action: 'submit', id: second, ...evidence, lesson_uses, no_new_lesson: true });
   assert.match(prompt, /lessons.*exp-.*i_/);
   assert.match(h.registered.get('intent').parameters.properties.lesson_uses.description, /lessons.*exp-/);

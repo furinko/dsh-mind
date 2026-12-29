@@ -11,7 +11,8 @@ const request = { action: 'commission', project_id: 'p', title: '交付导出程
 const jobs = request.seat_ids.map(seat_id => ({
   seat_id, title: '实现 ' + seat_id, write_scope: seat_id + '.js', criteria: '与另一模块往返',
 }));
-const evidence = { result: '已运行正反例', artifacts: [{ ref: 'node --test', kind: 'command' }] };
+const evidence = { result: '已运行正反例', artifacts: [{ ref: 'node --test', kind: 'command' }],
+  no_new_lesson: true, no_new_reason: '按约定复跑已有用例，没有新边界', review_basis: '已运行正反例' };
 const ok = r => { assert.equal(r.ok, true, r.reason); return r; };
 
 async function fixture(t) {
@@ -194,12 +195,17 @@ test('总单提交与成员验收、切片、计划同事务，任何一步失�
   const id = await h.start();
   const { review_id } = await round(h, id);
   const payload = approve(id, review_id);
+  const missing = await h.act('owner', { ...payload, review_basis: '伪造原文' });
+  assert.equal(missing.reviewRequired, true);
+  assert.equal(h.db.prepare("SELECT COUNT(*) n FROM b_attempts WHERE verdict IS NOT NULL").get().n, 0);
+  assert.equal(h.db.prepare("SELECT COUNT(*) n FROM b_work_slices WHERE status='done'").get().n, 0);
+  assert.equal(h.db.prepare('SELECT status FROM b_work_plans').get().status, 'active');
   const bad = await h.act('owner', { ...payload, artifacts: [{ ref: ' ' }] });
   assert.equal(bad.ok, false);
   assert.equal(h.db.prepare("SELECT COUNT(*) n FROM b_attempts WHERE verdict IS NOT NULL").get().n, 0);
   assert.equal(h.db.prepare("SELECT COUNT(*) n FROM b_work_slices WHERE status='done'").get().n, 0);
   assert.equal(h.db.prepare('SELECT status FROM b_work_plans').get().status, 'active');
-  ok(await h.act('owner', payload));
+  assert.equal(ok(await h.act('owner', payload)).review.prompts, 1);
   assert.equal((await h.act('owner', payload)).ok, false);
 });
 

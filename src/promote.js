@@ -10,7 +10,7 @@
  *
  * @module mind/promote
  */
-import { bigrams, canWriteScope, parseScope, scopeKey, seatScopeIds, viewerScopes, withTransaction } from './db.js';
+import { bigrams, canWriteScope, parseScope, projectPostParts, scopeKey, seatScopeIds, viewerScopes, withTransaction } from './db.js';
 import { write } from './memory.js';
 
 /** 这个 actor 能不能往 target 升级。返回 null 表示可以，否则返回拒绝理由。 */
@@ -35,6 +35,13 @@ function activeSeats(db) {
 // 目标已授权后，逐条核实来源。负责人能处理本项目席位的升级，岗位成员只能提交自己的经验。
 function canMoveSource(actor, target, row, seats) {
   if (actor.lead === true) return true;
+  if (row.scope_kind === 'project_post') {
+    const pair = projectPostParts(row.scope_id);
+    if (!pair) return false;
+    if (target.kind === 'project') return pair.project_id === target.id;
+    return target.kind === 'post' && target.id === pair.post_id &&
+      canWriteScope(actor, { kind: 'project_post', id: row.scope_id });
+  }
   if (row.scope_kind !== 'seat') return false;
   const seat = seats.get(row.scope_id);
   if (!seat) return false;
@@ -199,7 +206,7 @@ export function reviewCandidates(db, { actor, minSim = 0.5, limit = 10 } = {}) {
     SELECT id, title, kind, scope_kind, scope_id
     FROM b_items
     WHERE state = 'active' AND (derived_from = '[]' OR derived_from IS NULL)
-      AND scope_kind IN ('seat','project','post')
+      AND scope_kind IN ('seat','project_post')
   `).all();
 
   const seatInfo = activeSeats(db);
@@ -226,8 +233,9 @@ export function reviewCandidates(db, { actor, minSim = 0.5, limit = 10 } = {}) {
     if (scopes.size < 2) continue;                    // 同一个 scope 的重复是"合并"，不是"提升"
 
     let target = null;
-    if (items.every((x) => x.scope_kind === 'seat')) {
-      const seats = items.map((x) => seatInfo.get(x.scope_id)).filter(Boolean);
+    if (items.every((x) => ['seat','project_post'].includes(x.scope_kind))) {
+      const seats = items.map((x) => x.scope_kind === 'project_post'
+        ? projectPostParts(x.scope_id) : seatInfo.get(x.scope_id)).filter(Boolean);
       if (seats.length === items.length) {
         const posts = new Set(seats.map((s) => s.post_id));
         const projects = new Set(seats.map((s) => s.project_id));

@@ -2,7 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import { analyzeText, withTransaction } from './db.js';
 import { write } from './memory.js';
-import { safeExcerpt, sourceConcern, submission, workerTask } from './work-events.js';
+import { coverExecution, safeExcerpt, sourceConcern, submission, workerTask } from './work-events.js';
 import { learningConfig, mayShare, stopSharing, suspendLesson } from './learning-policy.js';
 import { prepareLessonIndex } from './lesson-index.js';
 import { activeCandidate, getRoot, isRoot, linkLessons, visibleExtensions } from './lesson-links.js';
@@ -71,30 +71,69 @@ function insertLesson(db, event, input, now, origin) {
   return { ...link, created: false };
 }
 
-// 在交卷事务内只结清执行者本人整理过的 submit。未处理的进展、后来验收和反馈各自排队。
-// 未表态、代交、投稿不合格都保留自动整理机会。明确提交 lesson 时优先校验它。
-export function contribute(db, input, id, attempt, now) {
+// 由生产交卷入口在整笔事务回滚后返回给原执行者，不把未通过的交卷当成新轮次。
+export class ReviewRequired extends Error {
+  constructor(message, usage) {
+    super(message);
+    this.usage = usage;
+  }
+}
+
+function emptyReviewBasis(db, source, input, reason, usage) {
+  const used = db.prepare('SELECT 1 FROM b_lesson_uses WHERE intent_id=? AND attempt=? AND seat_id=? LIMIT 1')
+    .get(source.intent_id, source.attempt, source.seat_id);
+  if (used) return 'adoption';
+  const result = String(input.result).trim();
+  const text = typeof input.reviewBasis === 'string' ? input.reviewBasis.trim() : '';
+  const at = result.indexOf(text);
+  if (reason.length < 8 || text.length < Math.min(4, result.length) || text.length > 80 || at < 0) {
+    throw new ReviewRequired((usage.lessonUsesSkipReason ? usage.lessonUsesSkipReason + '。' : '') +
+      '无新增须给 no_new_reason（8–160 字，说明本次为何不适合推广或已被覆盖），并用 review_basis 逐字引用 result 中的实测依据（4–80 字，短于 4 字用全文）。', usage);
+  }
+  // 只留坐标，不把可能包含路径等信息的交付正文复制到岗位材料。
+  return JSON.stringify({ start: at, length: text.length });
+}
+
+// 绑定执行者使用交卷回执。旧交付、样例及代交只能作为普通工作材料，不能冒领自主回顾。
+export function contribute(db, input, id, attempt, now, usage = {}) {
   const provided = input.lesson !== undefined;
-  if (!provided && input.noNewLesson !== true) return {};
   const source = submission(db, id, attempt);
+  const strict = !!source?.execution_key;
+  if (!provided && input.noNewLesson !== true) {
+    if (strict) throw new ReviewRequired('交卷前请回顾本轮。能帮助同岗下次判断的发现附 lesson，确无增量填 no_new_lesson=true、no_new_reason 和 review_basis（摘自 result）。不必为交卷凑经验。', usage);
+    return {};
+  }
   if (!source || !workerTask(db, input.callerSessionId, id)) return { lessonSkipped: true };
   let lesson;
   let reason = '';
+  let basis;
   if (provided) {
     try { lesson = addLesson(db, source, input.lesson, now); }
-    catch { return { lessonSkipped: true }; }
+    catch (error) {
+      if (!strict) return { lessonSkipped: true };
+      if (!(error instanceof LessonInputError)) throw new Error('经验记录暂不可写，交卷已撤销，请重试');
+      throw new ReviewRequired(error.message + '。请核对 lesson，关系拿不准可去掉 related_id 与 relation，独立保留。', usage);
+    }
+    basis = lesson.linkedId ?? lesson.id ?? 'suppressed';
   } else {
-    // 查账本而非信任提交参数。同一人的上轮或其他工单不能代替这次回顾。
-    const documented = db.prepare(`SELECT 1 FROM b_lesson_uses WHERE intent_id=? AND attempt=? AND seat_id=?
-      UNION ALL SELECT 1 FROM b_learning_events WHERE intent_id=? AND attempt=? AND seat_id=?
-        AND kind='checkpoint' AND detail<>'' LIMIT 1`).get(id, attempt, source.seat_id, id, attempt, source.seat_id);
     const raw = input.noNewReason;
     if (typeof raw === 'string' && raw.length <= 160) reason = safeExcerpt(raw, 160);
-    if (!documented && reason.length < 8) return { lessonSkipped: true };
+    if (strict) basis = emptyReviewBasis(db, source, input, reason, usage);
+    else if (reason.length < 8) {
+      const documented = db.prepare(`SELECT 1 FROM b_lesson_uses WHERE intent_id=? AND attempt=? AND seat_id=?
+        UNION ALL SELECT 1 FROM b_learning_events WHERE intent_id=? AND attempt=? AND seat_id=?
+          AND kind='checkpoint' AND detail<>'' LIMIT 1`).get(id, attempt, source.seat_id, id, attempt, source.seat_id);
+      if (!documented) return { lessonSkipped: true };
+    }
   }
-  db.prepare('UPDATE b_learning_events SET reviewed_at=?,outcome=?,detail=? WHERE id=? AND reviewed_at IS NULL')
+  const marked = db.prepare('UPDATE b_learning_events SET reviewed_at=?,outcome=?,detail=? WHERE id=? AND reviewed_at IS NULL')
     .run(now, provided ? 'member_lesson' : 'member_empty', reason, source.id);
-  return provided ? { lesson } : {};
+  const result = provided ? { lesson } : {};
+  if (strict) {
+    if (marked.changes !== 1) throw new Error('回顾记录已变化，交卷已撤销');
+    result.review = { outcome: provided ? 'lesson' : 'empty', ...coverExecution(db, source, basis, now) };
+  }
+  return result;
 }
 
 export function lessonStage(db, row) {

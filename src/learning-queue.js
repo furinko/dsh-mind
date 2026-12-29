@@ -14,7 +14,13 @@ const MINUTE = 60_000;
 const DEADLINE = 90_000;
 const LEASE = 3 * MINUTE;
 const BACKOFF = 10 * MINUTE;
-const pending = 'reviewed_at IS NULL AND run_id IS NULL';
+// 缺口本身不是工作材料。正常执行中的进展留给原执行者，自动任务只补查已释放的材料。
+const pending = "reviewed_at IS NULL AND run_id IS NULL AND kind<>'review_due'";
+const released = `(execution_key IS NULL OR kind NOT IN ('checkpoint','tool_error','tool_ok') OR
+  NOT EXISTS (SELECT 1 FROM b_intents i WHERE i.id=b_learning_events.intent_id
+    AND i.state='delegated' AND i.child_session_id IS NOT NULL AND i.last_error IS NULL)
+  OR EXISTS (SELECT 1 FROM b_learning_events e WHERE e.intent_id=b_learning_events.intent_id
+    AND e.attempt=b_learning_events.attempt AND e.execution_key=b_learning_events.execution_key AND e.kind='interrupted'))`;
 const same = 'intent_id=? AND attempt=? AND project_id=? AND post_id=? AND seat_id=?';
 const argsOf = e => [e.intent_id, e.attempt, e.project_id, e.post_id, e.seat_id];
 const summaries = ['note', 'result', 'verdictNote', 'feedback'];
@@ -61,7 +67,7 @@ function reviewMaterial(db, event) {
 function nextBatch(db, now, manual) {
   // 仅测试状态或中断信息无法推出可靠经验，等进度说明、交付或反馈到达再合批。
   // 多次失败只隔离出错的记录，同单后续交付仍能整理。
-  const available = manual ? pending : pending + ' AND tries<3';
+  const available = manual ? pending : pending + ' AND tries<3 AND ' + released;
   const first = db.prepare(`SELECT intent_id,attempt,project_id,post_id,seat_id
     FROM b_learning_events WHERE ${available}
     GROUP BY intent_id,attempt,project_id,post_id,seat_id
@@ -147,6 +153,8 @@ function finish(db, batch, result, now) {
     const live = db.prepare(`SELECT 1 FROM b_learning_runs WHERE id=? AND status='running' AND lease_until>?`)
       .get(batch.id, now);
     if (!live) throw new Error('expired');
+    if (db.prepare('SELECT count(*) n FROM b_learning_events WHERE run_id=? AND reviewed_at IS NULL')
+      .get(batch.id).n !== batch.events.length) throw new Error('changed');
     if (!Array.isArray(result?.lessons) || result.lessons.length > 2) throw new Error('format');
     let count = 0, linked = 0;
     const stale = db.prepare(`SELECT 1 FROM b_learning_events WHERE ${same}
@@ -187,7 +195,7 @@ function finish(db, batch, result, now) {
 
 const errors = {
   route: '模型不可用，请检查 DSH 配置', oversize: '输入超过整理上限', format: '模型未返回合规的候选',
-  incomplete: '模型回复未完整结束', evidence: '来源或原文依据无法核对', changed: '出现新的反馈或对照经验已变化，等待合并回顾',
+  incomplete: '模型回复未完整结束', evidence: '来源或原文依据无法核对', changed: '成员已回顾、出现新的反馈或对照经验已变化，仅保留仍待处理的记录',
   expired: '批次超时，记录已保留',
 };
 

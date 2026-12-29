@@ -32,7 +32,10 @@ CREATE TABLE IF NOT EXISTS b_learning_events (
   tries        INTEGER NOT NULL DEFAULT 0,
   run_id       TEXT,
   reviewed_at  INTEGER,
-  outcome      TEXT
+  outcome      TEXT,
+  execution_key TEXT,
+  review_prompts INTEGER,
+  review_basis TEXT
 );
 CREATE INDEX IF NOT EXISTS b_learning_queue ON b_learning_events(eligible_at,id)
   WHERE reviewed_at IS NULL AND run_id IS NULL;

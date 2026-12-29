@@ -31,6 +31,27 @@ test('权限：同岗位跨项目由成员自己决定', () => {
   assert.match(checkAuthority(member, { kind: 'post', id: 'code' }), /code/);
 });
 
+test('项目岗位记忆由本项目同岗提升专业做法，跨岗共识须经项目负责人，异项目不能代升', t => {
+  const db = openIndex(':memory:');
+  t.after(() => db.close());
+  const input = base({ scope: 'project_post:gameX/art', title: '贴图导出时保留透明像素的颜色', body: '适合直通道' });
+  const a = write(db, input);
+  assert.equal(write(db, input).id, a.id);
+  const alternative = write(db, { ...input, body: '预乘模式需单独检查' });
+  assert.ok(alternative.ok && alternative.id !== a.id);
+  const b = write(db, { ...input, scope: 'project_post:gameY/art' });
+  const change = (id, actor, target) => promote(db, { ids: [id], actor, target, reason: '独立复验通过' });
+  assert.equal(change(b.id, member, 'post:art').ok, false);
+  assert.equal(change(b.id, owner, 'project:gameX').ok, false);
+  assert.equal(change(a.id, member, 'project:gameX').ok, false);
+  assert.equal(change(a.id, member, 'org').ok, false);
+  const accepted = change(a.id, member, 'post:art');
+  assert.ok(accepted.ok, accepted.reason);
+  assert.ok(rollbackPromotion(db, { id: accepted.id, actor: member, reason: '新边界待核对' }).ok);
+  const manager = { lead: false, seats: [{ project_id: 'gameX', post_id: 'pm', seat_id: 'manager', is_owner: 1 }] };
+  assert.ok(change(a.id, manager, 'project:gameX').ok);
+});
+
 test('升级：新建目标 scope 条目，原条目 superseded，并留 promotes 边', () => {
   const db = openIndex(':memory:');
   seedSeat(db, 'art-1', 'art', 'gameX');

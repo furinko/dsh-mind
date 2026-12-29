@@ -115,7 +115,12 @@ export function write(db, input) {
   // 双方都有不同标量值则明确 conflict。带 derivedFrom 不再绕过查重，否则每次补强证据
   // 都会新增一条同名结论；真正的新证据边由 mergeDuplicate 稳定并入，重复提交保持幂等。
   if (!input.skipDedup) {
-    const dup = findDuplicate(db, title, input.kind, scope);
+    // 项目同岗协作时，标题相近可能只是两个成员在不同条件下分别实测，不能据此替成员合并。
+    const dup = scope.kind === 'project_post'
+      ? db.prepare(`SELECT * FROM b_items WHERE scope_kind='project_post' AND scope_id=? AND state='active'
+          AND kind=? AND title=? AND body=? ORDER BY created_at, id LIMIT 1`)
+        .get(scope.id, input.kind, title, input.body ?? title)
+      : findDuplicate(db, title, input.kind, scope);
     if (dup) return mergeDuplicate(db, dup, input, now);
   }
 
@@ -175,7 +180,7 @@ function validate(input) {
   // 不从 owner 推（owner 是"谁创建的"，不是岗位），也不从席位反查（要挑一个席位）——
   // 那两条自动路都是"第二处真相来源"，和 ifWrong 同姿态：默认要求，不猜，不假默认。
   if (input.kind === 'lesson' && (input.scope === undefined || input.scope === null || input.scope === '')) {
-    return 'lesson 必须显式指定 scope（org、project:<id>、post:<id> 或 seat:<id>）';
+    return 'lesson 必须显式指定 scope（project_post、org、project:<id>、post:<id> 或 seat:<id>）';
   }
   // `ifWrong` 的闸**由来源推出，不由调用方声明要不要校验**（和 trust 同构）。
   //   调用方只声明事实"我从哪条路径来"（origin），规则在这里：

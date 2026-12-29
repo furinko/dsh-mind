@@ -6,7 +6,8 @@ import { liveReadiness, seatProblem } from './org.js';
 import { openIntent, delegateIntent, submitIntent, closeIntent, reopenIntent } from './intents.js';
 import { createPlan, assignSlice, completeSlice, closePlan } from './workflow.js';
 import { assignment, commission, requireAssignment, requireOwner } from './commission-scope.js';
-import { reviewApplications, reviewFindings, settleReview } from './lessons.js';
+import { ReviewRequired, reviewApplications, reviewFindings, settleReview } from './lessons.js';
+import { noteReviewDue } from './work-events.js';
 
 const text = v => typeof v === 'string' ? v.trim() : '';
 const need = (v, message) => { if (!v) throw new Error(message); };
@@ -194,7 +195,7 @@ function receive(db, a, caller) {
   const id = text(a.id), session = caller.callerSessionId;
   const input = { id, callerSessionId: session, token: a.token, result: a.result,
     artifacts: a.artifacts, lessonUses: a.lesson_uses, lesson: a.lesson,
-    noNewLesson: a.no_new_lesson, noNewReason: a.no_new_reason };
+    memberReview: true, noNewLesson: a.no_new_lesson, noNewReason: a.no_new_reason, reviewBasis: a.review_basis };
   const job = assignment(db, id);
   const parent = commission(db, job?.parent_id ?? id);
   need(!a.lesson_checks?.length || job?.review_round, '交付时仅独立复验工单可核验他人的经验');
@@ -254,6 +255,7 @@ export function createCommissions(db, env) {
     for (const { id } of rows) {
       db.prepare(`UPDATE b_intents SET last_error='会话已结束但未交卷，请核查 '||id||'，勿重复派发'
         WHERE id=? AND state='delegated' AND child_session_id=?`).run(id, session);
+      noteReviewDue(db, session, id);
       notify({ ok: true, id });
     }
   }
@@ -368,7 +370,16 @@ export function createCommissions(db, env) {
 
   return {
     grant, advance, notify, ended,
-    submit: (a, caller) => notify(receive(db, a, caller)),
+    submit(a, caller) {
+      try { return notify(receive(db, a, caller)); }
+      catch (error) {
+        if (!(error instanceof ReviewRequired)) throw error;
+        const id = text(a.id);
+        const prompts = noteReviewDue(db, caller.callerSessionId, id, true);
+        return { ok: false, id, state: 'delegated', reviewRequired: true, prompts, ...error.usage,
+          reason: error.message + ' 未交卷，保留原交付内容并在本会话重新 intent submit。' };
+      }
+    },
     cancel: (a, caller) => notify(cancel(db, a, caller)),
   };
 }

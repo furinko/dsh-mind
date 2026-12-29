@@ -18,15 +18,25 @@ function status(db, queue, now) {
     ? routes.find(r => r.provider === config.provider && r.model === config.model) ?? null : preferred;
   const counts = db.prepare(`SELECT COUNT(*) AS pending,
     COUNT(CASE WHEN tries>=3 AND run_id IS NULL THEN 1 END) AS stalled
-    FROM b_learning_events WHERE reviewed_at IS NULL`).get();
+    FROM b_learning_events WHERE reviewed_at IS NULL AND kind<>'review_due'`).get();
+  // 回顾回执独立于后台批次。旧行不推算首交次数，缺口不提供给模型。
+  const reviews = db.prepare(`SELECT id,intent_id,attempt,project_id,post_id,seat_id,review_prompts,
+      outcome,reviewed_at,CASE WHEN outcome='member_empty' THEN detail END AS reason,
+      CASE WHEN review_basis='adoption' THEN 1 ELSE 0 END AS adopted
+    FROM b_learning_events WHERE kind='submit' AND review_prompts IS NOT NULL
+      AND outcome IN ('member_empty','member_lesson')
+    ORDER BY reviewed_at DESC,id DESC LIMIT 12`).all();
+  const gaps = db.prepare(`SELECT id,intent_id,attempt,project_id,post_id,seat_id,review_prompts,created_at
+    FROM b_learning_events WHERE kind='review_due' AND reviewed_at IS NULL ORDER BY id DESC LIMIT 12`).all();
   const next = db.prepare(`SELECT intent_id,attempt,project_id,post_id,seat_id,MAX(tries) AS tries,
       MAX(eligible_at) AS eligible,COUNT(*) AS total,MAX(created_at) AS latest,
       MAX(kind IN ('checkpoint','submit','rejected','done','feedback')) AS ready
-    FROM b_learning_events WHERE reviewed_at IS NULL GROUP BY intent_id,attempt,project_id,post_id,seat_id
+    FROM b_learning_events WHERE reviewed_at IS NULL AND kind<>'review_due'
+    GROUP BY intent_id,attempt,project_id,post_id,seat_id
     ORDER BY ready DESC,tries,MIN(id) LIMIT 12`).all();
   const runs = db.prepare(`SELECT started_at,status,finished_at,model,event_count,lesson_count,linked_count,error
     FROM b_learning_runs ORDER BY started_at DESC,rowid DESC LIMIT 10`).all();
-  return { config, routes, preferred, selected, ...counts, next, runs, today: dailyUsage(db, now) };
+  return { config, routes, preferred, selected, ...counts, next, reviews, gaps, runs, today: dailyUsage(db, now) };
 }
 
 function list(db, input) {
