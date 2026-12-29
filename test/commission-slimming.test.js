@@ -179,6 +179,12 @@ test('【生产入口】Lead、负责人、执行和复验成员共享一份简�
   assert.match(base, /提议.*决定.*本次.*长期/);
   assert.match(base, /私聊.*共享/);
   assert.match(base, /没有新.*不写/);
+  assert.match(base, /只读答复不调用 remember/);
+  assert.match(base, /只读工单.*推演.*反例.*假设.*勿冒充实测.*可无新增/);
+  const fields = h.registered.get('intent').parameters.properties;
+  assert.match(fields.lesson.description, /推演与实测.*允许.*分享/);
+  assert.match(fields.no_new_reason.description, /交付地点.*只读.*不能判断无新增/);
+  assert.match(h.skills['mind-org'].content, /交付去向.*记录权限.*禁记就不记/);
   assert.doesNotMatch(base, /skill_mine|work_plan|report op=/);
   const common = base.split('## 共同工作规范\n')[1].split('\n\n')[0];
   assert.ok(common.length < 180, '常驻段只写工作习惯，操作细节留给按需技能和工单');

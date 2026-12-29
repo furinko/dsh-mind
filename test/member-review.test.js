@@ -209,6 +209,25 @@ test('手动整理进行中本人先交卷，迟到的后台结果失效，不�
   assert.ok(x.rows().every(e => e.reviewed_at));
 });
 
+test('原群交付约束收件人，成员可提交限本项目的推演依据，不自动扩展分享或改写群回执', async t => {
+  const x = await assignment(t, { title: '检查按钮禁用时机', write_scope: '只读推演',
+    criteria: '只向原群交付两次点击的顺序及结论，经验仅限项目内使用' });
+  const prompt = x.subagentCalls.starts.at(-1).prompt[0].text;
+  assert.match(prompt, /原项目群交付.*禁止用 send_message/);
+  assert.match(prompt, /交付去向.*记录权限.*不授权外传.*限制分享/);
+  const validation = '假设请求在第二次点击后才完成，逐次对照两种策略下的请求次数';
+  const body = '推演先点击两次再完成，发送前禁用仅触发一次，完成后禁用触发两次。未操作界面。';
+  const submitted = await x.submit({ result: body, lesson: { ...candidate, validation } });
+  assert.ok(submitted.ok, submitted.reason);
+  assert.deepEqual(submitted.review, { outcome: 'lesson', prompts: 0, covered: 0 });
+  assert.equal(submitted.lesson.shared, false);
+  const stored = x.db.prepare('SELECT validation,visibility FROM b_lessons WHERE id=?').get(submitted.lesson.id);
+  assert.deepEqual([stored.validation, stored.visibility], [validation, 'project']);
+  assert.deepEqual((await x.receipts()).map(r => r.body), [body]);
+  assert.equal((await x.queue.run(true)).ok, false);
+  assert.equal(x.calls.length, 0);
+});
+
 test('明确禁止记录时允许交付，拒绝绑定经验或写入回顾材料', async t => {
   const x = await assignment(t, { criteria: '检查重复点击，请勿记录' });
   const submitted = await x.submit({ lesson: candidate });

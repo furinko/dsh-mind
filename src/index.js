@@ -12,7 +12,7 @@ import { homedir } from 'node:os';
 import { openIndex, stats, catalog, scopeKey, parseScope, canWriteScope, defaultWriteScope, resolveWriteScope } from './db.js';
 import { recall } from './recall.js';
 import { MATURITY_WEIGHT } from './maturity.js';
-import { MEMORY_BOUNDARIES, REMEMBER_FIELDS, SKILLS, SKILL_SOURCE } from './skills.js';
+import { MEMORY_BOUNDARIES, REMEMBER_FIELDS, REVIEW_EVIDENCE, SKILLS, SKILL_SOURCE } from './skills.js';
 import { registerBoardRoute, registerAvatarRoute, BOARD_PATH, AVATAR_ROUTE_PATH } from './board.js';
 import { createPersonaSettings } from './persona-settings.js';
 import { ledgerList, workflowTool } from './workflow.js';
@@ -126,7 +126,7 @@ const MEMORY_HINT = [
   '',
   '## 何时写记忆',
   MEMORY_BOUNDARIES,
-  '只读答复或禁止记录时不写记忆。获准写入时逐条判断，整理和核对时也适用。出现下列任一情况用 remember，每次最多 3 条，宁少勿多。',
+  '只读答复不调用 remember。禁止记录时不写记忆。获准写入时逐条判断，整理和核对时也适用。出现下列任一情况用 remember，每次最多 3 条，宁少勿多。',
   '用户明确拍板、纠正或定偏好。经检出、运行或读码验证的判断（不必等用户确认）。发现说法与现状不一致，或踩到可复用的坑。',
   '单条和批量都要逐条核对字段。',
   REMEMBER_FIELDS,
@@ -148,7 +148,7 @@ const WORK_PRACTICES = [
   '',
 ].join('\n');
 const REPORT_HINT_LINE = '仅在获准执行的任务中，立项、定稿、交卷、验收、阻塞和结项用 report op=node 生成事实，交付 markdown。待拍板事项用 op=pending。只报进展、产物和下一棒。';
-const EXTRACT_CLOSE_LINE = '工单用 intent submit 提交回顾，核对成功再结束。只读文件的工单也要回顾，尊重禁止记录的要求。不要向群聊展示内部整理过程。';
+const EXTRACT_CLOSE_LINE = `工单用 intent submit 提交回顾，核对成功再结束。${REVIEW_EVIDENCE}尊重禁止记录的要求。不要向群聊展示内部整理过程。`;
 const EXTRACT_HINT = [
   MEMORY_HINT,
   WORK_PRACTICES,
@@ -1191,7 +1191,7 @@ function collaborationTools(db, indexPath, env, host, commissions) {
           },
           note: { type: 'string', description: 'checkpoint 记录在途工单阶段性做法和验证，close rejected 填打回意见' },
           lesson: {
-            type: 'object', description: 'submit 时提交有实测依据、能帮同岗同事少踩坑的做法或新边界。自己早就知道也可以有价值。去掉人名、项目名、路径和凭据。适合跨项目才填 general=true。',
+            type: 'object', description: 'submit 时提炼同岗能复用的做法或新边界。可复核的反例与修正对照也算依据，validation 区分推演与实测。去掉人名、项目名、路径和凭据。允许且适合跨项目分享才填 general=true。',
             properties: {
               title: { type: 'string', maxLength: 60 }, situation: { type: 'string', maxLength: 160 },
               method: { type: 'string', maxLength: 360 }, validation: { type: 'string', maxLength: 220 },
@@ -1205,10 +1205,10 @@ function collaborationTools(db, indexPath, env, host, commissions) {
             type: 'boolean', description: '每轮 submit 前自行回顾。有新增附 lesson，无新增填 true，并附 no_new_reason 和 review_basis。已登记本轮有效采用可省后两项。',
           },
           no_new_reason: {
-            type: 'string', maxLength: 160, description: '无新增时简述本次为何不可迁移或已有做法如何覆盖，8 至 160 字，不写私密信息。',
+            type: 'string', maxLength: 160, description: '无新增时说明本次为何不可迁移或已有做法如何覆盖，8 至 160 字，不写私密信息。仅凭交付地点、只读或自己已知不能判断无新增。',
           },
           review_basis: {
-            type: 'string', maxLength: 80, description: '无新增时逐字摘录本轮 result 中的实测依据，4 至 80 字，不足 4 字用全文。',
+            type: 'string', maxLength: 80, description: '无新增时逐字摘录本轮 result 中的核对依据，4 至 80 字，不足 4 字用全文。',
           },
           lesson_uses: {
             type: 'array', description: 'submit 最多 5 条。仅填 lessons 中实际采用的 exp- 编号（补充用 extensions 自己的编号）、做法 application 和本轮 artifacts 中相同的 ref。不要填普通记忆 i_ 编号。lessonUsesSkipped 表示整批未登记，交付成功后无需重交。',

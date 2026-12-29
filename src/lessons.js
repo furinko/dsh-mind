@@ -88,7 +88,7 @@ function emptyReviewBasis(db, source, input, reason, usage) {
   const at = result.indexOf(text);
   if (reason.length < 8 || text.length < Math.min(4, result.length) || text.length > 80 || at < 0) {
     throw new ReviewRequired((usage.lessonUsesSkipReason ? usage.lessonUsesSkipReason + '。' : '') +
-      '无新增须给 no_new_reason（8–160 字，说明本次为何不适合推广或已被覆盖），并用 review_basis 逐字引用 result 中的实测依据（4–80 字，短于 4 字用全文）。', usage);
+      '无新增须给 no_new_reason（8–160 字，说明本次为何不适合推广或已被覆盖），并用 review_basis 逐字引用 result 中的核对依据（4–80 字，短于 4 字用全文）。', usage);
   }
   // 只留坐标，不把可能包含路径等信息的交付正文复制到岗位材料。
   return JSON.stringify({ start: at, length: text.length });

@@ -21,7 +21,9 @@
 export const SKILL_SOURCE = 'runtime';
 
 // 派单首包和按需技能共用。先回顾具体发现，再决定有无必要发布。
-export const SUBMIT_REVIEW = '交卷前回顾。复现、修复、回归或新边界有价值就脱敏附 lesson，无增量填 no_new_lesson=true、no_new_reason 和 review_basis（摘自 result）。未通过须补交。';
+export const SUBMIT_REVIEW = '交卷前看同岗能改进哪一步。复现、修复、回归或新边界有增量就脱敏附 lesson，否则填 no_new_lesson=true、no_new_reason、review_basis（摘自 result）。退回须补齐。';
+export const REVIEW_EVIDENCE = '只读工单也要回顾。手工推演找到可复现的反例与对策，同岗能复用就提炼，写明假设与对照，勿冒充实测。仅按既定步骤核对可无新增。';
+export const DELIVERY_SCOPE = '交付去向和记录权限分开判断。只回原群不等于禁止记录，也不授权外传。明确禁记就不记，限制分享就遵守范围。';
 
 /** 记忆模式与协作模式都可能处理个人对话。org 可被其他成员读取。 */
 export const MEMORY_BOUNDARIES = [
@@ -175,6 +177,8 @@ remember { kind: "lesson", title: "…", derivedFrom: [{ id: "i_a", polarity: "s
 ## 派发与交卷
 - 长任务出现可复用的取舍、失败或修复时，用 \`intent checkpoint\` 带 id 和 note 简述现象、做法与检验。已进工单的经验无需再抄一份到 remember。
 - ${SUBMIT_REVIEW}
+- ${REVIEW_EVIDENCE}
+- ${DELIVERY_SCOPE}
 - 读完材料发现异常或新风险，动手前用 recall 的 query 查症状、关键机制和边界。随单候选已经覆盖就不用重复查询。定位工具的查询不能替代对技术问题的查阅。
 - 判断价值看下一位同事能否据此避免误判或改变验证方法。复现了故障、有修复前后对照，或发现旧方法的适用边界时，即使自己本来就会，仍要留下可迁移的新增做法。仅复用则登记采用，不能改个标题再投稿。
 - 同一做法若已有 canExtend 标记的经验，用 lesson.related_id 引用原编号。新增验证填 relation=same，新增步骤或适用边界填 relation=extension。话题相近、机制不同或结论相反时分开留证。

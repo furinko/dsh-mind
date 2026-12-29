@@ -19,7 +19,7 @@
  */
 import { randomBytes } from 'node:crypto';
 import { loadPostBody } from './posts.js';
-import { SUBMIT_REVIEW } from './skills.js';
+import { DELIVERY_SCOPE, SUBMIT_REVIEW } from './skills.js';
 import { projectProblem, releaseSeatIfBound, seatProblem, seatStatus } from './org.js';
 import { intentReadScope } from './intent-scope.js';
 import { effectiveSeatSkills } from './skill-mounts.js';
@@ -580,6 +580,7 @@ export function firstContactMessage(v) {
     ]),
     ...(v.channelContext?.length ? [
       '本单只通过 intent submit 向原项目群交付。父会话仅提供运行环境，禁止用 send_message 向父会话或其他代理汇报进度、发送结果或请求验收。',
+      DELIVERY_SCOPE,
     ] : []),
   ].join('\n');
   return { role: 'user', content: [{ type: 'text', text }] };
