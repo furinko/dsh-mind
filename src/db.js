@@ -26,11 +26,32 @@ import { LEARNING_DDL, LEARNING_TABLES } from './learning-schema.js';
  * - 29 用户设置，30 工作事件、增量回顾、岗位经验与复用核验
  * - 31 岗位经验的同义与补充关系，保留原始候选和独立核验
  * - 32 群单每次派发的执行会话，自动整理批次的实际归并数
+ * - 33 Lead 私聊消息定位、整理回执与仅限私聊查阅的记忆
  *
  * 讨论时间线的 v16 库可能已有讨论表却没有 embedding 列。
  * 若把 embedding 迁移留在 v15，这类库会跳过它，缺失两列。
  */
-export const SCHEMA_VERSION = 32;
+export const SCHEMA_VERSION = 33;
+
+// 私聊进度只存不可变消息的定位和校验信息。正文仍以 DSH 历史为准。
+// 独立存放私有结论，避免落入公共目录、嵌入回填、项目快照或岗位经验的检索范围。
+const DDL_LEAD_REVIEW = `
+CREATE TABLE IF NOT EXISTS b_lead_messages (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id TEXT NOT NULL, seq INTEGER NOT NULL, message_id TEXT NOT NULL,
+  role TEXT NOT NULL CHECK (role IN ('user','assistant')),
+  fingerprint TEXT NOT NULL, recorded_at INTEGER NOT NULL,
+  reviewed_at INTEGER, outcome TEXT CHECK (outcome IN ('saved','empty','dismissed')),
+  UNIQUE(session_id,seq), UNIQUE(session_id,message_id),
+  CHECK ((reviewed_at IS NULL) = (outcome IS NULL))
+);
+CREATE INDEX IF NOT EXISTS b_lead_pending ON b_lead_messages(id) WHERE reviewed_at IS NULL;
+CREATE TABLE IF NOT EXISTS b_lead_memories (
+  id TEXT PRIMARY KEY NOT NULL, source_id INTEGER NOT NULL REFERENCES b_lead_messages(id),
+  kind TEXT NOT NULL, summary TEXT NOT NULL, created_at INTEGER NOT NULL, retired_at INTEGER
+);
+CREATE UNIQUE INDEX IF NOT EXISTS b_lead_active ON b_lead_memories(kind,summary) WHERE retired_at IS NULL;
+`;
 
 /**
  * 文档层（v19）：长文知识，与 `b_items` 分开存。
@@ -306,6 +327,7 @@ function ensureExtraTables(db) {
   db.exec(DDL_COMMISSIONS);
   ensureRoomTables(db);
   db.exec(DDL_MIND_SETTINGS);
+  db.exec(DDL_LEAD_REVIEW);
   db.exec(LEARNING_DDL);
   if (!db.prepare('PRAGMA table_info(b_learning_runs)').all().some(c => c.name === 'linked_count')) {
     withTransaction(db, () => {
@@ -677,6 +699,7 @@ const ALL_TABLES = [
   'b_group_members', 'b_group_rooms', 'b_channel_runs',
   // v29：用户级 KV 设置
   'b_mind_settings',
+  'b_lead_messages', 'b_lead_memories',
   ...LEARNING_TABLES,
 ];
 
@@ -901,6 +924,7 @@ export const REQUIRED_SCHEMA_OBJECTS = [
   // v26 Work Plan 路由账本
   'table:b_work_plans', 'table:b_work_slices', 'table:b_work_route_events',
   'table:b_group_members', 'table:b_group_rooms', 'table:b_channel_runs', 'table:b_mind_settings',
+  'table:b_lead_messages', 'table:b_lead_memories', 'index:b_lead_pending', 'index:b_lead_active',
   ...LEARNING_TABLES.map(table => 'table:' + table),
   'index:b_learning_queue', 'index:b_learning_active', 'index:b_learning_runs_time',
   'index:b_learning_attempt', 'index:b_lessons_post', 'index:b_lesson_uses_lesson',
@@ -1078,6 +1102,9 @@ function ensureSchema(db) {
   }
   if (current === 31) {
     current = 32;                      // 不猜历史归并数，不从会话内容推断旧轮次
+  }
+  if (current === 32) {
+    current = 33;                      // 从新消息开始，不回填既有私聊
   }
   if (current === SCHEMA_VERSION) {
     // 版本号**只在梯子走完之后写一次**，各级迁移自己不写：
@@ -1962,7 +1989,8 @@ function migrateFrom2(db) {
  * @param {DatabaseSync} db
  */
 export function reset(db) {
-  for (const t of ALL_TABLES) db.exec(`DROP TABLE IF EXISTS ${t}`);
+  // 私聊结论引用消息定位，先移除从表，与 truncate 顺序一致。
+  for (const t of [...ALL_TABLES].reverse()) db.exec(`DROP TABLE IF EXISTS ${t}`);
 }
 
 /**

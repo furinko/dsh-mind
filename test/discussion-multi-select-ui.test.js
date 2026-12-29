@@ -13,7 +13,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import { parseHTML } from 'linkedom';
-import { channel } from './helpers/channel-host.js';
+import { channel, host as createHost } from './helpers/channel-host.js';
 import { splitContentSegments } from '../src/room-view.js';
 import { openIndex } from '../src/db.js';
 import { executeBoardAction } from '../src/board-actions.js';
@@ -523,6 +523,7 @@ function createRoomServer(init = {}) {
     if (input.action === 'learning_status') {
       return { ok: true, config: { enabled: true, sharing: true }, routes: [], next: [], runs: [], today: 0, pending: 0 };
     }
+    if (input.action === 'private_status') return { ok: true, enabled: true, pending: 0, empty: 0, saved: 0, dismissed: 0 };
     const p = projects[input.project_id];
     if (input.action === 'discussion_list') {
       if (server.beforeList) {
@@ -2860,6 +2861,48 @@ async function openSettings(opts = {}) {
 const boardActionCalls = (board, action) => board.actionCalls.filter((c) => c.input.action === action);
 const lastBoardActionCall = (board, action) => boardActionCalls(board, action).at(-1);
 
+test('私聊设置与记忆页经认证接口独立开关、手动查看、忽略与撤回，不自动加载正文', async t => {
+  const x = createHost(t);
+  x.db.exec(`INSERT INTO b_lead_messages VALUES (1,'sid',4,'u','user','h',1,2,'saved'),
+    (2,'sid',8,'a','assistant','h',3,NULL,NULL);
+    INSERT INTO b_lead_memories VALUES ('lm_ui',1,'agreement','约定先确认再操作',3,NULL)`);
+  const board = await openSettings({ sessionId: null, boardAction: (_sid, input) => x.action(input) });
+  t.after(() => board.unmount());
+  const root = board.host;
+  const status = () => q(root, '[data-mind-private-settings]').textContent;
+  assert.match(status(), /待回顾 1 条/);
+  assert.match(status(), /不在后台调用模型/);
+  assert.doesNotMatch(root.textContent, /约定先确认再操作/);
+  q(root, '[data-mind-private-toggle]').click();
+  await tick(12);
+  assert.match(status(), /私聊提醒已关闭/);
+  assert.equal(boardActionCalls(board, 'learning_config').length, 0);
+  tabButton(root, '记忆').click();
+  await tick();
+  assert.equal(boardActionCalls(board, 'private_list').length, 0);
+  q(root, '[data-mind-private-open]').click();
+  await tick(12);
+  assert.match(root.textContent, /约定先确认再操作/);
+  q(root, '[data-mind-private-remove]').click();
+  await tick();
+  assert.equal(boardActionCalls(board, 'private_retire').length, 0);
+  q(root, '[data-mind-private-confirm]').click();
+  await tick(12);
+  assert.doesNotMatch(root.textContent, /约定先确认再操作/);
+  q(root, '[data-mind-private-switch]').click();
+  await tick(12);
+  assert.match(root.textContent, /#2 · Lead/);
+  q(root, '[data-mind-private-remove]').click();
+  await tick();
+  q(root, '[data-mind-private-confirm]').click();
+  await tick(12);
+  const result = await x.action({ action: 'private_status' });
+  assert.equal(result.pending, 0);
+  assert.equal(result.dismissed, 1);
+  assert.equal(result.empty, 0);
+  assert.doesNotMatch(root.textContent, /#2 · Lead/);
+});
+
 test('无主会话也能暂停自动整理，查看回顾并拆分、归并、撤回经验，确认面板自动滚入视野', async t => {
   const config = { enabled: true, sharing: true, provider: '', model: '' };
   const route = { provider: 'sample', model: 'small' };
@@ -2874,6 +2917,7 @@ test('无主会话也能暂停自动整理，查看回顾并拆分、归并、�
   const board = await openSettings({ sessionId: null, boardAction: async (sid, input) => {
     assert.equal(sid, null);
     switch (input.action) {
+      case 'private_status': return { ok: true, enabled: true, pending: 0, empty: 0, saved: 0, dismissed: 0 };
       case 'learning_status': return { ok: true, config: { ...config }, selected: route, preferred: route, routes: [route],
         next: [{ ready: 1, total: 3 }], runs: [
           { status: 'done', model: 'merged', event_count: 3, lesson_count: 0, linked_count: 2 },

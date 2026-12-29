@@ -44,6 +44,8 @@ export const AUTHORITY_TABLES = Object.freeze([
   'b_channel_runs',
   // v29：用户级 KV 设置（人设卡与头像配置等）
   'b_mind_settings',
+  'b_lead_messages',
+  'b_lead_memories',
   ...LEARNING_TABLES,
 ]);
 

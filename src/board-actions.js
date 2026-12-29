@@ -19,6 +19,7 @@ import { setSeatSkillMounted } from './skill-mounts.js';
 import { liveReadiness, recomputeSeatSkillRefs } from './org.js';
 import { skillView } from './host/skill-view.js';
 import { learningAction } from './learning-board.js';
+import { leadBoardAction } from './lead-review.js';
 
 const rootDocViewer = { lead: true };
 
@@ -48,6 +49,10 @@ export function executeBoardAction(db, input = {}, args2 = {}, env = {}) {
   };
   const denied = () => ({ ok: false, action, reason: `看板动作 ${action} 只允许有宿主会话身份的根 Lead；子代理与缺少会话身份的调用均被拒绝` });
   try {
+    if (action.startsWith('private_')) {
+      if (args2?.boardOwner !== true || !caller.callerIsLead || !env.leadReview) return denied();
+      return { action, ...leadBoardAction(db, { ...input, action, id }, env.leadReview) };
+    }
     if (action.startsWith('learning_')) {
       if (args2?.boardOwner !== true || !caller.callerIsLead) return denied();
       return learningAction(db, { ...input, action, id }, env);

@@ -649,6 +649,7 @@ window.__ModuleLoader__.load({
     /** ② 记忆：搜索、筛选、健康摘要与最近更新。 */
     function MemoryTab({ data, query, onSearch, kind, scope, openId, setKind, setScope, setOpenId, sessionId, runBoardAction }) {
       const [showLessons, setShowLessons] = React.useState(false);
+      const [showPrivate, setShowPrivate] = React.useState(false);
       const [detail, setDetail] = React.useState(null);
       React.useEffect(() => {
         if (!openId) { setDetail(null); return undefined; }
@@ -666,6 +667,7 @@ window.__ModuleLoader__.load({
       }, [openId, sessionId, runBoardAction]);
 
       const mem = data && data.memory;
+      if (showPrivate && data?.mode !== 'memory') return h(PrivateNotes, { runBoardAction, onBack: () => setShowPrivate(false) });
       if (showLessons && data?.mode !== 'memory') return h(LessonsPanel, { runBoardAction, onBack: () => setShowLessons(false) });
       if (!mem) return h(Empty, { icon: 'alert' }, '没有读到记忆数据');
       const health = mem.health;
@@ -693,8 +695,10 @@ window.__ModuleLoader__.load({
       return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 14, minWidth: 0 } },
         h(Panel, {
           title: '记忆检索', icon: 'memory',
-          actions: data?.mode === 'memory' ? null : h(Button, { icon: 'spark', size: 'sm',
-            'data-mind-lessons-open': true, onClick: () => setShowLessons(true) }, '岗位经验'),
+          actions: data?.mode === 'memory' ? null : [
+            h(Button, { key: 'private', size: 'sm', 'data-mind-private-open': true, onClick: () => setShowPrivate(true) }, '私聊记忆'),
+            h(Button, { key: 'lessons', icon: 'spark', size: 'sm',
+              'data-mind-lessons-open': true, onClick: () => setShowLessons(true) }, '岗位经验')],
           subtitle: (query ? `按标题搜索「${query}」 · ` : '')
             + (matched > recent.length ? `共 ${matched} 条匹配，列前 ${recent.length} 条（加关键字或筛选缩小范围）` : `${liveTotal} 条可读记忆 · 点击标题经认证接口看正文`),
         },
@@ -3728,7 +3732,10 @@ window.__ModuleLoader__.load({
         const r = await callPersonaAction(runBoardAction, null, JSON.parse(key));
         if (current.current !== seq) return;
         if (r.ok) setValue(r);
-        else setMessage({ error: r.reason || '未能读取岗位经验' });
+        else {
+          if (request.action.startsWith('private_')) setValue(null);
+          setMessage({ error: r.reason || '未能读取记录' });
+        }
       }, [runBoardAction, key]);
       React.useEffect(() => {
         void load();
@@ -3880,6 +3887,60 @@ window.__ModuleLoader__.load({
         h(Button, { size: 'sm', disabled: !page, onClick: () => setPage(page - 1) }, '上一页'),
         h('span', { style: learningText }, `第 ${page + 1} 页`),
         h(Button, { size: 'sm', disabled: !value?.more, onClick: () => setPage(page + 1) }, '下一页')) : null);
+    }
+
+    function PrivateNotes({ runBoardAction, onBack }) {
+      const [queue, setQueue] = React.useState(false);
+      const [page, setPage] = React.useState(0);
+      const [query, setQuery] = React.useState('');
+      const [confirm, setConfirm] = React.useState(null);
+      const { value, busy, banner, load, send } = useLearningBoard(runBoardAction,
+        { action: queue ? 'private_queue' : 'private_list', page, query: queue ? '' : query });
+      const labels = { preference: '偏好', agreement: '约定', decision: '决定', correction: '纠正' };
+      const btn = (text, onClick, extra) => h(Button, { size: 'sm', disabled: busy, onClick, ...extra }, text);
+      const go = n => { setConfirm(null); setPage(n); };
+      const entries = value?.action === (queue ? 'private_queue' : 'private_list') ? value.items : [];
+      return h(Panel, { title: '私聊记忆', icon: 'memory',
+        subtitle: '仅你和私聊中的 Lead 可以查阅。私聊记忆不参与群聊检索、岗位推荐和向量服务。',
+        actions: [btn('刷新', load, { key: 'reload' }), btn('返回记忆检索', onBack, { key: 'back' })] },
+      h('div', { style: learningRow },
+        btn(queue ? '查看已记下的内容' : '查看待回顾消息', () => { go(0); setQueue(!queue); }, { 'data-mind-private-switch': true }),
+        queue ? h('span', { style: learningText }, '只显示时间和编号。忽略后不再提醒，原会话保持不变。')
+          : h('input', { type: 'search', 'aria-label': '搜索私聊记忆', placeholder: '搜索私聊记忆', value: query,
+            style: { ...learningField, flex: '1 1 220px' }, onChange: e => { go(0); setQuery(e.target.value); } })),
+      banner,
+      ...entries.map(r => h(Card, { key: r.id, 'data-mind-private-item': r.id, style: { display: 'grid', gap: 8 } },
+        h('div', { style: learningRow },
+          h('span', { style: learningText }, queue ? '#' + r.id + ' · ' + (r.role === 'user' ? '你' : 'Lead') : labels[r.kind]),
+          h('span', { style: learningText }, ago(queue ? r.recorded_at : r.created_at)),
+          confirm !== r.id ? btn(queue ? '忽略' : '撤回', () => setConfirm(r.id), { variant: 'ghost', 'data-mind-private-remove': true })
+            : h('div', { style: learningRow },
+              btn(queue ? '确认忽略' : '确认撤回', async () => {
+                await send({ action: queue ? 'private_dismiss' : 'private_retire', id: r.id }, queue ? '已忽略这条消息' : '已撤回，不再召回');
+                setConfirm(null);
+              }, { 'data-mind-private-confirm': true }),
+              btn('取消', () => setConfirm(null)))),
+        queue ? null : h('div', { style: { ...learningText, color: T.text } }, r.summary))),
+      !entries.length && !banner ? h(Empty, { icon: 'memory' }, !value ? '正在读取…' : queue ? '没有待回顾消息' : '没有匹配的私聊记忆') : null,
+      page || value?.more ? h('div', { style: learningRow },
+        btn('上一页', () => go(page - 1), { disabled: !page || busy }),
+        h('span', { style: learningText }, '第 ' + (page + 1) + ' 页'),
+        btn('下一页', () => go(page + 1), { disabled: !value?.more || busy })) : null);
+    }
+
+    function PrivateReviewSettings({ runBoardAction }) {
+      const { value, busy, banner, load, send } = useLearningBoard(runBoardAction, { action: 'private_status' });
+      return h(Panel, { title: 'Lead 私聊回顾', icon: 'memory',
+        subtitle: '换主会话也能接续。只提醒待办数量，Lead 按需读取漏掉的原文。',
+        actions: h(Button, { size: 'sm', variant: 'ghost', onClick: load }, '刷新') },
+      banner,
+      value ? h(Card, { 'data-mind-private-settings': true, style: { display: 'grid', gap: 8 } },
+        h('div', { style: learningRow },
+          h(Badge, { dot: true, tone: value.enabled ? 'success' : 'neutral' }, value.enabled ? '私聊提醒已开启' : '私聊提醒已关闭'),
+          h('span', { style: learningText }, `待回顾 ${value.pending} 条 · 已提炼 ${value.saved} 条 · 无新增 ${value.empty} 条 · 已忽略 ${value.dismissed} 条`),
+          h(Button, { size: 'sm', disabled: busy, 'data-mind-private-toggle': true, onClick: () =>
+            send({ action: 'private_config', enabled: !value.enabled }, '已保存私聊设置') }, value.enabled ? '关闭私聊提醒' : '开启私聊提醒')),
+        h('div', { style: learningText }, '不在后台调用模型。主动查阅会将原文带入当前私聊。关闭后停止登记新消息和私聊工具访问，原有记录可在「记忆 → 私聊记忆」管理。')) : null);
     }
 
     function LearningSettings({ runBoardAction }) {
@@ -4105,6 +4166,7 @@ window.__ModuleLoader__.load({
         style: { display: 'flex', flexDirection: 'column', gap: 14, minWidth: 0 },
       },
       h(LearningSettings, { runBoardAction }),
+      h(PrivateReviewSettings, { runBoardAction }),
       h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' } },
         h('div', { style: { fontSize: 12, color: T.text3 } }, '人设与头像设置即时写入本机 mind-data；模型规则与席位绑定可先在本地草稿编辑再保存。'),
         typeof props.onGoRoom === 'function' ? h(Button, { variant: 'ghost', size: 'sm', 'data-mind-settings-go-room': true, onClick: () => props.onGoRoom() }, '去群聊看看') : null),

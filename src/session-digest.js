@@ -95,10 +95,14 @@ export function textOfEvent(event) {
 // 自动草稿是可选的。只认用户正文，跳过本轮请求、后续答复和自动标题，直到下一条真实请求。
 const SKIP_DRAFT = /只读|(?:不要|禁止|请勿|别|不得|无需)[^。！？；\n]{0,48}(?:记录|记住|归档|写入记忆)|\b(?:read[- ]only|(?:do not|don't) (?:save|record|remember|archive))\b/i;
 
+export function skipsRecording(text) {
+  return SKIP_DRAFT.test(text) || /(?:不要|禁止|请勿|别|不得|无需|不必|不用|不准)[^。！？；\n]{0,24}(?:记忆|整理|回顾|留档|保存|存档|留痕|记下|记了)|(?:别记|不要记)(?:$|[，。？！\s])/.test(text);
+}
+
 /** 实时计数与旧候选回填共用。返回此次参与计数的正文，忽略时返回空串。 */
 export function addToDigest(state, event, text = textOfEvent(event)) {
   if (event?.type === 'user/message' && text) {
-    state.skipDraft = SKIP_DRAFT.test(text);
+    state.skipDraft = skipsRecording(text);
     if (state.skipDraft) state.sessionTitle = '';
   }
   if (state.skipDraft) return '';

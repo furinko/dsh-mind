@@ -123,6 +123,12 @@ test('纯记忆只装配记忆与档案，工作流、岗位及组织操作保�
   let data;
   await routes[0].handler({ method: 'GET' }, { writeHead() {}, end(body) { data = JSON.parse(body); } });
   assert.equal(data.mode, 'memory');
+  assert.equal(h.tools.get('remember').parameters.properties.private_review, undefined);
+  for (const mode of ['private', 'private_pending']) {
+    assert.equal((await h.tools.get('recall').execute({ mode }, ROOT_LEAD)).ok, false);
+  }
+  const mixed = { ...single('禁止降级为公共记忆'), private_review: { ids: [1], memories: [] } };
+  assert.equal((await h.tools.get('remember').execute(mixed, ROOT_LEAD)).ok, false);
   assert.equal(data.memory.totals.live, 0);
   for (const key of ['now', 'discussion', 'people', 'skills', 'workflow']) assert.equal(key in data, false);
 });

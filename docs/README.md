@@ -7,7 +7,7 @@
 | 主题 | 文档 |
 |---|---|
 | 当前实现状态 | [STATUS.md](STATUS.md) |
-| 工作进展、自动整理、岗位共享与复用核验 | [LEARNING.md](LEARNING.md) |
+| Lead 私聊回顾、工单自动整理、岗位共享与复用核验 | [LEARNING.md](LEARNING.md) |
 | 备份、迁移预检、部署与恢复判据 | [DEPLOY-PRECHECK.md](DEPLOY-PRECHECK.md) |
 | 开发、验证命令与发布边界 | [DEVELOPMENT.md](DEVELOPMENT.md) |
 | 派活状态机与授权 | [delegate-shape.md](delegate-shape.md) |

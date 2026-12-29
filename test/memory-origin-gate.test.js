@@ -446,8 +446,14 @@ test('M1-f 静态不变式：remember/correct 经唯一白名单 helper 收敛�
   assert.equal(singleProps.toolVerifyAt?.type, 'number', 'remember 单条 schema 必须声明可选 toolVerifyAt（number）');
   assert.equal(correctProps.toolVerifyAt?.type, 'number', 'correct schema 必须声明可选 toolVerifyAt（number）');
   assert.equal(Object.hasOwn(batchProps, 'toolVerifyAt'), false, '批量 items schema 不新增 toolVerifyAt');
+  const review = singleProps.private_review;
+  assert.equal(review.additionalProperties, false);
+  assert.deepEqual(Object.keys(review.properties).sort(), ['ids', 'memories']);
+  assert.equal(review.properties.memories.items.additionalProperties, false);
+  assert.deepEqual(Object.keys(review.properties.memories.items.properties).sort(), ['kind', 'quote', 'source', 'summary']);
+  assert.doesNotMatch(whitelist[1], /private_review/, '私聊回执由独立入口处理，普通写入不得接收');
   for (const field of Object.keys(singleProps)) {
-    if (field === 'items') continue;
+    if (field === 'items' || field === 'private_review') continue;
     assert.ok(new RegExp(`['"\`]${field}['"\`]`).test(whitelist[1]), `remember schema 字段 ${field} 不在白名单`);
   }
   for (const field of Object.keys(batchProps)) {

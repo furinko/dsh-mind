@@ -70,6 +70,8 @@ function makeCurrentDb(file) {
       VALUES('project-1','seat-1','admin',4,'medium','','readonly',1);
       INSERT INTO b_mind_settings(key,value,updated_at) VALUES('persona.test','{}',1);
       INSERT INTO b_channel_runs VALUES('run-child','intent-1',1);
+      INSERT INTO b_lead_messages VALUES(1,'root',3,'message','user','digest',1,2,'saved');
+      INSERT INTO b_lead_memories VALUES('lm_test',1,'preference','测试偏好',2,NULL);
       INSERT INTO b_learning_runs(id,started_at,lease_until,status,model,event_count)
       VALUES('run',1,2,'done','test',1);
       INSERT INTO b_learning_events(dedup_key,project_id,post_id,seat_id,intent_id,attempt,kind,created_at,eligible_at)
@@ -146,11 +148,12 @@ test('权威表清单：v19–v23 的文档层、档案候选、负信号、访�
   assert.equal(AUTHORITY_TABLES.includes('b_docs_fts'), false);
 });
 
-test('权威表清单含群单执行记录和经验归并关系，共 29 张，派生索引不在列', () => {
-  assert.equal(AUTHORITY_TABLES.length, 29);
+test('权威表清单含私聊回执与私有记忆，共 31 张，派生索引不在列', () => {
+  assert.equal(AUTHORITY_TABLES.length, 31);
   for (const table of [
     'b_work_plans', 'b_work_slices', 'b_work_route_events', 'b_commissions', 'b_commission_jobs',
     'b_group_members', 'b_group_rooms', 'b_mind_settings', 'b_channel_runs',
+    'b_lead_messages', 'b_lead_memories',
     'b_learning_events', 'b_learning_runs', 'b_lessons', 'b_lesson_uses', 'b_lesson_links',
   ]) {
     assert.ok(AUTHORITY_TABLES.includes(table), `AUTHORITY_TABLES 缺少 ${table}`);
@@ -167,6 +170,7 @@ test('失败：新表在源库与备份间行数或存在性不一致时必须�
     'b_docs', 'b_doc_candidates', 'b_not_applicable', 'b_access_log', 'b_skill_drafts',
     'b_work_plans', 'b_work_slices', 'b_work_route_events',
     'b_commissions', 'b_commission_jobs', 'b_group_members', 'b_group_rooms', 'b_mind_settings', 'b_channel_runs',
+    'b_lead_messages', 'b_lead_memories',
     'b_learning_events', 'b_learning_runs', 'b_lessons', 'b_lesson_uses', 'b_lesson_links',
   ]) {
     // 源库有 1 行、备份 0 行
