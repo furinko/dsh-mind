@@ -16,7 +16,7 @@ function host(t) {
   const prev = { ...process.env };
   Object.assign(process.env, { DSH_HOME: dir, MIND_INDEX_DB: join(dir, 'index.db'),
     MIND_POSTS_DIR: join(dir, 'posts'), MIND_EMBED_MODEL: '', MIND_EMBED_ENDPOINT: '' });
-  const agent = { id: 'root', session: { id: 'root', header: { cwd: 'old' } } };
+  const agent = { id: 'root', ctx: { scope: {} }, session: { id: 'root', header: { cwd: 'old' } } };
   const definition = { name: 'skill', host: 'independent' };
   const subagent = { name: 'subagent', host: 'independent', parameters: { properties: { provider: {}, model: {} } } };
   const exec = { agent, signal: new AbortController().signal, toolStep: { declares: t => t === definition || t === subagent } };
@@ -42,6 +42,10 @@ function host(t) {
   };
   // 只模拟公开 SDK 分段接口。真实 pipeline 的独立离线验证不依赖真库、网络或模型。
   const dispatchConfig = { provider: 'spawn', toolName: 'subagent', modelSelection: true };
+  const toolModule = { apply() {} };
+  const fiber = { ctx: { scope: agent.ctx.scope }, effectiveConfig: dispatchConfig };
+  fiber.entry = { options: { name: '@deepseek-ai/dsh-tool-subagent' }, fiber: { ...fiber } };
+  const fibers = [fiber];
   class ToolExecutionPipeline {
     constructor(ctx, source) { this.source = source; }
     async prepare(input) {
@@ -60,9 +64,15 @@ function host(t) {
   }
   const services = {
     dispatchConfig,
+    fibers,
     loader: {
-      entries: () => [{ options: { name: '@deepseek-ai/dsh-tool-subagent' }, fiber: { effectiveConfig: dispatchConfig } }],
-      import: async name => name === '@deepseek-ai/dsh-tools/pipeline' ? { ToolExecutionPipeline } : {},
+      entries: () => [],
+      import: async name => {
+        if (name === '@deepseek-ai/dsh-tools/pipeline') return { ToolExecutionPipeline };
+        if (name === '@deepseek-ai/dsh-scope') return { scopeOf: ctx => ctx.scope, scopeChainOf: s => [s] };
+        if (name === '@deepseek-ai/dsh-tool-subagent') return toolModule;
+        throw new Error('unknown SDK import');
+      },
     },
     skills,
     agents: { get: id => id === agent.session.id ? agent : undefined, list: () => [agent] },
@@ -90,7 +100,8 @@ function host(t) {
     commands: { register(command) { commands[command.name] = command.handler; } },
   };
   function install() {
-    apply({ get: n => services[n], tools: { register(tool) { tools[tool.name] = tool; } },
+    apply({ get: n => services[n], registry: { get: mod => mod === toolModule ? { fibers } : undefined },
+      tools: { register(tool) { tools[tool.name] = tool; } },
       on(n, handler, options) {
         const list = eventLists[n] ??= [];
         if (options?.prepend) list.unshift(handler); else list.push(handler);

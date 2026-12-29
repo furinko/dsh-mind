@@ -52,14 +52,35 @@ try {
   await use('session-persistence-jsonl', { root: join(root, 'logs'), compression: 'none' });
   for (const id of ['llm','session-store','session-data-persisted','session-projection','agent','system-prompt',
     'tools','tool-registry-native','agent-loop','agent-preset-registry','working-directory','working-directory-context',
-    'subagent','subagent-spawn-in-process']) await use(id);
+    'subagent-spawn-in-process']) await use(id);
+  await loader.root.create({ id: 'subagents', name: '@deepseek-ai/dsh-subagent' });
+  await Promise.all(loader.getTasks());
   ctx.llm.registerAdapter([route.provider], new Local());
-  await loader.root.create({ id: 'dispatch', name: '@deepseek-ai/dsh-tool-subagent',
-    config: { provider: 'spawn', toolName: 'subagent', modelSelection: true, agentOptions: { maxTokens: 4321 } } });
+  const scoped = !process.argv.includes('--global');
+  const dispatch = { id: 'dispatch', name: '@deepseek-ai/dsh-tool-subagent',
+    config: { provider: 'spawn', toolName: 'subagent', modelSelection: true, agentOptions: { maxTokens: 4321 } } };
+  if (scoped) {
+    // 桌面版禁用全局工具，同名工具分属各预设，且旧版本可与新版本并存。
+    for (const [id, maxTokens] of [['other', 1234], ['selected', 4321]]) {
+      await loader.root.create({ id, name: '@deepseek-ai/dsh-agent-preset', config: { id,
+        plugins: [{ ...dispatch, config: { ...dispatch.config, agentOptions: { maxTokens } } }] } });
+    }
+  } else await loader.root.create(dispatch);
   await Promise.all(loader.getTasks());
   const parentSessionId = randomUUID(), childId = randomUUID();
-  const handle = await ctx.agents.create({ sessionId: parentSessionId, agentOptions: route, meta: { cwd: root } });
-  const bridge = createGroupBridgeFromHost(createHostAdapter(ctx));
+  const handle = await ctx.agents.create({ sessionId: parentSessionId, agentOptions: route, meta: { cwd: root },
+    ...(scoped && { setup: async agentCtx => { await ctx.agentPresets.mount(agentCtx, 'selected'); } }) });
+  if (scoped) assert.equal(ctx.agentPresets.composedPreset(handle.agent.ctx), 'selected');
+  assert.equal(ctx.tools.get('subagent', handle.agent)?.name, 'subagent');
+  assert.equal(!!ctx.tools.get('subagent'), !scoped);
+  const host = createHostAdapter(ctx);
+  let chosen;
+  const bridge = createGroupBridgeFromHost({ ...host, dispatchGroupTool(input, launch) {
+    return host.dispatchGroupTool(input, (options, signal) => {
+      chosen = options;
+      return launch(options, signal);
+    });
+  } });
   const exec = { agent: handle.agent, signal: new AbortController().signal };
   const steps = [];
   let policy = 'ask', choice = 'rejected', admissions = 0, parentTurns = 0;
@@ -101,6 +122,7 @@ try {
   policy = 'ask';
   choice = 'allowed-once';
   const work = await submit();
+  assert.equal(chosen.agentOptions.maxTokens, 4321);
   assert.equal(work.childId, childId);
   const outcome = await work.result;
   assert.deepEqual(steps, ['pre','ask','guard','execute','post']);
@@ -110,7 +132,8 @@ try {
   assert.equal(outcome.text, 'Synthetic output');
   unsubscribe();
   await handle.dispose();
-  console.log('群派单离线验收通过，宿主 ' + sdk('./package.json').version + '，3 次拒派，1 次批准，主会话 0 轮');
+  console.log('群派单离线验收通过，' + (scoped ? '双预设' : '全局工具') +
+    '，宿主 ' + sdk('./package.json').version + '，3 次拒派，1 次批准，主会话 0 轮');
 } finally {
   try { await ctx.fiber.dispose(); }
   finally { rmSync(root, { recursive: true, force: true }); }

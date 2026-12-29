@@ -634,6 +634,39 @@ test('群聊工单未交卷可在看板重派，原执行者迟到的结束事�
   assert.deepEqual([x.count(), x.calls.length], [1, 0]);
 });
 
+test('群派单按当前预设实例核对配置，歧义、替换和审批期间切换都不能派出', async t => {
+  const x = await channel(t);
+  const p = await x.propose();
+  const card = { seq: p.seq, proposal_id: p.proposalId, work_directory: x.dir };
+  const submit = async () => {
+    const result = await x.board('confirm', card);
+    card.retry_id ??= result.id;
+    return result.ok;
+  };
+  const { fibers } = x.services;
+  const first = fibers[0];
+  const other = { ctx: { scope: first.ctx.scope }, effectiveConfig: { provider: 'spawn', maxDepth: 1 } };
+  other.entry = { options: { ...first.entry.options }, fiber: { ...other } };
+  fibers.push(other);
+  assert.equal(await submit(), false);
+  other.ctx.scope = {};
+  const original = first.entry.fiber;
+  first.entry.fiber = { ...original, ctx: {} };
+  assert.equal(await submit(), false);
+  first.entry.fiber = original;
+  x.services.preExecute = () => 'ask';
+  x.services.approval = { async request() {
+    x.exec.agent.ctx.scope = other.ctx.scope;
+    return 'allowed-once';
+  } };
+  assert.equal(await submit(), false);
+  assert.equal(x.subagentCalls.starts.length, 1);
+  assert.equal(x.db.prepare('SELECT COUNT(*) AS n FROM b_channel_runs').get().n, 0);
+  assert.equal(await submit(), true);
+  assert.equal(x.subagentCalls.starts.at(-1).maxDepth, 1);
+  assert.equal(x.count(), 1);
+});
+
 test('群卡派单遵守宿主决定、审批和守卫，撤销配置不派发，批准后保留预设、深度和模型限制', async t => {
   const x = await channel(t);
   const p = await x.propose();
