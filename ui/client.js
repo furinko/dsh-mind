@@ -3744,6 +3744,10 @@ window.__ModuleLoader__.load({
     function LessonDetail({ id, runBoardAction, refresh, close }) {
       const { value, busy, banner, send } = useLearningBoard(runBoardAction, { action: 'learning_detail', id });
       const [prompt, setPrompt] = React.useState(null);
+      const confirmPanel = React.useRef(null);
+      React.useEffect(() => {
+        if (prompt) confirmPanel.current?.scrollIntoView?.({ block: 'nearest' });
+      }, [prompt]);
       const [note, setNote] = React.useState('');
       const row = value?.lesson;
       const open = next => { setNote(''); setPrompt(next); };
@@ -3813,7 +3817,8 @@ window.__ModuleLoader__.load({
             open({ title: '仅在原项目继续推荐。这会退役已发布的岗位记忆。', payload: action('local') })) : null,
           !row.concern ? btn('标记存疑', () => open({ title: '给出反例后暂停推荐', payload: { action: 'learning_flag', id, updatedAt: row.updated_at }, input: 'reason' })) : null,
           btn('撤回经验', () => open({ title: '停止推荐这条经验及其归并内容，并退役对应岗位记忆？历史交付与核验记录仍保留。', payload: action('withdraw') }), 'danger')),
-        prompt ? h(Card, { style: { display: 'grid', gap: 8 } },
+        prompt ? h('div', { ref: confirmPanel, 'data-mind-lesson-prompt': id,
+          style: { display: 'grid', gap: 8, padding: 12, border: `1px solid ${T.border}`, borderRadius: T.radiusSm, scrollMarginBlock: 12 } },
           h('div', { style: learningText }, prompt.title),
           prompt.input ? h('textarea', { 'aria-label': '核验证据', style: { ...learningField, resize: 'vertical' }, rows: 3,
             value: note, maxLength: 360, placeholder: '写明复验步骤、预期和实际结果，去掉私密信息。', onChange: e => setNote(e.target.value) }) : null,

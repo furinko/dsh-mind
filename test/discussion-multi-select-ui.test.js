@@ -2769,7 +2769,7 @@ async function openSettings(opts = {}) {
 const boardActionCalls = (board, action) => board.actionCalls.filter((c) => c.input.action === action);
 const lastBoardActionCall = (board, action) => boardActionCalls(board, action).at(-1);
 
-test('无主会话也能在设置暂停自动整理，查看回顾并撤回经验，操作走认证看板', async () => {
+test('无主会话也能暂停自动整理，查看回顾并拆分、归并、撤回经验，确认面板自动滚入视野', async t => {
   const config = { enabled: true, sharing: true, provider: '', model: '' };
   const route = { provider: 'sample', model: 'small' };
   const entry = { id: 'fixture', title: '复查交付范围', situation: '多处投递', method: '核对其他收件箱',
@@ -2820,8 +2820,19 @@ test('无主会话也能在设置暂停自动整理，查看回顾并撤回经�
   const button = label => qa(root, '[data-mind-lesson-detail] button').find(b => b.textContent === label);
   assert.match(root.textContent, /确认消息仅到达目标群/);
   assert.match(root.textContent, /补充做法 · 重试补充/);
+  const proto = Object.getPrototypeOf(root.ownerDocument.createElement('div'));
+  const descriptor = Object.getOwnPropertyDescriptor(proto, 'scrollIntoView');
+  const scrolled = [];
+  Object.defineProperty(proto, 'scrollIntoView', { configurable: true, value(options) {
+    if (this.hasAttribute('data-mind-lesson-prompt')) scrolled.push(options.block);
+  } });
+  t.after(() => {
+    if (descriptor) Object.defineProperty(proto, 'scrollIntoView', descriptor);
+    else delete proto.scrollIntoView;
+  });
   button('拆为独立候选').click();
   await tick();
+  assert.deepEqual(scrolled, ['nearest']);
   assert.equal(linked, true);
   button('确认').click();
   await tick(15);
@@ -2830,6 +2841,7 @@ test('无主会话也能在设置暂停自动整理，查看回顾并撤回经�
   assert.deepEqual([split.id, split.parent_id, split.updatedAt], ['extra', 'fixture', 88]);
   button('补充做法').click();
   await tick();
+  assert.deepEqual(scrolled, ['nearest', 'nearest']);
   assert.equal(linked, false);
   button('确认').click();
   await tick(15);
