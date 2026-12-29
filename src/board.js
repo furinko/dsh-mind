@@ -475,7 +475,7 @@ export function registerBoardRoute(db, opts = {}) {
       const result = await executeBoardAction(db, input, {
         agent: callAgent,
         ...(signal ? { signal } : {}),
-        ...(useLiveRoot ? { boardOwner: true } : {}),
+        boardOwner: true,
       }, env);
       send(200, result);
     },

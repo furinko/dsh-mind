@@ -18,6 +18,7 @@ import { updatePostSkills } from './posts.js';
 import { setSeatSkillMounted } from './skill-mounts.js';
 import { liveReadiness, recomputeSeatSkillRefs } from './org.js';
 import { skillView } from './host/skill-view.js';
+import { learningAction } from './learning-board.js';
 
 const rootDocViewer = { lead: true };
 
@@ -46,6 +47,10 @@ export function executeBoardAction(db, input = {}, args2 = {}, env = {}) {
   };
   const denied = () => ({ ok: false, action, reason: `看板动作 ${action} 只允许有宿主会话身份的根 Lead；子代理与缺少会话身份的调用均被拒绝` });
   try {
+    if (action.startsWith('learning_')) {
+      if (args2?.boardOwner !== true || !caller.callerIsLead) return denied();
+      return learningAction(db, { ...input, action, id }, env);
+    }
     if (action === 'close') {
       if (!id) return { ok: false, action, reason: '看板操作缺少任务 id' };
       const verdict = String(input.verdict ?? '').trim();
@@ -53,7 +58,7 @@ export function executeBoardAction(db, input = {}, args2 = {}, env = {}) {
         return { ok: false, action, id, reason: '看板只能验收通过（done）或打回（rejected）；取消等控制面动作请在对话中操作' };
       }
       const note = typeof input.note === 'string' ? input.note : '';
-      return { action, ...closeIntent(db, { id, verdict, note, ...caller }) };
+      return { action, ...closeIntent(db, { id, verdict, note, lessonChecks: input.lesson_checks, ...caller }) };
     }
     if (action === 'reopen') {
       if (!id) return { ok: false, action, reason: '看板操作缺少任务 id' };

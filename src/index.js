@@ -28,6 +28,10 @@ import { sessionBlock, renderPending, skillEpoch, markAllSkillRefsStale, noteSki
   openSeat, archiveSeat, bindSeat, unbindSeat, clearSeatBinding, seatStatus, projectProblem, seatProblem } from './org.js';
 import { boardSkillView, catalogSkillResults, forgetSkillScope, hasSkillSnapshot, requiresSkillScope, skillView } from './host/skill-view.js';
 import { createCommissions } from './commissions.js';
+import { createWorkObserver, checkpoint } from './work-events.js';
+import { workerLessons } from './lessons.js';
+import { createLearningQueue } from './learning-queue.js';
+import { createLearningModel } from './host/learning.js';
 import { bindDelivery, bindOrder } from './commission-scope.js';
 import { openIntent, closeIntent, reopenIntent, requeueIntent, setIntentBlocked,
   getIntent, listIntents, delegateIntent, authorizeIntentRead, rollbackDelegatedIntent, INTENT_STATES } from './intents.js';
@@ -504,6 +508,7 @@ function memoryTools(db, env, collaboration) {
           items: { type: 'array' },
           ...(collaboration && {
             tasks: { type: 'array' }, memory: { type: 'array' },
+            lessons: { type: 'array', description: '已绑定工单的同岗位经验，按场景核实后再采用' },
             project: { oneOf: [{ type: 'object' }, { type: 'null' }] }, projectId: { type: 'string' },
           }),
           denied: { type: 'array' }, skipped: { type: 'boolean' },
@@ -567,6 +572,8 @@ function memoryTools(db, env, collaboration) {
         }
         return {
           ok: true, mode: 'search', ...result,
+          ...(collaboration && !args.cross_seat && !args.ids && args.query && !viewer.lead && viewer.member
+            ? workerLessons(db, callerSessionId(args2), args.query) : {}),
           ...(args.cross_seat ? {
             items: shapeCrossSeat(result.items),
             note: '跨席位查询只回标题，正文仍按当前视角核验权限',
@@ -1099,13 +1106,13 @@ function collaborationTools(db, indexPath, env, host, commissions) {
       name: 'intent',
       description: '项目工作单（席位与交卷）。list/show 不查 work_plan 计划账本。来源不明先核实原操作，勿凭单边查询补建。open/delegate/submit；Lead 可 close 全部合法状态，项目 owner 可验收/拒收本项目成员提交；'
         + 'rejected 后由 Lead reopen；停稳的 delegated 可由 Lead requeue 退回 open 再 delegate（可换模型）；block/unblock 记控制面阻塞；team_link/team_links 只登记一对多 Team 引用；'
-        + 'show 返回判据、当前交卷与全部 attempts。多席位用 commission 授权项目负责人，自动建计划和分工单。负责人 schedule 调度、rework 定向返工，独立实测通过后 submit 总单，Lead 终审。',
+        + 'show 返回判据、当前交卷与全部 attempts。长任务遇到可复用的进展用 checkpoint 留简要做法与验证。验收时看 lessonUses，有独立证据的逐条填 lesson_checks。多席位用 commission 授权项目负责人，自动建计划和分工单。负责人 schedule 调度、rework 定向返工，独立实测通过后 submit 总单，Lead 终审。',
       parameters: {
         type: 'object',
         properties: {
           action: {
             type: 'string',
-            enum: ['commission', 'schedule', 'rework', 'open', 'delegate', 'submit', 'close', 'reopen', 'requeue', 'block', 'unblock',
+            enum: ['commission', 'schedule', 'rework', 'open', 'delegate', 'checkpoint', 'submit', 'close', 'reopen', 'requeue', 'block', 'unblock',
               'team_link', 'team_links', 'show', 'list'],
           },
           title: { type: 'string', description: 'open 用：一行说清要做什么' },
@@ -1125,7 +1132,30 @@ function collaborationTools(db, indexPath, env, host, commissions) {
               write_scope: { type: 'string' }, note: { type: 'string' },
             } },
           },
-          note: { type: 'string', description: 'close rejected 用：验收打回意见，必填并写入当前 attempt' },
+          note: { type: 'string', description: 'checkpoint 记录在途工单阶段性做法和验证，close rejected 填打回意见' },
+          lesson: {
+            type: 'object', description: 'submit 可附经验候选。去掉人名、项目名、路径和凭据。适合跨项目才填 general=true。',
+            properties: {
+              title: { type: 'string', maxLength: 60 }, situation: { type: 'string', maxLength: 160 },
+              method: { type: 'string', maxLength: 360 }, validation: { type: 'string', maxLength: 220 },
+              limits: { type: 'string', maxLength: 160 }, general: { type: 'boolean' },
+            },
+            required: ['title', 'situation', 'method', 'validation', 'limits', 'general'],
+          },
+          lesson_uses: {
+            type: 'array', maxItems: 5, description: 'submit 只填确实采用的经验 id、实际做法及本轮 artifacts 中相同的 ref。',
+            items: { type: 'object', required: ['id', 'application', 'ref'], properties: {
+              id: { type: 'string' }, application: { type: 'string' }, ref: { type: 'string' },
+            } },
+          },
+          lesson_checks: {
+            type: 'array', description: 'close 可选，最多 5 条。独立复验单 submit 可核验各作者，逐项另填作者单号 intent_id。核实做法和产物后独立复验，confirmed 只适用于 done，反例用 counterexample。',
+            items: { type: 'object', required: ['id', 'finding', 'evidence'], properties: {
+              intent_id: { type: 'string', description: '独立复验时填写作者工单号' },
+              id: { type: 'string' }, finding: { type: 'string', enum: ['confirmed', 'counterexample'] },
+              evidence: { type: 'string', description: '复验方法、预期与实际结果' },
+            } },
+          },
           reason: { type: 'string', description: 'block 用：控制面阻塞原因；unblock 不需要' },
           team_root_id: { type: 'string', description: 'team_link 用：Team 所在根 Session id' },
           team_task_id: { type: 'string', description: 'team_link 用：该 root 内的 Team task id' },
@@ -1202,6 +1232,9 @@ function collaborationTools(db, indexPath, env, host, commissions) {
           } catch (e) {
             return errorReceipt('delegate', a.id, e.message);
           }
+        }
+        if (a.action === 'checkpoint') {
+          return { action: a.action, ...checkpoint(db, caller.callerSessionId, a.id, a.note) };
         }
         if (a.action === 'submit') {
           try {
@@ -1285,7 +1318,7 @@ function collaborationTools(db, indexPath, env, host, commissions) {
           try {
             const result = String(a.verdict).trim() === 'cancelled'
               ? commissions.cancel(a, caller)
-              : closeIntent(db, { id: a.id, verdict: a.verdict, note: a.note, ...caller });
+              : closeIntent(db, { id: a.id, verdict: a.verdict, note: a.note, lessonChecks: a.lesson_checks, ...caller });
             return { action: 'close', ...result };
           } catch (e) {
             return errorReceipt('close', a.id, e.message);
@@ -1371,8 +1404,9 @@ export function apply(ctx, { mode = 'full' } = {}) {
     try { lifecycleHooks.room?.(); } catch { /* 房间退订失败不阻碍关库 */ }
     lifecycleHooks.room = null;
     lifetime.abort();
-    if (!embeddingScheduler) return db?.close();
-    closing = embeddingScheduler.shutdown().finally(() => db.close());
+    const pending = [lifecycleHooks.learning?.stop(), embeddingScheduler?.shutdown()].filter(Boolean);
+    if (!pending.length) return db?.close();
+    closing = Promise.allSettled(pending).finally(() => db.close());
     return closing;
   }
   host.effect(() => {
@@ -1444,6 +1478,7 @@ function registerMind(host, db, indexPath, embeddingScheduler, mode, signal, lif
 
   // 文档候选的会话级计数器（内存；持久的是 b_doc_candidates 表）
   const docTracker = createDocTracker();
+  const workObserver = collaboration ? createWorkObserver(db) : null;
   // 仅保留当轮用户原话的检索片段，供提示装配读取。
   const lastUserText = new Map();
   const docCandidateCursors = new Map();
@@ -1474,6 +1509,11 @@ function registerMind(host, db, indexPath, embeddingScheduler, mode, signal, lif
       log: env.log,
     }),
   };
+  const learning = collaboration ? createLearningQueue(db, createLearningModel(env.get), {
+    signal, log: env.log,
+  }) : null;
+  lifecycleHooks.learning = learning;
+  learning?.start();
   const commissions = collaboration ? createCommissions(db, env) : null;
   let roomService = null;
   let personaSettings = null;
@@ -1580,7 +1620,7 @@ function registerMind(host, db, indexPath, embeddingScheduler, mode, signal, lif
         roomService,
         log: env.log,
       },
-      extraEnv: { personaSettings },
+      extraEnv: { personaSettings, learning, embed: embeddingScheduler },
     });
     if (r.registered) log.info(`[mind] 看板路由 ${BOARD_PATH}`);
     else if (r.reason) log.warn(`[mind] 看板未启用：${r.reason}`);
@@ -1763,6 +1803,7 @@ function registerMind(host, db, indexPath, embeddingScheduler, mode, signal, lif
       lastUserText.delete(id);
       docCandidateCursors.delete(id);
       docTracker.forget(id);
+      workObserver?.forget(id);
       const dispose = readOnlyGuards.get(id);
       if (dispose) { readOnlyGuards.delete(id); dispose(); }
       const result = clearSeatBinding(db, id);
@@ -1777,6 +1818,8 @@ function registerMind(host, db, indexPath, embeddingScheduler, mode, signal, lif
 
   // 标题提示和文档候选取同一份消息正文；下方 replaySession 独立消费 mind/* 事件。
   host.on('session/event', (session, event) => {
+    try { workObserver?.note(session, event); }
+    catch { if (!signal.aborted) log.warn('[mind] 工作进展记录失败，当前执行继续'); }
     if (collaboration && (event?.type === 'workspace-root/change' || (event?.type === 'user/message' && event.data?.source?.kind === 'skill-catalog'))) {
       skillEpoch(db).delete(session);
     }

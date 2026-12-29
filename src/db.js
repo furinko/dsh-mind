@@ -10,6 +10,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { DDL_DISCUSSION, DDL_DISCUSSION_V15 } from './discussion-store.js';
 import { ensureRoomTables } from './room-store.js';
+import { LEARNING_DDL, LEARNING_TABLES } from './learning-schema.js';
 
 /**
  * 当前 schema 版本。**合并后重排过梯子**：
@@ -22,11 +23,12 @@ import { ensureRoomTables } from './room-store.js';
  * - 26 Work Plan 路由账本：计划 / 切片 / 路由事件（Lead 工作路由与动态升级）
  * - 27 归档候选 title / excerpt 两列
  * - 28 群聊房间设置与群成员表；讨论时间线补 author_name / meta
+ * - 29 用户设置，30 工作事件、增量回顾、岗位经验与复用核验
  *
  * 讨论时间线的 v16 库可能已有讨论表却没有 embedding 列。
  * 若把 embedding 迁移留在 v15，这类库会跳过它，缺失两列。
  */
-export const SCHEMA_VERSION = 29;
+export const SCHEMA_VERSION = 30;
 
 /**
  * 文档层（v19）：长文知识，与 `b_items` 分开存。
@@ -302,6 +304,7 @@ function ensureExtraTables(db) {
   db.exec(DDL_COMMISSIONS);
   ensureRoomTables(db);
   db.exec(DDL_MIND_SETTINGS);
+  db.exec(LEARNING_DDL);
 }
 
 /** scope 的种类。`org` 全局；`project` 项目内；`seat` 席位私有；`post` 岗位级（跨项目）。 */
@@ -665,6 +668,7 @@ const ALL_TABLES = [
   'b_group_members', 'b_group_rooms',
   // v29：用户级 KV 设置
   'b_mind_settings',
+  ...LEARNING_TABLES,
 ];
 
 /**
@@ -888,6 +892,9 @@ export const REQUIRED_SCHEMA_OBJECTS = [
   // v26 Work Plan 路由账本
   'table:b_work_plans', 'table:b_work_slices', 'table:b_work_route_events',
   'table:b_group_members', 'table:b_group_rooms', 'table:b_mind_settings',
+  ...LEARNING_TABLES.map(table => 'table:' + table),
+  'index:b_learning_queue', 'index:b_learning_active', 'index:b_learning_runs_time',
+  'index:b_learning_attempt', 'index:b_lessons_post', 'index:b_lesson_uses_lesson',
   // 索引（`b_items_live` 被 `catalog()` 的 INDEXED BY 点名，缺了必炸）
   'index:b_items_scope', 'index:b_items_live', 'index:b_items_pinned', 'index:b_items_cold',
   'index:b_edges_to', 'index:b_intents_state', 'index:b_intents_project',
@@ -1052,6 +1059,9 @@ function ensureSchema(db) {
   }
   if (current === 28) {
     current = 29;                      // v29 的 b_mind_settings 由下面的 ensureExtraTables 幂等建表
+  }
+  if (current === 29) {
+    current = 30;                      // 只建空表，从新工作开始，不扫描历史会话
   }
   if (current === SCHEMA_VERSION) {
     // 版本号**只在梯子走完之后写一次**，各级迁移自己不写：

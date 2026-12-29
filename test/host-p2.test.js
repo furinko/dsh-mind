@@ -1272,12 +1272,14 @@ test('host-p2 组合根：卸载先停定时器，等在途回填或取消，不
     assert.equal(fetch.mock.callCount(), 1);
     const { body, signal } = fetch.mock.calls[0].arguments[1];
     assert.equal(JSON.parse(body).input.length, 32, '至少还有一批未发出');
-    assert.equal(timer.mock.callCount(), 1);
-    const handle = timer.mock.calls[0].result;
-    handle.tick(); // 另排一次周期回填，也不得在卸载后发请求。
+    const handles = timer.mock.calls.map(c => c.result);
+    assert.deepEqual(timer.mock.calls.map(c => c.arguments[1]).sort((a, b) => a - b), [60_000, 300_000],
+      '完整模式各启动一份经验整理与向量回填定时器');
+    for (const handle of handles) handle.tick();
     assert.equal(close.mock.callCount(), 0);
     done = host.unload().then(() => { settled = true; });
-    assert.deepEqual(cleared.mock.calls.map((c) => c.arguments[0]), [handle]);
+    assert.equal(cleared.mock.callCount(), 2);
+    for (const handle of handles) assert.ok(cleared.mock.calls.some(c => c.arguments[0] === handle));
     await setImmediate();
     if (!signal.aborted) {
       assert.equal(close.mock.callCount(), 0, '请求尚未返回，不得提前关库');
@@ -1288,6 +1290,7 @@ test('host-p2 组合根：卸载先停定时器，等在途回填或取消，不
     await done;
     await setImmediate();
   }
+  for (const call of timer.mock.calls) call.result.tick(); // 已排队的回调也不得再碰关闭的库。
   assert.deepEqual(afterClose, []);
   assert.equal(fetch.mock.callCount(), 1, '关停后不再发起后续批次或排队的回填');
   assert.equal(close.mock.callCount(), 1);

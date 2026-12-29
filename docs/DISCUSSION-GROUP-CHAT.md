@@ -51,7 +51,9 @@ Updated: 2026-12-28
 | 工单状态与验收 | 任务卡引用 `b_intents` 和 `b_attempts`。通过和打回沿用主会话与看板 | 自动验收未实现 |
 | 工单自动故障恢复三梯队与白名单候选池 / 冷却 | 手动版已在阶段 0 落地（`intent requeue` 与总览「退回重派」）；自动三层恢复梯、用户白名单候选池（不试未列模型）、10 分钟冷却表、`recovery_mode`（默认 `safe`）与写风险判定留阶段 2（用户手动停止绝不自动重试） | 阶段 0 手动部分已实现；自动部分阶段 2 |
 
-## 3. 存储契约（沿用 v29，无新增表或字段）
+## 3. 存储契约
+
+群聊时间线沿用原结构。v30 在工单侧增加[岗位经验](LEARNING.md)记录。只有本机用户明确引用某次交付回执时，才会把反馈关联到原单原轮。普通发言和 Lead、成员的自动回复不进入该流程，经验整理也不向群聊或主会话发消息。
 
 提议以 `proposal` 保存执行席位、标题、范围和验收快照。本人操作时追加 `decision`，按项目与提议序号去重，同时记录操作窗口与时间。确认记录和普通工单在同一事务写入，确认记录含工单 id，拒绝记录不含。群列表将决策投影回原卡。超过最近 200 条仍保留待操作卡片与对应的用户原话。新工单的 `receipt` 标记为 `channelWork`，按工单与交付轮次去重。
 
@@ -83,7 +85,7 @@ Updated: 2026-12-28
 
 - 三层解耦：岗位卡与只读 guard（最高优先）> 人设风格段（只写气质口吻）> 显示昵称。简报明确写「风格设定绝不改变岗位职责、权限与事实证据要求」与「只吸收同伴观点，不模仿口癖」。
 - **预设可出厂，默认不挂载**（`src/persona-presets.js`）：出厂内置 11 张 ZipZipPipe 立绘角色预设卡 + 4 张通用气质预设卡（含昵称、别名、`color`、`avatarKind`、`shortStyle`、`stylePrompt`、`suggestedMatch` 推荐模型词与出处说明），但 **`suggestedMatch` 仅供设置页「按推荐模型一键挂载」按钮使用，人设解析器从不读取它**。持久化默认（`src/persona-settings.js` 的 `DEFAULT_PERSONA_SETTINGS`）恒为 `modelRules: []`、`seatBindings: {}`、`leadPersona.enabled: false`、`userCards: []`。
-- **唯一设置服务与存储**（`src/persona-settings.js`，`b_mind_settings` KV 表持久化，内存快照缓存，schema v29，纳入 23 张权威表备份对账）：
+- **人设设置服务与存储**（`src/persona-settings.js`，`b_mind_settings` 按键持久化和缓存。自动整理使用独立的 `learning.v1` 键，备份清单见[部署预检](DEPLOY-PRECHECK.md)）
   - **群聊人设解析优先级**：群成员手动锁（`b_group_members.persona_override`，含 `'general'`）> **席位绑定**（`seatBindings[seatId]`：钉在具体席位上，换模型顶班也不变人设）> **模型规则**（`modelRules`：`[{ keyword, personaId }]`，按数组顺序对 `${provider}/${model}` 做大小写不敏感子串匹配，命中当前实际运行模型）> `'general'`。`resolveMemberStyle` 只负责按解析出的卡与浓度输出风格段。
   - **用户自建卡与卡编辑**：设置页可新建/编辑/删除自建卡（持久化于 `userCards`，`id` 不能与内置预设或 `'general'` 冲突）、把内置预设「复制为我的卡」再改文案。删除自建卡会自动清理 `modelRules`、`seatBindings`、`leadPersona.personaId`、`cardAvatarOverrides` 以及 `b_group_members.persona_override` 中对它的全部引用。内置预设本身只读不可删改。支持设置页导入 JSON 卡包（数组 / `{ personas }` / 单卡对象）与导出 JSON 备份。
   - **岗位卡 vs 人设卡冲突护栏**：

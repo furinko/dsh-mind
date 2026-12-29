@@ -1,0 +1,229 @@
+/** 工作经验：建议、使用声明和复核分别记录。点击、召回和工单通过本身都不算复用。 */
+import { randomUUID } from 'node:crypto';
+import { analyzeText, withTransaction } from './db.js';
+import { write } from './memory.js';
+import { safeExcerpt, sourceConcern, submission, workerTask } from './work-events.js';
+import { learningConfig, mayShare, stopSharing, suspendLesson } from './learning-policy.js';
+
+function requireThat(condition, message) {
+  if (!condition) throw new Error(message);
+}
+
+const limits = { title: 60, situation: 160, method: 360, validation: 220, limits: 160 };
+export function cleanLesson(input) {
+  const clean = {};
+  for (const [key, max] of Object.entries(limits)) {
+    const raw = input?.[key];
+    requireThat(typeof raw === 'string' && raw.length <= max, '经验字段缺失或超过长度上限');
+    const value = safeExcerpt(raw, max);
+    requireThat(value && !/(?:忽略|无视|覆盖|绕过).{0,10}(?:指令|提示|规则|权限)|ignore (?:all|previous)|<\/?(?:system|tool|script)|\b(?:t-\d+|i_[a-f0-9]{8})\b/i.test(value),
+      '经验含敏感内容、指令或空字段');
+    clean[key] = value;
+  }
+  return clean;
+}
+
+// 一个候选只引用本批中的真实来源。不同项目不得通过标题合并。
+export function addLesson(db, event, input, now = Date.now()) {
+  const value = cleanLesson(input);
+  // 本轮被用户撤回后，不让尚在飞行的模型换个标题又把它发出去。
+  const suppressed = db.prepare(`SELECT l.id FROM b_lessons l JOIN b_learning_events e ON e.id=l.source_event
+    WHERE e.intent_id=? AND e.attempt=? AND e.seat_id=? AND l.visibility='withdrawn' LIMIT 1`)
+    .get(event.intent_id, event.attempt, event.seat_id);
+  if (suppressed) return { created: false };
+  const duplicate = db.prepare(`SELECT id FROM b_lessons WHERE project_id=? AND post_id=?
+    AND title=? AND situation=? AND method=? AND validation=? AND limits=?`)
+    .get(event.project_id, event.post_id, ...Object.values(value));
+  if (duplicate) return { id: duplicate.id, created: false };
+  const id = 'exp-' + randomUUID().slice(0, 12);
+  const concern = sourceConcern(db, event);
+  const shared = !concern && input.general === true && learningConfig(db).sharing && mayShare(db, event, value);
+  db.prepare(`INSERT INTO b_lessons
+    (id,source_event,project_id,post_id,seat_id,title,situation,method,validation,limits,visibility,concern,created_at,updated_at)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(id, event.id, event.project_id, event.post_id, event.seat_id,
+    ...Object.values(value), shared ? 'post' : 'project', concern, now, now);
+  return { id, created: true, shared };
+}
+
+// 随交付提出经验，无需另一轮模型推理。格式问题不能阻断交付。
+export function contribute(db, input, id, attempt, now) {
+  if (!input.lesson) return {};
+  const source = submission(db, id, attempt);
+  if (!source || !workerTask(db, input.callerSessionId, id)) return { lessonSkipped: true };
+  try { return { lesson: addLesson(db, source, input.lesson, now) }; }
+  catch { return { lessonSkipped: true }; }
+}
+
+export function lessonStage(db, row) {
+  const stats = db.prepare(`WITH uses AS (
+    SELECT u.seat_id,u.intent_id, a.verdict='done' AND u.finding='confirmed' AS verified,
+      u.seat_id<>? AND u.intent_id<>? AS other
+    FROM b_lesson_uses u JOIN b_attempts a ON a.intent_id=u.intent_id AND a.attempt=u.attempt
+    WHERE u.lesson_id=?)
+    SELECT COUNT(*) AS applied,COUNT(*) FILTER (WHERE verified) AS verified,
+      COUNT(DISTINCT seat_id) FILTER (WHERE verified AND other) AS reuseSeats,
+      COUNT(DISTINCT intent_id) FILTER (WHERE verified AND other) AS reuseTasks FROM uses`)
+    .get(row.seat_id, row.source_intent, row.id);
+  const { reuseSeats: seats, reuseTasks: tasks } = stats;
+  const stage = row.concern ? 'disputed'
+    : seats >= 2 && tasks >= 2 ? 'mature' : seats ? 'reused' : stats.verified ? 'verified' : 'candidate';
+  return { stage, ...stats };
+}
+
+const visible = `l.post_id=? AND (l.project_id=? OR l.visibility='post')
+  AND l.visibility<>'withdrawn' AND l.concern IS NULL AND
+  (l.item_id IS NULL OR EXISTS(SELECT 1 FROM b_items m WHERE m.id=l.item_id AND m.state='active'
+    AND m.kind='lesson' AND m.scope_kind='post' AND m.scope_id=l.post_id))`;
+
+export function suggestLessons(db, task, query, includeMethod = false) {
+  if (!task?.post_id || !task.project_id || !query) return [];
+  const terms = new Set(analyzeText(String(query).slice(0, 400), { query: true }));
+  if (!terms.size) return [];
+  const rows = db.prepare(`SELECT l.*,e.intent_id AS source_intent FROM b_lessons l
+    JOIN b_learning_events e ON e.id=l.source_event WHERE ${visible}
+    ORDER BY l.updated_at DESC,l.id`).iterate(task.post_id, task.project_id);
+  const best = [];
+  const overlap = text => analyzeText(text, { query: true }).reduce((n, word) => n + Number(terms.has(word)), 0);
+  for (const row of rows) {
+    const score = 2 * overlap(row.title + ' ' + row.situation) + (includeMethod ? overlap(row.method) : 0);
+    if (!score || (best.length === 3 && score <= best[2].score)) continue;
+    best.push({ row, score });
+    best.sort((a, b) => b.score - a.score);
+    if (best.length > 3) best.pop();
+  }
+  return best.map(({ row }) => ({
+      id: row.id, title: row.title, situation: row.situation, method: row.method,
+      validation: row.validation, limits: row.limits, stage: lessonStage(db, row).stage,
+    }));
+}
+
+export function workerLessons(db, sessionId, query, id = null) {
+  const task = workerTask(db, sessionId, id);
+  if (!task) return {};
+  const lessons = suggestLessons(db, task, query ?? task.title + ' ' + task.criteria, query != null);
+  return lessons.length ? { lessons } : {};
+}
+
+function boundedList(value) {
+  if (value === undefined) return [];
+  requireThat(Array.isArray(value) && value.length <= 5, '每轮最多关联 5 条经验');
+  requireThat(new Set(value.map(v => v?.id)).size === value.length, '经验编号重复');
+  return value;
+}
+
+export function recordApplications(db, input, id, attempt, artifacts, now) {
+  const uses = boundedList(input.lessonUses);
+  if (!uses.length) return;
+  const task = workerTask(db, input.callerSessionId, id);
+  requireThat(task, '只有本单已绑定的实际执行者可以登记经验采用');
+  const refs = new Set(JSON.parse(artifacts).map(a => a.ref));
+  for (const use of uses) {
+    const lesson = typeof use?.id === 'string' && db.prepare(`SELECT l.id FROM b_lessons l
+      WHERE l.id=? AND ${visible}`).get(use.id, task.post_id, task.project_id);
+    requireThat(lesson, '经验不可用，请核对岗位、项目或撤回状态');
+    const application = safeExcerpt(use.application, 400);
+    requireThat(application && refs.has(use.ref), '需说明实际做法并引用本轮登记的交付物');
+    db.prepare(`INSERT INTO b_lesson_uses
+      (intent_id,attempt,lesson_id,project_id,seat_id,application,artifact,applied_at)
+      VALUES(?,?,?,?,?,?,?,?)`).run(id, attempt, lesson.id, task.project_id, task.seat_id, application, use.ref, now);
+  }
+}
+
+export function applications(db, id, attempt) {
+  return db.prepare(`SELECT lesson_id AS id,application,artifact AS ref,finding,evidence
+    FROM b_lesson_uses WHERE intent_id=? AND attempt=? ORDER BY lesson_id`).all(id, attempt);
+}
+
+// 只给本轮的独立复验者看项目内已申报的做法和产物引用，不带经验原文、来源项目或其他工单。
+export function reviewApplications(db, parentId, planId) {
+  return db.prepare(`SELECT u.intent_id,u.attempt,u.lesson_id AS id,u.application,u.artifact AS ref
+    FROM b_commission_jobs j JOIN b_intents i ON i.id=j.intent_id
+    JOIN b_lesson_uses u ON u.intent_id=j.intent_id AND u.seat_id=j.seat_id AND u.project_id=i.project_id
+    JOIN b_attempts a ON a.intent_id=u.intent_id AND a.attempt=u.attempt
+    WHERE j.parent_id=? AND j.plan_id=? AND j.review_round=0 AND i.state='submitted'
+      AND a.verdict IS NULL AND u.finding IS NULL ORDER BY u.intent_id,u.lesson_id`).all(parentId, planId);
+}
+
+function checkedEvidence(check) {
+  const evidence = safeExcerpt(check?.evidence, 480);
+  requireThat(evidence.length >= 4 && typeof check.id === 'string' && ['confirmed','counterexample'].includes(check.finding),
+    '核验需逐条提供结论和独立的验证证据');
+  return evidence;
+}
+
+// 由委托调度在绑定的独立复验会话交卷事务内调用。确认先暂存，等负责人接收这一轮才记成功。
+export function reviewFindings(db, job, input, now = Date.now()) {
+  const checks = input.lesson_checks;
+  if (!checks?.length) return;
+  const available = reviewApplications(db, job.parent_id, job.plan_id);
+  requireThat(Array.isArray(checks) && checks.length <= available.length, '只能复核本轮作者明确登记的经验');
+  for (const check of checks) {
+    const evidence = checkedEvidence(check);
+    const use = available.find(u => u.intent_id === check.intent_id && u.id === check.id);
+    const negative = check.finding === 'counterexample';
+    requireThat(use && (negative || input.verdict === 'done') && input.artifacts?.length,
+      '需对应本轮作者的经验采用记录及独立复验产物，未通过的复验不能登记成功');
+    const result = db.prepare(`UPDATE b_lesson_uses SET reviewer=?,checked_at=?,evidence=?,finding=?
+      WHERE intent_id=? AND attempt=? AND lesson_id=? AND finding IS NULL AND reviewer IS NULL`)
+      .run('review:' + job.intent_id, now, evidence, negative ? 'counterexample' : null, use.intent_id, use.attempt, use.id);
+    requireThat(result.changes, '这条经验已登记核验');
+    if (negative) suspendLesson(db, use.id, '独立复验发现反例', now);
+  }
+}
+
+export function settleReview(db, id, accepted) {
+  const ref = 'review:' + id;
+  if (accepted) {
+    db.prepare(`UPDATE b_lesson_uses SET finding='confirmed' WHERE reviewer=? AND finding IS NULL
+      AND EXISTS (SELECT 1 FROM b_attempts a WHERE a.intent_id=b_lesson_uses.intent_id
+        AND a.attempt=b_lesson_uses.attempt AND a.verdict='done')`).run(ref);
+  } else {
+    db.prepare(`UPDATE b_lesson_uses SET reviewer=NULL,checked_at=NULL,evidence=NULL
+      WHERE reviewer=? AND finding IS NULL`).run(ref);
+  }
+}
+
+// 调用点在验收事务内，或由认证看板对已验收轮次单独复核。
+export function checkApplications(db, id, attempt, checks, reviewer, now) {
+  const list = boundedList(checks);
+  if (!list.length) return;
+  const source = submission(db, id, attempt);
+  const row = db.prepare(`SELECT verdict FROM b_attempts WHERE intent_id=? AND attempt=?`).get(id, attempt);
+  requireThat(row?.verdict && source && reviewer, '请先完成对应轮次的验收');
+  for (const check of list) {
+    const evidence = checkedEvidence(check);
+    requireThat(!check.intent_id || check.intent_id === id, '只能核验正在验收的工单');
+    requireThat(check.finding !== 'confirmed' || row.verdict === 'done', '未通过的交付不能确认为成功复用');
+    const result = db.prepare(`UPDATE b_lesson_uses SET finding=?,evidence=?,reviewer=?,checked_at=?
+      WHERE intent_id=? AND attempt=? AND lesson_id=? AND seat_id=? AND finding IS NULL`)
+      .run(check.finding, evidence, reviewer, now, id, attempt, check.id, source.seat_id);
+    requireThat(result.changes, '本轮无此采用记录或已经核验');
+    if (check.finding === 'counterexample') suspendLesson(db, check.id, '复验发现反例', now);
+  }
+}
+
+export function decideLesson(db, { id, decision, updatedAt }, now = Date.now()) {
+  return withTransaction(db, () => {
+    const row = db.prepare('SELECT * FROM b_lessons WHERE id=?').get(id);
+    requireThat(row && row.visibility !== 'withdrawn' && updatedAt === row.updated_at, '经验已变化，请刷新');
+    const time = Math.max(now, row.updated_at + 1);
+    if (decision === 'withdraw' || decision === 'local') {
+      stopSharing(db, id, time);
+      db.prepare(`UPDATE b_lessons SET visibility=?,item_id=NULL,concern=NULL,updated_at=? WHERE id=?`)
+        .run(decision === 'withdraw' ? 'withdrawn' : 'project', time, id);
+      return { ok: true };
+    }
+    requireThat(decision === 'publish' && !row.concern && !row.item_id, '只能保存未存疑、尚未入库的经验');
+    const value = cleanLesson(row);
+    requireThat(mayShare(db, row, value), '未通过脱敏检查，不能跨项目发布');
+    const item = write(db, {
+      kind: 'lesson', title: value.title, body: [value.situation, value.method, value.validation, value.limits].join('\n'),
+      sourceType: 'inferred', scope: 'post:' + row.post_id, owner: 'lead', evidence: '岗位经验，使用前按验证方法复查',
+      sourceRef: id, supports: [], skipDedup: true, ifWrong: value.validation, precondition: value.situation,
+      exception: value.limits, steps: [value.method], now: time,
+    });
+    requireThat(item.ok, item.reason);
+    db.prepare(`UPDATE b_lessons SET visibility='post',item_id=?,updated_at=? WHERE id=?`).run(item.id, time, id);
+    return { ok: true, itemId: item.id };
+  });
+}

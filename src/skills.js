@@ -157,6 +157,8 @@ remember { kind: "lesson", title: "…", derivedFrom: [{ id: "i_a", polarity: "s
 - 负责人未就绪，先在工作根会话修复岗位、技能、预设和权限，\`org reindex\` 后复验再原参重试。待复验不能当 ready。不能借其他席位或讨论绕过。已有任务仍能绑定、交卷、验收。
 
 ## 派发与交卷
+- 长任务出现可复用的取舍、失败或修复时，用 \`intent checkpoint\` 带 id 和 note 简述现象、做法与检验。交卷可附 lesson，去掉项目细节和私人信息。已进工单的经验无需再抄一份到 remember。
+- 派单或 recall 返回的岗位经验仅供核实。实际采用时随 submit 附 lesson_uses，每条给出经验 id、实际做法 application 及本轮 artifacts 中对应的 ref。只看过的不要填。
 - 只有根 Lead 能建卡、开和归档席位、开立或重开项目、直接开单、派发、重开、标阻塞和关联 Team。\`intent open { project_id, title, criteria }\` 建单，\`intent delegate { id, seat_id }\` 派发。Team 只登记引用。
 - 多席位总单用 intent commission。只有绑定本次总单的负责人能在名单内 schedule 调度和 rework 退回。分工单只接受本次已绑定成员交卷。验收人 submit 给 verdict 和实测引用。总单由负责人确认最新复验后提交，Lead 终审。
 - 派发回执不含会话 id。成员先 \`org bind\` 传本次 seat_id、id、token，绑定失败就报告。凭据只用于本次派发。\`org unbind\` 限当前绑定会话或 Lead。销毁清理活跃绑定，bindingLive 不代表席位就绪或任务已结束。
@@ -164,6 +166,7 @@ remember { kind: "lesson", title: "…", derivedFrom: [{ id: "i_a", polarity: "s
 - \`intent list\` 可按 project_id 和 state 筛选。list、show、team_links 都受读域限制。责任席位只读和交自己的单，项目 owner 能看本项目的单。
 
 ## 验收
+- 对本轮 lessonUses 逐条核对实际做法和对应产物。确有复验证据时在 close 附 lesson_checks，填写经验 id、finding、evidence。独立复验单在 submit 附同样的记录及作者单号 intent_id。通过用 confirmed，反例用 counterexample，未验证留空。
 用 \`intent { action: "show", id }\` 对照判据、实际产物、证据及历史 attempts。未登记产物时先核实，验收不改交卷原文。
 - submitted 才能 close 为 done 或 rejected。拒收要写 note。返工由 Lead reopen 后重新派发，新会话重新绑定、交卷，保留历次记录。
 - owner 只能验收或拒收同项目其他成员的提交，不能自审。owner 综合交卷由 Lead 验收。只有 Lead 可取消 open、delegated、rejected 的单或关闭项目。

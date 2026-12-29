@@ -12,6 +12,7 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
+import { LEARNING_TABLES } from '../src/learning-schema.js';
 
 export const AUTHORITY_TABLES = Object.freeze([
   'b_items',
@@ -42,6 +43,7 @@ export const AUTHORITY_TABLES = Object.freeze([
   'b_group_rooms',
   // v29：用户级 KV 设置（人设卡与头像配置等）
   'b_mind_settings',
+  ...LEARNING_TABLES,
 ]);
 
 const HELP = `用法：

@@ -151,6 +151,7 @@ test('群聊提议不派活，只有本人点原卡才派一次，工单交付�
   assert.notEqual(activation.childId, x.child.agent.session.id);
   const prompt = activation.prompt[0].text;
   assert.match(prompt, /禁止.*send_message/);
+  assert.match(prompt, /intent checkpoint/);
   for (const s of ['仅 ui/save.js', '重复点击只保存一次', '背景资料', '请修一下保存按钮']) assert.ok(prompt.includes(s), s);
   const worker = { agent: { session: { id: activation.childId, header: { origin: 'subagent' } } } };
   const id = row.id;
@@ -158,12 +159,23 @@ test('群聊提议不派活，只有本人点原卡才派一次，工单交付�
   const leaked = await x.intent({ action: 'submit', id, result: '误附凭据 ' + row.submit_token }, worker);
   assert.equal(leaked.ok, false);
   assert.match(leaked.reason, /交卷凭据/);
-  assert.ok((await x.intent({ action: 'submit', id, result: '已通过双击测试' }, worker)).ok);
+  assert.ok((await x.intent({ action: 'checkpoint', id, note: '禁用重复触发并防止并发写入' }, worker)).ok);
+  const first = await x.intent({ action: 'submit', id, result: '已通过双击测试', lesson: {
+    title: '重复点击去重', situation: '保存按钮连续点击', method: '提交期间锁定入口',
+    validation: '模拟双击，核对仅保存一次', limits: '仅限同一窗口', general: true,
+  } }, worker);
+  assert.ok(first.ok, first.reason);
+  assert.equal(first.lesson.shared, true);
   const timeline = await x.discussion({ action: 'list' });
   const receipt = timeline.items.find(i => i.kind === 'receipt');
   assert.deepEqual([receipt.intentId, receipt.attempt, receipt.body, receipt.inReplyToSeq], [id, 1, '已通过双击测试', p.seq]);
   assert.equal(timeline.items.find(i => i.kind === 'proposal').state, 'submitted');
   assert.ok(!JSON.stringify(timeline).includes(row.submit_token));
+  assert.ok((await x.board('post', { body: '结果不对，键盘仍然能触发', silent: true, reply_to_seq: receipt.seq })).ok);
+  const disputed = await x.action({ action: 'learning_list', filter: 'disputed' });
+  assert.equal(disputed.entries[0].id, first.lesson.id);
+  assert.deepEqual(x.db.prepare('SELECT kind FROM b_learning_events ORDER BY id').all().map(r => r.kind),
+    ['checkpoint','submit','feedback']);
   assert.equal((await x.board('dismiss', card)).ok, false);
   assert.ok((await x.intent({ action: 'close', id, verdict: 'rejected', note: '补测键盘' })).ok);
   assert.ok((await x.intent({ action: 'reopen', id })).ok);

@@ -776,6 +776,7 @@ export function createRoomService({ db, bridge, deps = {} }) {
       projectId: projectIdStr, kind: 'message', body, seatId: lead ? CHANNEL_LEAD : null, authorName: lead?.displayName ?? '你',
       actorSessionId: input.session_id ? String(input.session_id) : null,
       inReplyToSeq: replyToSeq, dedupKey: clientDedup,
+      ownerFeedback: !lead && exec.boardOwner === true,
       meta: lead ? styleMetaOf(lead) : userAvatarUrl ? { avatarUrl: userAvatarUrl } : null, now: input.now ?? now(),
     });
 

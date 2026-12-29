@@ -516,6 +516,9 @@ function createRoomServer(init = {}) {
 
   server.call = async (sessionId, input) => {
     server.calls.push({ sessionId, input });
+    if (input.action === 'learning_status') {
+      return { ok: true, config: { enabled: true, sharing: true }, routes: [], next: [], runs: [], today: 0, pending: 0 };
+    }
     const p = projects[input.project_id];
     if (input.action === 'discussion_list') {
       if (server.beforeList) {
@@ -2470,6 +2473,62 @@ async function openSettings(opts = {}) {
 
 const boardActionCalls = (board, action) => board.actionCalls.filter((c) => c.input.action === action);
 const lastBoardActionCall = (board, action) => boardActionCalls(board, action).at(-1);
+
+test('无主会话也能在设置暂停自动整理，查看回顾并撤回经验，操作走认证看板', async () => {
+  const config = { enabled: true, sharing: true, provider: '', model: '' };
+  const route = { provider: 'sample', model: 'small' };
+  const entry = { id: 'fixture', title: '复查交付范围', situation: '多处投递', method: '核对其他收件箱',
+    limits: '先枚举渠道', validation: '其他收件箱保持不变', stage: 'candidate', applied: 0, verified: 0, reuseSeats: 0,
+    source_intent: 't-2', source_attempt: 1, seat_id: 'local', project_id: 'project', post_id: 'dev',
+    visibility: 'post', updated_at: 123 };
+  let withdrawn = false;
+  let samples = 0;
+  const board = await openSettings({ sessionId: null, boardAction: async (sid, input) => {
+    assert.equal(sid, null);
+    switch (input.action) {
+      case 'learning_status': return { ok: true, config: { ...config }, selected: route, preferred: route, routes: [route],
+        next: [{ ready: 1, total: 3 }], runs: [], pending: 3, today: 1 };
+      case 'learning_config': config.enabled = input.enabled; return { ok: true };
+      case 'learning_sample': samples++; return { ok: true, ...route, entries: [{ ...entry, shared: true }] };
+      case 'learning_list': return { ok: true, entries: withdrawn ? [] : [entry] };
+      case 'learning_detail': return { ok: true, lesson: entry, source: { note: '确认消息仅到达目标群' }, uses: [] };
+      case 'learning_decide': withdrawn = input.decision === 'withdraw'; return { ok: true };
+      default: throw new Error(input.action);
+    }
+  } });
+  const root = board.host;
+  assert.match(q(root, '[data-mind-learning-settings]').textContent, /待回顾 3 条/);
+  q(root, '[data-mind-learning-toggle]').click();
+  await tick(12);
+  assert.equal(config.enabled, false);
+  assert.match(q(root, '[data-mind-learning-settings]').textContent, /自动整理已暂停/);
+  q(root, '[data-mind-learning-sample]').click();
+  await tick();
+  assert.equal(samples, 0);
+  q(root, '[data-mind-learning-confirm]').click();
+  await tick(12);
+  assert.equal(samples, 1);
+  assert.match(q(root, '[data-mind-learning-preview]').textContent, /跨项目同岗位可见/);
+  assert.equal(config.enabled, false);
+  tabButton(root, '记忆').click();
+  await tick();
+  q(root, '[data-mind-lessons-open]').click();
+  await tick(12);
+  assert.doesNotMatch(root.textContent, /确认消息仅到达目标群/);
+  q(root, '[data-mind-lesson] button').click();
+  await tick(12);
+  const button = label => qa(root, '[data-mind-lesson-detail] button').find(b => b.textContent === label);
+  assert.match(root.textContent, /确认消息仅到达目标群/);
+  button('撤回经验').click();
+  await tick();
+  assert.equal(withdrawn, false);
+  button('确认').click();
+  await tick(15);
+  assert.equal(withdrawn, true);
+  assert.equal(lastBoardActionCall(board, 'learning_decide').input.updatedAt, 123);
+  assert.equal(q(root, '[data-mind-lesson]'), null);
+  board.unmount();
+});
 
 async function dispatchFileChange(board, input, file) {
   input.files = [file];

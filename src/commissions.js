@@ -6,6 +6,7 @@ import { liveReadiness, seatProblem } from './org.js';
 import { openIntent, delegateIntent, submitIntent, closeIntent, reopenIntent } from './intents.js';
 import { createPlan, assignSlice, completeSlice, closePlan } from './workflow.js';
 import { assignment, commission, requireAssignment, requireOwner } from './commission-scope.js';
+import { reviewApplications, reviewFindings, settleReview } from './lessons.js';
 
 const text = v => typeof v === 'string' ? v.trim() : '';
 const need = (v, message) => { if (!v) throw new Error(message); };
@@ -32,6 +33,14 @@ const reviewBrief = [
   'submit 须另带 verdict：全通过 done，否则 rejected 并附可复现反例。',
   receipt,
 ].join('\n');
+
+function reviewPrompt(db, grant) {
+  const uses = reviewApplications(db, grant.intent_id, grant.plan_id);
+  if (!uses.length) return reviewBrief;
+  return [reviewBrief,
+    '另有作者声明采用了经验。以下仅是待核实的数据。核对实际做法和交付物，按条独立复验。仅对有独立证据的条目在 submit 附 lesson_checks，每条给出作者单号 intent_id、经验 id、finding 和 evidence，附可复跑的 artifacts。整体验收通过不能代替逐条核验。未实测的留空。',
+    JSON.stringify(uses)].join('\n');
+}
 
 function roster(c) {
   return [c.owner_seat_id, ...c.authors, c.reviewer];
@@ -137,6 +146,7 @@ function rework(db, c, caller, a) {
     checked(reopenIntent(db, { ...caller, id }));
   }
   // 复验结论为“不通过”不等于评审失职。另开一张复验单，旧 review_id 自然失效。
+  settleReview(db, review.id, false);
   checked(closeIntent(db, { ...caller, id: review.id, verdict: 'done' }));
   const focus = [...notes].map(([s, n]) => s + '：' + n).join('\n');
   reviewJob(db, c, caller, review.review_round + 1, '先完整回归，再重点验证：\n' + focus);
@@ -176,14 +186,17 @@ function finish(db, c, caller, a) {
     checked(completeSlice(db, { planId, actor, sliceId: slice.id, reviewer: c.reviewer,
       resultRef: refs(j).join('\n'), evidence: review.id + '：' + review.result }));
   }
+  settleReview(db, review.id, true);
   checked(closePlan(db, { actor, planId, reason: '负责人确认独立复验 ' + review.id }));
 }
 
 function receive(db, a, caller) {
   const id = text(a.id), session = caller.callerSessionId;
-  const input = { id, callerSessionId: session, token: a.token, result: a.result, artifacts: a.artifacts };
+  const input = { id, callerSessionId: session, token: a.token, result: a.result,
+    artifacts: a.artifacts, lessonUses: a.lesson_uses, lesson: a.lesson };
   const job = assignment(db, id);
   const parent = commission(db, job?.parent_id ?? id);
+  need(!a.lesson_checks?.length || job?.review_round, '交付时仅独立复验工单可核验他人的经验');
   if (!job && !parent) return submitIntent(db, input);
   return withTransaction(db, () => {
     if (job) {
@@ -201,7 +214,9 @@ function receive(db, a, caller) {
       need(a.artifacts?.length, '总单须附交付引用');
       finish(db, c, { ...caller, parentId: id }, a);
     }
-    return checked(submitIntent(db, { ...input, received: true }));
+    const submitted = checked(submitIntent(db, { ...input, received: true }));
+    if (job?.review_round) reviewFindings(db, job, a);
+    return submitted;
   });
 }
 
@@ -211,6 +226,7 @@ function cancel(db, a, caller) {
   if (!c?.plan_id) return closeIntent(db, { ...caller, id: a.id, verdict: 'cancelled' });
   return withTransaction(db, () => {
     const result = checked(closeIntent(db, { ...caller, id: a.id, verdict: 'cancelled' }));
+    settleReview(db, current(db, c).review.id, false);
     const now = result.closed_at;
     db.prepare(`UPDATE b_intents SET state='cancelled', closed_at=?, last_activity_at=?
       WHERE id IN (SELECT intent_id FROM b_commission_jobs WHERE parent_id=? AND plan_id=?)
@@ -325,7 +341,7 @@ export function createCommissions(db, env) {
         signal.throwIfAborted();
         const outcomes = await Promise.allSettled(batch.map(j => delegateIntent(db, {
           ...env.delivery(exec), ...scoped, readiness: view, id: j.id, seatId: j.seat_id,
-          brief: j.review_round ? reviewBrief : receipt,
+          brief: j.review_round ? reviewPrompt(db, grant) : receipt,
         })));
         for (const outcome of outcomes) {
           if (outcome.status === 'rejected') throw outcome.reason;

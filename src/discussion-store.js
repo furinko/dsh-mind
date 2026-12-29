@@ -7,6 +7,8 @@
  * 历史 P9 行（`discussion/dispatch/receipt`）保持原语义可读：receipt 正文仍只从对应 attempt 的 `b_attempts` 投影，不存第二份。
  */
 
+import { noteReceiptReply } from './work-events.js';
+
 export const DISCUSSION_KINDS = ['discussion', 'dispatch', 'receipt', 'message', 'pass', 'event', 'proposal', 'decision'];
 
 /** 投递成功但同步回执未带子会话 id 时的过程提示：不是错误，不作为红字展示。 */
@@ -202,6 +204,9 @@ export function appendDiscussionInTx(db, input) {
     input.attempt ?? null, input.dedupKey ?? null,
     input.authorName ?? null, serializeMeta(input.meta), input.now ?? Date.now(),
   );
+  if (kind === 'message' && !input.seatId && input.ownerFeedback === true) {
+    noteReceiptReply(db, { ...input, projectId, now: input.now ?? Date.now() }, seq);
+  }
   return readDiscussionEntry(db, projectId, seq);
 }
 

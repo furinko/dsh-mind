@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { apply } from '../src/index.js';
+import { addLesson, lessonStage } from '../src/lessons.js';
 import { createTempDir } from './helpers/temp-dir.js';
 
 const request = { action: 'commission', project_id: 'p', title: '交付导出程序', criteria: '离线验证全部场景',
@@ -360,3 +361,50 @@ test('收件绑定先于失败回执，按真实交付继续，不撤回已派�
   ok(await decision);
   assert.deepEqual(h.seen.map(s => s.seat), ['owner', 'writer', 'reader', 'qa']);
 });
+
+for (const redo of [false, true]) {
+  test(`独立复验逐条核实采用，${redo ? '复验换轮后不继承旧结论' : '负责人接收后才计为成功复用'}`, async t => {
+    const h = await fixture(t);
+    const { db, act, seen } = h;
+    db.exec(`INSERT INTO b_learning_events
+      (dedup_key,project_id,post_id,seat_id,intent_id,attempt,kind,created_at,eligible_at)
+      VALUES ('source','elsewhere','writer','previous','prior',1,'submit',1,1)`);
+    const event = db.prepare("SELECT * FROM b_learning_events WHERE dedup_key='source'").get();
+    const lesson = addLesson(db, event, { title: '模块往返测试', situation: '模块往返', method: '同步核对输入输出',
+      validation: '空行也须保持', limits: '适合无损导出', general: true });
+    const stage = () => lessonStage(db, { id: lesson.id, seat_id: 'previous', source_intent: 'prior' }).stage;
+    assert.ok(lesson.shared);
+    const id = await h.start();
+    const waiting = act('owner', { action: 'schedule', id, jobs });
+    await tick();
+    assert.match(seen.find(r => r.seat === 'writer').prompt, /同步核对输入输出/);
+    const reader = await h.handIn('reader');
+    const writer = await h.bind('writer');
+    const use = { id: lesson.id, application: '逐行比较往返前后文本', ref: evidence.artifacts[0].ref };
+    const check = { id: lesson.id, intent_id: writer, finding: 'confirmed', evidence: '混合连续空行，导出导入后逐行相同' };
+    const submit = { action: 'submit', id: writer, lesson_uses: [use], ...evidence };
+    assert.equal((await act('writer', { ...submit, lesson_checks: [check] })).ok, false);
+    ok(await act('writer', submit));
+    await tick();
+    const qa = seen.find(r => r.seat === 'qa').prompt;
+    assert.match(qa, /逐行比较往返前后文本/);
+    assert.doesNotMatch(qa, /同步核对输入输出|elsewhere|previous/);
+    const review = await h.bind('qa');
+    const finding = { action: 'submit', id: review, ...evidence, verdict: 'done' };
+    assert.equal((await act('qa', { ...finding, lesson_checks: [{ ...check, intent_id: reader }] })).ok, false);
+    assert.equal((await act('qa', { ...finding, lesson_checks: [{ ...check, evidence: '' }] })).ok, false);
+    ok(await act('qa', { ...finding, lesson_checks: [check] }));
+    assert.equal(stage(), 'candidate');
+    let { review_id } = ok(await waiting);
+    if (redo) {
+      const rework = act('owner', { action: 'rework', id, review_id, jobs: [{ seat_id: 'qa', note: '补测异常路径' }] });
+      await tick();
+      await h.handIn('qa', { verdict: 'done' });
+      review_id = ok(await rework).review_id;
+    }
+    ok(await act('owner', approve(id, review_id)));
+    ok(await h.decision);
+    assert.equal(stage(), redo ? 'candidate' : 'reused');
+    assert.equal(db.prepare('SELECT reviewer FROM b_lesson_uses').get().reviewer, redo ? null : 'review:' + review);
+  });
+}

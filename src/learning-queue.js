@@ -1,0 +1,215 @@
+/**
+ * 在宿主进程内处理有新增事实的工作。领取和登记批次在一个短事务中完成；
+ * 调用模型时不持锁，写回须再次核对批次身份、租约与新增的负反馈。
+ */
+import { randomUUID } from 'node:crypto';
+import { withTransaction } from './db.js';
+import { learningConfig } from './learning-policy.js';
+import { reviewSample } from './learning-sample.js';
+import { workMaterial } from './work-events.js';
+import { addLesson } from './lessons.js';
+
+const MINUTE = 60_000;
+const DEADLINE = 90_000;
+const LEASE = 3 * MINUTE;
+const BACKOFF = 10 * MINUTE;
+const pending = 'reviewed_at IS NULL AND run_id IS NULL';
+const same = 'intent_id=? AND attempt=? AND project_id=? AND post_id=? AND seat_id=?';
+const argsOf = e => [e.intent_id, e.attempt, e.project_id, e.post_id, e.seat_id];
+const summaries = ['note', 'result', 'verdictNote', 'feedback'];
+
+export function dailyUsage(db, now) {
+  const start = new Date(now);
+  start.setHours(0, 0, 0, 0);
+  return db.prepare('SELECT count(*) AS n FROM b_learning_runs WHERE started_at>=?').get(+start).n;
+}
+
+function release(db, id, state, error, now) {
+  const changed = db.prepare(`UPDATE b_learning_runs SET status=?,error=?,finished_at=? WHERE id=? AND status='running'`)
+    .run(state, error, now, id).changes;
+  if (!changed) return;
+  const failed = state === 'failed';
+  db.prepare(`UPDATE b_learning_events SET run_id=NULL,tries=MAX(0,tries-?),
+    eligible_at=? + MIN(tries,6)*? WHERE run_id=? AND reviewed_at IS NULL`)
+    .run(+!failed, now, failed ? BACKOFF : 0, id);
+}
+
+function expire(db, now) {
+  for (const row of db.prepare("SELECT id FROM b_learning_runs WHERE status='running' AND lease_until<=?").all(now)) {
+    release(db, row.id, 'expired', '上次整理中断，工作记录已重新排队', now);
+  }
+}
+
+function nextBatch(db, now, manual) {
+  // 仅测试状态或中断信息无法推出可靠经验，等进度说明、交付或反馈到达再合批。
+  // 多次失败只隔离出错的记录，同单后续交付仍能整理。
+  const available = manual ? pending : pending + ' AND tries<3';
+  const first = db.prepare(`SELECT intent_id,attempt,project_id,post_id,seat_id
+    FROM b_learning_events WHERE ${available}
+    GROUP BY intent_id,attempt,project_id,post_id,seat_id
+    HAVING MAX(kind IN ('checkpoint','submit','feedback','rejected','done'))=1
+      AND (? OR (MAX(eligible_at)<=? AND
+        (MAX(created_at)<=? OR COUNT(*)>=12 OR MIN(created_at)<=?)))
+    ORDER BY MAX(tries) ${manual ? 'DESC' : 'ASC'},MIN(id) LIMIT 1`)
+    .get(+manual, now, now - 5 * MINUTE, now - 60 * MINUTE);
+  if (!first) return null;
+  // 交付和审核晚于执行事件。优先保留有正文的新事实，过长批次留下一组给下一轮。
+  const rows = db.prepare(`SELECT * FROM b_learning_events WHERE ${available} AND ${same}
+    ORDER BY (kind IN ('feedback','rejected')) DESC,id`)
+    .all(...argsOf(first));
+  const lastSeen = db.prepare(`SELECT MAX(id) AS n FROM b_learning_events WHERE ${same}`).get(...argsOf(first)).n;
+  const records = [], events = [];
+  let size = 2;
+  for (const row of rows) {
+    const record = ['tool_ok','tool_error','interrupted'].includes(row.kind) ? null : workMaterial(db, row);
+    if (record && summaries.some(field => record[field])) {
+      size += Buffer.byteLength(JSON.stringify(record)) + 1;
+      if (size > 14000 || records.length >= 10) break;
+      records.push(record);
+    }
+    events.push(row);
+  }
+  records.sort((a, b) => a.id - b.id);
+  const signals = events.filter(e => ['tool_ok','tool_error','interrupted'].includes(e.kind));
+  if (signals.length) records.unshift({
+    signals: signals.length, recent: signals.slice(-12).map(e => [e.kind, e.detail]),
+  });
+  return { events, records, lastSeen, meaningful: records.some(r => r.id) };
+}
+
+function claim(db, model, now, manual) {
+  return withTransaction(db, () => {
+    expire(db, now);
+    const settings = learningConfig(db);
+    if (!manual && !settings.enabled) return { skipped: '已暂停自动整理' };
+    if (db.prepare("SELECT 1 FROM b_learning_runs WHERE status='running'").get()) return { skipped: '已有一批正在整理' };
+    const batch = nextBatch(db, now, manual);
+    if (!batch) return { skipped: '暂无可以整理的新摘要' };
+    if (!batch.meaningful) {
+      const mark = db.prepare("UPDATE b_learning_events SET reviewed_at=?,outcome='no_material' WHERE id=?");
+      for (const row of batch.events) mark.run(now, row.id);
+      return { progressed: true, skipped: '只有状态信号或材料涉及隐私，未调用模型' };
+    }
+    const { provider, model: name } = settings.model ? settings : model.preferred?.() ?? {};
+    if (!model.routes().some(r => r.provider === provider && r.model === name)) {
+      return { skipped: '请选择可用的 DSH 模型，待整理记录已保留' };
+    }
+    const id = randomUUID();
+    db.prepare(`INSERT INTO b_learning_runs(id,started_at,lease_until,status,model,event_count)
+      VALUES(?,?,?,'running',?,?)`).run(id, now, now + LEASE, provider + '/' + name, batch.events.length);
+    const lock = db.prepare(`UPDATE b_learning_events SET run_id=?,tries=tries+1 WHERE id=? AND ${pending}`);
+    for (const event of batch.events) {
+      if (!lock.run(id, event.id).changes) throw new Error('claim');
+    }
+    return { ...batch, id, provider, model: name };
+  });
+}
+
+function finish(db, batch, result, now) {
+  return withTransaction(db, () => {
+    const live = db.prepare(`SELECT 1 FROM b_learning_runs WHERE id=? AND status='running' AND lease_until>?`)
+      .get(batch.id, now);
+    if (!live) throw new Error('expired');
+    if (!Array.isArray(result?.lessons) || result.lessons.length > 2) throw new Error('format');
+    let count = 0;
+    const stale = db.prepare(`SELECT 1 FROM b_learning_events WHERE ${same}
+      AND id>? AND kind IN ('rejected','feedback')`).get(...argsOf(batch.events[0]), batch.lastSeen);
+    if (stale) throw new Error('changed');
+    for (const lesson of result.lessons) {
+      const source = batch.events.find(r => r.id === lesson?.event);
+      const record = batch.records.find(r => r.id === lesson?.event);
+      const basis = lesson?.basis;
+      if (!source || !record || typeof basis !== 'string' || basis.trim().length < 4 || basis.length > 48 ||
+          !summaries.some(field => record[field]?.includes(basis))) throw new Error('evidence');
+      if (addLesson(db, source, lesson, now).created) count++;
+    }
+    const changed = db.prepare(`UPDATE b_learning_events SET reviewed_at=?,outcome=?
+      WHERE run_id=? AND reviewed_at IS NULL`)
+      .run(now, count ? 'learned' : 'reviewed', batch.id).changes;
+    if (changed !== batch.events.length) throw new Error('expired');
+    db.prepare("UPDATE b_learning_runs SET status='done',finished_at=?,lesson_count=? WHERE id=?").run(now, count, batch.id);
+    return { ok: true, reviewed: changed, added: count };
+  });
+}
+
+const errors = {
+  route: '模型不可用，请检查 DSH 配置', oversize: '输入超过整理上限', format: '模型未返回合规的候选',
+  incomplete: '模型回复未完整结束', evidence: '来源或原文依据无法核对', changed: '出现新的反馈，等待合并回顾',
+  expired: '批次超时，记录已保留',
+};
+
+export function createLearningQueue(db, model, { now = Date.now, signal, log = () => {} } = {}) {
+  let active, timer, controller;
+  let stopped = false;
+  function sample() {
+    if (active || stopped || signal?.aborted || db.prepare("SELECT 1 FROM b_learning_runs WHERE status='running' AND lease_until>?").get(now())) {
+      return Promise.resolve({ ok: false, reason: '正在整理或宿主正在关闭，请稍后试跑' });
+    }
+    const config = learningConfig(db);
+    const route = config.model ? config : model.preferred?.();
+    if (!route || !model.routes().some(r => r.provider === route.provider && r.model === route.model)) {
+      return Promise.resolve({ ok: false, reason: '请先选择可用的整理模型' });
+    }
+    controller = new AbortController();
+    const abort = signal ? AbortSignal.any([controller.signal, signal]) : controller.signal;
+    active = reviewSample({ ...route, sharing: config.sharing }, memory =>
+      createLearningQueue(memory, model, { signal: abort }).run(true))
+      .finally(() => { active = null; controller = null; });
+    return active;
+  }
+  function run(manual = false) {
+    if (stopped || signal?.aborted || active) return Promise.resolve({ ok: false, reason: '回顾已在运行或宿主正在关闭' });
+    const batch = claim(db, model, now(), manual);
+    if (!batch.id) return Promise.resolve({ ok: false, reason: batch.skipped, progressed: batch.progressed });
+    controller = new AbortController();
+    const deadline = AbortSignal.timeout(DEADLINE);
+    const abort = AbortSignal.any([controller.signal, deadline, ...(signal ? [signal] : [])]);
+    active = (async () => {
+      try {
+        const request = model.review({ provider: batch.provider, model: batch.model, records: batch.records, signal: abort });
+        const result = await Promise.race([request, new Promise((_, reject) => {
+          abort.addEventListener('abort', () => reject(new Error('abort')), { once: true });
+          abort.throwIfAborted();
+        })]);
+        abort.throwIfAborted();
+        return finish(db, batch, result, now());
+      } catch (error) {
+        const cancelled = abort.aborted && !deadline.aborted;
+        const reason = cancelled ? '整理暂停，工作记录已保留' : deadline.aborted ? '模型调用超时'
+          : Object.hasOwn(errors, error?.message) ? errors[error.message] : '整理失败，原始记录已保留';
+        const interrupted = cancelled || error?.message === 'changed';
+        withTransaction(db, () => release(db, batch.id, interrupted ? 'cancelled' : 'failed', reason, now()));
+        return { ok: false, reason };
+      }
+    })().finally(() => { active = null; controller = null; });
+    return active;
+  }
+  function tick() {
+    if (stopped || active || signal?.aborted) return;
+    try {
+      if (!learningConfig(db).enabled) return;
+      run().then(result => {
+        // 有工作就串行继续，给暂停、关停和其他宿主事件留出处理机会。
+        if (!stopped && (result.ok || result.progressed)) setImmediate(tick).unref?.();
+      }).catch(() => log('后台回顾失败，待办已保留'));
+    } catch { log('后台回顾未能启动'); }
+  }
+  function stop() {
+    stopped = true;
+    clearInterval(timer);
+    controller?.abort();
+    return active;
+  }
+  return {
+    start() {
+      if (stopped || timer || signal?.aborted) return;
+      withTransaction(db, () => expire(db, now()));
+      timer = setInterval(tick, MINUTE);
+      timer.unref?.();
+    },
+    run, sample, stop,
+    pause: () => controller?.abort(),
+    routes: model.routes,
+    preferred: () => model.preferred?.() ?? null,
+  };
+}
