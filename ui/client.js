@@ -1228,6 +1228,21 @@ window.__ModuleLoader__.load({
     }
 
     const ROOM_PROJECT_STATE = { active: '进行中', done: '已完结', cancelled: '已取消' };
+    // 只记本窗口的项目标识。存储不可用时仍支持在心智空间的不同页签间往返。
+    const ROOM_PROJECT_KEY = 'dsh-mind:discussion:project';
+    let lastRoomProject = '';
+    function initialRoomProject(ordered) {
+      let preferred = lastRoomProject;
+      try { preferred ||= globalThis.sessionStorage?.getItem(ROOM_PROJECT_KEY); } catch { /* 仅用窗口内存 */ }
+      return ordered.find(p => p.projectId === preferred)?.projectId ?? ordered[0]?.projectId ?? '';
+    }
+
+    function rememberRoomProject(id) {
+      if (!id || lastRoomProject === id) return;
+      lastRoomProject = id;
+      try { globalThis.sessionStorage?.setItem(ROOM_PROJECT_KEY, id); } catch { /* 仅用窗口内存 */ }
+    }
+
     const QUOTE_BTN_STYLE = {
       background: 'transparent', border: 'none', padding: '1px 2px',
       fontSize: 11, color: T.text3, cursor: 'pointer', fontFamily: T.font,
@@ -1238,19 +1253,34 @@ window.__ModuleLoader__.load({
       const translate = typeof t === 'function' ? t : fallback;
       const projects = data?.now?.projects ?? [];
       const orderedProjects = activeFirst(projects);
-      const [projectId, setProjectId] = React.useState(() => orderedProjects[0]?.projectId ?? '');
+      const [projectId, setProjectId] = React.useState(() => initialRoomProject(orderedProjects));
       const [view, setView] = React.useState(null);
       const [loading, setLoading] = React.useState(false);
       const [error, setError] = React.useState(null);
       const [hint, setHint] = React.useState(null);
-      const [draft, setDraft] = React.useState('');
-      const [clientId, setClientId] = React.useState(newClientId);
+      // 草稿只在当前群聊页内存中保留。正文、引用和点名共同决定一次发送的目标。
+      const [drafts, setDrafts] = React.useState(() => new Map());
+      const draftKey = JSON.stringify([projectId, sessionId]);
+      const currentDraft = drafts.get(draftKey);
+      const { draft = '', quoteDraft = null, checkedSeatIds = [] } = currentDraft ?? {};
+      function editDraft(field, value) {
+        const clientId = newClientId();
+        setDrafts(prev => {
+          const entry = prev.get(draftKey);
+          const next = { ...entry, clientId, [field]: typeof value === 'function' ? value(entry?.[field] ?? []) : value };
+          const copy = new Map(prev);
+          if (next.draft || next.quoteDraft || next.checkedSeatIds?.length) copy.set(draftKey, next);
+          else copy.delete(draftKey);
+          return copy;
+        });
+      }
+      const setDraft = text => editDraft('draft', text);
+      const setQuoteDraft = quote => editDraft('quoteDraft', quote);
+      const setCheckedSeatIds = update => editDraft('checkedSeatIds', update);
       const [sending, setSending] = React.useState(false);
       const [askSeq, setAskSeq] = React.useState(null);
       const [deciding, setDeciding] = React.useState(null);
       const [busyAction, setBusyAction] = React.useState(false);
-      const [quoteDraft, setQuoteDraft] = React.useState(null);
-      const [checkedSeatIds, setCheckedSeatIds] = React.useState([]);
       const [mention, setMention] = React.useState(null);
       const [mentionIndex, setMentionIndex] = React.useState(0);
       const [openMemberId, setOpenMemberId] = React.useState(null);
@@ -1281,7 +1311,7 @@ window.__ModuleLoader__.load({
 
       React.useEffect(() => {
         if (projects.length === 0) { if (projectId) setProjectId(''); return; }
-        if (!projects.some((p) => p.projectId === projectId)) setProjectId(orderedProjects[0]?.projectId ?? '');
+        if (!projects.some((p) => p.projectId === projectId)) setProjectId(initialRoomProject(orderedProjects));
       }, [projects, projectId]);
 
       const callBoard = React.useCallback(async (payload) => {
@@ -1321,6 +1351,14 @@ window.__ModuleLoader__.load({
             setError(String(result?.reason || '读取群聊失败'));
             return;
           }
+          if (result.projectId !== ctxPid) {
+            viewJsonRef.current = '';
+            viewRefLastSeq.current = 0;
+            setView(null);
+            setError('返回的项目与当前群聊不符，请刷新重试');
+            return;
+          }
+          rememberRoomProject(ctxPid);
           const items = Array.isArray(result.items) ? result.items
             : Array.isArray(result.entries) ? result.entries : [];
           const normalized = {
@@ -1364,8 +1402,6 @@ window.__ModuleLoader__.load({
         setHighlightSeq(null);
         setOpenMemberId(null);
         setMention(null);
-        setQuoteDraft(null);
-        setCheckedSeatIds([]);
         setMaxHopsInput(null);
         void load();
         return () => { generation.current += 1; };
@@ -1438,7 +1474,8 @@ window.__ModuleLoader__.load({
       // 项目完结不等于禁言：readOnly 只由服务端显式 readOnly=true 决定；完结项目给提示但仍可聊天。
       const readOnly = Boolean(view?.readOnly);
       const projectEnded = Boolean(view?.projectEnded) || projectState !== 'active';
-      const canWrite = Boolean(sessionId && projectId) && !readOnly;
+      const canWrite = Boolean(sessionId && projectId) && !readOnly
+        && view?.sessionId === sessionId && view?.projectId === projectId;
       const nameOfSeat = (sid) => participants.find((m) => m.seatId === sid)?.displayName || sid;
       const openMember = members.find((m) => m.seatId === openMemberId) ?? null;
       const mentionCandidates = mention
@@ -1464,20 +1501,23 @@ window.__ModuleLoader__.load({
           project_id: ctxPid,
           session_id: ctxSid,
           body,
-          client_id: clientId,
+          client_id: currentDraft.clientId,
           reply_to_seq: quoteDraft?.seq ?? null,
           ...(checkedSeatIds.length > 0 ? { seat_ids: [...checkedSeatIds] } : {}),
           ...(silent ? { silent: true } : {}),
         };
         const result = await callBoard(payload);
         setSending(false);
+        // 发送途中可能已经换群或继续输入，迟到的成功回复只能清原稿。
+        if (result.ok) setDrafts(prev => {
+          if (prev.get(draftKey) !== currentDraft) return prev;
+          const copy = new Map(prev);
+          copy.delete(draftKey);
+          return copy;
+        });
         if (currentCtx.current.projectId !== ctxPid || currentCtx.current.sessionId !== ctxSid) return;
         if (!result.ok) { setError(String(result.reason || '发送失败')); return; }
-        setDraft('');
         setMention(null);
-        setQuoteDraft(null);
-        setCheckedSeatIds([]);
-        setClientId(newClientId());
         stickBottom.current = true;
         forceStickRef.current = true;
         await load({ quiet: true });

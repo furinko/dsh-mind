@@ -790,6 +790,7 @@ function mountBoard(opts = {}) {
   const fetchLog = [];
   runInNewContext(CLIENT, {
     window, document, AbortController, queueMicrotask, console, crypto: globalThis.crypto,
+    sessionStorage: opts.sessionStorage,
     navigator: opts.navigator,
     ResizeObserver: opts.resizeObserver ?? undefined,
     setInterval: timers.setInterval, clearInterval: timers.clearInterval,
@@ -1452,6 +1453,129 @@ test('「停止」调 discussion_stop 并刷新；「再请 TA 说说」调 disc
   assert.equal(stops[0].input.session_id, 's1');
   assert.ok(board.actionCalls.filter((c) => c.input.action === 'discussion_list').length > listsBefore, '停止后重新 load');
   assert.match(board.host.textContent, /已停止本轮讨论/);
+  board.unmount();
+});
+
+test('群聊只在同一窗口恢复上次项目，验证项目仍存在，不保存草稿和引用', async () => {
+  const cache = new Map();
+  const sessionStorage = { getItem: key => cache.get(key) ?? null, setItem: (key, value) => cache.set(key, value) };
+  const first = await openDiscussion({ sessionStorage, room: { otherItems: [userItem(1, '不要保存的引用')] } });
+  await selectOption(first, q(first.host, '[data-mind-discussion-project]'), 'other');
+  q(first.host, '[data-mind-quote="1"]').click();
+  await setValue(first, q(first.host, '[data-mind-discussion-input]'), '不要保存的草稿');
+  assert.deepEqual([...cache.values()], ['other']);
+  first.unmount();
+  const sameWindow = await openDiscussion({ sessionStorage });
+  assert.equal(q(sameWindow.host, '[data-mind-discussion-project]').value, 'other');
+  assert.equal(q(sameWindow.host, '[data-mind-discussion-input]').value, '');
+  assert.equal(q(sameWindow.host, '[data-mind-quote-draft]'), null);
+  assert.deepEqual(sameWindow.actionCalls.filter(c => c.input.action === 'discussion_list').map(c => c.input.project_id), ['other']);
+  sameWindow.unmount();
+  const newWindow = await openDiscussion();
+  assert.equal(q(newWindow.host, '[data-mind-discussion-project]').value, 'repos');
+  newWindow.unmount();
+  const removed = await openDiscussion({ sessionStorage, snapshotProjects: [{ projectId: 'closed', state: 'done' }] });
+  assert.equal(q(removed.host, '[data-mind-discussion-project]').value, 'closed');
+  assert.ok(removed.actionCalls.every(c => c.input.project_id !== 'other'), '不请求已从快照消失的房间');
+  removed.unmount();
+});
+
+test('窗口存储被禁用时，往返心智空间页签仍能回到自己选的项目', async () => {
+  const denied = () => { throw new Error('storage denied'); };
+  const board = await openDiscussion({ sessionStorage: { getItem: denied, setItem: denied } });
+  await selectOption(board, q(board.host, '[data-mind-discussion-project]'), 'other');
+  tabButton(board.host, '近况').click();
+  await tick();
+  tabButton(board.host, '群聊').click();
+  await tick();
+  assert.equal(q(board.host, '[data-mind-discussion-project]').value, 'other');
+  board.unmount();
+});
+
+test('群聊列表返回不同项目时拒绝显示和发送，恢复后一并保留本群草稿', async () => {
+  const board = await openDiscussion();
+  const input = () => q(board.host, '[data-mind-discussion-input]');
+  await setValue(board, input(), '只给当前群');
+  board.roomServer.beforeList = async () => ({ ok: true, projectId: 'other', items: [userItem(1, '另一群的话')] });
+  board.timers.fireInterval(3000);
+  await tick();
+  assert.match(alertText(board.host), /项目与当前群聊不符/);
+  assert.doesNotMatch(board.host.textContent, /另一群的话/);
+  assert.equal(q(board.host, '[data-mind-discussion-send]').disabled, true);
+  assert.equal(q(board.host, '[data-mind-silent-send]').disabled, true);
+  await pressKey(board, input(), 'Enter');
+  assert.equal(board.actionCalls.filter(c => c.input.action === 'discussion_post').length, 0);
+  board.roomServer.beforeList = null;
+  board.timers.fireInterval(3000);
+  await tick();
+  assert.equal(input().value, '只给当前群');
+  assert.equal(q(board.host, '[data-mind-discussion-send]').disabled, false);
+  board.unmount();
+});
+
+test('切群和切窗口隔离未发送的文字、点名和引用，回原群才恢复', async () => {
+  const board = await openDiscussion({ room: { items: [userItem(1, '甲群原话')], otherItems: [userItem(1, '乙群原话')] } });
+  const change = id => selectOption(board, q(board.host, '[data-mind-discussion-project]'), id);
+  const input = () => q(board.host, '[data-mind-discussion-input]');
+  const posts = () => board.actionCalls.filter(c => c.input.action === 'discussion_post');
+  const seat = board.roomServer.projects.repos.members.find(m => m.ready !== false).seatId;
+  const chip = () => q(board.host, '[data-mind-at-chip="' + seat + '"]');
+  q(board.host, '[data-mind-quote="1"]').click();
+  chip().click();
+  await tick();
+  await setValue(board, input(), '仅给甲群');
+  await change('other');
+  assert.equal(input().value, '');
+  assert.equal(q(board.host, '[data-mind-quote-draft]'), null);
+  assert.equal(chip().getAttribute('aria-pressed'), 'false');
+  await pressKey(board, input(), 'Enter');
+  assert.equal(posts().length, 0);
+  await setValue(board, input(), '仅给乙群');
+  await board.swapSession('s2');
+  assert.equal(input().value, '');
+  await board.swapSession('s1');
+  assert.equal(input().value, '仅给乙群');
+  await change('repos');
+  assert.equal(input().value, '仅给甲群');
+  assert.match(q(board.host, '[data-mind-quote-draft]').textContent, /甲群原话/);
+  assert.equal(chip().getAttribute('aria-pressed'), 'true');
+  await pressKey(board, input(), 'Enter');
+  assert.equal(posts().length, 1);
+  assert.equal(posts()[0].input.project_id, 'repos');
+  assert.equal(posts()[0].input.reply_to_seq, 1);
+  assert.deepEqual([...posts()[0].input.seat_ids], [seat]);
+  await change('other');
+  assert.equal(input().value, '仅给乙群');
+  await change('repos');
+  assert.equal(input().value, '');
+  board.unmount();
+});
+
+test('迟到的发送结果只清理已成功发送的那份草稿，重试保留原请求标识', async () => {
+  const board = await openDiscussion();
+  const input = () => q(board.host, '[data-mind-discussion-input]');
+  const change = id => selectOption(board, q(board.host, '[data-mind-discussion-project]'), id);
+  const posts = () => board.actionCalls.filter(c => c.input.action === 'discussion_post');
+  board.roomServer.onPost = async () => ({ ok: false, reason: '暂时未送达' });
+  await setValue(board, input(), '第一份');
+  await pressKey(board, input(), 'Enter');
+  let release;
+  board.roomServer.onPost = () => new Promise(resolve => { release = resolve; });
+  await pressKey(board, input(), 'Enter');
+  assert.equal(posts()[0].input.client_id, posts()[1].input.client_id);
+  await change('other');
+  await setValue(board, input(), '另一群的草稿');
+  release({ ok: true });
+  await tick();
+  assert.equal(input().value, '另一群的草稿');
+  await change('repos');
+  assert.equal(input().value, '', '成功后回到原群不显示已发送内容');
+  await setValue(board, input(), '第二份');
+  await pressKey(board, input(), 'Enter');
+  await setValue(board, input(), '编辑中的新草稿');
+  release({ ok: true });
+  await tick();
+  assert.equal(input().value, '编辑中的新草稿');
   board.unmount();
 });
 

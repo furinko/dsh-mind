@@ -17,6 +17,12 @@ Updated: 2026-12-28
 4. **权限与身份恒定，模型与化身可变**：`seat_id`、岗位卡规则、权限边界稳定；席位持久群会话 id 存在 `b_group_members.session_id`（**绝不放 `b_seats.session_id`**，后者会被 `agent/disposed` 清掉）。人设是当前模型的「化身皮相」，不能覆盖岗位职责、权限和证据要求。
 5. **电子洁癖与单一实现**：所有讨论入口（GUI 认证 HTTP、`discussion` agent 工具、`/mind-discussion` 兼容命令）统一走 `src/discussions.js` 门面 → 同一个 `env.roomService`（`src/room.js`）。旧 P9 的 `dispatchReplyToSeat`/`replyMany` 已删除，不留两套派单实现；数据库 `b_project_discussion` 只追加新消息行、不 UPDATE 改写历史。
 
+### 选群与未发送的消息
+
+群聊页在当前窗口的 `sessionStorage` 里只保存上次成功打开的项目标识。项目不在最新列表时，按原来的进行中项目优先规则选择。窗口存储不可用时，只在当前客户端实例里记住选择。
+
+群聊页按项目和当前根会话分别暂存正文、引用和点名。切走再切回可以继续编辑，关闭群聊页后释放草稿。只有加载到对应项目和窗口的视图后才能发送。迟到的成功响应只清除当时提交的那份草稿。
+
 ### Lead、群成员与工单如何接续
 
 1. 用户在成员栏点 Lead，或输入 `@Lead`、`@Astra` 或当前 Lead 昵称。Lead 的群内身份保存在项目下，沿用选中根窗口的模型和人设。它不占用执行席位，默认接话、全员回应和成员互相点名都不会自动把它叫来。
