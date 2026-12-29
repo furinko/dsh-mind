@@ -191,6 +191,148 @@ test('群聊提议不派活，只有本人点原卡才派一次，工单交付�
   assert.deepEqual(receipts.map(e => [e.attempt, e.state, e.body]), [[1, 'rejected', '已通过双击测试'], [2, 'submitted', '已补测键盘']]);
 });
 
+async function delivered(t) {
+  const x = await channel(t, 'owner');
+  const p = await x.propose({ seat_id: 'owner' });
+  const proposal = { seq: p.seq, proposal_id: p.proposalId, work_directory: x.dir };
+  const { id } = await x.board('confirm', proposal);
+  const task = () => x.db.prepare('SELECT * FROM b_intents WHERE id=?').get(id);
+  const { submit_token: token, child_session_id: sid } = task();
+  const worker = { agent: { session: { id: sid, header: { origin: 'subagent' } } } };
+  assert.ok((await x.org({ action: 'bind', id, token, seat_id: 'owner' }, worker)).ok);
+  const submit = await x.intent({ action: 'submit', id, result: '双击通过', artifacts: [{ ref: 'report.log', note: '本轮验证' }] }, worker);
+  assert.ok(submit.ok, submit.reason);
+  const receipts = async () => (await x.board('list')).items.filter(e => e.kind === 'receipt');
+  const [first] = await receipts();
+  const card = { seq: first.seq, proposal_id: p.proposalId, attempt: 1, intent_id: id };
+  const reject = { ...card, verdict: 'rejected', note: '补充键盘触发的验证证据' };
+  const rework = { ...card, work_directory: x.dir, expected_state: 'rejected' };
+  return { ...x, id, task, token, worker, proposal, receipts, card, reject, rework };
+}
+
+test('本人从原群打回后显式返工，复用工单与席位，逐轮留证，旧会话和旧卡片不能越轮交付或验收', async t => {
+  const x = await delivered(t);
+  const { id, task, worker, receipts, card, reject, rework } = x;
+  const [first] = await receipts();
+  assert.equal(first.stage, 'submitted');
+  assert.equal(first.criteria, '重复点击只保存一次');
+  assert.deepEqual(first.refs, ['report.log']);
+  assert.equal((await x.board('rework', rework)).ok, false);
+  for (const bad of [{ project_id: 'elsewhere' }, { session_id: 'missing' }, { proposal_id: 'different' },
+    { seq: x.proposal.seq }, { intent_id: 'unrelated' }, { attempt: 2 }, { attempt: '1' }, { note: '   ' },
+    { note: '字'.repeat(501) }, { note: x.token }, { verdict: 'done', note: {} }, { verdict: 'cancelled' }]) {
+    assert.equal((await x.board('review', { ...reject, ...bad })).ok, false, Object.keys(bad)[0]);
+  }
+  assert.equal((await x.command({ action: 'discussion_review', project_id: 'fixture', session_id: 'root', boardOwner: true, ...reject })).ok, false);
+  assert.equal((await x.discussion({ action: 'review', ...reject })).ok, false);
+  assert.equal(task().state, 'submitted');
+  const decisions = await Promise.all([x.board('review', reject), x.board('review', { ...card, verdict: 'done' })]);
+  assert.deepEqual(decisions.map(v => v.ok), [true, false]);
+  assert.equal(task().state, 'rejected');
+  assert.equal(x.subagentCalls.starts.length, 2);
+  const list = await x.discussion({ action: 'list', boardOwner: true });
+  assert.equal(list.items.find(e => e.seq === card.seq).state, 'rejected');
+  for (const secret of [reject.note, 'report.log', x.token]) assert.ok(!JSON.stringify(list).includes(secret));
+  assert.equal((await receipts())[0].reviewNote, reject.note);
+  assert.equal((await x.command({ action: 'discussion_rework', project_id: 'fixture', session_id: 'root', ...rework })).ok, false);
+  const forged = { ...rework, seat_id: 'peer', note: '换人改做其他任务', model: 'other' };
+  const launched = await Promise.all([x.board('rework', forged), x.board('rework', forged)]);
+  assert.equal(launched.filter(v => v.ok).length, 1);
+  assert.equal(launched.find(v => v.ok).id, id);
+  const activation = x.subagentCalls.starts.at(-1);
+  assert.deepEqual([x.count(), x.calls.length, x.subagentCalls.starts.length, task().seat_id, activation.delivery],
+    [1, 0, 3, 'owner', 'caller']);
+  assert.notEqual(activation.childId, worker.agent.session.id);
+  assert.notEqual(task().submit_token, x.token);
+  assert.equal((await receipts())[0].stage, 'delegated');
+  const prompt = activation.prompt[0].text;
+  for (const s of [reject.note, 'report.log', '只读核对', '请修一下保存按钮', '仅 ui/save.js', '禁止用 send_message']) assert.ok(prompt.includes(s), s);
+  for (const s of [forged.note, '本轮验证', x.token]) assert.ok(!prompt.includes(s));
+  assert.equal((await x.intent({ action: 'submit', id, token: x.token, result: '迟到旧卷' }, worker)).ok, false);
+  // 甚至项目负责人有其他活跃绑定也不能在这一轮代交。
+  bindSeat(x.db, { seat_id: 'owner', sessionId: worker.agent.session.id });
+  assert.equal((await x.intent({ action: 'submit', id, result: '旧负责人代交' }, worker)).ok, false);
+  const next = { agent: { session: { id: activation.childId, header: { origin: 'subagent' } } } };
+  assert.ok((await x.org({ action: 'bind', id, token: task().submit_token, seat_id: 'owner' }, next)).ok);
+  assert.equal((await x.intent({ action: 'submit', id, result: '完成', artifacts: [{ ref: task().submit_token }] }, next)).ok, false);
+  assert.ok((await x.intent({ action: 'submit', id, result: '回车、双击均通过' }, next)).ok);
+  const [old, current] = await receipts();
+  assert.equal(old.stage, undefined);
+  assert.equal(current.stage, 'submitted');
+  assert.equal(current.previousNote, reject.note);
+  assert.ok(!JSON.stringify(await x.discussion({ action: 'list' })).includes(reject.note));
+  assert.equal(current.inReplyToSeq, x.proposal.seq);
+  assert.equal((await x.board('review', { ...card, verdict: 'done' })).ok, false);
+  assert.equal((await x.board('review', { ...card, seq: current.seq, verdict: 'done' })).ok, false);
+  assert.equal((await x.board('rework', rework)).ok, false);
+  const accept = { ...card, seq: current.seq, attempt: 2, verdict: 'done', note: '键盘验证通过' };
+  assert.ok((await x.board('review', accept)).ok);
+  assert.equal((await x.board('review', accept)).ok, false);
+  assert.equal(task().state, 'done');
+  assert.deepEqual((await receipts()).map(e => [e.attempt, e.state, e.reviewNote, e.stage]),
+    [[1, 'rejected', reject.note, undefined], [2, 'done', accept.note, undefined]]);
+  assert.deepEqual(x.db.prepare('SELECT decided_by_role,decided_by_session_id FROM b_attempts ORDER BY attempt').all()
+    .map(a => [a.decided_by_role, a.decided_by_session_id]), [['lead','root'], ['lead','root']]);
+});
+
+test('返工前核对原执行者、工作目录和上一轮活性，派发故障只能从打回回执重试', async t => {
+  const x = await delivered(t);
+  const { rework, task } = x;
+  assert.ok((await x.board('review', x.reject)).ok);
+  const agents = x.services.agents;
+  const get = agents.get;
+  agents.get = id => id === x.worker.agent.session.id ? { status: 'running' } : get(id);
+  assert.match((await x.board('rework', rework)).reason, /上轮/);
+  agents.get = get;
+  assert.ok((await x.board('member', { seat_id: 'owner', patch: { enabled: false } })).ok);
+  assert.equal((await x.board('rework', rework)).ok, false);
+  assert.ok((await x.board('member', { seat_id: 'owner', patch: { enabled: true } })).ok);
+  const snapshot = x.skills.snapshot;
+  x.skills.snapshot = async view => {
+    const result = await snapshot(view);
+    x.services.workingDirectory.get = () => 'changed';
+    return result;
+  };
+  assert.match((await x.board('rework', rework)).reason, /工作目录/);
+  x.services.workingDirectory.get = () => x.dir;
+  x.skills.snapshot = snapshot;
+  assert.equal(task().state, 'rejected');
+  const check = x.services.tools.checkGuards;
+  x.services.tools.checkGuards = call => call.name === 'subagent' ? { reason: '拒派' } : undefined;
+  assert.equal((await x.board('rework', rework)).ok, false);
+  assert.equal(task().state, 'open');
+  x.services.tools.checkGuards = check;
+  assert.equal((await x.receipts())[0].stage, 'open');
+  assert.equal((await x.board('confirm', { ...x.proposal, retry_id: x.id })).ok, false);
+  assert.equal((await x.board('rework', rework)).ok, false);
+  assert.ok((await x.board('rework', { ...rework, expected_state: 'open' })).ok);
+  assert.deepEqual([x.count(), x.subagentCalls.starts.length, task().state], [1, 3, 'delegated']);
+});
+
+test('返工会话结束未交卷时，卡片提示核对而不把诊断或临时回复发送到群里', async t => {
+  const x = await delivered(t);
+  assert.ok((await x.board('review', x.reject)).ok);
+  x.services.subagents.startActivation = spec => ({ childId: spec.childId, result: Promise.resolve('临时回复') });
+  assert.ok((await x.board('rework', x.rework)).ok);
+  const reason = x.task().last_error;
+  assert.match(reason, /未收到正式交付/);
+  const items = (await x.board('list')).items.filter(e => e.intentId === x.id);
+  assert.deepEqual(items.map(e => [e.kind, e.deliveryProblem]), [['proposal', true], ['receipt', true]]);
+  const visible = JSON.stringify([items, await x.discussion({ action: 'list' })]);
+  assert.ok(!visible.includes(reason) && !visible.includes('临时回复'));
+  assert.equal((await x.board('rework', x.rework)).ok, false);
+});
+
+test('待验收、待返工的最新交付和原提议跨过群聊最近 200 条仍能操作，结单后自然退出', async t => {
+  const x = await delivered(t);
+  x.db.exec(`WITH RECURSIVE n(i) AS (VALUES(20) UNION ALL SELECT i+1 FROM n WHERE i<230)
+    INSERT INTO b_project_discussion(project_id,seq,kind,body,created_at) SELECT 'fixture',i,'message','后续交流',i FROM n`);
+  assert.equal((await x.receipts())[0].stage, 'submitted');
+  assert.ok((await x.board('review', x.reject)).ok);
+  assert.equal((await x.receipts())[0].stage, 'rejected');
+  assert.ok((await x.intent({ action: 'close', id: x.id, verdict: 'cancelled' })).ok);
+  assert.deepEqual(await x.receipts(), []);
+});
 test('群聊执行者首包前阻断私信，交付只回原群，普通代理的消息与完成通知仍投递', async t => {
   const x = await channel(t, '__mind_lead__');
   const p = await x.propose();

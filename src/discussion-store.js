@@ -70,6 +70,11 @@ const ENTRY_SELECT = `
          d.in_reply_to_seq, d.attempt AS timeline_attempt, d.dedup_key, d.created_at,
          d.author_name, d.meta,
          i.state AS intent_state, i.last_error AS intent_last_error,
+         CASE WHEN d.kind='proposal' AND i.project_id=d.project_id AND choice.attempt=0
+              AND choice.in_reply_to_seq=d.seq AND choice.seat_id=d.seat_id THEN i.seat_id END AS work_seat,
+         CASE WHEN d.kind='proposal' AND i.id IS NOT NULL THEN
+           (SELECT MAX(t.attempt) FROM b_attempts t WHERE t.intent_id=i.id) END AS latest_attempt,
+         a.artifacts AS attempt_artifacts, prior.note AS previous_note,
          a.result AS attempt_result, a.submitted_at AS attempt_submitted_at,
          a.verdict AS attempt_verdict, a.note AS attempt_note
     FROM b_project_discussion d
@@ -77,6 +82,8 @@ const ENTRY_SELECT = `
       AND choice.project_id=d.project_id AND choice.dedup_key=CAST(d.seq AS TEXT)
     LEFT JOIN b_intents i ON i.id = COALESCE(d.intent_id, choice.intent_id)
     LEFT JOIN b_attempts a ON a.intent_id = d.intent_id AND a.attempt = d.attempt
+    LEFT JOIN b_attempts prior ON d.kind='receipt' AND prior.intent_id=a.intent_id
+      AND prior.attempt=a.attempt-1 AND prior.verdict='rejected'
 `;
 
 function numberOrNull(value) {
@@ -118,6 +125,8 @@ function toEntry(row) {
     meta: parseMeta(row.meta),
     seatId,
     intentId: row.intent_id ?? null,
+    ...(kind === 'proposal' && { workSeatId: row.work_seat, latestAttempt: numberOrNull(row.latest_attempt) }),
+    ...(kind === 'receipt' && { attemptArtifacts: parseMeta(row.attempt_artifacts), previousNote: row.previous_note }),
     inReplyToSeq: anchor,
     // receipt 的状态跟着自己那次 attempt 的验收结论走，不被后续返工/验收串染。
     intentState: kind === 'receipt'
@@ -144,6 +153,19 @@ export function readDiscussionEntry(db, projectId, seq) {
   return toEntry(db.prepare(`${ENTRY_SELECT} WHERE d.project_id = ? AND d.seq = ?`).get(projectId, seq));
 }
 
+// 展示与实际写入共用一条判据。只有本群原提议关联的最新交付可操作，返工还须保留原执行席位。
+export function receiptStage(receipt, proposal) {
+  if (receipt?.kind !== 'receipt' || receipt.meta?.channelWork !== true || receipt.attemptSubmittedAt == null
+      || proposal?.kind !== 'proposal' || !proposal.meta?.id || proposal.projectId !== receipt.projectId
+      || proposal.seq !== receipt.inReplyToSeq || !receipt.intentId || proposal.intentId !== receipt.intentId
+      || !receipt.seatId || proposal.workSeatId !== receipt.seatId || proposal.latestAttempt !== receipt.attempt) return null;
+  const state = proposal.intentState;
+  if (state === 'submitted' && !receipt.attemptVerdict) return state;
+  if (receipt.attemptVerdict === 'rejected' && proposal.seatId === receipt.seatId
+      && receipt.attemptNote?.trim() && ['rejected', 'open', 'delegated'].includes(state)) return state;
+  return null;
+}
+
 /** 群列表一次取齐最近消息和仍需用户处理的旧卡。决策投影回原卡，不另占一个气泡。 */
 export function roomTimeline(db, projectId) {
   return db.prepare(`WITH unresolved AS (
@@ -151,6 +173,13 @@ export function roomTimeline(db, projectId) {
       LEFT JOIN b_project_discussion c ON c.project_id=p.project_id AND c.kind='decision' AND c.dedup_key=CAST(p.seq AS TEXT)
       LEFT JOIN b_intents w ON w.id=c.intent_id
       WHERE p.project_id=? AND p.kind='proposal' AND (c.seq IS NULL OR w.state='open')
+    UNION ALL
+    SELECT r.seq, r.in_reply_to_seq FROM b_project_discussion r
+      JOIN b_intents w ON w.id=r.intent_id AND w.project_id=r.project_id
+      JOIN b_project_discussion c ON c.project_id=r.project_id AND c.kind='decision'
+        AND c.intent_id=w.id AND c.in_reply_to_seq=r.in_reply_to_seq AND c.attempt=0
+      WHERE r.project_id=? AND r.kind='receipt' AND w.state IN ('submitted','rejected','open','delegated')
+        AND r.attempt=(SELECT MAX(t.attempt) FROM b_attempts t WHERE t.intent_id=w.id)
     )
     ${ENTRY_SELECT}
     WHERE d.project_id=? AND d.seq IN (
@@ -158,7 +187,7 @@ export function roomTimeline(db, projectId) {
         ORDER BY seq DESC LIMIT 200)
       UNION ALL SELECT seq FROM unresolved
       UNION ALL SELECT source FROM unresolved
-    ) ORDER BY d.seq`).all(projectId, projectId, projectId).map(toEntry);
+    ) ORDER BY d.seq`).all(projectId, projectId, projectId, projectId).map(toEntry);
 }
 
 /**

@@ -893,7 +893,7 @@ export function createRoomService({ db, bridge, deps = {} }) {
     }
   }
 
-  function listView(projectId, { sessionId, seq } = {}) {
+  function listView(projectId, { sessionId, seq, boardOwner = false } = {}) {
     const projectIdStr = String(projectId ?? '').trim();
     const proj = projectRow(projectIdStr);
     if (!proj) return { ok: false, action: 'list', reason: `项目 ${projectIdStr || '(空)'} 不存在` };
@@ -936,7 +936,7 @@ export function createRoomService({ db, bridge, deps = {} }) {
 
     const view = buildRoomView({
       projectId: projectIdStr, projectState: proj.state, projectGoal: proj.goal ?? '',
-      entries, activeTurns: seq == null ? activeTurns : [], members, room,
+      entries, activeTurns: seq == null ? activeTurns : [], members, room, boardOwner,
     });
     view.lastSeq = maxSeq;
     const lead = leadStyle(sessionId);

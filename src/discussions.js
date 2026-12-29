@@ -52,7 +52,7 @@ export async function executeDiscussion(db, input = {}, env = {}, args2 = {}, { 
 
     if (action === 'list') {
       if (!project(db, projectId)) return failure(action, projectId, `项目 ${projectId || '(空)'} 不存在`);
-      const view = room.listView(projectId, { sessionId: auth.sessionId, seq: input.seq });
+      const view = room.listView(projectId, { sessionId: auth.sessionId, seq: input.seq, boardOwner: args2?.boardOwner === true });
       if (!view?.ok) return failure(action, projectId, view?.reason ?? '读取群聊失败');
       if (input.limit != null && input.seq == null && !args2?.boardOwner) {
         if (!Number.isSafeInteger(input.limit) || input.limit < 1 || input.limit > 200) return failure(action, projectId, 'limit 应为 1 到 200 的整数');

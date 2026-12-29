@@ -1,15 +1,14 @@
 /**
  * 任务载体（`b_intents`）—— 开任务 / 派活 / 交卷 / 列任务。
  *
- * **唯一的派发入口是 `intent delegate`（工具调用触发），没有任何"每轮自动派活"**：
- * 自动派活会让"谁派出去了"变成读代码才知道的事，而派活本身是要被记账的动作。
+ * 工具派发和群聊确认共用 `delegateIntent`，派发前先做身份与状态检查。
  *
  * 三条硬口径：
  * 1. **交卷的主路是"会话 id 相等"，而会话 id 不接受调用方声明**：
  *    `callerSessionId` 只能由工具层从 `execute` 第二参（`args2.agent.session.id`，真机证实）
  *    读出来再传进来。**不许写 `ctx.session` / `ctx.sessionId` / `ctx.agent`**——真机上
  *    一律抛 `cannot get property … without inject`。
- * 2. **`submit_token` 的寿命 = 状态**：接受 ⟺ `state === 'delegated'` 且 token 匹配。
+ * 2. **`submit_token` 仅在本轮 `delegated` 期间有效**。群单登记执行会话后还要核对身份。
  *    离开 `delegated`（submitted / rejected / done / cancelled / 回 open）即自动失效，
  *    **不加"置 NULL"的清理动作**——状态已经表达过这件事，再写一次就是第二个写入点。
  *    rejected 重开为 open 后，重派天然换新 token。
@@ -174,6 +173,7 @@ function normalizeArtifacts(list) {
 /**
  * 交卷。授权主路、项目负责人、责任席位与凭据备路，**返回必须带 `auth`**（路径必须可见）。
  * 四条路径都会写入 submit_auth；owner 只能汇总交卷，不能因此获得 Lead 验收权。
+ * 群聊工单只走本轮执行会话，宿主登记会话前允许本轮凭据备路。
  *
  * | | 授权 | 来源 | 失效表现 |
  * |---|---|---|---|
@@ -211,12 +211,14 @@ export function submitIntent(db, input = {}) {
   if (!input.received && (assignment(db, key) || commission(db, key))) {
     throw new Error('授权失败：请经总单交卷流程核验身份及证据');
   }
+  const channel = db.prepare("SELECT 1 FROM b_project_discussion WHERE intent_id=? AND kind='decision'").get(key);
   let auth = null;
   if (input.callerSessionId && row.child_session_id
       && String(input.callerSessionId) === String(row.child_session_id)) {
     auth = 'session';
   }
-  if (!auth && input.callerSessionId && row.project_id) {
+  // 群工单有专用执行会话。返工交接期间，旧席位绑定或项目负责人身份不能替新一轮交付。
+  if (!channel && !auth && input.callerSessionId && row.project_id) {
     // 项目负责人可以汇总跨专业工作包；身份由项目 owner_seat 的活跃会话绑定推导。
     const owner = db.prepare(`
       SELECT 1 AS ok FROM b_projects p
@@ -225,27 +227,23 @@ export function submitIntent(db, input = {}) {
     `).get(row.project_id, input.callerSessionId);
     if (owner) auth = 'owner';
   }
-  if (!auth && input.callerSessionId && row.seat_id) {
+  if (!channel && !auth && input.callerSessionId && row.seat_id) {
     // 责任席位路径支持跨 root：身份来自当前会话的活跃绑定，不接受调用方自报 seat_id。
     const bound = db.prepare(
       "SELECT 1 AS ok FROM b_seats WHERE seat_id = ? AND session_id = ? AND state = 'active'",
     ).get(row.seat_id, input.callerSessionId);
     if (bound) auth = 'seat';
   }
-  if (!auth && input.token && row.submit_token
+  if (!auth && (!channel || !row.child_session_id) && input.token && row.submit_token
       && String(input.token) === String(row.submit_token)) {
     auth = 'token';
   }
   if (!auth) {
     return {
       ok: false, id: key, state: row.state,
-      reason: `授权失败：任务 ${key} 只接受派发生成会话、项目负责人、当前绑定的责任席位，或匹配的 submit_token 交卷`,
+      reason: channel ? '授权失败：群聊工单只接受本轮执行会话交卷'
+        : `授权失败：任务 ${key} 只接受派发生成会话、项目负责人、当前绑定的责任席位，或匹配的 submit_token 交卷`,
     };
-  }
-
-  if (row.submit_token && result.includes(row.submit_token)
-      && db.prepare("SELECT 1 FROM b_project_discussion WHERE intent_id=? AND kind='decision'").get(key)) {
-    return { ok: false, id: key, state: row.state, reason: '交付正文将显示在项目群，请移除交卷凭据后重试' };
   }
 
   // 只有 undefined 表示「这次不更新 artifacts」。任何已提供的非法值都要拒收，
@@ -258,6 +256,9 @@ export function submitIntent(db, input = {}) {
     };
   }
 
+  if (channel && row.submit_token && (result.includes(row.submit_token) || art?.includes(row.submit_token))) {
+    return { ok: false, id: key, state: row.state, reason: '交付将显示在项目群，请移除交卷凭据后重试' };
+  }
   try {
     return transact(db, () => {
       const max = Number(db.prepare(
@@ -283,8 +284,8 @@ export function submitIntent(db, input = {}) {
       const r = db.prepare(`
         UPDATE b_intents
         SET state = 'submitted', result = ?, artifacts = ?, submit_auth = ?, last_error = NULL, last_activity_at = ?
-        WHERE id = ? AND state = 'delegated'
-      `).run(result, attemptArtifacts, auth, now, key);
+        WHERE id = ? AND state = 'delegated' AND submit_token IS ?
+      `).run(result, attemptArtifacts, auth, now, key, row.submit_token);
       if (!r.changes) throw new IntentWriteConflict(
         `任务 ${key} 的状态在判定与写入之间被改了（并发交卷？），本次未写入`,
       );
@@ -438,7 +439,7 @@ function seatDuties(raw) {
   } catch { return []; }
 }
 
-const REWORK_NOTE_MAX = 500;
+export const REWORK_NOTE_MAX = 500;
 const REWORK_REFS_MAX = 5;
 const REWORK_REF_MAX = 160;
 const clipPrompt = (value, limit) => {
@@ -527,7 +528,9 @@ export function firstContactMessage(v) {
     ] : []),
     ...(v.rework ? [
       '',
-      '这是返工：先解决最近一次拒收意见，再开始本轮修改。',
+      v.channelContext?.length
+        ? '这是返工。沿用上轮产物，在原工单范围内只处理最近一次打回意见。若只需补充证据，就只读核对并交卷，不重复原来的写入。'
+        : '这是返工：先解决最近一次拒收意见，再开始本轮修改。',
       `最近拒收：attempt ${v.rework.attempt}；意见：${v.rework.note}`,
       ...(reworkRefs.length ? [
         '上次产物引用（仅 ref，正文请按需读取）：',

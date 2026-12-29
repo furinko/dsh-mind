@@ -1280,6 +1280,10 @@ window.__ModuleLoader__.load({
       const [sending, setSending] = React.useState(false);
       const [askSeq, setAskSeq] = React.useState(null);
       const [deciding, setDeciding] = React.useState(null);
+      const workRequest = React.useRef(null);
+      const [review, setReview] = React.useState(null);
+      const reviewPanel = React.useRef(null);
+      const lastReceiptJump = React.useRef(null);
       const [busyAction, setBusyAction] = React.useState(false);
       const [mention, setMention] = React.useState(null);
       const [mentionIndex, setMentionIndex] = React.useState(0);
@@ -1396,7 +1400,11 @@ window.__ModuleLoader__.load({
         stickBottom.current = true;
         forceStickRef.current = true;
         setView(null);
+        workRequest.current = null;
         setDeciding(null);
+        setReview(null);
+        lastReceiptJump.current = null;
+        setHint(null);
         setError(null);
         setNewBelow(false);
         setHighlightSeq(null);
@@ -1429,6 +1437,10 @@ window.__ModuleLoader__.load({
           setNewBelow(false);
         }
       }, [view]);
+
+      React.useEffect(() => {
+        if (review?.key) reviewPanel.current?.scrollIntoView?.({ block: 'nearest' });
+      }, [review?.key]);
 
       // 监听房间宽度：窄屏时右侧成员栏改为浮层抽屉，不挤压消息气泡宽度。
       React.useEffect(() => {
@@ -1477,6 +1489,10 @@ window.__ModuleLoader__.load({
       const canWrite = Boolean(sessionId && projectId) && !readOnly
         && view?.sessionId === sessionId && view?.projectId === projectId;
       const nameOfSeat = (sid) => participants.find((m) => m.seatId === sid)?.displayName || sid;
+      const waiting = items.filter(i => i.kind === 'receipt' && ['submitted', 'rejected', 'open'].includes(i.stage));
+      const reviews = waiting.filter(i => i.stage === 'submitted').length;
+      const waitingLabel = [reviews && '待验收 ' + reviews, waiting.length > reviews && '待返工 ' + (waiting.length - reviews)]
+        .filter(Boolean).join(' · ');
       const openMember = members.find((m) => m.seatId === openMemberId) ?? null;
       const mentionCandidates = mention
         ? participants.filter((m) => {
@@ -1523,26 +1539,36 @@ window.__ModuleLoader__.load({
         await load({ quiet: true });
       }
 
-      async function decideWork(item, confirm) {
-        if (!canWrite || deciding || view.sessionId !== sessionId || view.projectId !== projectId) return;
-        if (confirm && (projectEnded || !view.workDirectory)) return;
-        setDeciding(item.proposalId);
+      async function runWorkAction(item, payload) {
+        if (!canWrite || workRequest.current) return;
+        const request = {};
+        workRequest.current = request;
+        setDeciding(item.seq);
         setError(null);
         const result = await callBoard({
-          action: confirm ? 'discussion_confirm' : 'discussion_dismiss', project_id: projectId,
-          seq: item.seq, proposal_id: item.proposalId,
-          ...(confirm ? { work_directory: view.workDirectory } : {}),
-          ...(confirm && item.state === 'open' ? { retry_id: item.intentId } : {}),
+          ...payload, project_id: projectId, seq: item.seq, proposal_id: item.proposalId,
         });
-        const sameRoom = () => currentCtx.current.projectId === projectId && currentCtx.current.sessionId === sessionId;
+        const sameRoom = () => workRequest.current === request &&
+          currentCtx.current.projectId === projectId && currentCtx.current.sessionId === sessionId;
         if (!sameRoom()) return;
         // 已在途的轮询不能把旧的待确认卡覆盖回去。
         generation.current += 1;
         inFlightRef.current = 0;
         await load({ quiet: true });
         if (!sameRoom()) return;
+        workRequest.current = null;
         setDeciding(null);
+        if (result.ok && item.kind === 'receipt') setReview(null);
         if (!result.ok) setError(String(result.reason || '操作未完成，请刷新后重试'));
+      }
+
+      function decideWork(item, confirm) {
+        if (confirm && (projectEnded || !view.workDirectory || item.latestAttempt)) return;
+        return runWorkAction(item, {
+          action: confirm ? 'discussion_confirm' : 'discussion_dismiss',
+          ...(confirm ? { work_directory: view.workDirectory } : {}),
+          ...(confirm && item.state === 'open' ? { retry_id: item.intentId } : {}),
+        });
       }
 
       async function askSeat(item) {
@@ -1701,10 +1727,31 @@ window.__ModuleLoader__.load({
       function workCard(item) {
         const receipt = item.kind === 'receipt';
         const pending = item.state === 'pending';
-        const retry = item.state === 'open';
-        const status = { pending: '等你确认', declined: '已拒绝', open: '待派发', delegated: '已派发',
+        const retry = item.state === 'open' && !item.latestAttempt;
+        const proposalAction = !receipt && (pending || retry);
+        const canReview = receipt && item.stage === 'submitted';
+        const canRework = receipt && (item.stage === 'rejected' || item.stage === 'open');
+        const actionable = proposalAction || canReview || canRework;
+        const status = { pending: '等你确认', declined: '已拒绝', open: item.latestAttempt ? '待重派返工' : '待派发',
+          delegated: item.deliveryProblem ? '待核对' : item.latestAttempt ? '返工中' : '已派发',
           submitted: '待验收', rejected: '已打回', done: '已通过', cancelled: '已取消' }[item.state] ?? item.state;
-        const actionable = !receipt && (pending || retry);
+        const progress = { delegated: item.deliveryProblem ? ' · 待核对' : ' · 返工中',
+          open: ' · 待重派', rejected: ' · 待返工' }[item.stage] ?? '';
+        const busy = !canWrite || !!deciding;
+        const blocked = busy || projectEnded || !view.workDirectory;
+        const key = receipt && JSON.stringify([draftKey, item.seq, item.intentId, item.attempt, item.proposalId,
+          item.stage, item.seatId, canRework && view.workDirectory]);
+        const editing = (canReview || canRework) && review?.key === key;
+        const reject = editing && review.mode === 'rejected';
+        const start = mode => { setError(null); setReview({ key, mode, note: '' }); };
+        function confirmReview() {
+          if (!editing || busy || (reject && !review.note.trim()) || (canRework && blocked)) return;
+          return runWorkAction(item, {
+            intent_id: item.intentId, attempt: item.attempt,
+            ...(canRework ? { action: 'discussion_rework', expected_state: item.stage, work_directory: view.workDirectory }
+              : { action: 'discussion_review', verdict: review.mode, note: review.note.trim() }),
+          });
+        }
         const row = (label, text) => h('div', { style: { display: 'flex', alignItems: 'baseline', gap: 12 } },
           h('span', { style: { color: T.text3, fontSize: 12, flexShrink: 0 } }, label),
           h('span', { style: { whiteSpace: 'pre-wrap', minWidth: 0 } }, text));
@@ -1717,14 +1764,52 @@ window.__ModuleLoader__.load({
         h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', color: T.text2, fontSize: 12 } },
           h('span', null, receipt ? author + ' · 第 ' + item.attempt + ' 次交付' : author + ' 提议'),
           item.intentId ? h('span', { style: { color: T.text3 } }, '工单 ' + item.intentId) : null,
-          h('strong', { style: { marginLeft: 'auto', color: actionable ? T.brand : T.text2 } }, status)),
+          h('strong', { style: { marginLeft: 'auto', color: item.state === 'done' ? T.success
+            : item.state === 'rejected' ? T.warn : actionable ? T.brand : T.text2 } }, status + progress)),
         renderQuoteBlock(item.quote),
         receipt ? renderSegments(item) : h('strong', { style: { fontSize: 14, whiteSpace: 'pre-wrap' } }, item.title),
         receipt ? null : row('执行成员', item.displayName + ' · ' + item.seatId),
         receipt ? null : row('改动范围', item.scope),
-        receipt ? null : row('验收条件', item.criteria),
-        actionable ? row('工作目录', view.workDirectory || '请先选择有工作目录的主会话') : null,
-        actionable ? row('交付位置', '本项目群 · ' + projectId) : null,
+        !receipt || canReview ? row('验收条件', item.criteria) : null,
+        item.previousNote ? (canReview ? row('上轮要求', item.previousNote)
+          : h('details', { style: { fontSize: 12, color: T.text2 } },
+            h('summary', { style: { cursor: 'pointer' } }, '上轮要求'),
+            h('div', { style: { whiteSpace: 'pre-wrap' } }, item.previousNote))) : null,
+        receipt && item.refs?.length ? h('details', { style: { fontSize: 12, color: T.text2 } },
+          h('summary', { style: { cursor: 'pointer' } }, '产物引用 · ' + item.refs.length),
+          h('div', { style: { fontFamily: T.mono, whiteSpace: 'pre-wrap' } }, item.refs.join('\n'))) : null,
+        item.reviewNote ? row(item.state === 'rejected' ? '打回意见' : '验收意见', item.reviewNote) : null,
+        item.deliveryProblem ? h('div', { style: { color: T.warn, fontSize: 12 } },
+          '尚未收到正式交付，请到「近况」核对执行状态，必要时退回重派。') : null,
+        proposalAction ? row('工作目录', view.workDirectory || '请先选择有工作目录的主会话') : null,
+        proposalAction ? row('交付位置', '本项目群 · ' + projectId) : null,
+        editing ? h('div', { ref: reviewPanel, 'data-mind-review-panel': item.seq,
+          style: { display: 'flex', flexDirection: 'column', gap: 7, borderRadius: T.radiusSm,
+            padding: '10px 12px', background: reject ? T.dangerSoft : T.layer2 } },
+          h('strong', null, canRework ? '交回原成员返工' : reject ? '打回本次交付' : '通过本次验收并结单'),
+          canRework ? row('执行成员', author + ' · ' + item.seatId) : null,
+          canRework ? row('改动范围', item.scope) : null,
+          canRework ? row('验收条件', item.criteria) : null,
+          canRework ? row('工作目录', view.workDirectory) : null,
+          canRework ? row('交付位置', '本项目群 · ' + projectId) : null,
+          canRework ? null : h('textarea', {
+            'data-mind-review-note': item.seq, 'aria-label': reject ? '打回意见' : '验收意见',
+            rows: 3, maxLength: 500, autoFocus: true, disabled: busy, value: review.note,
+            onChange: e => setReview({ ...review, note: e.target.value }),
+            placeholder: reject ? '写明打回原因和改好标准（必填）' : '记录核对依据（选填）',
+            style: { width: '100%', boxSizing: 'border-box', resize: 'vertical', fontFamily: T.font,
+              fontSize: 13, lineHeight: 1.55, color: T.text, background: T.layer1,
+              border: '1px solid ' + T.border2, borderRadius: T.radiusSm, padding: '8px 10px' },
+          }),
+          h('div', { style: { fontSize: 12, color: T.text2 } }, canRework
+            ? '确认后会调用执行模型，带上打回意见与上轮产物引用，继续同一工单。'
+            : reject ? '打回只记录意见。确认返工后才会再次派单。' : '通过后这张工单将结束。'),
+          h('div', { style: { display: 'flex', gap: 8, justifyContent: 'flex-end', flexWrap: 'wrap' } },
+            h(Button, { variant: 'ghost', size: 'sm', 'data-mind-review-cancel': item.seq,
+              disabled: !!deciding, onClick: () => setReview(null) }, '取消'),
+            h(Button, { variant: reject ? 'danger' : 'primary', size: 'sm', 'data-mind-review-confirm': item.seq,
+              disabled: busy || (reject && !review.note.trim()) || (canRework && blocked), onClick: confirmReview },
+            deciding === item.seq ? '处理中…' : canRework ? '确认返工' : reject ? '确认打回' : '确认通过'))) : null,
         h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginTop: 4 } },
           h('button', { type: 'button', style: QUOTE_BTN_STYLE, 'data-mind-quote': item.seq,
             onClick: () => setQuoteDraft({ seq: item.seq, authorName: author, excerpt: quoteExcerptOf(item) }) }, '引用'),
@@ -1732,9 +1817,16 @@ window.__ModuleLoader__.load({
           h('span', { style: { flex: 1 } }),
           pending ? h(Button, { variant: 'ghost', size: 'sm', 'data-mind-work-dismiss': item.seq,
             disabled: !canWrite || !!deciding, onClick: () => decideWork(item, false) }, '暂不执行') : null,
-          actionable ? h(Button, { variant: 'primary', size: 'sm', 'data-mind-work-confirm': item.seq,
-            disabled: !canWrite || !!deciding || projectEnded || !view.workDirectory, onClick: () => decideWork(item, true) },
-          deciding === item.proposalId ? '处理中…' : projectEnded ? '已结项' : retry ? '重派原工单' : '确认执行') : null));
+          proposalAction ? h(Button, { variant: 'primary', size: 'sm', 'data-mind-work-confirm': item.seq,
+            disabled: blocked, onClick: () => decideWork(item, true) },
+          deciding === item.seq ? '处理中…' : projectEnded ? '已结项' : retry ? '重派原工单' : '确认执行') : null,
+          canReview && !editing ? h(Button, { variant: 'ghost', size: 'sm', icon: 'undo', 'data-mind-work-reject': item.seq,
+            disabled: busy, onClick: () => start('rejected') }, '打回') : null,
+          canReview && !editing ? h(Button, { variant: 'primary', size: 'sm', icon: 'check', 'data-mind-work-accept': item.seq,
+            disabled: busy, onClick: () => start('done') }, '验收通过') : null,
+          canRework && !editing ? h(Button, { variant: 'primary', size: 'sm', 'data-mind-work-rework': item.seq,
+            disabled: blocked, onClick: () => start('rework') },
+          projectEnded ? '已结项' : !view.workDirectory ? '请先选择工作目录' : item.stage === 'open' ? '重试返工' : '安排返工') : null));
       }
 
       const renderItem = (item, index) => {
@@ -2012,6 +2104,16 @@ window.__ModuleLoader__.load({
         }, orderedProjects.map((p) => h('option', { key: p.projectId, value: p.projectId }, `${p.projectId} · ${ROOM_PROJECT_STATE[p.state] ?? p.state}`)))),
       h('span', { style: { fontSize: 11.5, color: T.text3 } },
         view?.messageCount != null ? `${participants.length} 人 · ${view.messageCount} 条发言` : `${participants.length} 人`),
+      waiting.length ? h(Button, {
+        variant: 'ghost', size: 'sm', 'data-mind-room-waiting': true,
+        title: waiting.length > 1 ? '依次跳到待处理的交付' : '跳到工单 ' + waiting[0].intentId,
+        style: { color: T.brand, background: T.brandSoft }, disabled: !!deciding,
+        onClick: () => {
+          const next = waiting.find(i => i.seq > (lastReceiptJump.current ?? 0)) ?? waiting[0];
+          lastReceiptJump.current = next.seq;
+          jumpToQuote(next.seq);
+        },
+      }, waitingLabel) : null,
       h('div', { style: { marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' } },
         h('button', {
           type: 'button', 'data-mind-room-members-toggle': true, 'aria-pressed': memberRailOpen ? 'true' : 'false',

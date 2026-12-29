@@ -3,6 +3,8 @@
  * 组装成前端可直接 map 渲染的 JSON，不含任何 DOM/React 逻辑，便于纯函数单测。
  */
 
+import { receiptStage } from './discussion-store.js';
+
 /** 把正文切成 text/code 段（只切完整闭合的 ``` 块；未闭合围栏原样保留为文本，不吞内容）。 */
 export function splitContentSegments(text) {
   const src = String(text ?? '');
@@ -42,6 +44,7 @@ function quoteFor(bySeq, anchor) {
  * @param {Array} [input.activeTurns] 正在发言占位 [{ seatId, batchId, startedAt, phaseText, displayName, color, avatarKind, postLabel, modelLabel }]
  * @param {Array} [input.members] 已组装好的花名册
  * @param {object|null} [input.room] getRoomSettings 返回的房间设置
+ * @param {boolean} [input.boardOwner] 仅本人看板显示验收意见和产物引用
  */
 export function buildRoomView({
   projectId,
@@ -51,6 +54,7 @@ export function buildRoomView({
   activeTurns = [],
   members = [],
   room = null,
+  boardOwner = false,
 } = {}) {
   const sorted = [...entries].sort((a, b) => Number(a.seq) - Number(b.seq));
   const bySeq = new Map(sorted.map((e) => [Number(e.seq), e]));
@@ -89,12 +93,24 @@ export function buildRoomView({
         key: `m-${seq}`, kind: 'proposal', seq, createdAt, seatId: e.seatId, authorName: e.authorName,
         proposalId: id, title, scope, criteria, displayName, intentId: e.intentId,
         state: e.intentState,
+        ...(boardOwner && e.latestAttempt && { latestAttempt: e.latestAttempt }),
+        ...(boardOwner && e.intentState === 'delegated' && e.intentLastError && { deliveryProblem: true }),
         inReplyToSeq: e.inReplyToSeq, quote: quoteFor(bySeq, e.inReplyToSeq),
       });
     } else if (e.kind === 'receipt' && e.meta?.channelWork) {
+      const proposal = bySeq.get(e.inReplyToSeq);
+      const stage = boardOwner && receiptStage(e, proposal);
       items.push({
         key: `m-${seq}`, kind: 'receipt', seq, createdAt, seatId: e.seatId, intentId: e.intentId,
         attempt: e.attempt, state: e.intentState, body: e.body, segments: splitContentSegments(e.body),
+        ...(boardOwner && {
+          reviewNote: e.attemptNote,
+          ...(e.previousNote && { previousNote: e.previousNote }),
+          refs: Array.isArray(e.attemptArtifacts)
+            ? e.attemptArtifacts.map(a => a?.ref).filter(ref => typeof ref === 'string' && ref.trim()) : [],
+        }),
+        ...(stage && { stage, proposalId: proposal.meta.id, scope: proposal.meta.scope, criteria: proposal.meta.criteria }),
+        ...(stage === 'delegated' && proposal.intentLastError && { deliveryProblem: true }),
         inReplyToSeq: e.inReplyToSeq, quote: quoteFor(bySeq, e.inReplyToSeq),
       });
     } else if (e.kind === 'pass') {
