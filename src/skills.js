@@ -22,7 +22,7 @@ export const SKILL_SOURCE = 'runtime';
 
 // 派单首包和按需技能共用。先回顾具体发现，再决定有无必要发布。
 const ADOPTION = 'recall(mode=lessons,query)。采用填 lesson_uses（exp-、application、artifacts.ref，勿用 i_）。见 mind-org。';
-export const FIRST_LESSON = '本岗暂无可见经验。产物不会自动交给下次接单的同事，若找到可复核的误判与改法，请留做法和正反对照。只读推演也可留，标明假设和未实测。见 mind-org。';
+export const FIRST_LESSON = '本岗暂无可见经验。误判反例和可复用改法算新增，交卷写 lesson 的 title、situation、method、validation、limits。写正反对照，推演标明假设。见 mind-org。';
 export const LOOK_UP_FIRST = '读完材料先按症状 ' + ADOPTION;
 export const LOOK_UP_IF_NEEDED = '新症状用 ' + ADOPTION;
 export const SUBMIT_REVIEW = '进展用 intent checkpoint。复现修复回归有新发现附 lesson，限项目 general=false。无新增填 no_new_lesson=true，未采用再填 no_new_reason、review_basis（摘自 result）。';

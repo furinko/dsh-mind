@@ -197,6 +197,8 @@ test('敏感材料在截长前整段排除，明确不记录时不提炼，旧�
     '私聊里说的进度', '键入 tok\u200ben 后继续', '账号 dev', '访问 192.0.2.1', '不要记住这句话',
   ]) assert.equal(safeExcerpt('正常文字'.repeat(90) + raw, 48), '', raw);
   const a = await task(db);
+  for (const text of ['别保存这段话','请别记录','不要分别保存这两条']) assert.equal(safeExcerpt(text), '');
+  assert.equal(safeExcerpt('请分别保存正反对照'), '请分别保存正反对照');
   const optedOut = a.submit({ lesson, result: '请勿提炼，别把此结果加入经验' });
   assert.equal(optedOut.ok, true);
   assert.equal(optedOut.lessonSkipped, true);

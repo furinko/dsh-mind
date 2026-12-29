@@ -80,6 +80,16 @@ export class ReviewRequired extends Error {
   }
 }
 
+// 只提示成员自行评估，不能靠关键词给经验定性、创建候选或代替核验。
+// 反例与改法、或其中一项加上“只做推演 / 已写入文件”等理由，才值得再问一次。
+function worthReconsidering(result, reason) {
+  if (projectOnly({ criteria: reason })) return true;
+  const problem = /误[判收拒放报杀导]|错[判收拒放]|漏[检报判]|反例|错误通过|不符合预期|复现.{0,8}(?:故障|缺陷)/.test(result);
+  const change = /修[复正订补]|纠正|改[为用法进]|应改|修改|解决办法|对照.{0,8}(?:后|前|组)/.test(result);
+  const process = /推演|只读|静态|纸面|(?:未|没有)(?:实际)?(?:运行|执行|实测)|(?:写入|写在|记入|放在|体现).{0,12}(?:交付|产物|文件|报告)/.test(reason);
+  return problem && change || process && (problem || change);
+}
+
 function emptyReviewBasis(db, source, input, reason, usage) {
   const used = db.prepare('SELECT 1 FROM b_lesson_uses WHERE intent_id=? AND attempt=? AND seat_id=? LIMIT 1')
     .get(source.intent_id, source.attempt, source.seat_id);
@@ -92,13 +102,11 @@ function emptyReviewBasis(db, source, input, reason, usage) {
       '无新增须给 no_new_reason（8–160 字，说明同岗为何没有新收获或已被覆盖），并用 review_basis 逐字引用 result 中的核对依据（4–80 字，短于 4 字用全文）。', usage);
   }
   // 格式错误不消耗这一次提醒。仅存提醒标记，不保存被退回的正文或理由。
-  const hasFinding = /误放行|误判|漏报|误报|错误通过|误通过|反例|漏检|错拒/.test(result);
-  const actionable = /修复|改为|纠正|对照|改用|修正|应改|改法|修改|修补|修订/.test(result)
-    || /(?:交付|产物|文件|报告|只读|推演|静态)/.test(reason);
-  if ((projectOnly({ criteria: reason }) || (hasFinding && actionable)) && !db.prepare(`SELECT 1 FROM b_learning_events
+  if (worthReconsidering(result, reason) && !db.prepare(`SELECT 1 FROM b_learning_events
     WHERE intent_id=? AND attempt=? AND execution_key=? AND kind='review_due' AND detail='reconsider'`)
     .get(source.intent_id, source.attempt, source.execution_key)) {
-    throw new ReviewRequired('请从下一张工单判断本项目同岗能否复用。交付文件不会自动随单提供，限制分享或静态推演仍可在项目内留存。若有可复核的反例与改法，请保留交付，改附 lesson（general=false，写明场景、做法、验证、边界，标清推演）。确无增量可继续提交无新增。', usage, 'reconsider');
+    throw new ReviewRequired('请再判断一次本项目同岗能否复用。交付文件不会自动随单提供，限制分享或静态推演仍可在项目内留存。' +
+      '若更换样本后，反例和改法仍能指导下一次判断，属于新增，请保留交付，改附 lesson（title、situation、method、validation、limits、general=false），注明推演或实测。确无增量可继续提交无新增。', usage, 'reconsider');
   }
   // 只留坐标，不把可能包含路径等信息的交付正文复制到岗位材料。
   return JSON.stringify({ start: at, length: text.length });

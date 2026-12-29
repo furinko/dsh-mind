@@ -346,3 +346,26 @@ test('岗位暂无经验时说明首份经验如何留存，普通核对不触�
   const submit = await x.submit({ ...empty, no_new_reason: '仅按已有操作核对，结果已写入交付文件' });
   assert.deepEqual(submit.review, { outcome: 'empty', prompts: 0, covered: 0 });
 });
+
+test('可复用改法与纯推演理由值得复核，分别保存不应误判为别保存', async t => {
+  const x = await assignment(t);
+  const first = await x.submit({ result: '改法是取消全局去重，按操作对象分别保存，原方案会丢数据。', no_new_lesson: true,
+    no_new_reason: '这次属于静态推演，没有执行程序', review_basis: '取消全局去重' });
+  assert.ok(first.reviewRequired);
+  assert.match(first.reason, /更换样本.*lesson/);
+  assert.ok((await x.submit({ lesson: candidate })).ok);
+});
+
+test('误收与误拒的正反对照值得回看，不能自动替成员投稿', async t => {
+  const x = await assignment(t);
+  const first = await x.submit({ result: '方案甲误收重复请求，方案乙误拒正常点击，修正后逐用户判断。', no_new_lesson: true,
+    no_new_reason: '申请只交付本次检查结果，无需再做其他处理', review_basis: '方案甲误收重复请求' });
+  assert.ok(first.reviewRequired);
+  assert.equal(x.db.prepare('SELECT COUNT(*) n FROM b_lessons').get().n, 0);
+});
+
+test('单次纸面推演或已写入报告不单独触发再次回顾', async t => {
+  const x = await assignment(t);
+  const done = await x.submit({ ...empty, no_new_reason: '按现有对照表只读核对，状态已写入报告' });
+  assert.deepEqual(done.review, { outcome: 'empty', prompts: 0, covered: 0 });
+});
