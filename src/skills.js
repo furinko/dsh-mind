@@ -175,7 +175,7 @@ remember { kind: "lesson", title: "…", derivedFrom: [{ id: "i_a", polarity: "s
 - 判断价值看下一位同事能否据此避免误判或改变验证方法。复现了故障、有修复前后对照，或发现旧方法的适用边界时，即使自己本来就会，仍要留下可迁移的新增做法。仅复用则登记采用，不能改个标题再投稿。
 - 同一做法若已有 canExtend 标记的经验，用 lesson.related_id 引用原编号。新增验证填 relation=same，新增步骤或适用边界填 relation=extension。话题相近、机制不同或结论相反时分开留证。
 - 已回顾且确实没有增量可填 no_new_lesson=true。没有本轮采用或进展记录时附 no_new_reason 简述为何仅适用本次或已被覆盖。未回顾或依据不足时由后台按设置补查，允许零条。新反馈仍会独立处理。
-- 派单或 recall 返回的岗位经验仅供核实。实际采用时随 submit 附 lesson_uses，每条给出经验 id、实际做法 application 及本轮 artifacts 中对应的 ref。只看过的不要填。
+- 派单或 recall 返回的岗位经验仅供核实。实际采用时随 submit 附 lesson_uses，每条给出 lessons 中的 exp- 编号、实际做法 application 及本轮 artifacts 中对应的 ref。普通记忆 i_ 编号和只看过的经验不要填。
 - 只有根 Lead 能建卡、开和归档席位、开立或重开项目、直接开单、派发、重开、标阻塞和关联 Team。\`intent open { project_id, title, criteria }\` 建单，\`intent delegate { id, seat_id }\` 派发。Team 只登记引用。
 - 多席位总单用 intent commission。只有绑定本次总单的负责人能在名单内 schedule 调度和 rework 退回。分工单只接受本次已绑定成员交卷。验收人 submit 给 verdict 和实测引用。总单由负责人确认最新复验后提交，Lead 终审。
 - 派发回执不含会话 id。成员先 \`org bind\` 传本次 seat_id、id、token，绑定失败就报告。凭据只用于本次派发。\`org unbind\` 限当前绑定会话或 Lead。销毁清理活跃绑定，bindingLive 不代表席位就绪或任务已结束。

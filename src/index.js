@@ -520,7 +520,7 @@ function memoryTools(db, env, collaboration) {
           items: { type: 'array' },
           ...(collaboration && {
             tasks: { type: 'array' }, memory: { type: 'array' },
-            lessons: { type: 'array', description: '已绑定工单的同岗位经验，按场景核实后再采用' },
+            lessons: { type: 'array', description: '已绑定工单的同岗位经验，按场景核实后再采用。只有这里的 exp- 编号可用于 lesson_uses。' },
             lessonWarning: { type: 'string', description: '岗位经验检索不可用，其他记忆查询结果仍可用' },
             project: { oneOf: [{ type: 'object' }, { type: 'null' }] }, projectId: { type: 'string' },
           }),
@@ -1164,7 +1164,7 @@ function collaborationTools(db, indexPath, env, host, commissions) {
             type: 'string', maxLength: 160, description: '无新增时简述本次为何不可迁移或已有做法如何覆盖，8 至 160 字。不要写私密信息。省略不阻塞交付。',
           },
           lesson_uses: {
-            type: 'array', maxItems: 5, description: 'submit 只填确实采用的经验 id、实际做法及本轮 artifacts 中相同的 ref。',
+            type: 'array', maxItems: 5, description: 'submit 只填随单或 recall 的 lessons 中确实采用的 exp- 编号、实际做法及本轮 artifacts 中相同的 ref。不要填普通记忆 i_ 编号。',
             items: { type: 'object', required: ['id', 'application', 'ref'], properties: {
               id: { type: 'string' }, application: { type: 'string' }, ref: { type: 'string' },
             } },

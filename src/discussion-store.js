@@ -64,6 +64,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS b_project_discussion_intent_attempt
   WHERE intent_id IS NOT NULL AND attempt IS NOT NULL;
 `;
 
+const receiptProposalJoin = `LEFT JOIN b_project_discussion original ON d.kind='receipt' AND d.author_name IS NULL
+  AND original.project_id=d.project_id AND original.seq=d.in_reply_to_seq
+  AND original.kind='proposal' AND original.seat_id=d.seat_id`;
+
 const ENTRY_SELECT = `
   SELECT d.project_id, d.seq, d.kind, d.body, d.actor_session_id, d.seat_id,
          COALESCE(d.intent_id, choice.intent_id) AS intent_id, choice.seq AS decision_seq,
@@ -80,9 +84,7 @@ const ENTRY_SELECT = `
     FROM b_project_discussion d
     LEFT JOIN b_project_discussion choice ON d.kind='proposal' AND choice.kind='decision'
       AND choice.project_id=d.project_id AND choice.dedup_key=CAST(d.seq AS TEXT)
-    LEFT JOIN b_project_discussion original ON d.kind='receipt' AND d.author_name IS NULL
-      AND original.project_id=d.project_id AND original.seq=d.in_reply_to_seq
-      AND original.kind='proposal' AND original.seat_id=d.seat_id
+    ${receiptProposalJoin}
     LEFT JOIN b_intents i ON i.id = COALESCE(d.intent_id, choice.intent_id)
     LEFT JOIN b_attempts a ON a.intent_id = d.intent_id AND a.attempt = d.attempt
     LEFT JOIN b_attempts prior ON d.kind='receipt' AND prior.intent_id=a.intent_id
@@ -107,6 +109,20 @@ function parseMeta(raw) {
   }
 }
 
+// 旧版回执未冻结昵称。只从同群同席位的原提议补回，不能拿提出任务的 Lead 当执行人。
+const authorName = row => row.author_name ?? parseMeta(row.receipt_proposal)?.displayName ?? null;
+
+// 认证证据页只取指定交付的作者快照，无需载入原群聊或整段交付。
+export function receiptAuthorLookup(db) {
+  const find = db.prepare(`SELECT d.author_name,d.meta,original.meta AS receipt_proposal
+    FROM b_project_discussion d ${receiptProposalJoin}
+    WHERE d.kind='receipt' AND d.intent_id=? AND d.attempt=? AND d.project_id=? AND d.seat_id=?`);
+  return (row) => {
+    const r = find.get(row.source_intent ?? row.intent_id, row.source_attempt ?? row.attempt, row.project_id, row.seat_id);
+    return r && parseMeta(r.meta)?.channelWork === true ? authorName(r) : null;
+  };
+}
+
 function toEntry(row) {
   if (!row) return null;
   const kind = String(row.kind);
@@ -124,8 +140,7 @@ function toEntry(row) {
         : String(row.body ?? ''),
     actor: kind === 'discussion' ? 'lead' : seatId,
     actorSessionId: row.actor_session_id ?? null,
-    // 旧版回执未冻结昵称。只从同群同席位的原提议补回，不能拿提出任务的 Lead 当执行人。
-    authorName: row.author_name ?? parseMeta(row.receipt_proposal)?.displayName ?? null,
+    authorName: authorName(row),
     meta: parseMeta(row.meta),
     seatId,
     intentId: row.intent_id ?? null,

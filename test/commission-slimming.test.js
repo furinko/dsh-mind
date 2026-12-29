@@ -226,6 +226,11 @@ test('【生产入口】派单没命中时成员可主动查经验，采用须�
   assert.match(prompt, /复现.*修复.*回归/);
   assert.match(prompt, /症状.*recall|recall.*症状/);
   const submit = lesson_uses => h.act('second', { action: 'submit', id: second, ...evidence, lesson_uses, no_new_lesson: true });
+  const wrongKind = await submit([{ ...use, id: 'i_1234abcd' }]);
+  assert.equal(wrongKind.ok, false);
+  assert.match(wrongKind.reason, /普通记忆.*lessons.*exp-/);
+  assert.match(prompt, /lessons.*exp-.*i_/);
+  assert.match(h.registered.get('intent').parameters.properties.lesson_uses.description, /lessons.*exp-/);
   assert.equal((await submit([{ ...use, ref: 'missing' }])).ok, false);
   ok(await submit([use]));
   assert.equal(outcome(second), 'member_empty', '实际采用旧办法与没有新心得可以同时成立');

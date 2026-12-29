@@ -5,6 +5,7 @@ import { isRoot, linkedEvidence, linkLessons, unlinkLesson } from './lesson-link
 import { workMaterial, safeExcerpt } from './work-events.js';
 import { learningConfig, saveLearningConfig, suspendLesson } from './learning-policy.js';
 import { dailyUsage } from './learning-queue.js';
+import { receiptAuthorLookup } from './discussion-store.js';
 
 const head = `SELECT l.*,e.intent_id AS source_intent,e.attempt AS source_attempt,e.kind AS source_kind
   FROM b_lessons l JOIN b_learning_events e ON e.id=l.source_event`;
@@ -65,6 +66,11 @@ function detail(db, id) {
     ON u.intent_id=a.intent_id AND u.attempt=a.attempt WHERE u.lesson_id=?
     ORDER BY (u.finding IS NULL) DESC,u.applied_at DESC LIMIT 100`).all(id);
   const links = linkedEvidence(db, id);
+  const nameOf = receiptAuthorLookup(db);
+  for (const entry of [row, ...uses, ...links]) {
+    const name = nameOf(entry);
+    if (name) entry.authorName = name;
+  }
   const related = row.item_id || row.concern || row.visibility === 'withdrawn' || links.length || uses.length ? []
     : comparableLessons(db, event, [row.title,row.situation,row.method].join(' '), id)
       .map(({ id, title, method, limits, updated_at }) => ({ id, title, method, limits, updated_at }));

@@ -578,6 +578,39 @@ test('本轮已采用经验供后台对照，同义和新增边界归入原卡�
   assert.equal((await act('detail', { id })).lesson.applied, 1);
 });
 
+test('后台对照优先已采用内容，同项目同岗位至多五张，连同原文保持在原请求字节预算内', async t => {
+  const { db, act, model, queue } = fixture(t);
+  const author = await task(db);
+  const first = author.submit({ lesson }).lesson.id;
+  const ids = [first];
+  const source = events(db)[0];
+  for (let i = 0; i < 7; i++) {
+    ids.push(addLesson(db, source, { ...lesson, title: '群聊交付核对渠道' + i, method: '出口' + i + '甲'.repeat(350),
+      validation: '乙'.repeat(215), limits: '丙'.repeat(156), situation: '群聊' + '丁'.repeat(155) }).id);
+  }
+  author.close();
+  await queue.run(true);
+  const b = await task(db, 'reader');
+  const chosen = ids.slice(2, 7);
+  b.submit({ lessonUses: chosen.map(use), noNewLesson: true });
+  b.close({ note: '复验时各个消息出口的投递都符合要求' });
+  const requests = [];
+  model.review = async ({ records, known }) => {
+    requests.push({ records, known });
+    return { lessons: [] };
+  };
+  assert.equal((await queue.run(true)).added, 0);
+  assert.deepEqual(requests[0].known.map(e => e.id).sort(), chosen.sort());
+  const c = await task(db, 'next');
+  for (let i = 0; i < 6; i++) checkpoint(db, c.session, c.id, '群聊核验' + i + '查'.repeat(655));
+  c.submit({ lessonUses: chosen.map(use), noNewLesson: true });
+  assert.ok((await queue.run(true)).ok);
+  assert.equal(requests.length, 2);
+  assert.ok(requests[1].known.length < 5);
+  assert.ok(requests.every(r => Buffer.byteLength(JSON.stringify(r)) <= 16384));
+  assert.equal((await act('list')).entries.length, 8);
+});
+
 test('模型只能引用本批给出的主卡，不能借对照正文充当原文证据，过时结果整批不写', async t => {
   const { db, model, act, queue } = fixture(t);
   const a = await task(db);
@@ -613,6 +646,30 @@ test('模型只能引用本批给出的主卡，不能借对照正文充当原�
   assert.equal(events(db).at(-1).reviewed_at, null);
   assert.equal(events(db).at(-1).tries, 2);
   assert.equal((await act('list')).entries[0].id, other);
+});
+
+test('仅认证证据页从对应群回执展示贡献、采用和补充者的原昵称，岗位召回不暴露身份', async t => {
+  const { db, act } = fixture(t);
+  const a = await task(db);
+  const id = a.submit({ lesson }).lesson.id;
+  a.close();
+  const b = await task(db, 'peer');
+  b.submit({ lessonUses: [use(id)], lesson: { ...lesson, method: '核对恢复投递的顺序', related_id: id, relation: 'extension' } });
+  b.close();
+  for (const [worker, seatId, displayName] of [[a,'author','云雀'],[b,'peer','海鸥']]) {
+    const original = appendDiscussionInTx(db, { projectId: 'alpha', kind: 'proposal', seatId, authorName: '总协调',
+      meta: { displayName } });
+    appendDiscussionInTx(db, { projectId: 'alpha', kind: 'receipt', intentId: worker.id, seatId,
+      inReplyToSeq: original.seq, attempt: 1, meta: { channelWork: true } });
+  }
+  const group = await act('detail', { id });
+  assert.equal(group.lesson.authorName, '云雀');
+  assert.equal(group.uses[0].authorName, '海鸥');
+  assert.equal(group.links[0].authorName, '海鸥');
+  const reader = await task(db, 'reader');
+  assert.doesNotMatch(JSON.stringify(workerLessons(db, reader.session, '群聊')), /云雀|海鸥|总协调|authorName/);
+  db.exec("UPDATE b_project_discussion SET seat_id='different' WHERE kind='proposal'");
+  assert.ok(!(await act('detail', { id })).lesson.authorName);
 });
 
 test('同一来源重复投稿幂等，新来源保留独立验证，不能冒充复用或挤掉其他命中', async t => {

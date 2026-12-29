@@ -3765,25 +3765,28 @@ window.__ModuleLoader__.load({
         }
       }
       const source = value.source || {};
+      const byline = entry => entry.authorName && entry.authorName !== entry.seat_id
+        ? `${entry.authorName}（${entry.seat_id}）` : entry.seat_id;
       const label = (name, text) => text ? h('div', { style: learningText },
         h('span', { style: { color: T.text3, marginRight: 8 } }, name), text) : null;
       return h('div', { 'data-mind-lesson-detail': id, style: { display: 'grid', gap: 8, borderTop: `1px solid ${T.border}`, paddingTop: 10 } },
         label('适用场景', row.situation), label('验证方法', row.validation), label('适用边界', row.limits),
         row.concern ? h(Banner, { tone: 'warn' }, '已暂停推荐 · ' + row.concern) : null,
         h('div', { style: { ...learningText, padding: 10, borderRadius: T.radiusSm, background: T.layer2 } },
-          label('来源', `${row.project_id} · ${row.seat_id} · ${row.source_intent} 第 ${row.source_attempt} 轮`),
+          label('来源', `${row.project_id} · ${byline(row)} · ${row.source_intent} 第 ${row.source_attempt} 轮`),
           label('进展', source.note), label('交付', source.result), label('验收', source.verdictNote), label('群内反馈', source.feedback),
           ...(value.followups || []).map((r, i) => h('div', { key: i },
             label(({ done: '验收通过', rejected: '验收退回', feedback: '群内反馈' })[r.kind], r.text || '无可展示的摘要')))),
         ...(value.links || []).map(l => h('details', { key: l.id, style: { ...learningText, borderLeft: `2px solid ${T.border2}`, paddingLeft: 10 } },
           h('summary', { style: { cursor: 'pointer' } },
             (l.relation === 'same' ? '同一做法' : '补充做法') + ' · ' + l.title + (l.concern ? ' · 存疑' : '')),
-          label('来源', `${l.seat_id} · ${l.source_intent} 第 ${l.source_attempt} 轮 · ${({ member: '成员归并', review: '自动整理', exact: '正文相同', board: '手动归并' })[l.origin]}`),
-          label('范围', ({ post: '同岗位共享', project: '项目内', withdrawn: '已撤回' })[l.visibility]),
+          label('来源', `${byline(l)} · ${l.source_intent} 第 ${l.source_attempt} 轮 · ${({ member: '成员归并', review: '自动整理', exact: '正文相同', board: '手动归并' })[l.origin]}`),
+          label('范围', row.visibility === 'project' && l.visibility === 'post'
+            ? '随原卡仅限本项目，拆分后同岗位共享' : ({ post: '同岗位共享', project: '项目内', withdrawn: '已撤回' })[l.visibility]),
           label('适用场景', l.situation), label('做法', l.method), label('验证方法', l.validation), label('适用边界', l.limits),
           label('存疑', l.concern),
           row.visibility !== 'withdrawn' && l.visibility !== 'withdrawn' ? btn('拆为独立候选', () => open({
-            title: `将「${l.title}」拆回独立候选？保留原编号和范围，原卡的采用记录不变。`,
+            title: `将「${l.title}」拆回独立候选？拆分后${l.visibility === 'post' ? '同岗位共享' : '仅限本项目'}，原卡的采用记录不变。`,
             payload: { action: 'learning_unlink', id: l.id, parent_id: id, updatedAt: l.updated_at },
           })) : null)),
         value.related?.length ? h('details', { style: learningText },
@@ -3796,7 +3799,7 @@ window.__ModuleLoader__.load({
                 payload: { action: 'learning_link', id, parent_id: r.id, relation, updatedAt: row.updated_at, parentUpdatedAt: r.updated_at },
               }), 'secondary', { key: relation })))))) : null,
         ...(value.uses || []).map(u => h('div', { key: u.intent_id + '-' + u.attempt, style: { ...learningText, borderLeft: `2px solid ${T.border2}`, paddingLeft: 10 } },
-          label('采用', `${u.project_id} · ${u.seat_id} · ${u.intent_id} 第 ${u.attempt} 轮`),
+          label('采用', `${u.project_id} · ${byline(u)} · ${u.intent_id} 第 ${u.attempt} 轮`),
           label('实际做法', u.application), label('交付物', u.artifact),
           u.reviewer?.startsWith('review:') ? label('独立复验单', u.reviewer.slice(7)) : null,
           u.finding ? label(u.finding === 'confirmed' ? '复验通过' : '发现反例', u.evidence)

@@ -2774,8 +2774,8 @@ test('无主会话也能暂停自动整理，查看回顾并拆分、归并、�
   const route = { provider: 'sample', model: 'small' };
   const entry = { id: 'fixture', title: '复查交付范围', situation: '多处投递', method: '核对其他收件箱',
     limits: '先枚举渠道', validation: '其他收件箱保持不变', stage: 'candidate', applied: 0, verified: 0, reuseSeats: 0,
-    source_intent: 't-2', source_attempt: 1, seat_id: 'local', project_id: 'project', post_id: 'dev',
-    visibility: 'post', updated_at: 123 };
+    source_intent: 't-2', source_attempt: 1, seat_id: 'local', authorName: '青鸟', project_id: 'project', post_id: 'dev',
+    visibility: 'project', updated_at: 123 };
   let withdrawn = false;
   let linked = true;
   let samples = 0;
@@ -2788,7 +2788,7 @@ test('无主会话也能暂停自动整理，查看回顾并拆分、归并、�
       case 'learning_sample': samples++; return { ok: true, ...route, entries: [{ ...entry, shared: true }] };
       case 'learning_list': return { ok: true, entries: withdrawn ? [] : [entry] };
       case 'learning_detail': return { ok: true, lesson: entry, source: { note: '确认消息仅到达目标群' }, uses: [],
-        links: linked ? [{ ...entry, id: 'extra', title: '重试补充', relation: 'extension', origin: 'review', updated_at: 88 }] : [],
+        links: linked ? [{ ...entry, id: 'extra', title: '重试补充', relation: 'extension', origin: 'review', visibility: 'post', updated_at: 88 }] : [],
         related: linked ? [] : [{ ...entry, id: 'target', updated_at: 89 }] };
       case 'learning_unlink': linked = false; return { ok: true };
       case 'learning_link': linked = true; return { ok: true };
@@ -2819,7 +2819,9 @@ test('无主会话也能暂停自动整理，查看回顾并拆分、归并、�
   await tick(12);
   const button = label => qa(root, '[data-mind-lesson-detail] button').find(b => b.textContent === label);
   assert.match(root.textContent, /确认消息仅到达目标群/);
+  assert.match(root.textContent, /青鸟（local）/);
   assert.match(root.textContent, /补充做法 · 重试补充/);
+  assert.match(root.textContent, /随原卡仅限本项目，拆分后同岗位共享/);
   const proto = Object.getPrototypeOf(root.ownerDocument.createElement('div'));
   const descriptor = Object.getOwnPropertyDescriptor(proto, 'scrollIntoView');
   const scrolled = [];

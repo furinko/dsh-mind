@@ -519,7 +519,7 @@ export function firstContactMessage(v) {
       '开工前先用宿主的技能加载工具按需读取与当前任务相关的技能；读不到就向我报告，不要假装已加载。',
     ] : []),
     ...(duties.length ? ['', `你在本项目中的职责：${duties.join('；')}`] : []),
-    '绑定后读材料确认问题。遇到可复现故障或新风险，动手前用 recall 的 query 按具体症状、技术机制查同岗位经验。熟悉技术也要核对已有做法，随单经验已覆盖可免查。实际采用才在 submit 附 lesson_uses，每条给经验 id、实际做法 application 和本轮 artifacts 中的 ref。',
+    '绑定后读材料确认问题。遇到可复现故障或新风险，动手前用 recall 的 query 按具体症状、技术机制查同岗位经验。熟悉技术也要核对已有做法，随单经验已覆盖可免查。实际采用才在 submit 附 lesson_uses，每条给 lessons 中的 exp- 编号、实际做法 application 和本轮 artifacts 中的 ref。普通记忆 i_ 编号不要填。',
     '交卷前站在下一位同事的角度判断。能复现的坑、有修复前后对照的做法、会改变判断的边界或回归检查，都值得留下。即使自己本来就会，也应把可迁移的新发现随 submit 写成 lesson，写清适用条件、做法、复验和例外，去掉私人及项目细节。',
     '已有经验标有 canExtend 且做法相同，才在 lesson 附 related_id 和 relation。新增验证用 same，新步骤或适用边界用 extension。不同做法或反例分开留证。',
     '长任务可用 intent checkpoint 的 id、note 随手留证。只沿用旧经验就登记采用，勿换标题重写。确已回顾且没有增量才填 no_new_lesson=true。没有采用记录或阶段记录时用 no_new_reason 简述具体理由。未回顾就省略，允许零条。',

@@ -193,6 +193,8 @@ export function recordApplications(db, input, id, attempt, artifacts, now) {
   requireThat(task, '只有本单已绑定的实际执行者可以登记经验采用');
   const refs = new Set(JSON.parse(artifacts).map(a => a.ref));
   for (const use of uses) {
+    requireThat(typeof use?.id !== 'string' || !use.id.startsWith('i_'),
+      '普通记忆不能登记为岗位经验。请用随单或 recall 返回的 lessons 中的 exp- 编号。没有采用该类经验时去掉这一项再交卷。');
     const lesson = typeof use?.id === 'string' && db.prepare(`SELECT l.id FROM b_lessons l
       WHERE l.id=? AND ${visible} AND ${isRoot('l')}`).get(use.id, task.post_id, task.project_id);
     requireThat(lesson, '经验不可用，请核对岗位、项目或撤回状态');
