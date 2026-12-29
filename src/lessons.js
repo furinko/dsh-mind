@@ -73,8 +73,9 @@ function insertLesson(db, event, input, now, origin) {
 
 // 由生产交卷入口在整笔事务回滚后返回给原执行者，不把未通过的交卷当成新轮次。
 export class ReviewRequired extends Error {
-  constructor(message, usage) {
+  constructor(message, usage, prompt = 'review') {
     super(message);
+    this.prompt = prompt;
     this.usage = usage;
   }
 }
@@ -90,14 +91,14 @@ function emptyReviewBasis(db, source, input, reason, usage) {
     throw new ReviewRequired((usage.lessonUsesSkipReason ? usage.lessonUsesSkipReason + '。' : '') +
       '无新增须给 no_new_reason（8–160 字，说明同岗为何没有新收获或已被覆盖），并用 review_basis 逐字引用 result 中的核对依据（4–80 字，短于 4 字用全文）。', usage);
   }
-  // 首次准备空交时，提醒区分分享限制和本项目的可复用发现。成员复核后仍可确认无新增。
-  const local = projectOnly({ criteria: reason });
-  const correction = /误放行|误判|漏报|误报|错误通过|误通过|反例/.test(result) &&
-    /修复|改为|纠正|对照|改用|修正|应改/.test(result);
-  if ((local || correction) && !db.prepare(`SELECT 1 FROM b_learning_events
-    WHERE intent_id=? AND attempt=? AND execution_key=? AND kind='review_due' AND review_prompts>0`)
+  // 格式错误不消耗这一次提醒。仅存提醒标记，不保存被退回的正文或理由。
+  const hasFinding = /误放行|误判|漏报|误报|错误通过|误通过|反例|漏检|错拒/.test(result);
+  const actionable = /修复|改为|纠正|对照|改用|修正|应改|改法|修改|修补|修订/.test(result)
+    || /(?:交付|产物|文件|报告|只读|推演|静态)/.test(reason);
+  if ((projectOnly({ criteria: reason }) || (hasFinding && actionable)) && !db.prepare(`SELECT 1 FROM b_learning_events
+    WHERE intent_id=? AND attempt=? AND execution_key=? AND kind='review_due' AND detail='reconsider'`)
     .get(source.intent_id, source.attempt, source.execution_key)) {
-    throw new ReviewRequired('再核对一次本项目同岗能否复用。限制分享、只读推演或已写入产物不妨碍本项目留存。若有新发现，请用 lesson（general=false）写明失效条件、改法和验证。确无增量可继续提交无新增。', usage);
+    throw new ReviewRequired('请从下一张工单判断本项目同岗能否复用。交付文件不会自动随单提供，限制分享或静态推演仍可在项目内留存。若有可复核的反例与改法，请保留交付，改附 lesson（general=false，写明场景、做法、验证、边界，标清推演）。确无增量可继续提交无新增。', usage, 'reconsider');
   }
   // 只留坐标，不把可能包含路径等信息的交付正文复制到岗位材料。
   return JSON.stringify({ start: at, length: text.length });
@@ -109,6 +110,9 @@ export function contribute(db, input, id, attempt, now, usage = {}) {
   const source = submission(db, id, attempt);
   const strict = !!source?.execution_key;
   if (!provided && input.noNewLesson !== true) {
+    if (strict && input.lessonUses?.length && !usage.lessonUsesSkipped) {
+      throw new ReviewRequired('请保留本轮 lesson_uses。仅沿用时补 no_new_lesson=true 即可，有新发现则附 lesson。', usage);
+    }
     if (strict) throw new ReviewRequired('交卷前请回顾本轮。能帮助同岗下次判断的发现附 lesson，确无增量填 no_new_lesson=true、no_new_reason 和 review_basis（摘自 result）。不必为交卷凑经验。', usage);
     return {};
   }
@@ -261,7 +265,7 @@ export function dispatchLessons(db, seat, task, manual = false) {
   try {
     const available = db.prepare(`SELECT 1 FROM b_lessons l WHERE ${visible} AND ${isRoot('l')} LIMIT 1`)
       .get(seat.post_id, seat.project_id);
-    return available ? { lookupFirst: true } : {};
+    return available ? { lookupFirst: true } : { noPriorLessons: true };
   } catch {
     return { lessonWarning: '岗位经验暂不可查。若影响结论，说明依据缺口。' };
   }

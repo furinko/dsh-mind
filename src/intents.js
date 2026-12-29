@@ -19,7 +19,7 @@
  */
 import { randomBytes } from 'node:crypto';
 import { loadPostBody } from './posts.js';
-import { DELIVERY_SCOPE, LOOK_UP_FIRST, SUBMIT_REVIEW } from './skills.js';
+import { DELIVERY_SCOPE, FIRST_LESSON, LOOK_UP_FIRST, LOOK_UP_IF_NEEDED, SUBMIT_REVIEW } from './skills.js';
 import { projectProblem, releaseSeatIfBound, seatProblem, seatStatus } from './org.js';
 import { intentReadScope } from './intent-scope.js';
 import { effectiveSeatSkills } from './skill-mounts.js';
@@ -503,7 +503,7 @@ function latestReworkContext(db, intentId) {
  *
  * @param {{seatId:string, postId:string|null, id:string, title:string, criteria:string, token:string,
  *   identity?:string|null, rules?:string|null, duties?:string[], isProjectOwner?:boolean,
- *   continuationNote?:string|null, lessons?:object[], lessonWarning?:string, lookupFirst?:boolean, learningBlocked?:boolean,
+ *   continuationNote?:string|null, lessons?:object[], lessonWarning?:string, lookupFirst?:boolean, noPriorLessons?:boolean, learningBlocked?:boolean,
  *   rework?:{attempt:number, note:string, artifactRefs:string[], artifactsTotal:number}|null}} v
  * @returns {{role:'user', content:{type:'text', text:string}[]}}
  */
@@ -528,8 +528,7 @@ export function firstContactMessage(v) {
     ] : []),
     ...(duties.length ? ['', `你在本项目中的职责：${duties.join('；')}`] : []),
     ...(v.learningBlocked ? ['遵守本单禁记要求，只交付产物与结果，不记录经验或进展。'] : [
-      v.lookupFirst ? LOOK_UP_FIRST
-        : '新症状用 recall(mode=lessons,query)。采用填 lesson_uses（lessons 的 exp-、application、artifacts.ref，勿用 i_）见 mind-org。',
+      v.noPriorLessons ? FIRST_LESSON : v.lookupFirst ? LOOK_UP_FIRST : LOOK_UP_IF_NEEDED,
       SUBMIT_REVIEW,
     ]),
     ...(v.lessonWarning ? [v.lessonWarning] : []),

@@ -375,7 +375,7 @@ export function createCommissions(db, env) {
       catch (error) {
         if (!(error instanceof ReviewRequired)) throw error;
         const id = text(a.id);
-        const prompts = noteReviewDue(db, caller.callerSessionId, id, true);
+        const prompts = noteReviewDue(db, caller.callerSessionId, id, error.prompt);
         return { ok: false, id, state: 'delegated', reviewRequired: true, prompts, ...error.usage,
           reason: error.message + ' 未交卷，保留原交付内容并在本会话重新 intent submit。' };
       }

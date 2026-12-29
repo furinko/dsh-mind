@@ -21,8 +21,11 @@
 export const SKILL_SOURCE = 'runtime';
 
 // 派单首包和按需技能共用。先回顾具体发现，再决定有无必要发布。
-export const LOOK_UP_FIRST = '读完材料先按症状 recall(mode=lessons,query)。采用填 lesson_uses（lessons 的 exp-、application、artifacts.ref，勿用 i_）见 mind-org。';
-export const SUBMIT_REVIEW = '进展用 intent checkpoint。复现修复回归有新发现附 lesson，限项目 general=false。否则 no_new_lesson=true、no_new_reason、review_basis（摘自 result）。';
+const ADOPTION = 'recall(mode=lessons,query)。采用填 lesson_uses（exp-、application、artifacts.ref，勿用 i_）。见 mind-org。';
+export const FIRST_LESSON = '本岗暂无可见经验。产物不会自动交给下次接单的同事，若找到可复核的误判与改法，请留做法和正反对照。只读推演也可留，标明假设和未实测。见 mind-org。';
+export const LOOK_UP_FIRST = '读完材料先按症状 ' + ADOPTION;
+export const LOOK_UP_IF_NEEDED = '新症状用 ' + ADOPTION;
+export const SUBMIT_REVIEW = '进展用 intent checkpoint。复现修复回归有新发现附 lesson，限项目 general=false。无新增填 no_new_lesson=true，未采用再填 no_new_reason、review_basis（摘自 result）。';
 export const REVIEW_EVIDENCE = '只读工单也要回顾。手工推演找到可复现的反例与对策，同岗能复用就提炼，写明假设与对照，勿冒充实测。仅按既定步骤核对可无新增。';
 export const DELIVERY_SCOPE = '交付去向和记录权限分开判断。只回原群不等于禁止记录，也不授权外传。明确禁记就不记，限制分享就遵守范围。';
 
@@ -183,10 +186,10 @@ remember { kind: "lesson", title: "…", derivedFrom: [{ id: "i_a", polarity: "s
 - 先看任务材料。若关键条件藏在附件里，读完再决定做法。用 recall 的 mode=lessons、query 填实际症状和验收目标，专查同岗经验，不传原文、路径或凭据。核对适用条件、验证方法和边界，随单已覆盖则不重复查。查不到也可继续。
 - 限本项目使用时填 general=false，供本项目同岗留存。做法已写在产物里，仍要判断同岗下次是否会误判。交卷时留可复核的失败条件、改法和对照结果，避免重复抄录流水账。
 - 返工先核对上轮被退回的具体原因。发现可迁移的新边界时，用 lesson 补充实证。只改一次性笔误或重复已有结论可无新增。
-- 判断价值看下一位同事能否据此避免误判或改变验证方法。复现了故障、有修复前后对照，或发现旧方法的适用边界时，即使自己本来就会，仍要留下可迁移的新增做法。仅复用则登记采用，不能改个标题再投稿。
+- 判断价值看下一位同事能否据此避免误判或改变验证方法。复现了故障、有修复前后对照，或发现旧方法的适用边界时，即使自己本来就会，仍要留下可迁移的新增做法。只沿用时同时填 lesson_uses 和 no_new_lesson=true，不改标题重复投稿。
 - 同一做法若已有 canExtend 标记的经验，用 lesson.related_id 引用原编号。新增验证填 relation=same，新增步骤或适用边界填 relation=extension。话题相近、机制不同或结论相反时分开留证。
 - 只为有价值的新增做法查重，不必逐条查常识。仅有主题相似或拿不准时独立保留，日后有足够证据的同岗成员再判断。禁止记录时遵从限制。
-- 无新增也可交卷。no_new_reason 用 8–160 字说明不可迁移或已覆盖的原因，review_basis 逐字取本轮 result 的 4–80 字，短于 4 字用全文。若已登记有效的本轮采用，可只附 no_new_lesson=true。进展本身不代替回顾。
+- 无新增也可交卷。no_new_reason 用 8–160 字说明不可迁移或已覆盖的原因，review_basis 逐字取本轮 result 的 4–80 字，短于 4 字用全文。若已登记有效的本轮采用，仍需 no_new_lesson=true，可省去理由和引文。进展本身不代替回顾。
 - 派单或 recall 返回的岗位经验仅供核实。实际采用时随 submit 附 lesson_uses，每条给出 lessons 中的 exp- 编号、实际做法 application 及本轮 artifacts 中对应的 ref。普通记忆 i_ 编号和只看过的经验不要填。
 - 同一做法用主卡编号。补充 extensions 只预览标题和边界，先用 recall 的 query 查完整 exp- 编号并核实条件，采用补充就填它自己的编号。各自核验，单纯采用无需重复投稿。最多五条，lessonUsesSkipped 表示整批未登记，交付成功后无需重交。
 - 只有根 Lead 能建卡、开和归档席位、开立或重开项目、直接开单、派发、重开、标阻塞和关联 Team。\`intent open { project_id, title, criteria }\` 建单，\`intent delegate { id, seat_id }\` 派发。Team 只登记引用。

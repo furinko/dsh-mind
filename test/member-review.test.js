@@ -303,3 +303,46 @@ test('查阅后明确登记采用和产物，无须重复投稿，核验仍需�
   assert.equal(x.db.prepare('SELECT finding FROM b_lesson_uses').get().finding, null);
   assert.equal(x.db.prepare('SELECT COUNT(*) n FROM b_lessons').get().n, 1);
 });
+
+test('只填采用时提醒保留原登记、补齐回顾。重交无需重复投稿或编造新理由', async t => {
+  const x = await assignment(t);
+  const id = seed(x);
+  const info = { lesson_uses: [{ id, application: '按原方案对照单击与连续点击的写入次数', ref: 'click.spec.js' }],
+    artifacts: [{ kind: 'test', ref: 'click.spec.js' }] };
+  const first = await x.submit(info);
+  assert.ok(first.reviewRequired);
+  assert.match(first.reason, /保留.*lesson_uses.*仅沿用.*no_new_lesson=true/);
+  const uses = () => x.db.prepare('SELECT COUNT(*) n FROM b_lesson_uses').get().n;
+  assert.equal(uses(), 0);
+  assert.equal((await x.receipts()).length, 0);
+  const last = await x.submit({ ...info, no_new_lesson: true });
+  assert.deepEqual(last.review, { outcome: 'empty', prompts: 1, covered: 1 });
+  assert.equal(uses(), 1);
+  assert.equal((await x.receipts()).length, 1);
+  assert.equal((await x.status()).reviews[0].adopted, 1);
+});
+
+test('格式补交不会用掉发现反例后的唯一提醒，仍可复核为无新增', async t => {
+  const x = await assignment(t);
+  const info = { result: '方案会误判空字段。最小修改是区分空值和零。',
+    no_new_lesson: true, no_new_reason: '静态推演的结论已完整写入交付文件', review_basis: '并未出现的短语' };
+  const invalid = await x.submit(info);
+  assert.ok(invalid.reviewRequired && invalid.prompts === 1);
+  assert.match(invalid.reason, /逐字引用/);
+  info.review_basis = '方案会误判空字段';
+  const next = await x.submit(info);
+  assert.ok(next.reviewRequired && next.prompts === 2);
+  assert.match(next.reason, /交付文件不会自动随单提供.*静态推演/);
+  assert.deepEqual(x.rows().map(e => [e.kind, e.detail]), [['review_due','reconsider']]);
+  assert.equal((await x.receipts()).length, 0);
+  info.no_new_reason = '复核后确认原岗位规范已覆盖空值与零的区别';
+  assert.deepEqual((await x.submit(info)).review, { outcome: 'empty', prompts: 2, covered: 1 });
+  assert.equal((await x.receipts()).length, 1);
+});
+
+test('岗位暂无经验时说明首份经验如何留存，普通核对不触发额外回顾', async t => {
+  const x = await assignment(t);
+  assert.match(x.subagentCalls.starts.at(-1).prompt[0].text, /本岗暂无可见经验.*误判.*改法.*正反对照/);
+  const submit = await x.submit({ ...empty, no_new_reason: '仅按已有操作核对，结果已写入交付文件' });
+  assert.deepEqual(submit.review, { outcome: 'empty', prompts: 0, covered: 0 });
+});

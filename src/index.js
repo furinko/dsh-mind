@@ -1205,7 +1205,7 @@ function collaborationTools(db, indexPath, env, host, commissions) {
               method: { type: 'string', maxLength: 360 }, validation: { type: 'string', maxLength: 220 },
               limits: { type: 'string', maxLength: 160 }, general: { type: 'boolean' },
               related_id: { type: 'string', description: '已知经验标有 canExtend 才能关联。填其原始 id，并填写 relation。' },
-              relation: { type: 'string', enum: ['same', 'extension'], description: '同一做法的新增验证用 same，新增步骤或适用边界用 extension。单纯采用仅填 lesson_uses。' },
+              relation: { type: 'string', enum: ['same', 'extension'], description: '同一做法的新增验证用 same，新增步骤或适用边界用 extension。仅沿用时交 lesson_uses 和 no_new_lesson=true。' },
             },
             required: ['title', 'situation', 'method', 'validation', 'limits', 'general'],
           },
@@ -1219,7 +1219,7 @@ function collaborationTools(db, indexPath, env, host, commissions) {
             type: 'string', maxLength: 80, description: '无新增时逐字摘录本轮 result 中的核对依据，4 至 80 字，不足 4 字用全文。',
           },
           lesson_uses: {
-            type: 'array', description: 'submit 最多 5 条。仅填 lessons 中实际采用的 exp- 编号（补充用 extensions 自己的编号）、做法 application 和本轮 artifacts 中相同的 ref。不要填普通记忆 i_ 编号。lessonUsesSkipped 表示整批未登记，交付成功后无需重交。',
+            type: 'array', description: 'submit 最多 5 条。仅沿用时同时填 no_new_lesson=true，有新发现则附 lesson。仅填 lessons 中实际采用的 exp- 编号（补充用 extensions 自己的编号）、做法 application 和本轮 artifacts 中相同的 ref。不要填普通记忆 i_ 编号。lessonUsesSkipped 表示整批未登记，交付成功后无需重交。',
             items: { type: 'object', properties: {
               id: { type: 'string' }, application: { type: 'string' }, ref: { type: 'string' },
             } },

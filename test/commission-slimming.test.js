@@ -183,6 +183,8 @@ test('【生产入口】Lead、负责人、执行和复验成员共享一份简�
   assert.match(base, /只读工单.*推演.*反例.*假设.*勿冒充实测.*可无新增/);
   const fields = h.registered.get('intent').parameters.properties;
   assert.match(fields.lesson.description, /推演与实测.*允许.*分享/);
+  assert.match(fields.lesson.properties.relation.description, /lesson_uses.*no_new_lesson=true/);
+  assert.match(fields.lesson_uses.description, /沿用.*no_new_lesson=true/);
   assert.match(fields.no_new_reason.description, /交付地点.*只读.*不能判断无新增/);
   assert.match(h.skills['mind-org'].content, /交付去向.*记录权限.*禁记就不记/);
   assert.doesNotMatch(base, /skill_mine|work_plan|report op=/);

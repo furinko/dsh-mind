@@ -138,14 +138,15 @@ export function noteLookup(db, task, result, now = Date.now()) {
 }
 
 // 不保存失败交卷的正文或参数。只在整笔交付（包括总单的验收）已回滚后记一次提醒。
-export function noteReviewDue(db, sessionId, id, prompted = false, now = Date.now()) {
+export function noteReviewDue(db, sessionId, id, prompt = null, now = Date.now()) {
   const task = workerTask(db, sessionId, id);
   if (!task) return null;
   const attempt = currentAttempt(db, task.intent_id);
   recordEvent(db, task, attempt, 'review_due', '', '', now);
-  return db.prepare(`UPDATE b_learning_events SET review_prompts=COALESCE(review_prompts,0)+?
-    WHERE dedup_key=? AND reviewed_at IS NULL RETURNING review_prompts`)
-    .get(+prompted, eventKey(task, attempt, 'review_due', ''))?.review_prompts;
+  return db.prepare(`UPDATE b_learning_events SET review_prompts=COALESCE(review_prompts,0)+?,
+      detail=CASE WHEN ? THEN 'reconsider' ELSE detail END
+    WHERE dedup_key=? AND reviewed_at IS NULL AND run_id IS NULL RETURNING review_prompts`)
+    .get(+!!prompt, +(prompt === 'reconsider'), eventKey(task, attempt, 'review_due', ''))?.review_prompts;
 }
 
 // 只覆盖本人本轮的材料。其他执行、旧批次或缺少执行标识的记录仍保留原样。
