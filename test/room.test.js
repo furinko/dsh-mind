@@ -422,6 +422,55 @@ test('停止：interrupt 在途会话、清占位、迟到 aborted 不写正文�
   } finally { db.close(); }
 });
 
+test('首次回报实际模型后与 Lead 同名，花名册中的 @名字 仍只叫到所选成员', async t => {
+  const db = openIndex(':memory:');
+  t.after(() => db.close());
+  setupProject(db, 'p', ['owner']);
+  const fb = fakeBridge();
+  const model = { provider: 'prov', model: 'gpt-5' };
+  const ps = createPersonaSettings(db, { getLeadModelInfo: id => id === 'root' ? model : null });
+  ps.saveUserCard(TEST_PERSONA_CARDS[1]);
+  ps.saveMounts({ modelRules: [{ keyword: 'gpt', personaId: 'test-dragon' }] });
+  ps.saveLeadPersona({ enabled: true, mode: 'follow-model' });
+  const svc = newSvc(db, fb, { personaSettings: ps, modelForSeat: () => null });
+  t.after(() => svc.dispose());
+  const sessionId = 'root';
+  const list = () => svc.listView('p', { sessionId });
+  const send = body => svc.postMessage('p', { body, session_id: sessionId }, { sessionId });
+  assert.equal(list().lead.displayName, '测试龙');
+  assert.equal(list().members[0].displayName, '插件工程');
+  await send('@插件工程 读一下说明');
+  await settleDispatch(svc, 'p');
+  const sid = fb.calls.start[0].childId;
+  fb.emitEnd(sid, '已读', 'completed', 901, { model });
+  const displayName = list().members[0].displayName;
+  assert.deepEqual((await send('@' + displayName + ' 再确认一下')).seatIds, ['owner']);
+  assert.equal(displayName, '测试龙 2');
+  await settleDispatch(svc, 'p');
+  assert.equal(fb.calls.continue[0].childId, sid);
+  fb.emitEnd(sid, '已确认', 'completed', 902, { model });
+  assert.deepEqual(list().items.filter(i => i.kind === 'seat').map(i => i.authorName), ['插件工程', displayName]);
+  assert.deepEqual((await send('@测试龙 请汇总')).seatIds, [list().lead.seatId]);
+  await settleDispatch(svc, 'p');
+});
+
+test('群内点名优先花名册和席位，成员昵称不能遮住 Lead 保留名或他人席位', async t => {
+  const db = openIndex(':memory:');
+  t.after(() => db.close());
+  setupProject(db, 'p', ['owner', 'peer', 'helper', 'another']);
+  const svc = newSvc(db, fakeBridge());
+  t.after(() => svc.dispose());
+  svc.updateMember('p', 'peer', { displayNameOverride: '阿鱼' }); // 也是 owner 人设的别名
+  svc.updateMember('p', 'helper', { displayNameOverride: 'aSTRA' });
+  svc.updateMember('p', 'another', { displayNameOverride: 'PEER' });
+  const names = Object.fromEntries(svc.listView('p').members.map(m => [m.seatId, m.displayName]));
+  assert.equal(names.helper, 'aSTRA 2');
+  assert.equal(names.another, 'PEER 2');
+  const result = await svc.postMessage('p', { body: '@阿鱼 @Astra @PEER 2 @aSTRA 2' });
+  assert.deepEqual(result.seatIds, ['peer', svc.listView('p').lead.seatId, 'another', 'helper']);
+  await settleDispatch(svc, 'p');
+});
+
 test('模型覆盖 modelOverride：续聊前 selectModel 一次后缓存，人设跟随新模型切换', async () => {
   const db = openIndex(':memory:');
   try {

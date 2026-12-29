@@ -130,9 +130,10 @@ export function resolveMemberStyle({
   };
 }
 
-/** 同群同名显示名加序号去重（保留第一个原名；与已有「名字 2」冲突时顺延），返回 seatId -> 名称对象。 */
-export function dedupeDisplayNames(items = []) {
-  const used = new Set();
+/** 同群重名顺延编号，保留 Lead 的称呼。大小写规则与 @ 解析一致。 */
+export function dedupeDisplayNames(items = [], reserved = []) {
+  const used = new Set(reserved.map(name => name.trim().toLowerCase()));
+  const seatNames = new Set(items.map(item => String(item?.seatId ?? '').trim().toLowerCase()));
   const out = {};
   for (const item of items) {
     const seatId = String(item?.seatId ?? '');
@@ -140,10 +141,11 @@ export function dedupeDisplayNames(items = []) {
     const base = String(item?.displayName ?? '').trim() || '成员';
     let candidate = base;
     let n = 2;
-    while (used.has(candidate)) {
+    const taken = name => used.has(name) || (name !== seatId.toLowerCase() && seatNames.has(name));
+    while (taken(candidate.toLowerCase())) {
       candidate = `${base} ${n++}`;
     }
-    used.add(candidate);
+    used.add(candidate.toLowerCase());
     out[seatId] = candidate;
   }
   return out;

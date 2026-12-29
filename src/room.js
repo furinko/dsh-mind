@@ -193,7 +193,7 @@ export function createRoomService({ db, bridge, deps = {} }) {
     return m?.modelOverride ?? modelForSeat(seatId, projectId) ?? null;
   }
 
-  function stylesForProject(projectId) {
+  function roomRoster(projectId, sessionId) {
     const room = settingsOf(projectId);
     const proj = projectRow(projectId);
     const ps = personaState();
@@ -226,7 +226,11 @@ export function createRoomService({ db, bridge, deps = {} }) {
         personaOverride: m?.personaOverride ?? null,
       });
     }
-    const names = dedupeDisplayNames(raw.map((r) => ({ seatId: r.seat.seat_id, displayName: r.style.displayName })));
+    // 首次回报实际模型后，普通成员可能匹配到与 Lead 相同的人设。
+    // 使用当前窗口的 Lead 称呼去重，保证候选框插入的 @名字 能指回所选席位。
+    const lead = leadStyle(sessionId);
+    const leadNames = ['Lead', 'Astra', lead.displayName];
+    const names = dedupeDisplayNames(raw.map((r) => ({ seatId: r.seat.seat_id, displayName: r.style.displayName })), leadNames);
     const map = new Map();
     for (const r of raw) {
       map.set(r.seat.seat_id, {
@@ -236,7 +240,7 @@ export function createRoomService({ db, bridge, deps = {} }) {
         personaOverride: r.personaOverride,
       });
     }
-    return map;
+    return { lead, leadNames, styles: map };
   }
 
   function leadStyle(sessionId) {
@@ -248,14 +252,15 @@ export function createRoomService({ db, bridge, deps = {} }) {
     return { ...style, postLabel: 'Lead', avatarUrl: badge?.avatarUrl ?? '', modelLabel: badge?.modelLabel ?? '' };
   }
 
-  function aliasEntriesFor(projectId, sessionId) {
-    const styles = stylesForProject(projectId);
+  function aliasEntriesFor({ leadNames, styles }) {
     const pMap = personaState().map;
     const postCount = new Map();
     for (const info of styles.values()) postCount.set(info.postLabel, (postCount.get(info.postLabel) ?? 0) + 1);
-    const entries = [{ seatId: CHANNEL_LEAD, names: ['Lead', 'Astra', leadStyle(sessionId).displayName] }];
+    // 同样长的匹配优先采用花名册上的显示名，避免前一个成员的别名拦截后一个成员。
+    const entries = [{ seatId: CHANNEL_LEAD, names: leadNames }];
+    for (const [seatId, info] of styles) entries.push({ seatId, names: [info.displayName, seatId] });
     for (const [seatId, info] of styles) {
-      const names = new Set([info.displayName, seatId]);
+      const names = new Set();
       if (info.postLabel && postCount.get(info.postLabel) === 1) names.add(info.postLabel);
       for (const alias of pMap[info.personaId]?.aliases ?? []) names.add(alias);
       entries.push({ seatId, names: [...names] });
@@ -361,7 +366,7 @@ export function createRoomService({ db, bridge, deps = {} }) {
       projectId, kind: 'proposal', seatId, inReplyToSeq: sourceSeq, authorName: turn.styleSnap.displayName,
       dedupKey: JSON.stringify([sourceSeq, seatId]), now: now(),
       meta: { id: randomUUID(), proposer: actor.seatId, postId: seat.post_id,
-        displayName: stylesForProject(projectId).get(seatId)?.displayName ?? seatId,
+        displayName: roomRoster(projectId, turn.requestedRootSessionId).styles.get(seatId)?.displayName ?? seatId,
         title: title.trim(), scope: scope.trim(), criteria: criteria.trim() },
     });
     return { ok: true, action: 'propose', seq: entry.seq, proposalId: entry.meta.id, created,
@@ -407,9 +412,9 @@ export function createRoomService({ db, bridge, deps = {} }) {
   }
 
   function launchTurn(projectId, item, rt) {
-    const styles = stylesForProject(projectId);
+    const { lead, styles } = roomRoster(projectId, item.requestedRootSessionId);
     const isLead = item.seatId === CHANNEL_LEAD;
-    const styleSnap = isLead ? leadStyle(item.requestedRootSessionId) : styles.get(item.seatId) ?? {
+    const styleSnap = isLead ? lead : styles.get(item.seatId) ?? {
       displayName: item.seatId, color: '#5B7C99', avatarKind: 'dot', personaId: 'general', postLabel: '', modelLabel: '', stylePrompt: '',
     };
     const member = getGroupMember(db, projectId, item.seatId);
@@ -428,7 +433,7 @@ export function createRoomService({ db, bridge, deps = {} }) {
     rt.busy = true;
     if (member) saveGroupMember(db, projectId, item.seatId, { enabled: member.enabled, modelOverride: member.modelOverride }, now());
 
-    activeInfo.task = runDispatch(projectId, activeInfo).catch(error => {
+    activeInfo.task = runDispatch(projectId, activeInfo, styles).catch(error => {
       if (rt.active.get(item.seatId) !== activeInfo || !sessionIndex.has(sessionId)) return;
       sessionIndex.delete(sessionId);
       // 宿主明确判定原会话不能恢复时才重建。超时、取消或未知投递结果不自动重发。
@@ -487,7 +492,7 @@ export function createRoomService({ db, bridge, deps = {} }) {
     };
   }
 
-  async function runDispatch(projectId, activeInfo) {
+  async function runDispatch(projectId, activeInfo, styles) {
     const { seatId, sessionId, item, styleSnap } = activeInfo;
     const seat = seatId === CHANNEL_LEAD ? { seat_id: CHANNEL_LEAD }
       : db.prepare('SELECT seat_id, post_id, roles FROM b_seats WHERE seat_id = ?').get(seatId);
@@ -497,7 +502,7 @@ export function createRoomService({ db, bridge, deps = {} }) {
     const member = getGroupMember(db, projectId, seatId);
     const hadSessionId = Boolean(member?.sessionId);
 
-    const brief = buildStandingBrief({ projectId, proj, room: settingsOf(projectId), seat, card, seatId, styleSnap, modelObj: activeInfo.modelObj });
+    const brief = buildStandingBrief({ projectId, proj, room: settingsOf(projectId), seat, card, seatId, styleSnap, styles, modelObj: activeInfo.modelObj });
     const stamp = sha1(brief);
     const needBrief = briefStamps.get(sessionId) !== stamp;
 
@@ -565,8 +570,7 @@ export function createRoomService({ db, bridge, deps = {} }) {
     briefStamps.set(deliveredChildId, stamp);
   }
 
-  function buildStandingBrief({ projectId, proj, room, seat, card, seatId, styleSnap, modelObj }) {
-    const styles = stylesForProject(projectId);
+  function buildStandingBrief({ projectId, proj, room, seat, card, seatId, styleSnap, styles, modelObj }) {
     const adminSeatId = adminSeatIdOf(projectId);
     const roster = [...styles.entries()].map(([sid, info]) => {
       const tags = [];
@@ -610,7 +614,7 @@ export function createRoomService({ db, bridge, deps = {} }) {
     const wasActive = Boolean(rt?.active.has(activeInfo.seatId));
     if (wasActive) rt.active.delete(activeInfo.seatId);
     log(`[mind] 群聊席位 ${activeInfo.seatId} 回合未完成：${detail}`);
-    const style = stylesForProject(projectId).get(activeInfo.seatId) ?? activeInfo.styleSnap;
+    const style = activeInfo.styleSnap ?? roomRoster(projectId, activeInfo.requestedRootSessionId).styles.get(activeInfo.seatId);
     insertRoomEntry({
       projectId, kind: 'event',
       body: `${style?.displayName ?? activeInfo.seatId} 这次没说成（${cleanPromptText(detail, 80) || '模型或宿主错误'}），稍后可再叫他或换个模型。`,
@@ -651,8 +655,8 @@ export function createRoomService({ db, bridge, deps = {} }) {
       return;
     }
 
-    const styles = stylesForProject(projectId);
-    const styleSnap = activeInfo?.styleSnap ?? (seatId === CHANNEL_LEAD ? leadStyle() : styles.get(seatId)) ?? {
+    const roster = roomRoster(projectId, activeInfo?.requestedRootSessionId);
+    const styleSnap = activeInfo?.styleSnap ?? (seatId === CHANNEL_LEAD ? roster.lead : roster.styles.get(seatId)) ?? {
       displayName: seatId, color: '#5B7C99', avatarKind: 'dot', personaId: 'general', postLabel: '', modelLabel: '',
     };
     // 重启后恢复的首个事件：若 DB 还没有 session_id 行，顺手补写保证后续续聊找得到。
@@ -673,7 +677,7 @@ export function createRoomService({ db, bridge, deps = {} }) {
     if (!created) return; // 同一 turn/end 重放：已写过库就直接忽略，不重复触发接力
 
     if (rt && !isPass && !activeInfo?.item?.closing) {
-      const { seatIds, unknown } = parseMentions(text, aliasEntriesFor(projectId), { excludeSeatId: seatId });
+      const { seatIds, unknown } = parseMentions(text, aliasEntriesFor(roster), { excludeSeatId: seatId });
       const membersState = new Map(listGroupMembers(db, projectId).map((m) => [m.seatId, m]));
       const validSeats = new Set(seatsOf(projectId).map((s) => s.seat_id));
       for (const targetSeat of seatIds) {
@@ -753,7 +757,7 @@ export function createRoomService({ db, bridge, deps = {} }) {
       if (Array.isArray(input.seat_ids) && input.seat_ids.length > 0) {
         targets = [...new Set(input.seat_ids.map((s) => String(s ?? '').trim()))].filter(Boolean);
       } else {
-        const parsed = parseMentions(body, aliasEntriesFor(projectIdStr, exec.sessionId));
+        const parsed = parseMentions(body, aliasEntriesFor(roomRoster(projectIdStr, exec.sessionId)));
         if (parsed.seatIds.length) targets = parsed.seatIds;
         else {
           const room = settingsOf(projectIdStr);
@@ -900,7 +904,7 @@ export function createRoomService({ db, bridge, deps = {} }) {
     const proj = projectRow(projectIdStr);
     if (!proj) return { ok: false, action: 'list', reason: `项目 ${projectIdStr || '(空)'} 不存在` };
     const room = settingsOf(projectIdStr);
-    const styles = stylesForProject(projectIdStr);
+    const { lead, styles } = roomRoster(projectIdStr, sessionId);
     const adminSeatId = adminSeatIdOf(projectIdStr);
     const statuses = new Map(seatStatus(db, { project: projectIdStr, hasSkills: hasSkillsNow() }).map((s) => [s.seatId, s]));
 
@@ -941,7 +945,6 @@ export function createRoomService({ db, bridge, deps = {} }) {
       entries, activeTurns: seq == null ? activeTurns : [], members, room, boardOwner,
     });
     view.lastSeq = maxSeq;
-    const lead = leadStyle(sessionId);
     view.lead = { seatId: CHANNEL_LEAD, displayName: lead.displayName, ...styleMetaOf(lead),
       busy: Boolean(runtimes.get(projectIdStr)?.active.has(CHANNEL_LEAD)) };
     return {
