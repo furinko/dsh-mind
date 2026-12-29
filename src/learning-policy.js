@@ -1,41 +1,21 @@
-// 配置只从本机认证看板修改。默认跟随宿主指定的模型，不按可用列表顺序猜选。
+// 共享范围是成员学习独立的开关。兼容旧配置中的 sharing，不读取旧模型选项。
 const KEY = 'learning.v1';
-const defaults = { enabled: true, sharing: true, provider: '', model: '' };
 
-function valid(config) {
-  return config && typeof config.enabled === 'boolean' && typeof config.sharing === 'boolean'
-    && typeof config.provider === 'string' && typeof config.model === 'string'
-    && config.provider.length <= 160 && config.model.length <= 160
-    && (!!config.provider === !!config.model);
-}
-
-export function learningConfig(db) {
+export function sharingEnabled(db) {
   const row = db.prepare('SELECT value FROM b_mind_settings WHERE key=?').get(KEY);
-  if (!row) return { ...defaults };
-  try {
-    const config = JSON.parse(row.value);
-    if (valid(config)) return config;
-  } catch { /* 损坏的配置不能触发模型调用 */ }
-  return { ...defaults, enabled: false, sharing: false };
+  if (!row) return true;
+  try { return JSON.parse(row.value)?.sharing === true; }
+  catch { return false; }
 }
 
-export function saveLearningConfig(db, input, routes, now = Date.now()) {
-  const config = learningConfig(db);
-  for (const key of Object.keys(defaults)) {
-    if (Object.hasOwn(input, key)) config[key] = input[key];
-  }
-  if (!valid(config)) throw new Error('请核对开关与模型设置');
-  if (config.provider && (config.enabled || input.provider !== undefined || input.model !== undefined)
-    && !routes.some(r => r.provider === config.provider && r.model === config.model)) {
-    throw new Error('所选模型当前不可用，请核对 DSH 的可用模型');
-  }
+export function setSharing(db, sharing) {
+  if (typeof sharing !== 'boolean') throw new Error('请选择是否允许新经验跨项目共享');
   db.prepare(`INSERT INTO b_mind_settings(key,value,updated_at) VALUES(?,?,?)
     ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`)
-    .run(KEY, JSON.stringify(config), now);
-  return config;
+    .run(KEY, JSON.stringify({ sharing }), Date.now());
 }
 
-// 共享范围只允许扩至同岗位。模型必须肯定适合共享，代码再剔除资源路径、项目标识、个人信息等。
+// 共享范围只允许扩至同岗位。成员须明确判断适合共享，代码再剔除资源路径、项目标识、个人信息等。
 // 访问方永远看不到源工单、事件和复验证据。未通过检查的条目只在来源项目试用。
 export function mayShare(db, event, value) {
   const text = Object.values(value).join(' ').normalize('NFKC').toLowerCase();

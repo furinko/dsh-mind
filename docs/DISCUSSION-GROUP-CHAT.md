@@ -115,7 +115,7 @@ v32 的 `b_channel_runs` 按执行会话编号关联工单，保留重派前各�
 
 - 三层解耦：岗位卡与只读 guard（最高优先）> 人设风格段（只写气质口吻）> 显示昵称。简报明确写「风格设定绝不改变岗位职责、权限与事实证据要求」与「只吸收同伴观点，不模仿口癖」。
 - **预设可出厂，默认不挂载**（`src/persona-presets.js`）：出厂内置 11 张 ZipZipPipe 立绘角色预设卡 + 4 张通用气质预设卡（含昵称、别名、`color`、`avatarKind`、`shortStyle`、`stylePrompt`、`suggestedMatch` 推荐模型词与出处说明），但 **`suggestedMatch` 仅供设置页「按推荐模型一键挂载」按钮使用，人设解析器从不读取它**。持久化默认（`src/persona-settings.js` 的 `DEFAULT_PERSONA_SETTINGS`）恒为 `modelRules: []`、`seatBindings: {}`、`leadPersona.enabled: false`、`userCards: []`。
-- **人设设置服务与存储**（`src/persona-settings.js`，`b_mind_settings` 按键持久化和缓存。自动整理使用独立的 `learning.v1` 键，备份清单见[部署预检](DEPLOY-PRECHECK.md)）
+- **人设设置服务与存储**（`src/persona-settings.js`，`b_mind_settings` 按键持久化和缓存。成员经验分享开关沿用 `learning.v1` 键，备份清单见[部署预检](DEPLOY-PRECHECK.md)）
   - **群聊人设解析优先级**：群成员手动锁（`b_group_members.persona_override`，含 `'general'`）> **席位绑定**（`seatBindings[seatId]`：钉在具体席位上，换模型顶班也不变人设）> **模型规则**（`modelRules`：`[{ keyword, personaId }]`，按数组顺序对 `${provider}/${model}` 做大小写不敏感子串匹配，命中当前实际运行模型）> `'general'`。`resolveMemberStyle` 只负责按解析出的卡与浓度输出风格段。
   - **用户自建卡与卡编辑**：设置页可新建/编辑/删除自建卡（持久化于 `userCards`，`id` 不能与内置预设或 `'general'` 冲突）、把内置预设「复制为我的卡」再改文案。删除自建卡会自动清理 `modelRules`、`seatBindings`、`leadPersona.personaId`、`cardAvatarOverrides` 以及 `b_group_members.persona_override` 中对它的全部引用。内置预设本身只读不可删改。支持设置页导入 JSON 卡包（数组 / `{ personas }` / 单卡对象）与导出 JSON 备份。
   - **岗位卡 vs 人设卡冲突护栏**：

@@ -3,40 +3,36 @@ import { withTransaction } from './db.js';
 import { lessonStage, decideLesson, checkApplications, comparableLessons } from './lessons.js';
 import { isRoot, linkedEvidence, linkLessons, unlinkLesson } from './lesson-links.js';
 import { workMaterial, safeExcerpt } from './work-events.js';
-import { learningConfig, saveLearningConfig, suspendLesson } from './learning-policy.js';
-import { dailyUsage } from './learning-queue.js';
+import { sharingEnabled, setSharing, suspendLesson } from './learning-policy.js';
 import { receiptAuthorLookup } from './discussion-store.js';
 
 const head = `SELECT l.*,e.intent_id AS source_intent,e.attempt AS source_attempt,e.kind AS source_kind
   FROM b_lessons l JOIN b_learning_events e ON e.id=l.source_event`;
 
-function status(db, queue, now) {
-  const config = learningConfig(db);
-  const routes = queue.routes();
-  const preferred = queue.preferred();
-  const selected = config.model
-    ? routes.find(r => r.provider === config.provider && r.model === config.model) ?? null : preferred;
-  const counts = db.prepare(`SELECT COUNT(*) AS pending,
-    COUNT(CASE WHEN tries>=3 AND run_id IS NULL THEN 1 END) AS stalled
-    FROM b_learning_events WHERE reviewed_at IS NULL AND kind<>'review_due'`).get();
-  // 回顾回执独立于后台批次。旧行不推算首交次数，缺口不提供给模型。
-  const reviews = db.prepare(`SELECT id,intent_id,attempt,project_id,post_id,seat_id,review_prompts,
-      outcome,reviewed_at,CASE WHEN outcome='member_empty' THEN detail END AS reason,
-      CASE WHEN review_basis='adoption' THEN 1 ELSE 0 END AS adopted
-    FROM b_learning_events WHERE kind='submit' AND review_prompts IS NOT NULL
-      AND outcome IN ('member_empty','member_lesson')
-    ORDER BY reviewed_at DESC,id DESC LIMIT 12`).all();
+// 明确分开交卷、采用与复验。历史交付缺少回顾信息时不反推成员行为。
+function status(db) {
+  const reviews = db.prepare(`SELECT e.id,e.intent_id,e.attempt,e.project_id,e.post_id,e.seat_id,e.review_prompts,
+      e.outcome,e.reviewed_at,CASE WHEN e.outcome='member_empty' THEN e.detail END AS reason,
+      EXISTS (SELECT 1 FROM b_lesson_uses u WHERE u.intent_id=e.intent_id AND u.attempt=e.attempt
+        AND u.seat_id=e.seat_id) AS adopted,
+      (SELECT l.detail FROM b_learning_events l WHERE l.intent_id=e.intent_id AND l.attempt=e.attempt
+        AND l.kind='lookup' AND l.execution_key=e.execution_key AND l.seat_id=e.seat_id
+        AND l.detail IN ('hit','miss','unavailable') ORDER BY l.detail='hit' DESC,l.id DESC LIMIT 1) AS lookup
+    FROM b_learning_events e WHERE e.kind='submit' AND e.review_prompts IS NOT NULL
+      AND e.outcome IN ('member_empty','member_lesson')
+    ORDER BY e.reviewed_at DESC,e.id DESC LIMIT 12`).all();
   const gaps = db.prepare(`SELECT id,intent_id,attempt,project_id,post_id,seat_id,review_prompts,created_at
     FROM b_learning_events WHERE kind='review_due' AND reviewed_at IS NULL ORDER BY id DESC LIMIT 12`).all();
-  const next = db.prepare(`SELECT intent_id,attempt,project_id,post_id,seat_id,MAX(tries) AS tries,
-      MAX(eligible_at) AS eligible,COUNT(*) AS total,MAX(created_at) AS latest,
-      MAX(kind IN ('checkpoint','submit','rejected','done','feedback')) AS ready
-    FROM b_learning_events WHERE reviewed_at IS NULL AND kind<>'review_due'
-    GROUP BY intent_id,attempt,project_id,post_id,seat_id
-    ORDER BY ready DESC,tries,MIN(id) LIMIT 12`).all();
-  const runs = db.prepare(`SELECT started_at,status,finished_at,model,event_count,lesson_count,linked_count,error
+  const evidence = db.prepare(`SELECT id,intent_id,attempt,seat_id,project_id,kind,detail,created_at
+    FROM b_learning_events WHERE kind IN ('done','rejected','feedback') ORDER BY id DESC LIMIT 12`).all()
+    .map(({ detail, ...entry }) => {
+      const source = workMaterial(db, { detail, ...entry });
+      return { ...entry, text: source?.verdictNote || source?.feedback || '' };
+    });
+  // 旧批次只读展示。未完结的历史记录不会被领取，也不改变它们原有的状态和时间。
+  const history = db.prepare(`SELECT started_at,status,finished_at,model,event_count,lesson_count,linked_count,error
     FROM b_learning_runs ORDER BY started_at DESC,rowid DESC LIMIT 10`).all();
-  return { config, routes, preferred, selected, ...counts, next, reviews, gaps, runs, today: dailyUsage(db, now) };
+  return { sharing: sharingEnabled(db), reviews, gaps, evidence, history };
 }
 
 function list(db, input) {
@@ -101,19 +97,15 @@ function detail(db, id) {
 
 export async function learningAction(db, input, env) {
   const { action, id } = input;
-  const queue = env.learning;
-  if (!queue) return { ok: false, action, reason: '岗位回顾需要完整模式' };
+  if (!env.memberLearning) return { ok: false, action, reason: '岗位回顾需要完整模式' };
   const result = data => ({ ok: true, action, ...data });
   try {
     switch (action) {
-      case 'learning_status': return result(status(db, queue, Date.now()));
-      case 'learning_config': {
-        const config = saveLearningConfig(db, input, queue.routes());
-        if (!config.enabled) queue.pause();
-        return result(status(db, queue, Date.now()));
+      case 'learning_status': return result(status(db));
+      case 'learning_sharing': {
+        setSharing(db, input.sharing);
+        return result({ sharing: input.sharing });
       }
-      case 'learning_run': return result(await queue.run(true));
-      case 'learning_sample': return result(await queue.sample());
       case 'learning_list': return result(list(db, input));
       case 'learning_detail': return result(detail(db, id));
       case 'learning_link': return result(linkLessons(db, input, 'board'));

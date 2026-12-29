@@ -351,7 +351,7 @@ window.__ModuleLoader__.load({
       people: '岗位、席位与技能装载',
       docs: '方案与决策的长文归档',
       skills: '可复用的方法与岗位技能',
-      settings: '自动整理、人设卡与挂载规则',
+      settings: '成员学习、私聊回顾与人设设置',
     };
 
     const SEAT_STATE_BADGES = {
@@ -3719,7 +3719,7 @@ window.__ModuleLoader__.load({
       padding: '6px 10px', fontFamily: T.font, fontSize: 12, minWidth: 0, maxWidth: '100%', boxSizing: 'border-box',
     };
     const lessonStages = { candidate: '候选', verified: '已验证', reused: '已复用', mature: '多人复验', disputed: '存疑' };
-    const learningStatus = { running: '整理中', done: '已完成', failed: '失败', expired: '已超时', cancelled: '已暂停' };
+    const learningStatus = { running: '未完成', done: '已完成', failed: '失败', expired: '已超时', cancelled: '已暂停' };
 
     function useLearningBoard(runBoardAction, request) {
       const [value, setValue] = React.useState(null);
@@ -3803,7 +3803,7 @@ window.__ModuleLoader__.load({
           l.relation === 'extension'
             ? label('独立核验', `${lessonStages[l.stage]} · ${l.applied} 次采用 · ${l.verified} 次复验通过`)
             : label('核验', '同一做法的采用与复验记在主卡'),
-          label('来源', `${byline(l)} · ${l.source_intent} 第 ${l.source_attempt} 轮 · ${({ member: '成员归并', review: '自动整理', exact: '正文相同', board: '手动归并' })[l.origin]}`),
+          label('来源', `${byline(l)} · ${l.source_intent} 第 ${l.source_attempt} 轮 · ${({ member: '成员归并', review: '历史归并', exact: '正文相同', board: '手动归并' })[l.origin]}`),
           label('范围', row.visibility === 'project' && l.visibility === 'post'
             ? '随原卡仅限本项目，拆分后同岗位共享' : ({ post: '同岗位共享', project: '项目内', withdrawn: '已撤回' })[l.visibility]),
           label('适用场景', l.situation), label('做法', l.method), label('验证方法', l.validation), label('适用边界', l.limits),
@@ -3828,7 +3828,7 @@ window.__ModuleLoader__.load({
           u.finding ? label(u.finding === 'confirmed' ? '复验通过' : '发现反例', u.evidence)
             : u.reviewer ? label('复验已提交，等待负责人验收', u.evidence)
             : !u.verdict ? '等待工单验收'
-              : h('div', { style: learningRow }, '待独立核验',
+              : h('div', { style: learningRow }, u.verdict === 'rejected' ? '该轮已退回，不计成功复用' : '待独立核验',
                 ...['confirmed', 'counterexample'].filter(f => f !== 'confirmed' || u.verdict === 'done').map(f =>
                   btn(f === 'confirmed' ? '记录复验通过' : '记录反例', () => open({
                     title: `「${u.lesson_title}」· ${u.intent_id} 第 ${u.attempt} 轮 · ${f === 'confirmed' ? '核实采用效果' : '记录反例并暂停推荐'}`,
@@ -3882,7 +3882,7 @@ window.__ModuleLoader__.load({
         r.linkedCount ? h('div', { style: learningText }, `已归并 ${r.linkedCount} 条` + (r.flaggedCount ? ` · ${r.flaggedCount} 条存疑` : '')) : null,
         h('div', { style: learningText }, `${r.source_intent} · ${r.linkedCount ? '主卡 ' : ''}${r.applied} 次采用 · ${r.verified} 次复验通过 · ${r.reuseSeats} 位其他成员成功复用`),
         selected === r.id ? h(LessonDetail, { id: r.id, runBoardAction, refresh: load, close: () => setSelected(null) }) : null)),
-      !entries.length && !banner ? h(Empty, { icon: 'spark' }, !value ? '正在读取…' : query || filter || page ? '没有匹配的经验' : '成员可以随交付贡献经验。设置中的自动整理也会从新工作提炼候选。') : null,
+      !entries.length && !banner ? h(Empty, { icon: 'spark' }, !value ? '正在读取…' : query || filter || page ? '没有匹配的经验' : '成员可以在交卷时留下经核对的做法，供同岗查阅和复验。') : null,
       page || value?.more ? h('div', { style: learningRow },
         h(Button, { size: 'sm', disabled: !page, onClick: () => setPage(page - 1) }, '上一页'),
         h('span', { style: learningText }, `第 ${page + 1} 页`),
@@ -3943,102 +3943,55 @@ window.__ModuleLoader__.load({
         h('div', { style: learningText }, '不在后台调用模型。主动查阅会将原文带入当前私聊。关闭后停止登记新消息和私聊工具访问，原有记录可在「记忆 → 私聊记忆」管理。')) : null);
     }
 
-    function LearningSettings({ runBoardAction }) {
+    function MemberLearningSettings({ runBoardAction }) {
       const { value, busy, banner, load, send } = useLearningBoard(runBoardAction, { action: 'learning_status' });
-      const [running, setRunning] = React.useState(false);
-      const [outcome, setOutcome] = React.useState('');
-      const [example, setExample] = React.useState(null);
-      const config = value?.config;
-      const label = route => route ? route.provider + ' / ' + route.model : '未配置';
-      const routes = value?.routes || [];
-      const routeKey = route => JSON.stringify([route.provider, route.model]);
-      const save = input => send({ action: 'learning_config', ...input }, '已保存整理设置');
-      const inProgress = running || value?.runs?.some(r => r.status === 'running');
-      React.useEffect(() => {
-        if (!inProgress && !config?.enabled) return undefined;
-        const timer = setInterval(load, inProgress ? 6000 : 45000);
-        return () => clearInterval(timer);
-      }, [inProgress, config?.enabled, load]);
-      async function run(sample = false) {
-        if (inProgress || busy || !value.selected) return;
-        setRunning(sample ? 'sample' : 'queue');
-        setExample(null);
-        setOutcome('');
-        try {
-          const r = await callPersonaAction(runBoardAction, null, { action: sample ? 'learning_sample' : 'learning_run' });
-          if (!r.ok) setOutcome((sample ? '试跑未完成 · ' : '') + r.reason);
-          else if (sample) setExample(r);
-          else setOutcome(`已回顾 ${r.reviewed} 条记录 · ${learningCounts(r.added, r.linked)}`);
-          await load();
-        } finally { setRunning(false); }
-      }
-      const btn = (text, onClick, options) => h(Button, { size: 'sm', disabled: busy, onClick, ...options }, text);
-      return h(Panel, { title: '自动整理', icon: 'spark',
-        subtitle: '成员在交卷前回顾。开关只控制后台补查，已回顾的交付与同次执行的进展不会重读。',
-        actions: btn('刷新', load, { variant: 'ghost' }) },
+      const reviews = value?.reviews || [];
+      const gaps = value?.gaps || [];
+      const evidence = value?.evidence || [];
+      const lookup = { hit: '主动查阅有命中', miss: '主动查阅未命中', unavailable: '查阅暂不可用' };
+      const summary = { cursor: 'pointer', color: T.brand };
+      const line = { paddingTop: 8 };
+      const status = r => r.outcome === 'member_lesson'
+        ? (r.adopted ? '沿用并提交经验' : '已提交经验') : r.adopted ? '沿用已有经验' : '无新增';
+      const label = r => `${r.intent_id} 第 ${r.attempt} 轮 · ${r.seat_id}`;
+      const count = reviews.length;
+      return h(Panel, { title: '成员学习', icon: 'spark',
+        subtitle: '成员在工作中查阅同岗经验，交卷时回顾。只有实际采用、交付通过且有独立证据，才算复验通过。',
+        actions: h(Button, { size: 'sm', variant: 'ghost', disabled: busy, onClick: load }, '刷新') },
       banner,
-      config ? h(Card, { 'data-mind-learning-settings': true, style: { display: 'grid', gap: 12 } },
-        h('div', { style: { ...learningRow, justifyContent: 'space-between' } },
-          h('div', { style: learningRow },
-            h(Badge, { dot: true, tone: config.enabled ? value.selected ? 'success' : 'warn' : 'neutral' },
-              config.enabled ? value.selected ? '自动整理已开启' : '等待可用模型' : '自动整理已暂停'),
-            h('span', { style: learningText }, `待回顾 ${value.pending} 条 · 今日已启动 ${value.today} 批`)),
-          h('div', { style: learningRow },
-            btn(config.enabled ? '暂停自动整理' : '开启自动整理', () => save({ enabled: !config.enabled }),
-              { variant: config.enabled ? 'secondary' : 'primary', 'data-mind-learning-toggle': true }),
-            btn(inProgress && running !== 'sample' ? '正在整理…' : '现在整理一批', () => run(),
-              { disabled: busy || !!inProgress || !value.selected || !value.next?.some(r => r.ready), 'data-mind-learning-run': true }),
-            btn(running === 'sample' ? '正在试跑…' : '用示例试跑', () => { setOutcome(''); setExample('confirm'); },
-              { variant: 'secondary', disabled: busy || !!inProgress || !value.selected, 'data-mind-learning-sample': true }))),
+      value ? h(Card, { 'data-mind-learning-settings': true, style: { display: 'grid', gap: 12 } },
         h('div', { style: learningRow },
-          h('label', { style: { ...learningText, ...learningRow } }, '整理模型',
-            h('select', { 'aria-label': '整理模型', style: learningField, disabled: busy || !!inProgress,
-              value: config.model ? routeKey(config) : '',
-              onChange: e => save(routes.find(r => routeKey(r) === e.target.value) || { provider: '', model: '' }) },
-            h('option', { value: '' }, '跟随 DSH 默认模型 · ' + label(value.preferred)),
-            config.model && !value.selected ? h('option', { value: routeKey(config), disabled: true }, label(config) + '（不可用）') : null,
-            ...routes.map(r => h('option', { key: routeKey(r), value: routeKey(r) }, label(r))))),
-          h('label', { style: { ...learningText, ...learningRow, cursor: 'pointer' } },
-            h('input', { type: 'checkbox', checked: config.sharing, disabled: busy, 'data-mind-learning-sharing': true,
-              onChange: e => save({ sharing: e.target.checked }) }), '新经验通过脱敏检查后，自动分享给其他项目的同岗位成员')),
-        h('div', { style: learningText }, 'DSH 运行时，有新工作摘要就分批整理，无需打开主会话。调用所选模型会消耗额度，不设每日上限。私聊、工具参数和原始输出不参与。暂停期间继续记录，交付时仍可附经验。'),
-        !value.selected ? h(Banner, { tone: 'warn' }, '请在 DSH 配置可用模型，或从列表中选择。待整理记录会保留。') : null,
-        value.stalled ? h(Banner, { tone: 'warn' }, '有回顾连续失败，已保留原记录。核对模型后可手动重试。') : null,
-        outcome ? h('div', { role: 'status', style: learningText }, outcome) : null,
-        example ? h('div', { 'data-mind-learning-preview': true, role: 'status',
-          style: { ...learningText, background: T.layer2, borderRadius: T.radiusSm, padding: 12, display: 'grid', gap: 8 } },
-          example === 'confirm' ? h('div', { style: learningRow },
-            h('span', null, '用一条虚构的群聊回执工单测试 ' + label(value.selected) + '。仅调用一次模型，会消耗额度。示例不会写入真实项目或记忆。'),
-            btn('调用一次模型', () => run(true), { disabled: busy || !!inProgress || !value.selected, 'data-mind-learning-confirm': true }),
-            btn('取消', () => setExample(null), { variant: 'ghost' })) :
-          h('div', { style: { display: 'grid', gap: 8 } },
-            h('strong', null, '示例试跑 · ' + label(example) + ' · ' +
-              (example.entries.length ? '原文依据、岗位隔离和撤回检查通过' : '模型没有提炼出候选，未验证分享或撤回')),
-            ...example.entries.map((entry, i) => h('div', { key: i },
-              h('strong', null, entry.title + (entry.shared ? ' · 跨项目同岗位可见' : ' · 仅来源项目同岗位可见')),
-              h('div', null, entry.situation), h('div', null, entry.method),
-              h('div', null, '复验 · ' + entry.validation), h('div', null, '边界 · ' + entry.limits))),
-            h('span', null, '试跑结果未写入真实项目或记忆。', btn('收起', () => setExample(null), { variant: 'ghost' })))) : null,
+          h('strong', { style: { fontSize: 13, color: T.text } }, count ? `最近 ${count} 次交卷` : '暂无成员回执'),
+          count ? h(Badge, { tone: 'neutral' }, `提交经验 ${reviews.filter(r => r.outcome === 'member_lesson').length} 次`) : null,
+          count ? h(Badge, { tone: 'neutral' }, `登记采用 ${reviews.filter(r => r.adopted).length} 次`) : null,
+          gaps.length ? h(Badge, { tone: 'warn' }, '有未完成的回顾') : null),
+        h('div', { style: learningText },
+          h('label', { style: { ...learningRow, cursor: 'pointer' } },
+            h('input', { type: 'checkbox', checked: value.sharing === true, disabled: busy, 'data-mind-learning-sharing': true,
+              onChange: e => send({ action: 'learning_sharing', sharing: e.target.checked }, '已保存经验分享范围') }),
+            '允许成员将明确标为通用、通过脱敏检查的新经验分享给其他项目同岗位'),
+          '关闭后仍可在本项目同岗留存。已分享的经验可在「记忆 → 岗位经验」单独收回。'),
         h('details', { style: learningText, 'data-mind-member-reviews': true },
-          h('summary', { style: { cursor: 'pointer', color: T.brand } }, '成员交卷回顾'),
-          h('div', null, '最近的回执按执行会话核对。提醒次数只统计交卷时缺少有效回顾的退回。'),
-          ...(value.gaps || []).map(r => h('div', { key: r.id, style: { color: T.warn, paddingTop: 6 } },
-            `${r.intent_id} 第 ${r.attempt} 轮 · ${r.seat_id} · 尚未完成回顾`)),
-          ...(value.reviews || []).map(r => h('div', { key: r.id, style: { paddingTop: 6 } },
-            `${r.intent_id} 第 ${r.attempt} 轮 · ${r.seat_id} · ${r.review_prompts ? '提醒 ' + r.review_prompts + ' 次后补交' : '首次提交'} · `,
-            r.outcome === 'member_lesson' ? '已提交经验' : r.adopted ? '沿用已有经验' : '无新增',
+          h('summary', { style: summary }, '成员交卷回顾'),
+          ...gaps.map(r => h('div', { key: r.id, style: { ...line, color: T.warn } }, label(r) + ' · 尚未完成回顾')),
+          ...reviews.map(r => h('div', { key: r.id, style: line },
+            label(r) + ' · ' + (r.review_prompts ? '提醒 ' + r.review_prompts + ' 次后补交' : '首次提交') + ' · ' + status(r),
+            lookup[r.lookup] ? ' · ' + lookup[r.lookup] : null,
             r.reason ? h('div', null, r.reason) : null)),
-          !value.reviews?.length && !value.gaps?.length ? '暂无成员回执' : null),
-        h('details', { style: learningText },
-          h('summary', { style: { cursor: 'pointer', color: T.brand } }, '查看待办和最近批次'),
-          ...(value.next || []).map(r => h('div', { key: JSON.stringify([r.intent_id, r.attempt, r.seat_id]) },
-            `${r.project_id} · ${r.post_id} · ${r.intent_id} 第 ${r.attempt} 轮 · ${r.total} 条 · ${!r.ready ? '等待工作摘要' : r.tries >= 3 ? '等待重试' : '待回顾'}`)),
-          ...(value.runs || []).map((r, i) => h('div', { key: i, style: { paddingTop: 6 } },
+          !count && !gaps.length ? '暂无成员回执' : null),
+        h('details', { style: learningText, 'data-mind-member-evidence': true },
+          h('summary', { style: summary }, '最近验收与反馈'),
+          ...evidence.map(r => h('div', { key: r.id, style: line },
+            label(r) + ' · ' + ({ done: '验收通过', rejected: '已退回', feedback: '用户反馈' })[r.kind],
+            r.text ? h('div', null, r.text) : null)),
+          !evidence.length ? '暂无验收记录' : null),
+        value.history?.length ? h('details', { style: learningText, 'data-mind-learning-history': true },
+          h('summary', { style: summary }, '历史批次（只读）'),
+          ...value.history.map((r, i) => h('div', { key: i, style: line },
             `${ago(r.started_at)} · ${learningStatus[r.status]} · ${r.model} · ${r.event_count} 条记录`,
             r.status === 'done' ? ' · ' + learningCounts(r.lesson_count, r.linked_count) : null,
-            r.error ? h('div', { style: { color: T.warn } }, r.error) : null)),
-          !value.pending && !value.runs?.length ? '暂无整理记录' : null))
-        : !banner ? h(Empty, { icon: 'clock' }, '正在读取整理设置…') : null);
+            r.error ? h('div', { style: { color: T.warn } }, r.error) : null))) : null)
+        : !banner ? h(Empty, { icon: 'clock' }, '正在读取成员学习记录…') : null);
     }
 
     function SettingsTab(props) {
@@ -4175,7 +4128,7 @@ window.__ModuleLoader__.load({
         'data-mind-settings-root': true,
         style: { display: 'flex', flexDirection: 'column', gap: 14, minWidth: 0 },
       },
-      h(LearningSettings, { runBoardAction }),
+      h(MemberLearningSettings, { runBoardAction }),
       h(PrivateReviewSettings, { runBoardAction }),
       h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' } },
         h('div', { style: { fontSize: 12, color: T.text3 } }, '人设与头像设置即时写入本机 mind-data；模型规则与席位绑定可先在本地草稿编辑再保存。'),

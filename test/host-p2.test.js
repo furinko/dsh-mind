@@ -1236,6 +1236,37 @@ for (const failures of [['mind-discussion'], ['mind-discussion', 'mind-board']])
   });
 }
 
+test('host-p2 旧模型配置开启仍不安排整理，不碰历史批次与未处理记录', async t => {
+  const models = t.mock.fn(() => ({ provider: 'fixture', model: 'fixture' }));
+  const host = isolatedHost(t, { extraServices: { subagentModelSelection: { defaultRoute: models } } });
+  const file = process.env.MIND_INDEX_DB;
+  const seed = openIndex(file);
+  const snapshot = db => [
+    db.prepare('SELECT * FROM b_learning_runs').all(),
+    db.prepare('SELECT * FROM b_learning_events').all(),
+    db.prepare("SELECT * FROM b_mind_settings WHERE key='learning.v1'").get(),
+  ];
+  let original;
+  try {
+    seed.exec(`INSERT INTO b_mind_settings(key,value,updated_at)
+      VALUES('learning.v1','{"enabled":true,"model":"fixture","provider":"fixture","sharing":true}',1);
+      INSERT INTO b_learning_runs(id,started_at,lease_until,status,model,event_count)
+      VALUES('legacy',1,2,'running','fixture',1);
+      INSERT INTO b_learning_events(dedup_key,project_id,post_id,seat_id,intent_id,attempt,kind,created_at,eligible_at)
+      VALUES('old','project','post','seat','task',1,'done',1,1);`);
+    original = snapshot(seed);
+  } finally { seed.close(); }
+  const timer = t.mock.method(globalThis, 'setInterval', tick => ({ tick }));
+  apply(host.ctx);
+  await setImmediate();
+  await host.unload();
+  assert.equal(timer.mock.callCount(), 0);
+  assert.equal(models.mock.callCount(), 0);
+  const after = new DatabaseSync(file, { readOnly: true });
+  try { assert.deepEqual(snapshot(after), original); }
+  finally { after.close(); }
+});
+
 test('host-p2 组合根：卸载先停定时器，等在途回填或取消，不启动下一批、不碰已关库', async (t) => {
   const released = [];
   const host = isolatedHost(t, { extraServices: { commands: {
@@ -1277,12 +1308,12 @@ test('host-p2 组合根：卸载先停定时器，等在途回填或取消，不
     const { body, signal } = fetch.mock.calls[0].arguments[1];
     assert.equal(JSON.parse(body).input.length, 32, '至少还有一批未发出');
     const handles = timer.mock.calls.map(c => c.result);
-    assert.deepEqual(timer.mock.calls.map(c => c.arguments[1]).sort((a, b) => a - b), [60_000, 300_000],
-      '完整模式各启动一份经验整理与向量回填定时器');
+    assert.deepEqual(timer.mock.calls.map(c => c.arguments[1]), [300_000],
+      '完整模式只启动向量回填定时器');
     for (const handle of handles) handle.tick();
     assert.equal(close.mock.callCount(), 0);
     done = host.unload().then(() => { settled = true; });
-    assert.equal(cleared.mock.callCount(), 2);
+    assert.equal(cleared.mock.callCount(), 1);
     for (const handle of handles) assert.ok(cleared.mock.calls.some(c => c.arguments[0] === handle));
     await setImmediate();
     if (!signal.aborted) {

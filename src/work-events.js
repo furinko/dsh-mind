@@ -3,12 +3,11 @@
  * 不采集根会话、工具参数/输出、思考过程或普通群聊正文。
  */
 import { createHash } from 'node:crypto';
-import { workSessionId } from './host/learning.js';
 import { flagSource } from './learning-policy.js';
 
 const blocked = /(?:请勿|不要|不许|不得|禁止|别)(?:记录|保存|归档|提炼|记住|记忆|记下|存档|沉淀|记到|记入|学这)|不留痕|(?:do not|don't) (?:save|record|store|remember|learn)/i;
 // 只把开头独立、直接的故障陈述作为暂停提醒。历史叙述、问句和其他反馈仍保留给本轮回顾。
-// 此信号既不算独立反例，也不能改写正式记忆。入队与稍后生成候选必须用同一判据。
+// 此信号既不算独立反例，也不能改写正式记忆。登记反馈和核对来源使用相同判据。
 const directFault = /^(?:这次|本次|现在)?(?:依然|仍然|还是|又)?(?:发错(?:人|群|地方|对象|会话)?|投错|收件人(?:错|不对)|重复发送|泄露|测试失败|复验失败|验收不通过|没(?:有)?修好|结果不对|不符合要求|不能复现|无法复现|明确反例)了?(?:$|[。！!，,、\n])/u;
 const feedbackWarning = '回执开头疑似报告故障，待核实';
 function reportsFault(body) {
@@ -43,20 +42,27 @@ export function learningTask(db, id) {
     WHERE i.id=?`).get(id);
 }
 
-function enabled(task) {
+export function learningAllowed(task) {
   return task?.project_id && task.post_id && !blocked.test(task.title + ' ' + task.criteria);
+}
+
+// 限制分享仍允许本项目留存。显式限制优先于成员误填的 general。
+export function projectOnly(task) {
+  const text = [task?.title, task?.criteria].join(' ').normalize('NFKC').replace(/\s+/g, ' ');
+  return /(?:仅限?|只限?|限定)(?:在|供|用于)?(?:(?:本|当前|该)项目|项目(?:内|范围|使用|$))|(?:不(?:得|许|要|能|可)?|禁止|勿|别)(?:跨项目|向其他项目|对外|外传)|project[- ]only|do not share (?:across|outside)/i.test(text);
 }
 
 function eventKey(task, attempt, kind, identity) {
   const key = [task.intent_id, attempt, kind, identity];
   // 同轮中断后可以换执行会话。交卷、验收、群反馈仍按工单和轮次去重。
-  if (task.execution_key && ['checkpoint','review_due','tool_error','tool_ok','interrupted'].includes(kind)) {
+  if (task.execution_key && ['checkpoint','review_due','lookup'].includes(kind)) {
     key.push(task.execution_key);
   }
   return JSON.stringify(key);
 }
 
-function enqueue(db, task, attempt, kind, detail, identity, now) {
+// 保留 v34 的必填时间列和原始记录。验收、反馈和进展是证据，只有成员本人提交才写回顾结论。
+function recordEvent(db, task, attempt, kind, detail, identity, now) {
   const key = eventKey(task, attempt, kind, identity);
   return db.prepare(`INSERT INTO b_learning_events
     (dedup_key,project_id,post_id,seat_id,intent_id,attempt,kind,detail,created_at,eligible_at,execution_key)
@@ -67,7 +73,7 @@ function enqueue(db, task, attempt, kind, detail, identity, now) {
 
 export function noteSubmission(db, id, attempt, now, result, worker) {
   const task = worker ?? learningTask(db, id);
-  if (enabled(task) && !blocked.test(result)) enqueue(db, task, attempt, 'submit', '', '', now);
+  if (learningAllowed(task) && !blocked.test(result)) recordEvent(db, task, attempt, 'submit', '', '', now);
 }
 
 // 交卷时冻结的归属。即使席位之后归档或转岗，也不能把旧工单记到新岗位上。
@@ -78,7 +84,7 @@ export function submission(db, id, attempt) {
 
 export function noteVerdict(db, id, attempt, verdict, now) {
   const source = submission(db, id, attempt);
-  if (source) enqueue(db, source, attempt, verdict, '', '', now);
+  if (source) recordEvent(db, source, attempt, verdict, '', '', now);
   if (verdict === 'rejected') flagSource(db, id, attempt, '来源交付被退回', now);
 }
 
@@ -89,11 +95,11 @@ export function noteReceiptReply(db, { projectId, inReplyToSeq, body, now }, seq
   if (!ref) return;
   const source = submission(db, ref.intent_id, ref.attempt);
   if (source?.project_id !== projectId) return;
-  enqueue(db, source, ref.attempt, 'feedback', String(seq), seq, now);
+  recordEvent(db, source, ref.attempt, 'feedback', String(seq), seq, now);
   if (reportsFault(body)) flagSource(db, ref.intent_id, ref.attempt, feedbackWarning, now);
 }
 
-// 在提交候选时再次检查整轮结论，避免旧进展和迟到的交付摘要重新放出已被质疑的做法。
+// 旧交付或进展可能已被退回或收到故障反馈，保留原结论。
 export function sourceConcern(db, event) {
   const { intent_id, attempt } = event;
   const row = db.prepare('SELECT verdict FROM b_attempts WHERE intent_id=? AND attempt=?').get(intent_id, attempt);
@@ -115,10 +121,20 @@ export function workerTask(db, sessionId, id = null) {
     FROM b_intents i JOIN b_seats s ON s.seat_id=i.seat_id AND s.project_id=i.project_id
     WHERE i.state='delegated' AND s.state='active' AND i.child_session_id=? AND s.session_id=?
       AND (? IS NULL OR i.id=?) LIMIT 2`).all(sessionId, sessionId, id, id);
-  if (rows.length !== 1 || !enabled(rows[0])) return null;
+  if (rows.length !== 1 || !learningAllowed(rows[0])) return null;
   const { submit_token, ...task } = rows[0];
   task.execution_key = createHash('sha256').update(JSON.stringify([sessionId, submit_token])).digest('hex');
   return task;
+}
+
+// 每次执行只保留查阅状态，不存查询词、返回的经验或正文。命中过就不被之后的空查覆盖。
+export function noteLookup(db, task, result, now = Date.now()) {
+  const attempt = currentAttempt(db, task.intent_id);
+  const detail = result.lessonWarning ? 'unavailable' : result.lessons?.length ? 'hit' : 'miss';
+  if (recordEvent(db, task, attempt, 'lookup', detail, '', now)) return;
+  db.prepare(`UPDATE b_learning_events SET detail=? WHERE dedup_key=? AND reviewed_at IS NULL
+    AND detail<>'hit' AND (detail='unavailable' OR ?='hit')`)
+    .run(detail, eventKey(task, attempt, 'lookup', ''), detail);
 }
 
 // 不保存失败交卷的正文或参数。只在整笔交付（包括总单的验收）已回滚后记一次提醒。
@@ -126,18 +142,18 @@ export function noteReviewDue(db, sessionId, id, prompted = false, now = Date.no
   const task = workerTask(db, sessionId, id);
   if (!task) return null;
   const attempt = currentAttempt(db, task.intent_id);
-  enqueue(db, task, attempt, 'review_due', '', '', now);
+  recordEvent(db, task, attempt, 'review_due', '', '', now);
   return db.prepare(`UPDATE b_learning_events SET review_prompts=COALESCE(review_prompts,0)+?
     WHERE dedup_key=? AND reviewed_at IS NULL RETURNING review_prompts`)
     .get(+prompted, eventKey(task, attempt, 'review_due', ''))?.review_prompts;
 }
 
-// 同轮的不同执行、旧库无法归属的行和后来反馈都不替它签收。正在整理的批次会因行数不符整体撤销。
+// 只覆盖本人本轮的材料。其他执行、旧批次或缺少执行标识的记录仍保留原样。
 export function coverExecution(db, source, basis, now) {
   const key = [source.intent_id, source.attempt, source.project_id, source.post_id, source.seat_id, source.execution_key];
-  const rows = db.prepare(`UPDATE b_learning_events SET reviewed_at=?,outcome='member_covered',run_id=NULL
+  const rows = db.prepare(`UPDATE b_learning_events SET reviewed_at=?,outcome='member_covered'
     WHERE intent_id=? AND attempt=? AND project_id=? AND post_id=? AND seat_id=? AND execution_key=?
-      AND kind IN ('checkpoint','tool_ok','tool_error','interrupted','review_due') AND reviewed_at IS NULL
+      AND kind IN ('checkpoint','lookup','review_due') AND reviewed_at IS NULL AND run_id IS NULL
     RETURNING kind,review_prompts`).all(now, ...key);
   const prompts = rows.find(r => r.kind === 'review_due')?.review_prompts ?? 0;
   db.prepare('UPDATE b_learning_events SET review_prompts=?,review_basis=? WHERE id=?').run(prompts, basis, source.id);
@@ -151,65 +167,8 @@ export function checkpoint(db, sessionId, id, note, now = Date.now()) {
   const text = safeExcerpt(note, 700);
   if (!text) return { ok: false, reason: '只记录可复用的工作现象、做法和验证方式，请去掉敏感内容' };
   const key = createHash('sha256').update(text).digest('hex');
-  const created = enqueue(db, task, currentAttempt(db, id), 'checkpoint', text, key, now);
+  const created = recordEvent(db, task, currentAttempt(db, id), 'checkpoint', text, key, now);
   return { ok: true, created };
-}
-
-function toolCategory(block) {
-  if (['bash','shell','powershell','exec_command','run_command'].includes(block.name)) {
-    let args;
-    try { args = JSON.parse(block.arguments); } catch { return 'command'; }
-    return /(?:\b(?:test|check|lint|typecheck|pytest|jest|vitest|build|cargo test)\b|测试|验证)/i
-      .test(args?.command ?? args?.cmd ?? '') ? 'test' : 'command';
-  }
-  if (['edit','write','apply_patch','edit_file','write_file'].includes(block.name)) return 'edit';
-  return null;
-}
-
-// 仅持有工具类型，事件落库以宿主 seq 去重。工具调用成功不等于产品验收成功。
-export function createWorkObserver(db) {
-  const tools = new Map();
-  return {
-    forget: id => tools.delete(id),
-    note(session, event, now = Date.now()) {
-      const sid = workSessionId(session);
-      const { type, seq, data } = event ?? {};
-      if (!sid || !Number.isSafeInteger(seq)) return;
-      if (type === 'turn/end') tools.delete(sid);
-      if (!['assistant/message','tool/result','turn/end'].includes(type)) return;
-      const task = workerTask(db, sid);
-      if (!task) return;
-      if (type === 'assistant/message') {
-        const calls = new Map();
-        for (const b of data?.message?.content ?? []) {
-          if (b.type !== 'tool-call' || !b.id) continue;
-          const category = toolCategory(b);
-          if (category) calls.set(b.id, category);
-        }
-        if (calls.size) tools.set(sid, calls);
-        else tools.delete(sid);
-        return;
-      }
-      const occurrence = createHash('sha256').update(JSON.stringify([sid, seq])).digest('hex');
-      const attempt = currentAttempt(db, task.intent_id);
-      if (type === 'turn/end') {
-        // 正常交卷已离开 delegated。仍在 delegated 才有缺口，不重开会话或推断「无新增」。
-        noteReviewDue(db, sid, task.intent_id, false, now);
-        if (data?.reason?.kind === 'error') enqueue(db, task, attempt, 'interrupted', '', occurrence, now);
-        return;
-      }
-      const message = data?.message;
-      const id = message?.source?.callId ?? message?.toolCallId;
-      const category = tools.get(sid)?.get(id);
-      if (!category) return;
-      tools.get(sid).delete(id);
-      const failed = message.isError === true || data.error != null;
-      // 普通读写不产生一串无意义的回顾；测试和工具失败保留可核对的事件顺序。
-      if (failed || category === 'test') {
-        enqueue(db, task, attempt, failed ? 'tool_error' : 'tool_ok', category, occurrence, now);
-      }
-    },
-  };
 }
 
 export function workMaterial(db, event) {

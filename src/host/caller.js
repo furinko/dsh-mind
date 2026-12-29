@@ -45,3 +45,8 @@ export function callerParent(args2) {
   const header = args2?.agent?.session?.header;
   return header?.origin === 'subagent' ? header.parentSession ?? null : null;
 }
+
+/** 回合结束事件只有会话对象，不能据普通会话或消息正文推断成员身份。 */
+export function workSessionId(session) {
+  return session?.header?.origin === 'subagent' ? session.id ?? session.header.id : null;
+}

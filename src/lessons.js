@@ -2,8 +2,8 @@
 import { randomUUID } from 'node:crypto';
 import { analyzeText, withTransaction } from './db.js';
 import { write } from './memory.js';
-import { coverExecution, safeExcerpt, sourceConcern, submission, workerTask } from './work-events.js';
-import { learningConfig, mayShare, stopSharing, suspendLesson } from './learning-policy.js';
+import { coverExecution, learningAllowed, noteLookup, projectOnly, safeExcerpt, sourceConcern, submission, workerTask } from './work-events.js';
+import { sharingEnabled, mayShare, stopSharing, suspendLesson } from './learning-policy.js';
 import { prepareLessonIndex } from './lesson-index.js';
 import { activeCandidate, getRoot, isRoot, linkLessons, visibleExtensions } from './lesson-links.js';
 
@@ -35,13 +35,13 @@ export function addLesson(db, event, input, now = Date.now(), origin = 'member')
 
 function insertLesson(db, event, input, now, origin) {
   const value = cleanLesson(input);
-  // 本轮被用户撤回后，不让尚在飞行的模型换个标题又把它发出去。
+  // 本轮被用户撤回后，重试不得换个标题重新发布。
   const suppressed = db.prepare(`SELECT l.id FROM b_lessons l JOIN b_learning_events e ON e.id=l.source_event
     WHERE e.intent_id=? AND e.attempt=? AND e.seat_id=? AND l.visibility='withdrawn' LIMIT 1`)
     .get(event.intent_id, event.attempt, event.seat_id);
   if (suppressed) return { created: false };
   // 同一材料重试保持幂等。四项正文逐字相同时，其他来源保留为独立证据。
-  // 其他语义判断必须由成员或本轮整理明确给出，不凭同一主题或相似词猜测。
+  // 其他语义判断由成员明确给出，不凭同一主题或相似词猜测。
   const match = db.prepare(`SELECT l.id,l.title,l.source_event,l.visibility,l.concern,x.parent_id
     FROM b_lessons l LEFT JOIN b_lesson_links x ON x.child_id=l.id
     WHERE l.project_id=? AND l.post_id=? AND l.method=? AND l.situation=? AND l.validation=? AND l.limits=?
@@ -50,7 +50,7 @@ function insertLesson(db, event, input, now, origin) {
   if (match?.source_event === event.id) return { id: match.parent_id ?? match.id, created: false };
   const id = 'exp-' + randomUUID().slice(0, 12);
   const concern = sourceConcern(db, event);
-  const shared = !concern && input.general === true && learningConfig(db).sharing && mayShare(db, event, value);
+  const shared = !concern && input.general === true && sharingEnabled(db) && mayShare(db, event, value);
   let parent, relation;
   if (match && !concern) {
     parent = getRoot(db, match.parent_id ?? match.id, event);
@@ -88,13 +88,22 @@ function emptyReviewBasis(db, source, input, reason, usage) {
   const at = result.indexOf(text);
   if (reason.length < 8 || text.length < Math.min(4, result.length) || text.length > 80 || at < 0) {
     throw new ReviewRequired((usage.lessonUsesSkipReason ? usage.lessonUsesSkipReason + '。' : '') +
-      '无新增须给 no_new_reason（8–160 字，说明本次为何不适合推广或已被覆盖），并用 review_basis 逐字引用 result 中的核对依据（4–80 字，短于 4 字用全文）。', usage);
+      '无新增须给 no_new_reason（8–160 字，说明同岗为何没有新收获或已被覆盖），并用 review_basis 逐字引用 result 中的核对依据（4–80 字，短于 4 字用全文）。', usage);
+  }
+  // 首次准备空交时，提醒区分分享限制和本项目的可复用发现。成员复核后仍可确认无新增。
+  const local = projectOnly({ criteria: reason });
+  const correction = /误放行|误判|漏报|误报|错误通过|误通过|反例/.test(result) &&
+    /修复|改为|纠正|对照|改用|修正|应改/.test(result);
+  if ((local || correction) && !db.prepare(`SELECT 1 FROM b_learning_events
+    WHERE intent_id=? AND attempt=? AND execution_key=? AND kind='review_due' AND review_prompts>0`)
+    .get(source.intent_id, source.attempt, source.execution_key)) {
+    throw new ReviewRequired('再核对一次本项目同岗能否复用。限制分享、只读推演或已写入产物不妨碍本项目留存。若有新发现，请用 lesson（general=false）写明失效条件、改法和验证。确无增量可继续提交无新增。', usage);
   }
   // 只留坐标，不把可能包含路径等信息的交付正文复制到岗位材料。
   return JSON.stringify({ start: at, length: text.length });
 }
 
-// 绑定执行者使用交卷回执。旧交付、样例及代交只能作为普通工作材料，不能冒领自主回顾。
+// 绑定执行者使用交卷回执。旧交付和代交只能作为普通工作材料，不能冒领自主回顾。
 export function contribute(db, input, id, attempt, now, usage = {}) {
   const provided = input.lesson !== undefined;
   const source = submission(db, id, attempt);
@@ -103,12 +112,16 @@ export function contribute(db, input, id, attempt, now, usage = {}) {
     if (strict) throw new ReviewRequired('交卷前请回顾本轮。能帮助同岗下次判断的发现附 lesson，确无增量填 no_new_lesson=true、no_new_reason 和 review_basis（摘自 result）。不必为交卷凑经验。', usage);
     return {};
   }
-  if (!source || !workerTask(db, input.callerSessionId, id)) return { lessonSkipped: true };
+  const task = source && workerTask(db, input.callerSessionId, id);
+  if (!task) return { lessonSkipped: true };
   let lesson;
   let reason = '';
   let basis;
   if (provided) {
-    try { lesson = addLesson(db, source, input.lesson, now); }
+    try {
+      const entry = projectOnly(task) ? { ...input.lesson, general: false } : input.lesson;
+      lesson = addLesson(db, source, entry, now);
+    }
     catch (error) {
       if (!strict) return { lessonSkipped: true };
       if (!(error instanceof LessonInputError)) throw new Error('经验记录暂不可写，交卷已撤销，请重试');
@@ -215,7 +228,7 @@ export function suggestLessons(db, task, query, includeMethod = false, localOnly
     .map(row => presentLesson(db, task, row));
 }
 
-// 先看同轮真正采用和已投稿的做法，剩余名额才按内容找。只向本项目的整理流程开放。
+// 先看同轮真正采用和已投稿的做法，剩余名额才按内容找。只用于本项目同岗对照。
 export function comparableLessons(db, event, query, exclude = null) {
   const key = [event.intent_id, event.attempt, event.seat_id];
   const used = db.prepare(`SELECT COALESCE(x.parent_id,u.lesson_id) AS id FROM b_lesson_uses u
@@ -239,10 +252,30 @@ export function lessonHints(db, task, query, includeMethod = false) {
   }
 }
 
-export function workerLessons(db, sessionId, query, id = null) {
+// 标题和判据不一定包含附件中的实际风险。只提示成员自行查阅，不把不相关的原文塞进派单。
+export function dispatchLessons(db, seat, task, manual = false) {
+  if (!learningAllowed({ ...seat, title: task.title, criteria: task.criteria })) return { learningBlocked: true };
+  if (manual) return { lookupFirst: true };
+  const hints = lessonHints(db, seat, task.title + ' ' + task.criteria);
+  if (hints.lessons || hints.lessonWarning) return hints;
+  try {
+    const available = db.prepare(`SELECT 1 FROM b_lessons l WHERE ${visible} AND ${isRoot('l')} LIMIT 1`)
+      .get(seat.post_id, seat.project_id);
+    return available ? { lookupFirst: true } : {};
+  } catch {
+    return { lessonWarning: '岗位经验暂不可查。若影响结论，说明依据缺口。' };
+  }
+}
+
+export function workerLessons(db, sessionId, query, id = null, dedicated = false) {
   const task = workerTask(db, sessionId, id);
-  if (!task) return {};
-  return lessonHints(db, task, query ?? task.title + ' ' + task.criteria, query != null);
+  if (!task) return dedicated ? { ok: false, reason: '岗位经验仅供允许记录且已绑定本单的执行会话查阅' } : {};
+  const result = lessonHints(db, task, query ?? task.title + ' ' + task.criteria, query != null);
+  if (typeof query === 'string' && query.trim()) {
+    try { noteLookup(db, task, result); }
+    catch { /* 查阅记录失败不妨碍成员核对经验，采用和复验仍需独立登记。 */ }
+  }
+  return dedicated ? { ok: true, mode: 'lessons', items: [], lessons: [], ...result } : result;
 }
 
 function boundedList(value) {
@@ -364,7 +397,7 @@ export function decideLesson(db, { id, decision, updatedAt }, now = Date.now()) 
     const time = Math.max(now, row.updated_at + 1);
     if (decision === 'resume') {
       requireThat(row.concern && row.visibility === 'post', '只能恢复已暂停的同岗位推荐');
-      requireThat(learningConfig(db).sharing && mayShare(db, row, cleanLesson(row)),
+      requireThat(sharingEnabled(db) && mayShare(db, row, cleanLesson(row)),
         '共享已暂停或脱敏检查未通过，可选择仅在本项目试用');
       if (row.item_id) {
         const item = db.prepare(`SELECT 1 FROM b_items WHERE id=? AND state='active' AND kind='lesson'

@@ -1,4 +1,4 @@
-// 工作事件只保存定位与必要的短摘要。批次持久化状态和租约，候选与采用凭据各有自己的身份。
+// 工作事件只保存定位与必要的短摘要。v30 起的批次表和相关列仅为读取历史和备份兼容保留。
 export const LEARNING_TABLES = ['b_learning_runs', 'b_learning_events', 'b_lessons', 'b_lesson_uses', 'b_lesson_links'];
 
 export const LEARNING_DDL = `

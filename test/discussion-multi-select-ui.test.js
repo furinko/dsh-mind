@@ -521,7 +521,7 @@ function createRoomServer(init = {}) {
   server.call = async (sessionId, input) => {
     server.calls.push({ sessionId, input });
     if (input.action === 'learning_status') {
-      return { ok: true, config: { enabled: true, sharing: true }, routes: [], next: [], runs: [], today: 0, pending: 0 };
+      return { ok: true, sharing: true, reviews: [], gaps: [], evidence: [], history: [] };
     }
     if (input.action === 'private_status') return { ok: true, enabled: true, pending: 0, empty: 0, saved: 0, dismissed: 0 };
     const p = projects[input.project_id];
@@ -2904,9 +2904,8 @@ test('私聊设置与记忆页经认证接口独立开关、手动查看、忽�
   assert.doesNotMatch(root.textContent, /#2 · Lead/);
 });
 
-test('无主会话也能暂停自动整理，查看回顾并拆分、归并、撤回经验，确认面板自动滚入视野', async t => {
-  const config = { enabled: true, sharing: true, provider: '', model: '' };
-  const route = { provider: 'sample', model: 'small' };
+test('无主会话可管分享、查成员交卷及只读历史、拆分归并和撤回，确认面板滚入视野', async t => {
+  let sharing = true;
   const entry = { id: 'fixture', title: '复查交付范围', situation: '多处投递', method: '核对其他收件箱',
     limits: '先枚举渠道', validation: '其他收件箱保持不变', stage: 'candidate', applied: 0, verified: 0, reuseSeats: 0,
     source_intent: 't-2', source_attempt: 1, seat_id: 'local', authorName: '青鸟', project_id: 'project', post_id: 'dev',
@@ -2914,32 +2913,34 @@ test('无主会话也能暂停自动整理，查看回顾并拆分、归并、�
   let withdrawn = false;
   let linked = true;
   let checked;
-  let samples = 0;
   const board = await openSettings({ sessionId: null, boardAction: async (sid, input) => {
     assert.equal(sid, null);
     switch (input.action) {
       case 'private_status': return { ok: true, enabled: true, pending: 0, empty: 0, saved: 0, dismissed: 0 };
-      case 'learning_status': return { ok: true, config: { ...config }, selected: route, preferred: route, routes: [route],
+      case 'learning_status': return { ok: true, sharing,
         reviews: [
-          { id: 8, intent_id: 'job-a', attempt: 1, seat_id: 'peer', review_prompts: 0, outcome: 'member_lesson' },
+          { id: 8, intent_id: 'job-a', attempt: 1, seat_id: 'peer', review_prompts: 0, outcome: 'member_lesson', lookup: 'miss' },
           { id: 9, intent_id: 'job-b', attempt: 2, seat_id: 'peer', review_prompts: 1, outcome: 'member_empty', reason: '本轮仅按原例核对' },
+          { id: 10, intent_id: 'job-d', attempt: 1, seat_id: 'other', outcome: 'member_empty', lookup: 'hit', adopted: 1 },
         ],
         gaps: [{ id: 12, intent_id: 'job-c', attempt: 1, seat_id: 'other' }],
-        next: [{ ready: 1, total: 3 }], runs: [
+        evidence: [{ id: 13, intent_id: 'job-b', attempt: 1, seat_id: 'peer', kind: 'rejected', text: '缺少验证' }],
+        history: [
           { status: 'done', model: 'merged', event_count: 3, lesson_count: 0, linked_count: 2 },
           { status: 'done', model: 'old', event_count: 4, lesson_count: 1, linked_count: null },
           { status: 'done', model: 'empty', event_count: 2, lesson_count: 0, linked_count: 0 },
           { status: 'failed', model: 'oops', event_count: 1, lesson_count: 0, error: '模型暂不可用' },
-        ], pending: 3, today: 1 };
-      case 'learning_config': config.enabled = input.enabled; return { ok: true };
-      case 'learning_sample': samples++; return { ok: true, ...route, entries: [{ ...entry, shared: true }] };
+        ] };
+      case 'learning_sharing': sharing = input.sharing; return { ok: true, sharing };
       case 'learning_list': return { ok: true, entries: withdrawn ? [] : [entry] };
       case 'learning_check': checked = input; return { ok: true };
       case 'learning_detail': return { ok: true, lesson: entry, source: { note: '确认消息仅到达目标群' },
         groupApplied: linked ? 1 : 0, groupVerified: linked && checked ? 1 : 0,
         uses: linked ? [{ lesson_id: 'extra', lesson_title: '重试补充', intent_id: 'work', attempt: 1,
           seat_id: 'other', project_id: 'project', verdict: 'done', application: '原请求重发', artifact: 'retry',
-          finding: checked?.finding, evidence: checked?.evidence }] : [],
+          finding: checked?.finding, evidence: checked?.evidence },
+          { lesson_id: 'extra', intent_id: 'prior', attempt: 1, seat_id: 'other', verdict: 'rejected',
+            application: '初次投递', artifact: 'first' }] : [],
         links: linked ? [{ ...entry, id: 'extra', title: '重试补充', relation: 'extension', origin: 'review',
           applied: 1, verified: checked ? 1 : 0, visibility: 'post', updated_at: 88 }] : [],
         related: linked ? [] : [{ ...entry, id: 'target', updated_at: 89 }] };
@@ -2955,23 +2956,25 @@ test('无主会话也能暂停自动整理，查看回顾并拆分、归并、�
   assert.match(reviews, /job-a.*首次提交.*已提交经验/);
   assert.match(reviews, /job-b.*提醒 1 次后补交.*无新增.*本轮仅按原例核对/);
   assert.match(reviews, /job-c.*尚未完成回顾/);
-  assert.match(history, /待回顾 3 条/);
+  assert.match(reviews, /job-a.*主动查阅未命中/);
+  assert.match(reviews, /job-d.*沿用已有经验.*主动查阅有命中/);
+  assert.match(history, /job-b.*已退回.*缺少验证/);
+  assert.match(history, /历史批次（只读）/);
+  assert.doesNotMatch(history, /待回顾|自动整理|试跑/);
   assert.match(history, /merged · 3 条记录 · 新增 0 · 归并 2/);
   assert.match(history, /old · 4 条记录 · 新增 1 · 归并未记录/);
   assert.match(history, /empty · 2 条记录 · 新增 0 · 归并 0/);
   assert.doesNotMatch(history, /oops · 1 条记录 · 新增/);
-  q(root, '[data-mind-learning-toggle]').click();
+  assert.equal(q(root, '[data-mind-learning-toggle]'), null);
+  assert.equal(q(root, '[data-mind-learning-sample]'), null);
+  const box = q(root, '[data-mind-learning-sharing]');
+  assert.ok(box.checked);
+  box.checked = false;
+  box.dispatchEvent(new board.window.Event('change', { bubbles: true }));
   await tick(12);
-  assert.equal(config.enabled, false);
-  assert.match(q(root, '[data-mind-learning-settings]').textContent, /自动整理已暂停/);
-  q(root, '[data-mind-learning-sample]').click();
-  await tick();
-  assert.equal(samples, 0);
-  q(root, '[data-mind-learning-confirm]').click();
-  await tick(12);
-  assert.equal(samples, 1);
-  assert.match(q(root, '[data-mind-learning-preview]').textContent, /跨项目同岗位可见/);
-  assert.equal(config.enabled, false);
+  assert.equal(sharing, false);
+  assert.equal(boardActionCalls(board, 'learning_sharing').length, 1);
+  assert.equal(boardActionCalls(board, 'learning_config').length, 0);
   tabButton(root, '记忆').click();
   await tick();
   q(root, '[data-mind-lessons-open]').click();
@@ -2986,6 +2989,7 @@ test('无主会话也能暂停自动整理，查看回顾并拆分、归并、�
   assert.match(root.textContent, /随原卡仅限本项目，拆分后同岗位共享/);
   assert.match(root.textContent, /本组共 1 笔采用 · 0 笔复验通过/);
   assert.match(root.textContent, /采用补充 · 重试补充/);
+  assert.match(root.textContent, /该轮已退回，不计成功复用/);
   button('记录复验通过').click();
   await tick();
   assert.match(q(root, '[data-mind-lesson-prompt]').textContent, /重试补充/);
@@ -3053,7 +3057,7 @@ test('经验详情通过真实看板动作恢复原推荐，过期确认不会�
   }, 1);
   const row = () => db.prepare('SELECT * FROM b_lessons WHERE id=?').get(id);
   const actor = { boardOwner: true, agent: { session: { id: 'board', header: {} } } };
-  const run = input => executeBoardAction(db, input, actor, { learning: {} });
+  const run = input => executeBoardAction(db, input, actor, { memberLearning: true });
   const flag = reason => run({ action: 'learning_flag', id, updatedAt: row().updated_at, reason });
   const published = await run({ action: 'learning_decide', id, updatedAt: row().updated_at, decision: 'publish' });
   assert.ok(published.itemId, published.reason);

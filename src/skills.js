@@ -21,7 +21,8 @@
 export const SKILL_SOURCE = 'runtime';
 
 // 派单首包和按需技能共用。先回顾具体发现，再决定有无必要发布。
-export const SUBMIT_REVIEW = '交卷前看同岗能改进哪一步。复现、修复、回归或新边界有增量就脱敏附 lesson，否则填 no_new_lesson=true、no_new_reason、review_basis（摘自 result）。退回须补齐。';
+export const LOOK_UP_FIRST = '读完材料先按症状 recall(mode=lessons,query)。采用填 lesson_uses（lessons 的 exp-、application、artifacts.ref，勿用 i_）见 mind-org。';
+export const SUBMIT_REVIEW = '进展用 intent checkpoint。复现修复回归有新发现附 lesson，限项目 general=false。否则 no_new_lesson=true、no_new_reason、review_basis（摘自 result）。';
 export const REVIEW_EVIDENCE = '只读工单也要回顾。手工推演找到可复现的反例与对策，同岗能复用就提炼，写明假设与对照，勿冒充实测。仅按既定步骤核对可无新增。';
 export const DELIVERY_SCOPE = '交付去向和记录权限分开判断。只回原群不等于禁止记录，也不授权外传。明确禁记就不记，限制分享就遵守范围。';
 
@@ -179,7 +180,9 @@ remember { kind: "lesson", title: "…", derivedFrom: [{ id: "i_a", polarity: "s
 - ${SUBMIT_REVIEW}
 - ${REVIEW_EVIDENCE}
 - ${DELIVERY_SCOPE}
-- 读完材料发现异常或新风险，动手前用 recall 的 query 查症状、关键机制和边界。随单候选已经覆盖就不用重复查询。定位工具的查询不能替代对技术问题的查阅。
+- 先看任务材料。若关键条件藏在附件里，读完再决定做法。用 recall 的 mode=lessons、query 填实际症状和验收目标，专查同岗经验，不传原文、路径或凭据。核对适用条件、验证方法和边界，随单已覆盖则不重复查。查不到也可继续。
+- 限本项目使用时填 general=false，供本项目同岗留存。做法已写在产物里，仍要判断同岗下次是否会误判。交卷时留可复核的失败条件、改法和对照结果，避免重复抄录流水账。
+- 返工先核对上轮被退回的具体原因。发现可迁移的新边界时，用 lesson 补充实证。只改一次性笔误或重复已有结论可无新增。
 - 判断价值看下一位同事能否据此避免误判或改变验证方法。复现了故障、有修复前后对照，或发现旧方法的适用边界时，即使自己本来就会，仍要留下可迁移的新增做法。仅复用则登记采用，不能改个标题再投稿。
 - 同一做法若已有 canExtend 标记的经验，用 lesson.related_id 引用原编号。新增验证填 relation=same，新增步骤或适用边界填 relation=extension。话题相近、机制不同或结论相反时分开留证。
 - 只为有价值的新增做法查重，不必逐条查常识。仅有主题相似或拿不准时独立保留，日后有足够证据的同岗成员再判断。禁止记录时遵从限制。

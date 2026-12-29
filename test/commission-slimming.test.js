@@ -222,6 +222,7 @@ test('【生产入口】派单没命中时成员可主动查经验，采用须�
   const second = await start('second', '排查导出卡顿');
   const prompt = h.seen.at(-1).prompt;
   assert.ok(!prompt.includes(exp));
+  assert.match(prompt, /读完材料先按症状.*recall.*mode=lessons/);
   assert.match(prompt, /recall.*query.*lesson_uses.*application.*artifacts.*ref/);
   assert.equal((await recall('reader', '直方图')).lessons, undefined);
   const result = ok(await recall('second', '直方图'));
