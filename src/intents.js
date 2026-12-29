@@ -281,7 +281,7 @@ export function submitIntent(db, input = {}) {
 
       // 冻结本轮经验归属。采用声明只接受实际绑定者和本轮显式交付的产物。
       noteSubmission(db, key, attempt, now, result);
-      recordApplications(db, input, key, attempt, art ?? '[]', now);
+      const usage = recordApplications(db, input, key, attempt, art ?? '[]', now);
       const contribution = contribute(db, input, key, attempt, now);
       // 判据和写入同一句 WHERE；任何一步失败都由事务同时撤销 attempt 与当前任务更新。
       const r = db.prepare(`
@@ -294,7 +294,7 @@ export function submitIntent(db, input = {}) {
       );
       // 仅有关联群的工单产生回执。
       projectDiscussionReceipt(db, { intentId: key, attempt, now });
-      return { ok: true, id: key, state: 'submitted', auth, attempt, ...contribution };
+      return { ok: true, id: key, state: 'submitted', auth, attempt, ...usage, ...contribution };
     });
   } catch (e) {
     if (e instanceof IntentWriteConflict) return { ok: false, id: key, reason: e.message };

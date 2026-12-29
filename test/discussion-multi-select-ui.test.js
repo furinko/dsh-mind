@@ -2778,17 +2778,29 @@ test('无主会话也能暂停自动整理，查看回顾并拆分、归并、�
     visibility: 'project', updated_at: 123 };
   let withdrawn = false;
   let linked = true;
+  let checked;
   let samples = 0;
   const board = await openSettings({ sessionId: null, boardAction: async (sid, input) => {
     assert.equal(sid, null);
     switch (input.action) {
       case 'learning_status': return { ok: true, config: { ...config }, selected: route, preferred: route, routes: [route],
-        next: [{ ready: 1, total: 3 }], runs: [], pending: 3, today: 1 };
+        next: [{ ready: 1, total: 3 }], runs: [
+          { status: 'done', model: 'merged', event_count: 3, lesson_count: 0, linked_count: 2 },
+          { status: 'done', model: 'old', event_count: 4, lesson_count: 1, linked_count: null },
+          { status: 'done', model: 'empty', event_count: 2, lesson_count: 0, linked_count: 0 },
+          { status: 'failed', model: 'oops', event_count: 1, lesson_count: 0, error: '模型暂不可用' },
+        ], pending: 3, today: 1 };
       case 'learning_config': config.enabled = input.enabled; return { ok: true };
       case 'learning_sample': samples++; return { ok: true, ...route, entries: [{ ...entry, shared: true }] };
       case 'learning_list': return { ok: true, entries: withdrawn ? [] : [entry] };
-      case 'learning_detail': return { ok: true, lesson: entry, source: { note: '确认消息仅到达目标群' }, uses: [],
-        links: linked ? [{ ...entry, id: 'extra', title: '重试补充', relation: 'extension', origin: 'review', visibility: 'post', updated_at: 88 }] : [],
+      case 'learning_check': checked = input; return { ok: true };
+      case 'learning_detail': return { ok: true, lesson: entry, source: { note: '确认消息仅到达目标群' },
+        groupApplied: linked ? 1 : 0, groupVerified: linked && checked ? 1 : 0,
+        uses: linked ? [{ lesson_id: 'extra', lesson_title: '重试补充', intent_id: 'work', attempt: 1,
+          seat_id: 'other', project_id: 'project', verdict: 'done', application: '原请求重发', artifact: 'retry',
+          finding: checked?.finding, evidence: checked?.evidence }] : [],
+        links: linked ? [{ ...entry, id: 'extra', title: '重试补充', relation: 'extension', origin: 'review',
+          applied: 1, verified: checked ? 1 : 0, visibility: 'post', updated_at: 88 }] : [],
         related: linked ? [] : [{ ...entry, id: 'target', updated_at: 89 }] };
       case 'learning_unlink': linked = false; return { ok: true };
       case 'learning_link': linked = true; return { ok: true };
@@ -2797,7 +2809,12 @@ test('无主会话也能暂停自动整理，查看回顾并拆分、归并、�
     }
   } });
   const root = board.host;
-  assert.match(q(root, '[data-mind-learning-settings]').textContent, /待回顾 3 条/);
+  const history = q(root, '[data-mind-learning-settings]').textContent;
+  assert.match(history, /待回顾 3 条/);
+  assert.match(history, /merged · 3 条记录 · 新增 0 · 归并 2/);
+  assert.match(history, /old · 4 条记录 · 新增 1 · 归并未记录/);
+  assert.match(history, /empty · 2 条记录 · 新增 0 · 归并 0/);
+  assert.doesNotMatch(history, /oops · 1 条记录 · 新增/);
   q(root, '[data-mind-learning-toggle]').click();
   await tick(12);
   assert.equal(config.enabled, false);
@@ -2822,6 +2839,19 @@ test('无主会话也能暂停自动整理，查看回顾并拆分、归并、�
   assert.match(root.textContent, /青鸟（local）/);
   assert.match(root.textContent, /补充做法 · 重试补充/);
   assert.match(root.textContent, /随原卡仅限本项目，拆分后同岗位共享/);
+  assert.match(root.textContent, /本组共 1 笔采用 · 0 笔复验通过/);
+  assert.match(root.textContent, /采用补充 · 重试补充/);
+  button('记录复验通过').click();
+  await tick();
+  assert.match(q(root, '[data-mind-lesson-prompt]').textContent, /重试补充/);
+  await setValue(board, q(root, '[aria-label="核验证据"]'), '重试后只收到一条');
+  button('确认').click();
+  await tick(15);
+  assert.equal(checked.id, 'extra');
+  assert.equal(checked.intent_id, 'work');
+  assert.equal(checked.finding, 'confirmed');
+  assert.match(root.textContent, /本组共 1 笔采用 · 1 笔复验通过/);
+  assert.match(root.textContent, /重试后只收到一条/);
   const proto = Object.getPrototypeOf(root.ownerDocument.createElement('div'));
   const descriptor = Object.getOwnPropertyDescriptor(proto, 'scrollIntoView');
   const scrolled = [];

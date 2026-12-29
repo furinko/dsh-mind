@@ -1,4 +1,5 @@
-/** 候选归并只建立一层可拆关系。原文、工单和采用记录始终留在原编号上。 */
+/** 归并只建一层可拆关系。same 为代表做法增加来源，extension 按自己的编号采用、复验。
+ * 归并和拆分均不搬动已有记录，也不给任何做法增加复验次数。 */
 import { withTransaction } from './db.js';
 
 // alias 只能来自下方固定 SQL，不能传入用户输入。
@@ -53,10 +54,11 @@ export function linkedEvidence(db, id) {
     WHERE x.parent_id=? ORDER BY x.created_at DESC,l.id`).all(id);
 }
 
-// 无论哪条补充匹配，前台只发主卡编号。局部补充的正文和命中本身都不得传往其他项目。
+// 只为可见的补充附上独立编号。同一做法只发主卡，局部补充的编号和正文都不能跨项目。
 export function visibleExtensions(db, id, project, matched) {
-  return db.prepare(`SELECT l.title,l.situation,l.method,l.validation,l.limits
+  return db.prepare(`SELECT l.id,l.title,l.situation,l.method,l.validation,l.limits
     FROM b_lesson_links x JOIN b_lessons l ON x.child_id=l.id
+    JOIN b_lessons p ON p.id=x.parent_id AND p.project_id=l.project_id AND p.post_id=l.post_id
     WHERE x.parent_id=? AND x.relation='extension' AND ${activeCandidate('l')}
       AND (l.project_id=? OR l.visibility='post')
     ORDER BY (l.id=?) DESC,x.created_at DESC,l.id LIMIT 2`).all(id, project, matched);

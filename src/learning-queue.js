@@ -179,8 +179,9 @@ function finish(db, batch, result, now) {
       WHERE run_id=? AND reviewed_at IS NULL`)
       .run(now, outcome, batch.id).changes;
     if (changed !== batch.events.length) throw new Error('expired');
-    db.prepare("UPDATE b_learning_runs SET status='done',finished_at=?,lesson_count=? WHERE id=?").run(now, count, batch.id);
-    return { ok: true, reviewed: changed, added: count, ...(linked ? { linked } : {}) };
+    db.prepare("UPDATE b_learning_runs SET status='done',finished_at=?,lesson_count=?,linked_count=? WHERE id=?")
+      .run(now, count, linked, batch.id);
+    return { ok: true, reviewed: changed, added: count, linked };
   });
 }
 

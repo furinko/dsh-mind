@@ -163,14 +163,114 @@ async function channel(t, seat = 'peer') {
   return { ...x, board, propose, child, post, count: () => x.db.prepare('SELECT COUNT(*) AS n FROM b_intents').get().n };
 }
 
-test('群聊仅主动查阅不预送候选，执行成员仍可查到。归档及旧版回执显示提议时的执行人', async t => {
-  const x = await channel(t);
-  assert.ok((await x.board('member', { seat_id: 'peer', display_name_override: '阿蓝' })).ok);
+function seedMethod(x) {
   x.db.exec(`INSERT INTO b_learning_events(dedup_key,project_id,post_id,seat_id,intent_id,attempt,kind,created_at,eligible_at,reviewed_at)
     VALUES('seed','fixture','planner','owner','prior',1,'submit',1,1,1)`);
   const seed = x.db.prepare('SELECT * FROM b_learning_events').get();
-  const { id: exp } = addLesson(x.db, seed, { title: '保存按钮重复提交', situation: '双击保存按钮',
-    method: '只允许一个请求在途', validation: '检查请求次数', limits: '同一窗口' });
+  return addLesson(x.db, seed, { title: '保存按钮重复提交', situation: '双击保存按钮',
+    method: '只允许一个请求在途', validation: '检查请求次数', limits: '同一窗口' }).id;
+}
+
+async function assignedMethod(t) {
+  const x = await channel(t);
+  const exp = seedMethod(x);
+  const p = await x.propose();
+  const res = await x.board('confirm', { seq: p.seq, proposal_id: p.proposalId, work_directory: x.dir });
+  assert.ok(res.ok, res.reason);
+  const row = x.db.prepare('SELECT * FROM b_intents WHERE id=?').get(res.id);
+  const worker = { agent: { session: { id: row.child_session_id, header: { origin: 'subagent' } } } };
+  assert.ok((await x.org({ action: 'bind', id: res.id, token: row.submit_token, seat_id: 'peer' }, worker)).ok);
+  const use = { id: exp, application: '请求在途期间禁用按钮', ref: 'save-test' };
+  const submit = (lesson_uses, extra = {}) => x.intent({ action: 'submit', id: res.id, result: '双击只保存一次',
+    artifacts: [{ ref: use.ref }], no_new_lesson: true, lesson_uses, ...extra }, worker);
+  return { ...x, id: res.id, worker, use, submit };
+}
+
+for (const [name, build, reason] of [
+  ['普通记忆编号', u => [{ ...u, id: 'i_1234abcd' }], /普通记忆.*lessons.*exp-/],
+  ['交付物不匹配', u => [{ ...u, ref: 'missing' }], /本轮.*交付物/],
+  ['超出五条', u => Array(6).fill(u), /最多.*5/],
+  ['重复编号', u => [u, u], /重复/],
+  ['第二条无效', u => [u, { ...u, id: 'exp-missing' }], /不可用/],
+  ['部分字段缺失', u => [{ id: u.id }], /实际做法/],
+  ['写入异常', u => [u], /未登记/],
+]) {
+  test('群单交卷时采用声明整批跳过，保留交付、回执和后台补查机会 · ' + name, async t => {
+    const x = await assignedMethod(t);
+    if (name === '写入异常') x.db.exec(`CREATE TRIGGER broken_use AFTER INSERT ON b_lesson_uses
+      BEGIN SELECT RAISE(FAIL, 'private-diagnostic'); END`);
+    const res = await x.submit(build(x.use));
+    assert.ok(res.ok, res.reason);
+    assert.equal(res.state, 'submitted');
+    assert.equal(res.lessonUsesSkipped, true);
+    assert.match(res.lessonUsesSkipReason, reason);
+    assert.doesNotMatch(JSON.stringify(res), /private-diagnostic/);
+    assert.equal(res.lessonSkipped, true);
+    assert.equal(x.db.prepare('SELECT state FROM b_intents WHERE id=?').get(x.id).state, 'submitted');
+    const attempt = x.db.prepare('SELECT * FROM b_attempts WHERE intent_id=?').get(x.id);
+    assert.equal(attempt.result, '双击只保存一次');
+    assert.equal(JSON.parse(attempt.artifacts)[0].ref, x.use.ref);
+    assert.equal(x.db.prepare('SELECT COUNT(*) AS n FROM b_lesson_uses').get().n, 0);
+    assert.equal(x.db.prepare("SELECT reviewed_at FROM b_learning_events WHERE intent_id=? AND kind='submit'").get(x.id).reviewed_at, null);
+    assert.deepEqual((await x.board('list')).items.filter(i => i.kind === 'receipt').map(i => i.attempt), [1]);
+  });
+}
+
+test('采用声明跳过不放宽交付物检查，也不影响同轮合法投稿', async t => {
+  const x = await assignedMethod(t);
+  const wrong = [{ ...x.use, ref: 'missing' }];
+  assert.equal((await x.submit(wrong, { artifacts: [] })).ok, false);
+  assert.equal(x.db.prepare('SELECT COUNT(*) AS n FROM b_attempts').get().n, 0);
+  const res = await x.submit(wrong, { lesson: { title: '保存冲突', situation: '两个窗口同时保存',
+    method: '提交时对照版本', validation: '旧版本保存失败', limits: '有版本字段' } });
+  assert.ok(res.ok && res.lessonUsesSkipped && res.lesson.created);
+  assert.equal(x.db.prepare('SELECT outcome FROM b_learning_events WHERE intent_id=?').get(x.id).outcome, 'member_lesson');
+});
+
+test('群单召回可见补充，以它的编号提交和核验，拆开后证据仍跟随补充', async t => {
+  const x = await assignedMethod(t);
+  const seed = x.db.prepare("SELECT * FROM b_learning_events WHERE dedup_key='seed'").get();
+  const original = x.use.id;
+  const content = { title: '离线重发时核验', situation: '离线提交', method: '重发时匹配原请求',
+    validation: '模拟断网重发后对照总数', limits: '同一窗口', related_id: original };
+  const { linkedId } = addLesson(x.db, seed, { ...content, relation: 'extension' });
+  const same = addLesson(x.db, seed, { ...content, method: '双击时仅发一个请求', relation: 'same' });
+  const { lessons } = await x.tools.recall.execute({ query: '离线重发' }, x.worker);
+  assert.equal(lessons[0].id, original);
+  assert.deepEqual(lessons[0].extensions.map(e => e.id), [linkedId]);
+  assert.doesNotMatch(JSON.stringify(lessons), /fixture|owner|prior/);
+  assert.ok(!JSON.stringify(lessons).includes(same.linkedId));
+  const res = await x.submit([{ ...x.use, id: linkedId, application: '重发仍沿用原请求编号' }]);
+  assert.ok(res.ok && !res.lessonUsesSkipped);
+  const receipt = (await x.board('list')).items.find(i => i.kind === 'receipt');
+  const review = await x.board('review', { seq: receipt.seq, intent_id: x.id, proposal_id: receipt.proposalId, attempt: 1, verdict: 'done' });
+  assert.ok(review.ok, review.reason);
+  const detail = id => x.action({ action: 'learning_detail', id });
+  const group = await detail(original);
+  assert.equal(group.lesson.applied, 0);
+  assert.deepEqual(group.uses.map(u => u.lesson_id), [linkedId]);
+  const payload = { action: 'learning_check', intent_id: x.id, attempt: 1,
+    finding: 'confirmed', evidence: '断网后重试三次，实际只保存一次' };
+  assert.equal((await x.action({ ...payload, id: original })).ok, false);
+  const checked = await x.action({ ...payload, id: linkedId });
+  assert.ok(checked.ok, checked.reason);
+  assert.equal(checked.lesson.id, original);
+  assert.deepEqual([checked.lesson.applied, checked.lesson.verified, checked.lesson.stage], [0, 0, 'candidate']);
+  assert.deepEqual([checked.groupApplied, checked.groupVerified], [1, 1]);
+  const extra = checked.links.find(l => l.id === linkedId);
+  assert.deepEqual([extra.applied, extra.verified, extra.stage], [1, 1, 'reused']);
+  assert.equal((await x.action({ ...payload, id: linkedId })).ok, false);
+  assert.ok((await x.action({ action: 'learning_unlink', id: linkedId, parent_id: original, updatedAt: extra.updated_at })).ok);
+  assert.equal((await detail(original)).groupApplied, 0);
+  const independent = await detail(linkedId);
+  assert.equal(independent.lesson.verified, 1);
+  assert.equal(independent.uses[0].evidence, payload.evidence);
+});
+
+test('群聊仅主动查阅不预送候选，执行成员仍可查到。归档及旧版回执显示提议时的执行人', async t => {
+  const x = await channel(t);
+  assert.ok((await x.board('member', { seat_id: 'peer', display_name_override: '阿蓝' })).ok);
+  const exp = seedMethod(x);
   const p = await x.propose();
   const card = { seq: p.seq, proposal_id: p.proposalId, work_directory: x.dir };
   const original = x.services.subagents.startActivation;

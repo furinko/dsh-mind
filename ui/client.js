@@ -3741,6 +3741,10 @@ window.__ModuleLoader__.load({
       return { value, banner, load, send, busy };
     }
 
+    function learningCounts(added, linked) {
+      return `新增 ${added} · ${linked == null ? '归并未记录' : '归并 ' + linked}`;
+    }
+
     function LessonDetail({ id, runBoardAction, refresh, close }) {
       const { value, busy, banner, send } = useLearningBoard(runBoardAction, { action: 'learning_detail', id });
       const [prompt, setPrompt] = React.useState(null);
@@ -3777,9 +3781,14 @@ window.__ModuleLoader__.load({
           label('进展', source.note), label('交付', source.result), label('验收', source.verdictNote), label('群内反馈', source.feedback),
           ...(value.followups || []).map((r, i) => h('div', { key: i },
             label(({ done: '验收通过', rejected: '验收退回', feedback: '群内反馈' })[r.kind], r.text || '无可展示的摘要')))),
+        value.links?.some(l => l.relation === 'extension') ? h('div', { style: learningText },
+          `本组共 ${value.groupApplied} 笔采用 · ${value.groupVerified} 笔复验通过。主卡和补充各自核验。`) : null,
         ...(value.links || []).map(l => h('details', { key: l.id, style: { ...learningText, borderLeft: `2px solid ${T.border2}`, paddingLeft: 10 } },
           h('summary', { style: { cursor: 'pointer' } },
             (l.relation === 'same' ? '同一做法' : '补充做法') + ' · ' + l.title + (l.concern ? ' · 存疑' : '')),
+          l.relation === 'extension'
+            ? label('独立核验', `${lessonStages[l.stage]} · ${l.applied} 次采用 · ${l.verified} 次复验通过`)
+            : label('核验', '同一做法的采用与复验记在主卡'),
           label('来源', `${byline(l)} · ${l.source_intent} 第 ${l.source_attempt} 轮 · ${({ member: '成员归并', review: '自动整理', exact: '正文相同', board: '手动归并' })[l.origin]}`),
           label('范围', row.visibility === 'project' && l.visibility === 'post'
             ? '随原卡仅限本项目，拆分后同岗位共享' : ({ post: '同岗位共享', project: '项目内', withdrawn: '已撤回' })[l.visibility]),
@@ -3798,8 +3807,8 @@ window.__ModuleLoader__.load({
                 title: `将当前候选作为「${text}」归入「${r.title}」？保留来源，之后可以拆开。`,
                 payload: { action: 'learning_link', id, parent_id: r.id, relation, updatedAt: row.updated_at, parentUpdatedAt: r.updated_at },
               }), 'secondary', { key: relation })))))) : null,
-        ...(value.uses || []).map(u => h('div', { key: u.intent_id + '-' + u.attempt, style: { ...learningText, borderLeft: `2px solid ${T.border2}`, paddingLeft: 10 } },
-          label('采用', `${u.project_id} · ${byline(u)} · ${u.intent_id} 第 ${u.attempt} 轮`),
+        ...(value.uses || []).map(u => h('div', { key: u.lesson_id + '-' + u.intent_id + '-' + u.attempt, style: { ...learningText, borderLeft: `2px solid ${T.border2}`, paddingLeft: 10 } },
+          label(u.lesson_id === id ? '采用主卡 · ' + row.title : '采用补充 · ' + u.lesson_title, `${u.project_id} · ${byline(u)} · ${u.intent_id} 第 ${u.attempt} 轮`),
           label('实际做法', u.application), label('交付物', u.artifact),
           u.reviewer?.startsWith('review:') ? label('独立复验单', u.reviewer.slice(7)) : null,
           u.finding ? label(u.finding === 'confirmed' ? '复验通过' : '发现反例', u.evidence)
@@ -3808,8 +3817,8 @@ window.__ModuleLoader__.load({
               : h('div', { style: learningRow }, '待独立核验',
                 ...['confirmed', 'counterexample'].filter(f => f !== 'confirmed' || u.verdict === 'done').map(f =>
                   btn(f === 'confirmed' ? '记录复验通过' : '记录反例', () => open({
-                    title: `${u.intent_id} 第 ${u.attempt} 轮 · ${f === 'confirmed' ? '核实采用效果' : '记录反例并暂停推荐'}`,
-                    payload: { action: 'learning_check', id, intent_id: u.intent_id, attempt: u.attempt, finding: f },
+                    title: `「${u.lesson_title}」· ${u.intent_id} 第 ${u.attempt} 轮 · ${f === 'confirmed' ? '核实采用效果' : '记录反例并暂停推荐'}`,
+                    payload: { action: 'learning_check', id: u.lesson_id, intent_id: u.intent_id, attempt: u.attempt, finding: f },
                     input: 'evidence',
                   }), 'secondary', { key: f }))))),
         row.visibility === 'withdrawn' ? null : h('div', { style: learningRow },
@@ -3857,7 +3866,7 @@ window.__ModuleLoader__.load({
             onClick: () => setSelected(selected === r.id ? null : r.id) }, selected === r.id ? '收起' : '证据与管理')),
         h('div', { style: { ...learningText, color: T.text } }, r.method),
         r.linkedCount ? h('div', { style: learningText }, `已归并 ${r.linkedCount} 条` + (r.flaggedCount ? ` · ${r.flaggedCount} 条存疑` : '')) : null,
-        h('div', { style: learningText }, `${r.source_intent} · ${r.applied} 次采用 · ${r.verified} 次复验通过 · ${r.reuseSeats} 位其他成员成功复用`),
+        h('div', { style: learningText }, `${r.source_intent} · ${r.linkedCount ? '主卡 ' : ''}${r.applied} 次采用 · ${r.verified} 次复验通过 · ${r.reuseSeats} 位其他成员成功复用`),
         selected === r.id ? h(LessonDetail, { id: r.id, runBoardAction, refresh: load, close: () => setSelected(null) }) : null)),
       !entries.length && !banner ? h(Empty, { icon: 'spark' }, !value ? '正在读取…' : query || filter || page ? '没有匹配的经验' : '成员可以随交付贡献经验。设置中的自动整理也会从新工作提炼候选。') : null,
       page || value?.more ? h('div', { style: learningRow },
@@ -3891,7 +3900,7 @@ window.__ModuleLoader__.load({
           const r = await callPersonaAction(runBoardAction, null, { action: sample ? 'learning_sample' : 'learning_run' });
           if (!r.ok) setOutcome((sample ? '试跑未完成 · ' : '') + r.reason);
           else if (sample) setExample(r);
-          else setOutcome(`已回顾 ${r.reviewed} 条记录，新增 ${r.added} 条经验`);
+          else setOutcome(`已回顾 ${r.reviewed} 条记录 · ${learningCounts(r.added, r.linked)}`);
           await load();
         } finally { setRunning(false); }
       }
@@ -3947,7 +3956,8 @@ window.__ModuleLoader__.load({
           ...(value.next || []).map(r => h('div', { key: JSON.stringify([r.intent_id, r.attempt, r.seat_id]) },
             `${r.project_id} · ${r.post_id} · ${r.intent_id} 第 ${r.attempt} 轮 · ${r.total} 条 · ${!r.ready ? '等待工作摘要' : r.tries >= 3 ? '等待重试' : '待回顾'}`)),
           ...(value.runs || []).map((r, i) => h('div', { key: i, style: { paddingTop: 6 } },
-            `${ago(r.started_at)} · ${learningStatus[r.status]} · ${r.model} · ${r.event_count} 条记录 → ${r.lesson_count} 条新经验`,
+            `${ago(r.started_at)} · ${learningStatus[r.status]} · ${r.model} · ${r.event_count} 条记录`,
+            r.status === 'done' ? ' · ' + learningCounts(r.lesson_count, r.linked_count) : null,
             r.error ? h('div', { style: { color: T.warn } }, r.error) : null)),
           !value.pending && !value.runs?.length ? '暂无整理记录' : null))
         : !banner ? h(Empty, { icon: 'clock' }, '正在读取整理设置…') : null);

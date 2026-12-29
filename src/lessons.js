@@ -7,8 +7,10 @@ import { learningConfig, mayShare, stopSharing, suspendLesson } from './learning
 import { prepareLessonIndex } from './lesson-index.js';
 import { activeCandidate, getRoot, isRoot, linkLessons, visibleExtensions } from './lesson-links.js';
 
+class LessonInputError extends Error {}
+
 function requireThat(condition, message) {
-  if (!condition) throw new Error(message);
+  if (!condition) throw new LessonInputError(message);
 }
 
 const limits = { title: 60, situation: 160, method: 360, validation: 220, limits: 160 };
@@ -153,8 +155,9 @@ export function suggestLessons(db, task, query, includeMethod = false, localOnly
 // 先看同轮真正采用和已投稿的做法，剩余名额才按内容找。只向本项目的整理流程开放。
 export function comparableLessons(db, event, query, exclude = null) {
   const key = [event.intent_id, event.attempt, event.seat_id];
-  const used = db.prepare(`SELECT lesson_id AS id FROM b_lesson_uses
-    WHERE intent_id=? AND attempt=? AND seat_id=? ORDER BY lesson_id LIMIT 5`).all(...key);
+  const used = db.prepare(`SELECT COALESCE(x.parent_id,u.lesson_id) AS id FROM b_lesson_uses u
+    LEFT JOIN b_lesson_links x ON x.child_id=u.lesson_id
+    WHERE u.intent_id=? AND u.attempt=? AND u.seat_id=? ORDER BY u.lesson_id LIMIT 5`).all(...key);
   const submitted = db.prepare(`SELECT COALESCE(x.parent_id,l.id) AS id FROM b_learning_events e
     JOIN b_lessons l ON l.source_event=e.id LEFT JOIN b_lesson_links x ON x.child_id=l.id
     WHERE e.intent_id=? AND e.attempt=? AND e.seat_id=? ORDER BY e.id DESC,l.id LIMIT 5`).all(...key);
@@ -187,6 +190,20 @@ function boundedList(value) {
 }
 
 export function recordApplications(db, input, id, attempt, artifacts, now) {
+  if (input.lessonUses === undefined) return {};
+  // 整批成功或整批跳过，不能用半批记录为 no_new_lesson 背书。
+  try {
+    withTransaction(db, () => insertApplications(db, input, id, attempt, artifacts, now));
+    return {};
+  } catch (err) {
+    // 若 SQLite 连交付的外层事务都已撤销，不能继续写工单状态。
+    if (!db.isTransaction) throw err;
+    return { lessonUsesSkipped: true, lessonUsesSkipReason: err instanceof LessonInputError
+      ? err.message : '采用声明未登记，经验记录暂不可写' };
+  }
+}
+
+function insertApplications(db, input, id, attempt, artifacts, now) {
   const uses = boundedList(input.lessonUses);
   if (!uses.length) return;
   const task = workerTask(db, input.callerSessionId, id);
@@ -194,9 +211,14 @@ export function recordApplications(db, input, id, attempt, artifacts, now) {
   const refs = new Set(JSON.parse(artifacts).map(a => a.ref));
   for (const use of uses) {
     requireThat(typeof use?.id !== 'string' || !use.id.startsWith('i_'),
-      '普通记忆不能登记为岗位经验。请用随单或 recall 返回的 lessons 中的 exp- 编号。没有采用该类经验时去掉这一项再交卷。');
+      '普通记忆不能登记为岗位经验。仅可用随单或 recall 返回的 lessons 中的 exp- 编号。');
+    // 使用时重查两层范围和暂停状态，不能沿旧召回结果绕过撤回，也不允许给同义来源单独记分。
     const lesson = typeof use?.id === 'string' && db.prepare(`SELECT l.id FROM b_lessons l
-      WHERE l.id=? AND ${visible} AND ${isRoot('l')}`).get(use.id, task.post_id, task.project_id);
+      LEFT JOIN b_lesson_links x ON x.child_id=l.id LEFT JOIN b_lessons p ON p.id=x.parent_id
+      WHERE l.id=? AND ${visible} AND (x.child_id IS NULL OR
+        (x.relation='extension' AND p.project_id=l.project_id AND p.post_id=l.post_id
+          AND (p.project_id=? OR p.visibility='post') AND ${activeCandidate('p')} AND ${isRoot('p')}))`)
+      .get(use.id, task.post_id, task.project_id, task.project_id);
     requireThat(lesson, '经验不可用，请核对岗位、项目或撤回状态');
     const application = safeExcerpt(use.application, 400);
     requireThat(application && refs.has(use.ref), '需说明实际做法并引用本轮登记的交付物');

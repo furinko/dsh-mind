@@ -1164,8 +1164,8 @@ function collaborationTools(db, indexPath, env, host, commissions) {
             type: 'string', maxLength: 160, description: '无新增时简述本次为何不可迁移或已有做法如何覆盖，8 至 160 字。不要写私密信息。省略不阻塞交付。',
           },
           lesson_uses: {
-            type: 'array', maxItems: 5, description: 'submit 只填随单或 recall 的 lessons 中确实采用的 exp- 编号、实际做法及本轮 artifacts 中相同的 ref。不要填普通记忆 i_ 编号。',
-            items: { type: 'object', required: ['id', 'application', 'ref'], properties: {
+            type: 'array', description: 'submit 最多 5 条。仅填 lessons 中实际采用的 exp- 编号、做法 application 和本轮 artifacts 中相同的 ref。不要填普通记忆 i_ 编号。lessonUsesSkipped 表示整批未登记，交付成功后无需重交。',
+            items: { type: 'object', properties: {
               id: { type: 'string' }, application: { type: 'string' }, ref: { type: 'string' },
             } },
           },

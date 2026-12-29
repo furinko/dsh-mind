@@ -112,8 +112,9 @@ test('跨项目只给同岗位脱敏做法，召回、采用、验收、独立�
   assert.doesNotMatch(JSON.stringify(suggestions), /alpha|author|receipt-check/);
   assert.equal(suggestions.lessons[0].stage, 'candidate');
   assert.equal((await act('detail', { id })).uses.length, 0);
-  assert.throws(() => b.submit({ lessonUses: [{ ...use(id), ref: 'fake' }] }), /交付物/);
-  assert.throws(() => c.submit({ lessonUses: [use(id)] }), /不可用/);
+  const hidden = c.submit({ lessonUses: [use(id)] });
+  assert.ok(hidden.ok && hidden.lessonUsesSkipped);
+  assert.match(hidden.lessonUsesSkipReason, /不可用/);
   assert.equal(b.submit({ lessonUses: [use(id)] }).attempt, 1);
   assert.equal((await act('detail', { id })).lesson.applied, 1);
   assert.equal((await act('check', { ...check(id), intent_id: b.id, attempt: 1 })).ok, false);
@@ -200,6 +201,8 @@ test('后台回顾无有效依据则整批回滚，失败可重试，零候选�
   a.close();
   resolve({ lessons: [] });
   assert.equal((await work).added, 0);
+  assert.deepEqual(db.prepare('SELECT status,linked_count FROM b_learning_runs ORDER BY rowid').all()
+    .map(r => [r.status, r.linked_count]), [['failed', null], ['done', 0]]);
   assert.equal(events(db)[1].reviewed_at, null);
   model.review = orig;
   assert.equal((await queue.run(true)).added, 1);
@@ -561,6 +564,9 @@ test('本轮已采用经验供后台对照，同义和新增边界归入原卡�
   assert.doesNotMatch(JSON.stringify(request.known), /receipt-check|alpha|author|peer|worker-|source_event/);
   assert.equal(r.added, 0);
   assert.equal(r.linked, 2);
+  const run = (await act('status')).runs[0];
+  assert.deepEqual([run.status, run.lesson_count, run.linked_count], ['done', 0, 2]);
+  assert.equal(db.prepare("SELECT outcome FROM b_learning_events WHERE run_id IS NOT NULL ORDER BY id DESC LIMIT 1").get().outcome, 'matched');
   const cards = (await act('list')).entries;
   assert.equal(cards.length, 1);
   assert.equal(cards[0].stage, 'reused');
@@ -593,7 +599,14 @@ test('本轮已采用经验供后台对照，同义和新增边界归入原卡�
   assert.ok((await act('link', payload)).ok);
   assert.ok(!(await act('link', payload)).ok);
   assert.equal((await act('detail', { id })).links.find(x => x.id === child.id).origin, 'board');
-  assert.throws(() => local.submit({ lessonUses: [use(child.id)] }), /经验不可用/);
+  assert.equal(hits[0].extensions[0].id, child.id);
+  assert.ok(other.submit({ lessonUses: [use(child.id)] }).lessonUsesSkipped, '主卡跨项目可见不代表补充也可见');
+  assert.ok(!local.submit({ lessonUses: [use(child.id)] }).lessonUsesSkipped);
+  assert.ok(local.close({ lessonChecks: [{ ...check(child.id), finding: 'counterexample' }] }).ok);
+  const after = await task(db, 'after');
+  assert.deepEqual(workerLessons(db, after.session, '离线重连'), {});
+  assert.equal(workerLessons(db, after.session, '群聊').lessons[0].id, id);
+  assert.equal((await act('detail', { id })).links.find(l => l.id === child.id).stage, 'disputed');
   assert.equal((await act('detail', { id })).lesson.applied, 1);
 });
 
@@ -771,9 +784,19 @@ test('成员可随单补充旧做法，标题改写自动查重，暂停和撤�
   c.close();
   const d = await task(db, 'further');
   assert.deepEqual(workerLessons(db, d.session, '重连').lessons.map(x => x.id), [id]);
+  const foreign = await task(db, 'foreign', 'other');
+  const visible = workerLessons(db, foreign.session, '重连').lessons[0];
+  assert.equal(visible.extensions[0].id, extension.linkedId);
+  assert.doesNotMatch(JSON.stringify(visible), /alpha|newbie|author|source_event|project_id|seat_id/);
+  assert.ok(!foreign.submit({ lessonUses: [use(extension.linkedId)] }).lessonUsesSkipped);
+  assert.ok(foreign.close({ lessonChecks: [check(extension.linkedId)] }).ok);
+  assert.equal((await act('detail', { id })).lesson.verified, 0);
+  const shadow = await task(db, 'shadow');
+  assert.ok(shadow.submit({ lessonUses: [use(alias.linkedId)] }).lessonUsesSkipped, '同一做法只认代表编号');
   const detail = async () => (await act('detail', { id })).lesson;
   assert.ok((await act('flag', { id, updatedAt: (await detail()).updated_at, reason: '发现异常' })).ok);
   assert.deepEqual(workerLessons(db, d.session, '重连'), {});
+  assert.ok(d.submit({ lessonUses: [use(extension.linkedId)] }).lessonUsesSkipped, '不能绕过已暂停的主卡');
   assert.ok((await act('decide', { id, decision: 'withdraw', updatedAt: (await detail()).updated_at })).ok);
   assert.deepEqual(workerLessons(db, d.session, '重连'), {});
   assert.equal((await act('list')).entries.length, 0);

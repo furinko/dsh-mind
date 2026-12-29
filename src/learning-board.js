@@ -24,7 +24,7 @@ function status(db, queue, now) {
       MAX(kind IN ('checkpoint','submit','rejected','done','feedback')) AS ready
     FROM b_learning_events WHERE reviewed_at IS NULL GROUP BY intent_id,attempt,project_id,post_id,seat_id
     ORDER BY ready DESC,tries,MIN(id) LIMIT 12`).all();
-  const runs = db.prepare(`SELECT started_at,status,finished_at,model,event_count,lesson_count,error
+  const runs = db.prepare(`SELECT started_at,status,finished_at,model,event_count,lesson_count,linked_count,error
     FROM b_learning_runs ORDER BY started_at DESC,rowid DESC LIMIT 10`).all();
   return { config, routes, preferred, selected, ...counts, next, runs, today: dailyUsage(db, now) };
 }
@@ -62,19 +62,31 @@ function detail(db, id) {
       const material = workMaterial(db, e);
       return { kind: e.kind, text: material?.feedback || material?.verdictNote || '' };
     });
-  const uses = db.prepare(`SELECT u.*,a.verdict FROM b_lesson_uses u JOIN b_attempts a
-    ON u.intent_id=a.intent_id AND u.attempt=a.attempt WHERE u.lesson_id=?
-    ORDER BY (u.finding IS NULL) DESC,u.applied_at DESC LIMIT 100`).all(id);
+  const uses = db.prepare(`SELECT u.*,a.verdict,l.title AS lesson_title FROM b_lesson_uses u
+    JOIN b_attempts a ON u.intent_id=a.intent_id AND u.attempt=a.attempt
+    JOIN b_lessons l ON l.id=u.lesson_id
+    WHERE u.lesson_id IN (SELECT ? UNION ALL SELECT child_id FROM b_lesson_links
+      WHERE parent_id=? AND relation='extension')
+    ORDER BY (u.finding IS NULL) DESC,u.applied_at DESC,u.lesson_id LIMIT 100`).all(id, id);
   const links = linkedEvidence(db, id);
+  const lesson = { ...row, ...lessonStage(db, row) };
+  // 汇总只用于展示。每种做法的阶段独立计算，不以截取的最近 100 条代替全量统计。
+  let groupApplied = lesson.applied, groupVerified = lesson.verified;
+  for (const link of links) {
+    if (link.relation !== 'extension') continue;
+    Object.assign(link, lessonStage(db, link));
+    groupApplied += link.applied;
+    groupVerified += link.verified;
+  }
   const nameOf = receiptAuthorLookup(db);
-  for (const entry of [row, ...uses, ...links]) {
+  for (const entry of [lesson, ...uses, ...links]) {
     const name = nameOf(entry);
     if (name) entry.authorName = name;
   }
   const related = row.item_id || row.concern || row.visibility === 'withdrawn' || links.length || uses.length ? []
     : comparableLessons(db, event, [row.title,row.situation,row.method].join(' '), id)
       .map(({ id, title, method, limits, updated_at }) => ({ id, title, method, limits, updated_at }));
-  return { lesson: { ...row, ...lessonStage(db, row) }, source: workMaterial(db, event), followups, uses, links, related };
+  return { lesson, groupApplied, groupVerified, source: workMaterial(db, event), followups, uses, links, related };
 }
 
 export async function learningAction(db, input, env) {
@@ -116,9 +128,12 @@ export async function learningAction(db, input, env) {
       }
       case 'learning_check': {
         if (!input.intent_id || !Number.isSafeInteger(input.attempt)) throw new Error('请指定对应工单和交付轮次');
-        withTransaction(db, () => checkApplications(db, input.intent_id, input.attempt,
-          [{ id, finding: input.finding, evidence: input.evidence }], 'user', Date.now()));
-        return result(detail(db, id));
+        return withTransaction(db, () => {
+          checkApplications(db, input.intent_id, input.attempt,
+            [{ id, finding: input.finding, evidence: input.evidence }], 'user', Date.now());
+          const link = db.prepare('SELECT parent_id FROM b_lesson_links WHERE child_id=?').get(id);
+          return result(detail(db, link?.parent_id ?? id));
+        });
       }
       default: throw new Error('未知岗位经验操作');
     }
