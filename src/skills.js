@@ -151,7 +151,7 @@ remember { kind: "lesson", title: "…", derivedFrom: [{ id: "i_a", polarity: "s
   },
 
   'mind-org': {
-    description: '席位和项目的权限、就绪核验、交接与返工',
+    description: '项目与席位权限、就绪核验、交接返工、岗位经验的查阅与独立复验',
     whenToUse: '建项目或岗位、核实席位、移交或裁决工单、贡献岗位经验、登记采用与独立复验时按需查阅。',
     content: `
 # 项目、席位和工作单

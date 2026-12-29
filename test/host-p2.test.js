@@ -198,6 +198,10 @@ test('host-p2 registerSkills：有服务时 5 张卡全部登记，字段齐全�
     assert.equal(def.content, src.content);
     assert.equal(def.source, 'runtime', 'source 必须是宿主可校验的非空字符串');
   }
+  const orgSkill = registered.find(def => def.name === 'mind-org');
+  assert.match(orgSkill.description, /岗位经验/);
+  assert.match(orgSkill.whenToUse, /独立复验/);
+  assert.match(orgSkill.content, /no_new_lesson=true/);
   assert.equal(typeof SKILLS['mind-memory'].content, 'string');
   assert.equal('source' in SKILLS['mind-memory'], false, '不允许把 source 写回 SKILLS 数据');
 
