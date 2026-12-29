@@ -479,6 +479,14 @@ test('reply 能力端口：hasSkills=false 拒派；startSession 抛错/reject �
     view = await executeDiscussion(db, { action: 'list', project_id: 'p' }, env, ROOT);
     const seatMsg = view.entries.filter((e) => e.kind === 'seat' && e.seatId === 'reader');
     assert.deepEqual(seatMsg.map((m) => m.body), ['恢复后的正常成员正文']);
+    assert.ok((await executeDiscussion(db, {
+      action: 'reply', project_id: 'p', seq: first.entry.seq, seat_id: 'reader',
+    }, env, ROOT)).ok);
+    await settle(roomService);
+    fb.emitEnd(sid, '', 'error', 8103, { errorCode: '错误正文泄露', httpStatus: '429 /private/example' });
+    await settle(roomService);
+    const errorRow = db.prepare("SELECT body,dedup_key FROM b_project_discussion WHERE kind='event' ORDER BY seq DESC LIMIT 1").get();
+    assert.doesNotMatch(JSON.stringify(errorRow), /错误正文泄露|private/);
   } finally {
     roomService.dispose();
     db.close();

@@ -4,10 +4,11 @@
  */
 import { randomUUID } from 'node:crypto';
 import { callerIsRoot, callerSessionId, workDirectory } from './host/caller.js';
-import { appendDiscussionInTx, readDiscussionEntry, receiptStage, withDiscussionTx } from './discussion-store.js';
+import { appendDiscussionInTx, readDiscussionEntry, canReviewReceipt, canReworkReceipt,
+  WAITING_FOR_APPROVAL, withDiscussionTx } from './discussion-store.js';
 import { getGroupMember } from './room-store.js';
 import { liveReadiness, projectProblem, seatProblem } from './org.js';
-import { channelTransition, WAITING_FOR_APPROVAL } from './channel-transition.js';
+import { channelTransition } from './channel-transition.js';
 import { openIntent, delegateIntent, closeIntent, reopenIntent, REWORK_NOTE_MAX } from './intents.js';
 
 // 普通派单会唤醒父会话。群单只借用本次调用的根环境，正式回执统一由 submitIntent 投影。
@@ -93,7 +94,7 @@ export async function decideChannelWork(db, input, env, exec) {
       || typeof proposalId !== 'string' || !proposalId) return fail('提议标识不完整');
   const review = action === 'discussion_review';
   const rework = action === 'discussion_rework';
-  // seq 指向用户点击的那张卡。每次都从库中沿回执找原提议，不能按工单号直接验收最新一轮。
+  // 验收与返工的 seq 都锚定用户核对过的交付。重新沿回执找原提议，不能按工单号猜轮次。
   function current() {
     const entry = readDiscussionEntry(db, projectId, seq);
     const p = review || rework
@@ -101,8 +102,8 @@ export async function decideChannelWork(db, input, env, exec) {
       : entry;
     if (p?.kind !== 'proposal' || p.meta?.id !== proposalId) throw new Error('提议不存在或已变化，请刷新群聊');
     if (review || rework) {
-      const stage = receiptStage(entry, p);
-      const ready = review ? stage === 'submitted' : ['rejected', 'open'].includes(stage) && stage === input.expected_state;
+      const ready = review ? canReviewReceipt(entry, p)
+        : canReworkReceipt(entry, p) && p.intentState === input.expected_state;
       if (!ready || entry.intentId !== input.intent_id || entry.attempt !== input.attempt) {
         throw new Error('交付轮次或状态已变化，请刷新并核对最新回执');
       }

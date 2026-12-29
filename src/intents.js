@@ -22,11 +22,11 @@ import { loadPostBody } from './posts.js';
 import { projectProblem, releaseSeatIfBound, seatProblem, seatStatus } from './org.js';
 import { intentReadScope } from './intent-scope.js';
 import { effectiveSeatSkills } from './skill-mounts.js';
-import { DISPATCH_PENDING_NOTE, projectDiscussionReceipt, readDiscussionEntry } from './discussion-store.js';
+import { DISPATCH_PENDING_NOTE, WAITING_FOR_APPROVAL, projectDiscussionReceipt, readDiscussionEntry } from './discussion-store.js';
 import { withTransaction as transact } from './db.js';
 import { assignment, commission, guardJob, requireOwner } from './commission-scope.js';
 import { noteSubmission, noteVerdict } from './work-events.js';
-import { channelTransition, WAITING_FOR_APPROVAL } from './channel-transition.js';
+import { channelTransition } from './channel-transition.js';
 import { applications, recordApplications, checkApplications, lessonHints, contribute } from './lessons.js';
 
 // 委派、重派、返工都只带同一群请求和一层引用，不传整段聊天或主会话记录。

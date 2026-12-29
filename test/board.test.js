@@ -293,7 +293,7 @@ test('浏览器半：讨论读写走认证 /mind-board/action 而非 remote.comm
   let definition;
   runInNewContext(source, {
     window: { __ModuleLoader__: { load(value) { definition = value; } } },
-    fetch: sandboxFetch,
+    fetch: sandboxFetch, AbortController, setTimeout, clearTimeout,
   });
   const plugin = definition.factory((name) => {
     assert.equal(name, 'react', 'React 仍由宿主模块表提供');
@@ -328,6 +328,7 @@ test('浏览器半：讨论读写走认证 /mind-board/action 而非 remote.comm
   assert.equal(fetchCalls.length, 1);
   assert.equal(fetchCalls[0][0], BOARD_ACTION_PATH);
   assert.equal(fetchCalls[0][1].method, 'POST');
+  assert.ok(fetchCalls[0][1].signal instanceof AbortSignal);
   assert.deepEqual(JSON.parse(fetchCalls[0][1].body), {
     action: 'discussion_list', project_id: 'p-alpha', session_id: 'session-root-1',
   });

@@ -13,6 +13,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import { parseHTML } from 'linkedom';
+import { channel } from './helpers/channel-host.js';
 import { splitContentSegments } from '../src/room-view.js';
 import { openIndex } from '../src/db.js';
 import { executeBoardAction } from '../src/board-actions.js';
@@ -550,12 +551,10 @@ function createRoomServer(init = {}) {
     }
     if (input.action === 'discussion_review' || input.action === 'discussion_rework') {
       if (server.onReview) return server.onReview(input, p, sessionId);
-      const receipt = p.items.find(item => item.seq === input.seq && item.kind === 'receipt');
-      if (input.action === 'discussion_review') {
-        receipt.state = input.verdict;
-        receipt.reviewNote = input.note;
-        receipt.stage = input.verdict === 'rejected' ? 'rejected' : undefined;
-      } else receipt.stage = 'delegated';
+      const proposal = p.items.find(item => item.kind === 'proposal' && item.proposalId === input.proposal_id);
+      if (input.action !== 'discussion_rework' || proposal?.rework?.seq !== input.seq) throw new Error('意外的验收或返工请求');
+      proposal.state = 'delegated';
+      delete proposal.rework;
       return { ok: true };
     }
     if (input.action === 'discussion_post') {
@@ -802,13 +801,17 @@ function mountBoard(opts = {}) {
   if (opts.snapshotData) Object.assign(snap, opts.snapshotData);
   const fetchLog = [];
   runInNewContext(CLIENT, {
-    window, document, AbortController, queueMicrotask, console, crypto: globalThis.crypto,
+    window, document, AbortController, queueMicrotask, console, crypto: opts.crypto ?? globalThis.crypto,
     sessionStorage: opts.sessionStorage,
     navigator: opts.navigator,
     ResizeObserver: opts.resizeObserver ?? undefined,
     setInterval: timers.setInterval, clearInterval: timers.clearInterval,
     setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout,
-    fetch: async (url) => { fetchLog.push(String(url)); return { ok: true, status: 200, json: async () => ({ ok: true, ...snap }) }; },
+    fetch: async (url, init) => {
+      fetchLog.push(String(url));
+      if (opts.fetchAction && String(url) === '/mind-board/action') return opts.fetchAction(init);
+      return { ok: true, status: 200, json: async () => ({ ok: true, ...snap }) };
+    },
   });
   assert.ok(definition, '客户端必须经 window.__ModuleLoader__.load 注册');
   const plugin = definition.factory((name) => {
@@ -833,7 +836,7 @@ function mountBoard(opts = {}) {
   const roomServer = createRoomServer(opts.room ?? {});
   const personaServer = createPersonaSettingsServer(opts.persona ?? {});
   const actionCalls = [];
-  const baseBoardAction = opts.boardAction ?? roomServer.call;
+  const baseBoardAction = opts.boardAction ?? (opts.fetchAction ? main[0].inject().runBoardAction : roomServer.call);
   const activeBoardAction = async (sessionId, input) => {
     actionCalls.push({ sessionId, input });
     if (isPersonaAction(input?.action)) {
@@ -1027,17 +1030,41 @@ test('单张提议可切换为仅主动查阅，同群的另一张提议默认�
 });
 
 const makeReceipt = (extra = {}) => ({
-  kind: 'receipt', seq: 5, state: 'submitted', stage: 'submitted', seatId: 'dev-p1', proposalId: 'proposal-fixture',
+  kind: 'receipt', seq: 5, state: 'submitted', canReview: true, seatId: 'dev-p1', proposalId: 'proposal-fixture',
   attempt: 1, intentId: 'order-fixture', body: '双击验证通过', scope: 'ui/save.js', criteria: '只保存一次',
   refs: ['report.log'], ...extra,
 });
 
-test('群内打回与返工分别确认，只有所选回执可操作，交付后在新一轮验收', async () => {
-  const board = await openDiscussion({ room: { items: [makeReceipt()], workDirectory: '/fixture' } });
+test('真实注册路由和群卡联测，打回、返工、异常、第二次交付和验收各归其位', async t => {
+  const x = await channel(t);
+  const proposal = await x.propose();
+  const board = await openDiscussion({ sessionId: 'root', snapshotProjects: [{ projectId: 'fixture', state: 'active' }],
+    boardAction: (_session, input) => x.action(input) });
+  t.after(() => board.unmount());
   const find = key => q(board.host, '[data-mind-' + key + ']');
-  const click = async key => { find(key).click(); await tick(); };
+  const card = seq => q(board.host, '[data-mind-room-work="' + seq + '"]');
+  const original = () => card(proposal.seq);
+  const click = async key => {
+    const button = find(key);
+    assert.ok(button && !button.disabled, key);
+    button.click();
+    await tick(15);
+  };
+  const refresh = async () => { board.timers.fireInterval(3000); await tick(12); };
   const actions = () => board.actionCalls.filter(c => ['discussion_review', 'discussion_rework'].includes(c.input.action));
-  assert.match(find('room-work').textContent, /只保存一次.*report.log/);
+  const task = () => x.db.prepare('SELECT * FROM b_intents').get();
+  const submit = async result => {
+    const row = task();
+    const worker = { agent: { session: { id: row.child_session_id, header: { origin: 'subagent' } } } };
+    assert.ok((await x.org({ action: 'bind', id: row.id, token: row.submit_token, seat_id: 'peer' }, worker)).ok);
+    const r = await x.intent({ action: 'submit', id: row.id, result, artifacts: [{ ref: 'report.log' }] }, worker);
+    assert.ok(r.ok, r.reason);
+    await refresh();
+    return (await x.board('list')).items.find(i => i.kind === 'receipt' && i.attempt === r.attempt).seq;
+  };
+  await click('work-confirm');
+  const first = await submit('双击验证通过');
+  assert.match(card(first).textContent, /只保存一次.*report.log/);
   await click('work-reject');
   assert.ok(find('review-confirm').disabled);
   await setValue(board, find('review-note'), '  ');
@@ -1045,15 +1072,17 @@ test('群内打回与返工分别确认，只有所选回执可操作，交付�
   await setValue(board, find('review-note'), ' 补键盘的验证结果 ');
   assert.equal(actions().length, 0);
   await click('review-confirm');
-  const common = { project_id: 'repos', session_id: 's1', proposal_id: 'proposal-fixture',
-    seq: 5, intent_id: 'order-fixture', attempt: 1 };
+  const common = { project_id: 'fixture', session_id: 'root', proposal_id: proposal.proposalId,
+    seq: first, intent_id: task().id, attempt: 1 };
   assert.deepEqual(JSON.parse(JSON.stringify(actions()[0].input)), {
     action: 'discussion_review', ...common, verdict: 'rejected', note: '补键盘的验证结果',
   });
-  assert.match(find('room-work').textContent, /已打回.*打回意见.*补键盘的验证结果/);
+  assert.match(card(first).textContent, /已打回.*打回意见.*补键盘的验证结果/);
   assert.equal(find('work-accept'), null);
+  assert.ok(q(original(), '[data-mind-work-rework]'));
+  assert.equal(q(card(first), '[data-mind-work-rework]'), null);
   await click('work-rework');
-  for (const text of ['dev-p1', 'ui/save.js', '只保存一次', '/fixture', '本项目群 · repos', '调用执行模型']) {
+  for (const text of ['peer', 'ui/save.js', '只保存一次', x.dir, '本项目群 · fixture', '调用执行模型', '补键盘的验证结果']) {
     assert.ok(find('review-panel').textContent.includes(text), text);
   }
   await click('review-cancel');
@@ -1061,37 +1090,41 @@ test('群内打回与返工分别确认，只有所选回执可操作，交付�
   await click('work-rework');
   await click('review-confirm');
   assert.deepEqual(JSON.parse(JSON.stringify(actions()[1].input)), {
-    action: 'discussion_rework', ...common, expected_state: 'rejected', work_directory: '/fixture',
+    action: 'discussion_rework', ...common, expected_state: 'rejected', work_directory: x.dir,
   });
-  assert.match(find('room-work').textContent, /已打回.*返工中/);
+  assert.match(original().textContent, /返工中/);
+  assert.doesNotMatch(card(first).textContent, /返工中|待核对|尚未收到/);
   assert.equal(find('work-rework'), null);
-  const entries = board.roomServer.projects.repos.items;
-  delete entries[0].stage;
-  entries.push(makeReceipt({ seq: 6, attempt: 2, body: '键盘验证通过' }));
-  board.timers.fireInterval(3000);
-  await tick();
-  assert.equal(find('work-accept').getAttribute('data-mind-work-accept'), '6');
+  x.emitAll('session/event', { id: task().child_session_id, header: { origin: 'subagent' } },
+    { seq: 8, type: 'turn/end', data: { reason: { kind: 'error', error: { code: 'QUOTA', status: 429 } } } });
+  await refresh();
+  assert.match(original().textContent, /待核对.*限流.*近况/);
+  assert.doesNotMatch(card(first).textContent, /返工中|待核对|尚未收到|近况/);
+  const second = await submit('键盘验证通过');
+  assert.equal(find('work-accept').getAttribute('data-mind-work-accept'), String(second));
+  assert.doesNotMatch(original().textContent, /待核对|限流|返工中/);
   await click('work-accept');
   await click('review-confirm');
   assert.deepEqual(JSON.parse(JSON.stringify(actions()[2].input)), {
-    action: 'discussion_review', ...common, seq: 6, attempt: 2, verdict: 'done', note: '',
+    action: 'discussion_review', ...common, seq: second, attempt: 2, verdict: 'done', note: '',
   });
-  assert.match(q(board.host, '[data-mind-room-work="5"]').textContent, /第 1 次交付.*已打回.*补键盘的验证结果/);
-  assert.match(q(board.host, '[data-mind-room-work="6"]').textContent, /第 2 次交付.*已通过/);
+  assert.match(card(first).textContent, /第 1 次交付.*已打回.*补键盘的验证结果/);
+  assert.match(card(second).textContent, /第 2 次交付.*已通过/);
+  assert.equal(task().state, 'done');
   assert.equal(find('work-accept'), null);
   assert.ok(!board.actionCalls.some(c => c.input.action === 'discussion_post'));
-  board.unmount();
 });
 
-test('群头依次定位待处理回执，新一轮对照上轮要求，执行未交卷时只提示查近况', async () => {
+test('群头依次定位待返工的提议与待验收的交付，新一轮对照上轮要求', async () => {
   const board = await openDiscussion({ room: { items: [
-    makeReceipt({ state: 'rejected', stage: 'rejected' }),
+    { kind: 'proposal', state: 'rejected', seq: 4, latestAttempt: 1, rework: { seq: 5, attempt: 1, note: '补证据' } },
+    makeReceipt({ state: 'rejected', canReview: undefined }),
     makeReceipt({ seq: 10, attempt: 2, intentId: 'second', previousNote: '核对键盘操作' }),
-    makeReceipt({ seq: 20, state: 'rejected', stage: 'delegated', deliveryProblem: true, intentId: 'third' }),
+    { kind: 'proposal', state: 'delegated', seq: 20, awaitingApproval: true, intentId: 'third' },
   ] } });
   const jump = () => q(board.host, '[data-mind-room-waiting]');
   assert.equal(jump().textContent, '待验收 1 · 待返工 1');
-  for (const seq of [5, 10, 5]) {
+  for (const seq of [4, 10, 4]) {
     let reached = false;
     q(board.host, '[data-seq="' + seq + '"]').scrollIntoView = opt => { reached = opt.block === 'center'; };
     jump().click();
@@ -1099,8 +1132,8 @@ test('群头依次定位待处理回执，新一轮对照上轮要求，执行�
     assert.ok(reached);
   }
   assert.match(q(board.host, '[data-mind-room-work="10"]').textContent, /上轮要求.*核对键盘操作/);
-  assert.match(q(board.host, '[data-mind-room-work="20"]').textContent, /待核对.*近况/);
-  for (const row of board.roomServer.projects.repos.items) delete row.stage;
+  assert.match(q(board.host, '[data-mind-room-work="20"]').textContent, /等待宿主审批/);
+  for (const row of board.roomServer.projects.repos.items) { delete row.canReview; delete row.rework; }
   board.timers.fireInterval(3000);
   await tick();
   assert.equal(jump(), null);
@@ -1133,7 +1166,7 @@ test('验收意见隔离群和窗口，切换后迟到的请求不覆盖新确�
   assert.equal(note(), null);
   await click('work-accept');
   assert.equal(note().value, '');
-  Object.assign(board.roomServer.projects.other.items[0], { stage: undefined, state: 'done' });
+  Object.assign(board.roomServer.projects.other.items[0], { canReview: undefined, state: 'done' });
   board.timers.fireInterval(3000);
   await tick();
   assert.equal(note(), null);
@@ -1141,15 +1174,18 @@ test('验收意见隔离群和窗口，切换后迟到的请求不覆盖新确�
   board.unmount();
 });
 
-test('派发失败的返工只从最新回执重试，工作目录变化后需要重新核对', async () => {
+test('派发失败的返工只从原提议卡重试，工作目录变化后需要重新核对', async () => {
   const room = { workDirectory: '/before', items: [
-    { kind: 'proposal', seq: 2, state: 'open', latestAttempt: 1, proposalId: 'proposal-fixture', intentId: 'order-fixture' },
-    makeReceipt({ state: 'rejected', stage: 'open', reviewNote: '补证据' }),
+    { kind: 'proposal', seq: 2, state: 'open', latestAttempt: 1, proposalId: 'proposal-fixture', intentId: 'order-fixture',
+      rework: { seq: 5, attempt: 1, note: '补证据' }, deliveryProblem: true, deliveryMessage: '宿主未批准派发。' },
+    makeReceipt({ state: 'rejected', canReview: undefined, reviewNote: '补证据' }),
   ] };
   const board = await openDiscussion({ room });
   assert.equal(q(board.host, '[data-mind-work-confirm]'), null);
   const rework = () => q(board.host, '[data-mind-work-rework]');
   assert.equal(rework().textContent, '重试返工');
+  assert.match(q(board.host, '[data-mind-room-work="2"]').textContent, /宿主未批准派发/);
+  assert.doesNotMatch(q(board.host, '[data-mind-room-work="5"]').textContent, /重试|派发/);
   rework().click();
   await tick();
   assert.match(q(board.host, '[data-mind-review-panel]').textContent, /before/);
@@ -1719,6 +1755,61 @@ test('切群和切窗口隔离未发送的文字、点名和引用，回原群�
   assert.equal(input().value, '仅给乙群');
   await change('repos');
   assert.equal(input().value, '');
+  board.unmount();
+});
+
+test('切换页签保留草稿和引用，同一份发送首发才分配编号，修改正文后重试用新编号', async () => {
+  let ids = 0;
+  const board = await openDiscussion({ room: { items: [userItem(1, '背景')] },
+    crypto: { randomUUID: () => 'id-' + (++ids) } });
+  const input = () => q(board.host, '[data-mind-discussion-input]');
+  const posts = () => board.actionCalls.filter(c => c.input.action === 'discussion_post').map(c => c.input);
+  const changeTab = async title => { tabButton(board.host, title).click(); await tick(); };
+  board.roomServer.onPost = async () => ({ ok: false, reason: '结果未知' });
+  q(board.host, '[data-mind-quote="1"]').click();
+  await tick();
+  await setValue(board, input(), '问');
+  await setValue(board, input(), '问题');
+  assert.equal(ids, 0);
+  await pressKey(board, input(), 'Enter');
+  await changeTab('近况');
+  await changeTab('群聊');
+  assert.equal(input().value, '问题');
+  await pressKey(board, input(), 'Enter');
+  assert.deepEqual(posts().map(p => [p.client_id, p.reply_to_seq]), [['id-1', 1], ['id-1', 1]]);
+  await setValue(board, input(), '问题有变');
+  await pressKey(board, input(), 'Enter');
+  assert.equal(posts()[2].client_id, 'id-2');
+  await board.swapSession('s2');
+  assert.equal(input().value, '');
+  board.unmount();
+});
+
+test('认证 fetch 超时释放群卡，刷新后核对状态，不自动重派', async () => {
+  let decision;
+  let attempts = 0;
+  const board = await openDiscussion({ fetchAction: async init => {
+    const { action } = JSON.parse(init.body);
+    if (action === 'discussion_confirm') {
+      attempts++;
+      decision = init.signal;
+      return new Promise((_resolve, reject) => decision?.addEventListener('abort', () => reject(decision.reason)));
+    }
+    return { ok: true, json: async () => ({ ok: true, projectId: 'repos', workDirectory: '/fixture',
+      members: makeMembers(), items: [{ kind: 'proposal', state: 'pending', seq: 2, proposalId: 'p2', seatId: 'dev-p1' }] }) };
+  } });
+  const btn = () => q(board.host, '[data-mind-work-confirm]');
+  btn().click();
+  await tick();
+  assert.ok(btn().disabled);
+  assert.ok(decision && !decision.aborted);
+  board.timers.fireTimeout(180000);
+  await tick();
+  assert.equal(decision.aborted, true);
+  assert.equal(btn().disabled, false);
+  assert.match(board.host.textContent, /超时.*核对/);
+  assert.equal(attempts, 1);
+  assert.equal(board.timers.countTimeout(30000), 0);
   board.unmount();
 });
 

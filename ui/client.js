@@ -1250,7 +1250,8 @@ window.__ModuleLoader__.load({
     };
 
     /** 群聊房间：成员胶囊、房间设置、气泡时间线与底部输入区，读写统一走认证 runBoardAction。 */
-    function DiscussionRoom({ data, sessionId, multipleSessions, runBoardAction, t, onOpenSettings }) {
+    function DiscussionRoom({ data, sessionId, multipleSessions, runBoardAction, t, onOpenSettings,
+      drafts, setDrafts, draftIds }) {
       const translate = typeof t === 'function' ? t : fallback;
       const projects = data?.now?.projects ?? [];
       const orderedProjects = activeFirst(projects);
@@ -1259,16 +1260,16 @@ window.__ModuleLoader__.load({
       const [loading, setLoading] = React.useState(false);
       const [error, setError] = React.useState(null);
       const [hint, setHint] = React.useState(null);
-      // 草稿只在当前群聊页内存中保留。正文、引用和点名共同决定一次发送的目标。
-      const [drafts, setDrafts] = React.useState(() => new Map());
+      // 正文、引用和点名共同决定一次发送，已有的请求编号不随编辑继承。
       const draftKey = JSON.stringify([projectId, sessionId]);
       const currentDraft = drafts.get(draftKey);
       const { draft = '', quoteDraft = null, checkedSeatIds = [] } = currentDraft ?? {};
       function editDraft(field, value) {
-        const clientId = newClientId();
         setDrafts(prev => {
           const entry = prev.get(draftKey);
-          const next = { ...entry, clientId, [field]: typeof value === 'function' ? value(entry?.[field] ?? []) : value };
+          const updated = typeof value === 'function' ? value(entry?.[field] ?? []) : value;
+          if (updated === entry?.[field]) return prev;
+          const next = { ...entry, [field]: updated };
           const copy = new Map(prev);
           if (next.draft || next.quoteDraft || next.checkedSeatIds?.length) copy.set(draftKey, next);
           else copy.delete(draftKey);
@@ -1491,8 +1492,8 @@ window.__ModuleLoader__.load({
       const canWrite = Boolean(sessionId && projectId) && !readOnly
         && view?.sessionId === sessionId && view?.projectId === projectId;
       const nameOfSeat = (sid) => participants.find((m) => m.seatId === sid)?.displayName || sid;
-      const waiting = items.filter(i => i.kind === 'receipt' && ['submitted', 'rejected', 'open'].includes(i.stage));
-      const reviews = waiting.filter(i => i.stage === 'submitted').length;
+      const waiting = items.filter(i => i.kind === 'receipt' ? i.canReview : i.kind === 'proposal' && i.rework);
+      const reviews = waiting.filter(i => i.kind === 'receipt').length;
       const waitingLabel = [reviews && '待验收 ' + reviews, waiting.length > reviews && '待返工 ' + (waiting.length - reviews)]
         .filter(Boolean).join(' · ');
       const openMember = members.find((m) => m.seatId === openMemberId) ?? null;
@@ -1514,12 +1515,14 @@ window.__ModuleLoader__.load({
         const ctxSid = sessionId;
         setSending(true);
         setError(null);
+        // 只有实际发出才分配编号。同一份草稿响应不明时重试，不重复插入或唤醒。
+        if (!draftIds.has(currentDraft)) draftIds.set(currentDraft, newClientId());
         const payload = {
           action: 'discussion_post',
           project_id: ctxPid,
           session_id: ctxSid,
           body,
-          client_id: currentDraft.clientId,
+          client_id: draftIds.get(currentDraft),
           reply_to_seq: quoteDraft?.seq ?? null,
           ...(checkedSeatIds.length > 0 ? { seat_ids: [...checkedSeatIds] } : {}),
           ...(silent ? { silent: true } : {}),
@@ -1547,21 +1550,27 @@ window.__ModuleLoader__.load({
         workRequest.current = request;
         setDeciding(item.seq);
         setError(null);
-        const result = await callBoard({
-          ...payload, project_id: projectId, seq: item.seq, proposal_id: item.proposalId,
-        });
         const sameRoom = () => workRequest.current === request &&
           currentCtx.current.projectId === projectId && currentCtx.current.sessionId === sessionId;
-        if (!sameRoom()) return;
-        // 已在途的轮询不能把旧的待确认卡覆盖回去。
-        generation.current += 1;
-        inFlightRef.current = 0;
-        await load({ quiet: true });
-        if (!sameRoom()) return;
-        workRequest.current = null;
-        setDeciding(null);
-        if (result.ok && item.kind === 'receipt') setReview(null);
-        if (!result.ok) setError(String(result.reason || '操作未完成，请刷新后重试'));
+        try {
+          const result = await callBoard({
+            ...payload, project_id: projectId, seq: payload.action === 'discussion_rework' ? item.rework.seq : item.seq,
+            proposal_id: item.proposalId,
+          });
+          if (!sameRoom()) return;
+          // 已在途的轮询不能把旧的待确认卡覆盖回去。
+          generation.current += 1;
+          inFlightRef.current = 0;
+          await load({ quiet: true });
+          if (!sameRoom()) return;
+          if (result.ok && (item.kind === 'receipt' || item.rework)) setReview(null);
+          if (!result.ok) setError(String(result.reason || '操作未完成，请刷新后重试'));
+        } finally {
+          if (sameRoom()) {
+            workRequest.current = null;
+            setDeciding(null);
+          }
+        }
       }
 
       function decideWork(item, confirm) {
@@ -1732,26 +1741,24 @@ window.__ModuleLoader__.load({
         const pending = item.state === 'pending';
         const retry = item.state === 'open' && !item.latestAttempt;
         const proposalAction = !receipt && (pending || retry);
-        const canReview = receipt && item.stage === 'submitted';
-        const canRework = receipt && (item.stage === 'rejected' || item.stage === 'open');
+        const canReview = receipt && item.canReview === true;
+        const canRework = !receipt && !!item.rework;
         const actionable = proposalAction || canReview || canRework;
         const status = { pending: '等你确认', declined: '已拒绝', open: item.latestAttempt ? '待重派返工' : '待派发',
-          delegated: item.deliveryProblem ? '待核对' : item.latestAttempt ? '返工中' : '已派发',
-          submitted: '待验收', rejected: '已打回', done: '已通过', cancelled: '已取消' }[item.state] ?? item.state;
-        const progress = { delegated: item.deliveryProblem ? ' · 待核对' : ' · 返工中',
-          open: ' · 待重派', rejected: ' · 待返工' }[item.stage] ?? '';
+          delegated: item.awaitingApproval ? '等待宿主审批' : item.deliveryProblem ? '待核对' : item.latestAttempt ? '返工中' : '已派发',
+          submitted: '待验收', rejected: canRework ? '待返工' : '已打回', done: '已通过', cancelled: '已取消' }[item.state] ?? item.state;
         const busy = !canWrite || !!deciding;
         const blocked = busy || projectEnded || !view.workDirectory;
-        const key = receipt && JSON.stringify([draftKey, item.seq, item.intentId, item.attempt, item.proposalId,
-          item.stage, item.seatId, canRework && view.workDirectory]);
+        const key = JSON.stringify([draftKey, item.seq, item.intentId, item.attempt, item.proposalId,
+          item.state, item.seatId, item.rework, canRework && view.workDirectory]);
         const editing = (canReview || canRework) && review?.key === key;
         const reject = editing && review.mode === 'rejected';
         const start = mode => { setError(null); setReview({ key, mode, note: '' }); };
         function confirmReview() {
           if (!editing || busy || (reject && !review.note.trim()) || (canRework && blocked)) return;
           return runWorkAction(item, {
-            intent_id: item.intentId, attempt: item.attempt,
-            ...(canRework ? { action: 'discussion_rework', expected_state: item.stage, work_directory: view.workDirectory }
+            intent_id: item.intentId, attempt: canRework ? item.rework.attempt : item.attempt,
+            ...(canRework ? { action: 'discussion_rework', expected_state: item.state, work_directory: view.workDirectory }
               : { action: 'discussion_review', verdict: review.mode, note: review.note.trim() }),
           });
         }
@@ -1769,7 +1776,7 @@ window.__ModuleLoader__.load({
           h('span', null, receipt ? author + ' · 第 ' + item.attempt + ' 次交付' : author + ' 提议'),
           item.intentId ? h('span', { style: { color: T.text3 } }, '工单 ' + item.intentId) : null,
           h('strong', { style: { marginLeft: 'auto', color: item.state === 'done' ? T.success
-            : item.state === 'rejected' ? T.warn : actionable ? T.brand : T.text2 } }, status + progress)),
+            : item.state === 'rejected' ? T.warn : actionable ? T.brand : T.text2 } }, status)),
         renderQuoteBlock(item.quote),
         receipt ? renderSegments(item) : h('strong', { style: { fontSize: 14, whiteSpace: 'pre-wrap' } }, item.title),
         receipt ? null : row('执行成员', item.displayName + ' · ' + item.seatId),
@@ -1783,8 +1790,7 @@ window.__ModuleLoader__.load({
           h('summary', { style: { cursor: 'pointer' } }, '产物引用 · ' + item.refs.length),
           h('div', { style: { fontFamily: T.mono, whiteSpace: 'pre-wrap' } }, item.refs.join('\n'))) : null,
         item.reviewNote ? row(item.state === 'rejected' ? '打回意见' : '验收意见', item.reviewNote) : null,
-        item.deliveryProblem ? h('div', { style: { color: T.warn, fontSize: 12 } },
-          '尚未收到正式交付，请到「近况」核对执行状态，必要时退回重派。') : null,
+        !receipt && item.deliveryMessage ? h('div', { style: { color: T.warn, fontSize: 12 } }, item.deliveryMessage) : null,
         proposalAction ? row('工作目录', view.workDirectory || '请先选择有工作目录的主会话') : null,
         proposalAction ? row('交付位置', '本项目群 · ' + projectId) : null,
         proposalAction && pending ? row('岗位经验', h('button', {
@@ -1798,7 +1804,8 @@ window.__ModuleLoader__.load({
           style: { display: 'flex', flexDirection: 'column', gap: 7, borderRadius: T.radiusSm,
             padding: '10px 12px', background: reject ? T.dangerSoft : T.layer2 } },
           h('strong', null, canRework ? '交回原成员返工' : reject ? '打回本次交付' : '通过本次验收并结单'),
-          canRework ? row('执行成员', author + ' · ' + item.seatId) : null,
+          canRework ? row('第 ' + item.rework.attempt + ' 次打回意见', item.rework.note) : null,
+          canRework ? row('执行成员', item.displayName + ' · ' + item.seatId) : null,
           canRework ? row('改动范围', item.scope) : null,
           canRework ? row('验收条件', item.criteria) : null,
           canRework ? row('工作目录', view.workDirectory) : null,
@@ -1837,7 +1844,7 @@ window.__ModuleLoader__.load({
             disabled: busy, onClick: () => start('done') }, '验收通过') : null,
           canRework && !editing ? h(Button, { variant: 'primary', size: 'sm', 'data-mind-work-rework': item.seq,
             disabled: blocked, onClick: () => start('rework') },
-          projectEnded ? '已结项' : !view.workDirectory ? '请先选择工作目录' : item.stage === 'open' ? '重试返工' : '安排返工') : null));
+          projectEnded ? '已结项' : !view.workDirectory ? '请先选择工作目录' : item.state === 'open' ? '重试返工' : '安排返工') : null));
       }
 
       const renderItem = (item, index) => {
@@ -4301,6 +4308,9 @@ window.__ModuleLoader__.load({
       const [loading, setLoading] = React.useState(false);
       const [refreshId, setRefreshId] = React.useState(0);
       const [selected, setTab] = React.useState('now');
+      // 跨页签保留，按项目与当前根会话隔离，关闭面板即释放。草稿内容不写入浏览器存储。
+      const [roomDrafts, setRoomDrafts] = React.useState(() => new Map());
+      const [draftIds] = React.useState(() => new WeakMap());
       const [query, setQuery] = React.useState('');
       const [busy, setBusy] = React.useState(null);
       const [actionError, setActionError] = React.useState(null);
@@ -4466,6 +4476,7 @@ window.__ModuleLoader__.load({
           })
             : tab === 'discussion' ? h(DiscussionRoom, {
               multipleSessions: mainView === false,
+              drafts: roomDrafts, setDrafts: setRoomDrafts, draftIds,
               data, sessionId, runBoardAction: props.runBoardAction, t: translate, onRefresh: load,
               onOpenSettings: () => setTab('settings'),
             })
@@ -4514,19 +4525,29 @@ window.__ModuleLoader__.load({
         // 看板读写（含讨论）都走宿主认证 webServer 路由（auth:'required'），不走 commands.execute，
         // 避免每次读取/操作都把 command/run+done（含完整 JSON 正文）写进根会话记录。
         const runBoardAction = async (sessionId, input) => {
+          // 宿主审批可能等待用户。超时只终止界面等待，不能推断后端没有执行。
+          const controller = input?.action?.startsWith('discussion_') ? new AbortController() : null;
+          const timeout = controller && setTimeout(() => controller.abort(),
+            ['discussion_confirm', 'discussion_rework'].includes(input.action) ? 180000 : 30000);
           try {
             const res = await fetch(BOARD_ACTION_PATH, {
               method: 'POST',
+              ...(controller && { signal: controller.signal }),
               headers: { 'content-type': 'application/json', accept: 'application/json' },
               body: JSON.stringify(input?.action === 'reopen' || /^(post|seat)_skill_/.test(input?.action)
                 ? { ...input, skillSessionId: sessionId } : input ?? {}),
             });
             let data = null;
-            try { data = await res.json(); } catch { data = null; }
+            try { data = await res.json(); } catch (e) {
+              if (controller?.signal.aborted) throw e;
+            }
             if (!res.ok) return { ok: false, reason: (data && data.reason) || `看板接口返回 HTTP ${res.status}` };
             return data && typeof data === 'object' ? data : { ok: false, reason: '看板接口返回的不是 JSON 对象' };
           } catch (e) {
+            if (controller?.signal.aborted) return { ok: false, reason: '群聊请求超时，结果尚不确定。请先核对最新消息和工单状态。' };
             return { ok: false, reason: String(e?.message ?? e) };
+          } finally {
+            if (controller) clearTimeout(timeout);
           }
         };
         const runDiscussion = (sessionId, input) => runBoardAction(sessionId, {

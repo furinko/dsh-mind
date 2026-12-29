@@ -28,7 +28,7 @@ import { sessionBlock, renderPending, skillEpoch, markAllSkillRefsStale, noteSki
   openSeat, archiveSeat, bindSeat, unbindSeat, clearSeatBinding, seatStatus, projectProblem, seatProblem } from './org.js';
 import { boardSkillView, catalogSkillResults, forgetSkillScope, hasSkillSnapshot, requiresSkillScope, skillView } from './host/skill-view.js';
 import { createCommissions } from './commissions.js';
-import { createWorkObserver, checkpoint } from './work-events.js';
+import { createWorkObserver, checkpoint, workErrorParts } from './work-events.js';
 import { workerLessons } from './lessons.js';
 import { createLearningQueue } from './learning-queue.js';
 import { createLearningModel } from './host/learning.js';
@@ -1885,10 +1885,7 @@ function registerMind(host, db, indexPath, embeddingScheduler, mode, signal, lif
           ).get(sid);
           if (task) {
             const err = event.data.reason.error ?? {};
-            const parts = [
-              err.code != null && err.code !== '' ? `code=${String(err.code)}` : null,
-              err.status != null ? `HTTP ${String(err.status)}` : null,
-            ].filter(Boolean);
+            const parts = workErrorParts(err.code, err.status);
             const reason = `执行子会话异常终止（${parts.length ? parts.join('，') : '未给出错误码'}），未交卷；可在看板退回重派或换模型重试`;
             db.prepare("UPDATE b_intents SET last_error = ? WHERE id = ? AND state = 'delegated'").run(reason, task.id);
           }

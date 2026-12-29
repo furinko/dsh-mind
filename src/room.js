@@ -16,6 +16,7 @@ import {
 import { PERSONAS, resolveMemberStyle, cleanPromptText, dedupeDisplayNames } from './personas.js';
 import { resolvePersonaIdForSeat } from './persona-settings.js';
 import { buildRoomView } from './room-view.js';
+import { workErrorParts } from './work-events.js';
 
 const MESSAGE_MAX = 8000;
 const CLIENT_ID_MAX = 160;
@@ -364,7 +365,8 @@ export function createRoomService({ db, bridge, deps = {} }) {
         title: title.trim(), scope: scope.trim(), criteria: criteria.trim() },
     });
     return { ok: true, action: 'propose', seq: entry.seq, proposalId: entry.meta.id, created,
-      state: entry.intentState };
+      state: entry.intentState,
+      ...(!created && { notice: '这条消息已有该席位的提议，本次未覆盖任务、范围或验收条件。请以原卡为准。' }) };
   }
 
   function pump(projectId) {
@@ -638,10 +640,10 @@ export function createRoomService({ db, bridge, deps = {} }) {
     const reasonKind = entry.reasonKind ?? 'completed';
     if (reasonKind !== 'completed') {
       if (reasonKind === 'error') {
-        const parts = [entry.httpStatus != null ? `HTTP ${entry.httpStatus}` : null, entry.errorCode ? `code=${entry.errorCode}` : null].filter(Boolean);
+        const parts = workErrorParts(entry.errorCode, entry.httpStatus);
         finishFailedTurn(projectId, { seatId, styleSnap: activeInfo?.styleSnap },
           parts.join('，') || '模型/宿主返回错误',
-          JSON.stringify(['room-turn-err', entry.sessionId, entry.eventSeq ?? entry.errorCode ?? entry.httpStatus ?? parts.join()]));
+          JSON.stringify(['room-turn-err', entry.sessionId, entry.eventSeq ?? parts.join()]));
         if (rt) pump(projectId);
         return;
       }
@@ -740,6 +742,11 @@ export function createRoomService({ db, bridge, deps = {} }) {
       replyToSeq = n;
     }
 
+    // 已接收的消息不因重试时席位不可用而变成发送失败。异步复验后，插入事务还会再判一次。
+    const clientDedup = clientId ? JSON.stringify(['client', clientId]) : null;
+    const duplicate = entry => ({ ok: true, action: 'post', projectId: projectIdStr, entry, created: false, seatIds: [] });
+    const existing = findMessageByDedup(projectIdStr, 'message', clientDedup);
+    if (existing) return duplicate(existing);
     const silent = input.silent === true;
     let targets = [];
     if (!silent) {
@@ -764,21 +771,16 @@ export function createRoomService({ db, bridge, deps = {} }) {
       }
     }
 
-    const clientDedup = clientId ? JSON.stringify(['client', clientId]) : null;
-    if (clientDedup) {
-      const existing = findMessageByDedup(projectIdStr, 'message', clientDedup);
-      if (existing) return { ok: true, action: 'post', projectId: projectIdStr, entry: existing, created: false, seatIds: [] };
-    }
-
     const lead = exec.fromLead ? leadStyle(exec.sessionId) : null;
     const userAvatarUrl = personaState().userAvatarUrl();
-    const { entry } = insertRoomEntry({
+    const { entry, created } = insertRoomEntry({
       projectId: projectIdStr, kind: 'message', body, seatId: lead ? CHANNEL_LEAD : null, authorName: lead?.displayName ?? '你',
       actorSessionId: input.session_id ? String(input.session_id) : null,
       inReplyToSeq: replyToSeq, dedupKey: clientDedup,
       ownerFeedback: !lead && exec.boardOwner === true,
       meta: lead ? styleMetaOf(lead) : userAvatarUrl ? { avatarUrl: userAvatarUrl } : null, now: input.now ?? now(),
     });
+    if (!created) return duplicate(entry);
 
     const queued = [];
     if (targets.length) {

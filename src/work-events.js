@@ -26,6 +26,16 @@ export function safeExcerpt(value, limit = 480) {
   return value.replace(/\s+/g, ' ').trim().slice(0, limit);
 }
 
+// 宿主或供应商可能把整段响应放在 code/status 里。群消息和工单只记录短错误码与 HTTP 状态。
+export function workErrorParts(code, status) {
+  const tag = Number.isSafeInteger(code) ? String(code) : typeof code === 'string' ? code : '';
+  const http = Number.isSafeInteger(status) ? String(status) : typeof status === 'string' ? status : '';
+  const parts = [];
+  if (/^[A-Za-z0-9_][A-Za-z0-9_.-]{0,30}$/.test(tag) && safeExcerpt(tag)) parts.push('code=' + tag);
+  if (/^[1-5][0-9]{2}$/.test(http)) parts.push('HTTP ' + http);
+  return parts;
+}
+
 export function learningTask(db, id) {
   return db.prepare(`SELECT i.id AS intent_id,i.title,i.criteria,i.project_id,i.seat_id,
     s.post_id,i.state,i.child_session_id,s.session_id,s.state AS seat_state

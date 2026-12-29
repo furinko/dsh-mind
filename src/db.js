@@ -910,7 +910,7 @@ export const REQUIRED_SCHEMA_OBJECTS = [
   'index:b_edges_to', 'index:b_intents_state', 'index:b_intents_project',
   'index:b_intent_team_links_intent', 'index:b_projects_state', 'index:b_project_events_project',
   'index:b_project_discussion_after', 'index:b_project_discussion_dedup',
-  'index:b_project_discussion_intent_attempt',
+  'index:b_project_discussion_intent_attempt', 'index:b_project_discussion_decision',
   'index:b_seats_project', 'index:b_seats_post', 'index:b_skill_refs_seat',
   'index:b_docs_scope', 'index:b_doc_candidates_open',
   'index:b_access_item', 'index:b_access_seat', 'index:b_skill_drafts_name',
@@ -1177,9 +1177,8 @@ function ensureDiscussionSchema(db) {
     const hasAttempt = cols.includes('attempt');
     const hasAuthorName = cols.includes('author_name');
     const hasMeta = cols.includes('meta');
-    const hasIndex = Boolean(db.prepare(
-      "SELECT 1 AS x FROM sqlite_master WHERE type = 'index' AND name = 'b_project_discussion_intent_attempt'",
-    ).get());
+    const hasIndex = db.prepare(`SELECT COUNT(*) AS n FROM sqlite_master WHERE type='index'
+      AND name IN ('b_project_discussion_intent_attempt','b_project_discussion_decision')`).get().n === 2;
     if (hasAttempt && hasAuthorName && hasMeta && hasIndex) needsWrite = false;
   }
   if (!needsWrite) return;

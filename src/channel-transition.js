@@ -1,7 +1,5 @@
 import { releaseSeatIfBound } from './org.js';
 
-export const WAITING_FOR_APPROVAL = '群单等待宿主审批，尚未启动执行会话';
-
 // 看板、工具和群卡都在实际状态写入处核对原提议。身份与宿主能力只由入口注入。
 export function channelTransition(db, id, action, input) {
   const row = db.prepare(`SELECT i.state,i.seat_id,i.child_session_id,i.project_id,

@@ -13,6 +13,7 @@ export const DISCUSSION_KINDS = ['discussion', 'dispatch', 'receipt', 'message',
 
 /** 投递成功但同步回执未带子会话 id 时的过程提示：不是错误，不作为红字展示。 */
 export const DISPATCH_PENDING_NOTE = '已派发；宿主未回传会话 id（子代理先绑定席位，之后按 seat 或 token 交卷）';
+export const WAITING_FOR_APPROVAL = '群单等待宿主审批，尚未启动执行会话';
 
 // v15 的历史形状只供原位迁移使用；新库与 v16 迁移使用下面的当前 DDL。
 export const DDL_DISCUSSION_V15 = `
@@ -62,6 +63,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS b_project_discussion_dedup
 CREATE UNIQUE INDEX IF NOT EXISTS b_project_discussion_intent_attempt
   ON b_project_discussion(intent_id, kind, attempt)
   WHERE intent_id IS NOT NULL AND attempt IS NOT NULL;
+CREATE INDEX IF NOT EXISTS b_project_discussion_decision
+  ON b_project_discussion(project_id, in_reply_to_seq) WHERE kind='decision';
 `;
 
 const receiptProposalJoin = `LEFT JOIN b_project_discussion original ON d.kind='receipt' AND d.author_name IS NULL
@@ -83,7 +86,7 @@ const ENTRY_SELECT = `
          a.verdict AS attempt_verdict, a.note AS attempt_note
     FROM b_project_discussion d
     LEFT JOIN b_project_discussion choice ON d.kind='proposal' AND choice.kind='decision'
-      AND choice.project_id=d.project_id AND choice.dedup_key=CAST(d.seq AS TEXT)
+      AND choice.project_id=d.project_id AND choice.in_reply_to_seq=d.seq
     ${receiptProposalJoin}
     LEFT JOIN b_intents i ON i.id = COALESCE(d.intent_id, choice.intent_id)
     LEFT JOIN b_attempts a ON a.intent_id = d.intent_id AND a.attempt = d.attempt
@@ -146,6 +149,8 @@ function toEntry(row) {
     intentId: row.intent_id ?? null,
     ...(kind === 'proposal' && { workSeatId: row.work_seat, latestAttempt: numberOrNull(row.latest_attempt) }),
     ...(kind === 'proposal' && parseMeta(row.decision_meta)?.lessonHints === false && { lessonHints: false }),
+    ...(kind === 'proposal' && row.intent_state === 'delegated' &&
+      row.intent_last_error === WAITING_FOR_APPROVAL && { awaitingApproval: true }),
     ...(kind === 'receipt' && { attemptArtifacts: parseMeta(row.attempt_artifacts), previousNote: row.previous_note }),
     inReplyToSeq: anchor,
     // receipt 的状态跟着自己那次 attempt 的验收结论走，不被后续返工/验收串染。
@@ -157,6 +162,7 @@ function toEntry(row) {
     intentLastError: (kind === 'dispatch' || kind === 'proposal')
       && row.intent_last_error
       && row.intent_last_error !== DISPATCH_PENDING_NOTE
+      && row.intent_last_error !== WAITING_FOR_APPROVAL
       && !['done', 'submitted', 'cancelled'].includes(row.intent_state)
       ? row.intent_last_error
       : null,
@@ -173,26 +179,32 @@ export function readDiscussionEntry(db, projectId, seq) {
   return toEntry(db.prepare(`${ENTRY_SELECT} WHERE d.project_id = ? AND d.seq = ?`).get(projectId, seq));
 }
 
-// 展示与实际写入共用一条判据。只有本群原提议关联的最新交付可操作，返工还须保留原执行席位。
-export function receiptStage(receipt, proposal) {
-  if (receipt?.kind !== 'receipt' || receipt.meta?.channelWork !== true || receipt.attemptSubmittedAt == null
-      || proposal?.kind !== 'proposal' || !proposal.meta?.id || proposal.projectId !== receipt.projectId
-      || proposal.seq !== receipt.inReplyToSeq || !receipt.intentId || proposal.intentId !== receipt.intentId
-      || !receipt.seatId || proposal.workSeatId !== receipt.seatId || proposal.latestAttempt !== receipt.attempt) return null;
-  const state = proposal.intentState;
-  if (state === 'submitted' && !receipt.attemptVerdict) return state;
-  if (receipt.attemptVerdict === 'rejected' && proposal.seatId === receipt.seatId
-      && receipt.attemptNote?.trim() && ['rejected', 'open', 'delegated'].includes(state)) return state;
-  return null;
+// 展示与实际写入共用判据。回执只代表自己的轮次，不能用工单的实时状态替代验收结论。
+function latestChannelReceipt(receipt, proposal) {
+  return receipt?.kind === 'receipt' && receipt.meta?.channelWork === true && receipt.attemptSubmittedAt != null
+    && proposal?.kind === 'proposal' && !!proposal.meta?.id && proposal.projectId === receipt.projectId
+    && proposal.seq === receipt.inReplyToSeq && !!receipt.intentId && proposal.intentId === receipt.intentId
+    && !!receipt.seatId && proposal.seatId === receipt.seatId && proposal.workSeatId === receipt.seatId
+    && proposal.latestAttempt === receipt.attempt;
+}
+
+export function canReviewReceipt(receipt, proposal) {
+  return latestChannelReceipt(receipt, proposal) && proposal.intentState === 'submitted' && !receipt.attemptVerdict;
+}
+
+export function canReworkReceipt(receipt, proposal) {
+  return latestChannelReceipt(receipt, proposal) && ['rejected', 'open'].includes(proposal.intentState)
+    && receipt.attemptVerdict === 'rejected' && !!receipt.attemptNote?.trim();
 }
 
 /** 群列表一次取齐最近消息和仍需用户处理的旧卡。决策投影回原卡，不另占一个气泡。 */
 export function roomTimeline(db, projectId) {
   return db.prepare(`WITH unresolved AS (
     SELECT p.seq, p.in_reply_to_seq AS source FROM b_project_discussion p
-      LEFT JOIN b_project_discussion c ON c.project_id=p.project_id AND c.kind='decision' AND c.dedup_key=CAST(p.seq AS TEXT)
-      LEFT JOIN b_intents w ON w.id=c.intent_id
-      WHERE p.project_id=? AND p.kind='proposal' AND (c.seq IS NULL OR w.state='open')
+      LEFT JOIN b_project_discussion c ON c.project_id=p.project_id AND c.kind='decision' AND c.in_reply_to_seq=p.seq
+      LEFT JOIN b_intents w ON w.id=c.intent_id AND w.project_id=p.project_id
+      WHERE p.project_id=? AND p.kind='proposal' AND
+        (c.seq IS NULL OR w.state IN ('open','delegated','submitted','rejected'))
     UNION ALL
     SELECT r.seq, r.in_reply_to_seq FROM b_project_discussion r
       JOIN b_intents w ON w.id=r.intent_id AND w.project_id=r.project_id

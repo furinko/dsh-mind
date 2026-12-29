@@ -3,165 +3,12 @@ import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { createRequire } from 'node:module';
-import { DatabaseSync } from 'node:sqlite';
-import { apply } from '../src/index.js';
+import { host, channel, project, bootstrap, summary } from './helpers/channel-host.js';
+import { createTempDir } from './helpers/temp-dir.js';
 import { createChannelWorkers } from '../src/channel-work.js';
 import { readDiscussionEntry } from '../src/discussion-store.js';
 import { addLesson } from '../src/lessons.js';
 import { bindSeat, seatStatus, markAllSkillRefsStale } from '../src/org.js';
-import { createTempDir } from './helpers/temp-dir.js';
-
-const project = { project_id: 'fixture', owner_seat_id: 'owner', goal: '隔离验证' };
-const bootstrap = { ...project, action: 'project_bootstrap', post_id: 'planner', name: '负责人',
-  identity: '负责计划。', rules: ['给出依据。'], skills: ['dsh-doc'] };
-const summary = (name, source = 'bundled') => ({ name, provider: source, source, description: name,
-  invocation: { modelInvocable: true, userInvocable: false } });
-
-function host(t) {
-  const dir = createTempDir('mind-readiness-');
-  const prev = { ...process.env };
-  Object.assign(process.env, { DSH_HOME: dir, MIND_INDEX_DB: join(dir, 'index.db'),
-    MIND_POSTS_DIR: join(dir, 'posts'), MIND_EMBED_MODEL: '', MIND_EMBED_ENDPOINT: '' });
-  const agent = { id: 'root', session: { id: 'root', header: { cwd: 'old' } } };
-  const definition = { name: 'skill', host: 'independent' };
-  const subagent = { name: 'subagent', host: 'independent', parameters: { properties: { provider: {}, model: {} } } };
-  const exec = { agent, signal: new AbortController().signal, toolStep: { declares: t => t === definition || t === subagent } };
-  const calls = [], events = {}, eventLists = {}, tools = {}, routes = {}, commands = {}, disposers = [];
-  const subagentCalls = { starts: [], prompts: [] };
-  const sections = {};
-  const state = { complete: true, items: [summary('dsh-doc'), summary('runtime-one', 'runtime'),
-    summary('local-one', 'user-dsh')], loads: [], snapshots: [] };
-  agent.session.surface = { nodes: [0] };
-  const entries = state.items.map(({name, description}) => ({name, description}));
-  agent.session.eventAt = () => ({ type: 'user/message', data: { source: { kind: 'skill-catalog', form: 'catalog', entries } } });
-  const skills = {
-    async snapshot(view) {
-      state.snapshots.push(view);
-      return { complete: state.complete, skills: view?.scope === agent ? state.items : [] };
-    },
-    async get(name, view) {
-      state.loads.push([name, view]);
-      const item = state.items.find(x => x.name === name);
-      if (view?.scope !== agent || !item) return undefined;
-      return { ...item, content: 'fixture' };
-    },
-  };
-  // 只模拟公开 SDK 分段接口。真实 pipeline 的独立离线验证不依赖真库、网络或模型。
-  const dispatchConfig = { provider: 'spawn', toolName: 'subagent', modelSelection: true };
-  class ToolExecutionPipeline {
-    constructor(ctx, source) { this.source = source; }
-    async prepare(input) {
-      const exec = { ...input, definition: this.source.get(input.name, input.agent, input.toolStep),
-        deferContext() {}, concludeTurn() {} };
-      const policy = await services.preExecute?.(exec) ?? 'allow';
-      if (policy === 'deny' || policy === 'ask' && await services.approval?.request(exec) !== 'allowed-once'
-          || services.tools.checkGuards(exec) !== undefined) return { kind: 'post-result', result: { isError: true }, exec };
-      return { kind: 'dispatch', exec };
-    }
-    async dispatch(exec) {
-      const value = await exec.definition.execute(exec.arguments, exec);
-      return { kind: 'post-result', result: { isError: false, value } };
-    }
-    async complete(exec, outcome) { return outcome.result; }
-  }
-  const services = {
-    dispatchConfig,
-    loader: {
-      entries: () => [{ options: { name: '@deepseek-ai/dsh-tool-subagent' }, fiber: { effectiveConfig: dispatchConfig } }],
-      import: async name => name === '@deepseek-ai/dsh-tools/pipeline' ? { ToolExecutionPipeline } : {},
-    },
-    skills,
-    agents: { get: id => id === agent.session.id ? agent : undefined, list: () => [agent] },
-    subagents: {
-      resolveMaxDepth: configured => configured ?? 3,
-      getProvider: () => ({ name: 'spawn', continuable: true }),
-      startActivation(spec) {
-        subagentCalls.starts.push(spec);
-        return { childId: spec.childId, result: new Promise(() => {}) };
-      },
-      async prompt(payload, signal) {
-        subagentCalls.prompts.push({ payload, signal });
-        return { messageId: `pm-${subagentCalls.prompts.length}` };
-      },
-      selectModel() {},
-      interrupt() {},
-    },
-    systemPrompt: { section(section) { sections[section.name] = section.text; } },
-    workingDirectory: { host: () => undefined, ensure: async () => dir, get: () => dir },
-    tools: { setRoot() {}, get: name => name === 'subagent' ? subagent : definition, checkGuards() {}, async execute(batch) {
-      calls.push(batch);
-      return { results: [{ callId: batch.calls[0].id, result: { isError: false, value: { kind: 'activation', name: 'child' } } }] };
-    } },
-    webServer: { register(route) { routes[route.path] = route.handler; } },
-    commands: { register(command) { commands[command.name] = command.handler; } },
-  };
-  function install() {
-    apply({ get: n => services[n], tools: { register(tool) { tools[tool.name] = tool; } },
-      on(n, handler, options) {
-        const list = eventLists[n] ??= [];
-        if (options?.prepend) list.unshift(handler); else list.push(handler);
-        events[n] = (...args) => emitAll(n, ...args);
-        return () => { const at = list.indexOf(handler); if (at >= 0) list.splice(at, 1); };
-      }, effect(fn) { disposers.push(fn()); } });
-  }
-  const emitAll = (n, ...args) => {
-    for (const fn of [...(eventLists[n] ?? [])]) {
-      try { fn(...args); } catch (e) {
-        if (n === 'agent/created') throw e;
-        t.diagnostic('listener failure ' + e.message);
-      }
-    }
-  };
-  function unload() {
-    for (const dispose of disposers.splice(0).reverse()) dispose?.();
-    for (const list of Object.values(eventLists)) list.length = 0;
-  }
-  install();
-  const db = new DatabaseSync(process.env.MIND_INDEX_DB);
-  t.after(() => {
-    db.close();
-    unload();
-    for (const key of Object.keys(process.env)) if (!(key in prev)) delete process.env[key];
-    Object.assign(process.env, prev);
-  });
-  const org = (input, ctx = exec) => tools.org.execute(input, ctx);
-  const intent = (input, ctx = exec) => tools.intent.execute(input, ctx);
-  const discussion = input => tools.discussion.execute({ project_id: 'fixture', ...input }, exec);
-  const command = async (input, name = 'mind-board') => JSON.parse((await commands[name]({ ...exec, rawInput: JSON.stringify(input) })).text);
-  const action = async (input, skillSessionId = 'root') => {
-    let value;
-    await routes['/mind-board/action']({ method: 'POST', async *[Symbol.asyncIterator]() {
-      yield JSON.stringify({ ...input, skillSessionId });
-    } }, { writeHead(code) { assert.equal(code, 200); }, end(body) { value = JSON.parse(body); } },
-    { principal: { kind: 'owner' } });
-    return value;
-  };
-  const scan = () => org({ action: 'reindex' });
-  const owner = async (ctx = exec) => (await org({ action: 'list' }, ctx)).seats.find(s => s.seatId === 'owner');
-  const board = async () => {
-    let value;
-    await routes['/mind-board/snapshot']({ method: 'GET' }, { writeHead() {}, end(body) { value = JSON.parse(body); } });
-    assert.ok(value.people, value.error);
-    return value;
-  };
-  const catalog = (ctx = exec) => sections['mind:catalog'](ctx);
-  return { db, dir, services, skills, state, calls, subagentCalls, org, owner, exec, intent, discussion, command, action, scan, board, events, emitAll, catalog, tools, sections,
-    reload() { unload(); install(); } };
-}
-
-async function channel(t, seat = 'peer') {
-  const x = host(t);
-  assert.ok((await x.org(bootstrap)).ok);
-  assert.ok((await x.org({ action: 'open', project_id: 'fixture', seat_id: 'peer', post_id: 'planner' })).ok);
-  const board = (action, extra = {}) => x.action({ action: 'discussion_' + action, project_id: 'fixture', session_id: 'root', ...extra });
-  const ref = await board('post', { body: '背景资料', silent: true });
-  const post = await board('post', { body: '请修一下保存按钮', seat_ids: [seat], reply_to_seq: ref.entry.seq });
-  assert.ok(post.ok, post.reason);
-  const child = { agent: { session: { id: x.subagentCalls.starts.at(-1).childId, header: { origin: 'subagent' } } } };
-  const propose = (extra = {}, ctx = child) => x.tools.discussion.execute({ action: 'propose', project_id: 'fixture',
-    seat_id: 'peer', title: '修复保存按钮', write_scope: '仅 ui/save.js', criteria: '重复点击只保存一次', ...extra }, ctx);
-  return { ...x, board, propose, child, post, count: () => x.db.prepare('SELECT COUNT(*) AS n FROM b_intents').get().n };
-}
 
 function seedMethod(x) {
   x.db.exec(`INSERT INTO b_learning_events(dedup_key,project_id,post_id,seat_id,intent_id,attempt,kind,created_at,eligible_at,reviewed_at)
@@ -304,6 +151,22 @@ test('群聊仅主动查阅不预送候选，执行成员仍可查到。归档�
   assert.equal(items.find(i => i.seq === reply.entry.seq).quote.authorName, '阿蓝');
 });
 
+test('群消息重试先找原记录，即使接收者已不可用也不重复唤醒', async t => {
+  const x = host(t);
+  assert.ok((await x.org(bootstrap)).ok);
+  const payload = { action: 'discussion_post', session_id: 'root', project_id: 'fixture',
+    body: '请核对时序', seat_ids: ['owner'], client_id: 'test-retry' };
+  const first = await x.action(payload);
+  assert.ok(first.ok);
+  x.state.items = [];
+  const retry = await x.action(payload);
+  assert.ok(retry.ok && !retry.created, retry.reason);
+  assert.equal(retry.entry.seq, first.entry.seq);
+  assert.deepEqual(retry.seatIds, []);
+  assert.equal(x.subagentCalls.starts.length, 1);
+  assert.equal((await x.action({ ...payload, client_id: 'different' })).ok, false);
+});
+
 test('群聊提议不派活，只有本人点原卡才派一次，工单交付回到原群', async t => {
   const x = await channel(t);
   assert.equal((await x.propose({ seat_id: 'owner' })).ok, false);
@@ -312,12 +175,16 @@ test('群聊提议不派活，只有本人点原卡才派一次，工单交付�
   assert.equal((await x.propose({}, x.exec)).ok, false);
   const p = await x.propose();
   assert.ok(p.ok, p.reason);
-  assert.equal((await x.propose()).seq, p.seq);
+  const repeated = await x.propose({ title: '换一个目标', write_scope: '扩大范围' });
+  assert.equal(repeated.seq, p.seq);
+  assert.equal(repeated.created, false);
+  assert.match(repeated.notice, /已有.*未覆盖/);
   const view = await x.board('list');
   const cards = view.items.filter(i => i.kind === 'proposal');
   assert.equal(cards.length, 1);
   assert.equal(cards[0].quote.seq, x.post.entry.seq);
   assert.equal(cards[0].state, 'pending');
+  assert.deepEqual([cards[0].title, cards[0].scope], ['修复保存按钮', '仅 ui/save.js']);
   assert.equal(view.workDirectory, x.dir);
   const card = { seq: p.seq, proposal_id: cards[0].proposalId, work_directory: view.workDirectory };
   assert.equal((await x.command({ action: 'discussion_confirm', project_id: 'fixture', ...card, boardOwner: true })).ok, false);
@@ -388,12 +255,13 @@ async function delivered(t) {
   assert.ok((await x.org({ action: 'bind', id, token, seat_id: 'owner' }, worker)).ok);
   const submit = await x.intent({ action: 'submit', id, result: '双击通过', artifacts: [{ ref: 'report.log', note: '本轮验证' }] }, worker);
   assert.ok(submit.ok, submit.reason);
+  const proposalCard = async () => (await x.board('list')).items.find(e => e.seq === proposal.seq);
   const receipts = async () => (await x.board('list')).items.filter(e => e.kind === 'receipt');
   const [first] = await receipts();
   const card = { seq: first.seq, proposal_id: p.proposalId, attempt: 1, intent_id: id };
   const reject = { ...card, verdict: 'rejected', note: '补充键盘触发的验证证据' };
   const rework = { ...card, work_directory: x.dir, expected_state: 'rejected' };
-  return { ...x, id, task, token, worker, proposal, receipts, card, reject, rework };
+  return { ...x, id, task, token, worker, proposal, proposalCard, receipts, card, reject, rework };
 }
 
 test('群单所有验收和重开入口都查停稳，改派不能换人，解绑只针对本轮', async t => {
@@ -473,6 +341,8 @@ test('重载保留旧轮隔离，在途无交卷也提示；反复结束不抹�
     assert.match(x.task().last_error, /未.*交/);
     x.db.prepare('UPDATE b_intents SET last_error=NULL WHERE id=?').run(x.id);
   }
+  end(current, 'error', { code: '机密响应正文', status: '429 /private/example' });
+  assert.doesNotMatch(x.task().last_error, /机密|private/);
   end(current, 'error', { code: 'QUOTA', status: 429, message: '机密响应正文' });
   end(current, 'completed');
   assert.match(x.task().last_error, /QUOTA.*429/);
@@ -490,7 +360,8 @@ test('本人从原群打回后显式返工，复用工单与席位，逐轮留�
   const x = await delivered(t);
   const { id, task, worker, receipts, card, reject, rework } = x;
   const [first] = await receipts();
-  assert.equal(first.stage, 'submitted');
+  assert.equal(first.canReview, true);
+  assert.equal(first.stage, undefined);
   assert.equal(first.criteria, '重复点击只保存一次');
   assert.deepEqual(first.refs, ['report.log']);
   assert.equal((await x.board('rework', rework)).ok, false);
@@ -510,6 +381,8 @@ test('本人从原群打回后显式返工，复用工单与席位，逐轮留�
   assert.equal(list.items.find(e => e.seq === card.seq).state, 'rejected');
   for (const secret of [reject.note, 'report.log', x.token]) assert.ok(!JSON.stringify(list).includes(secret));
   assert.equal((await receipts())[0].reviewNote, reject.note);
+  assert.equal((await receipts())[0].canReview, undefined);
+  assert.deepEqual((await x.proposalCard()).rework, { seq: first.seq, attempt: 1, note: reject.note });
   assert.equal((await x.command({ action: 'discussion_rework', project_id: 'fixture', session_id: 'root', ...rework })).ok, false);
   const forged = { ...rework, seat_id: 'peer', note: '换人改做其他任务', model: 'other' };
   const launched = await Promise.all([x.board('rework', forged), x.board('rework', forged)]);
@@ -520,7 +393,10 @@ test('本人从原群打回后显式返工，复用工单与席位，逐轮留�
     [1, 0, 3, 'owner', 'caller']);
   assert.notEqual(activation.childId, worker.agent.session.id);
   assert.notEqual(task().submit_token, x.token);
-  assert.equal((await receipts())[0].stage, 'delegated');
+  const prior = (await receipts())[0];
+  assert.deepEqual([prior.state, prior.stage, prior.deliveryProblem, prior.rework], ['rejected', undefined, undefined, undefined]);
+  const active = await x.proposalCard();
+  assert.deepEqual([active.state, active.latestAttempt, active.rework], ['delegated', 1, undefined]);
   const prompt = activation.prompt[0].text;
   for (const s of [reject.note, 'report.log', '只读核对', '请修一下保存按钮', '仅 ui/save.js', '禁止用 send_message']) assert.ok(prompt.includes(s), s);
   for (const s of [forged.note, '本轮验证', x.token]) assert.ok(!prompt.includes(s));
@@ -534,7 +410,8 @@ test('本人从原群打回后显式返工，复用工单与席位，逐轮留�
   assert.ok((await x.intent({ action: 'submit', id, result: '回车、双击均通过' }, next)).ok);
   const [old, current] = await receipts();
   assert.equal(old.stage, undefined);
-  assert.equal(current.stage, 'submitted');
+  assert.equal(current.canReview, true);
+  assert.equal(old.canReview, undefined);
   assert.equal(current.previousNote, reject.note);
   assert.ok(!JSON.stringify(await x.discussion({ action: 'list' })).includes(reject.note));
   assert.equal(current.inReplyToSeq, x.proposal.seq);
@@ -545,13 +422,13 @@ test('本人从原群打回后显式返工，复用工单与席位，逐轮留�
   assert.ok((await x.board('review', accept)).ok);
   assert.equal((await x.board('review', accept)).ok, false);
   assert.equal(task().state, 'done');
-  assert.deepEqual((await receipts()).map(e => [e.attempt, e.state, e.reviewNote, e.stage]),
+  assert.deepEqual((await receipts()).map(e => [e.attempt, e.state, e.reviewNote, e.canReview]),
     [[1, 'rejected', reject.note, undefined], [2, 'done', accept.note, undefined]]);
   assert.deepEqual(x.db.prepare('SELECT decided_by_role,decided_by_session_id FROM b_attempts ORDER BY attempt').all()
     .map(a => [a.decided_by_role, a.decided_by_session_id]), [['lead','root'], ['lead','root']]);
 });
 
-test('返工前核对原执行者、工作目录和上一轮活性，派发故障只能从打回回执重试', async t => {
+test('返工前核对原执行者、工作目录和上一轮活性，派发故障只能从原提议按打回轮次重试', async t => {
   const x = await delivered(t);
   const { rework, task } = x;
   assert.ok((await x.board('review', x.reject)).ok);
@@ -578,7 +455,10 @@ test('返工前核对原执行者、工作目录和上一轮活性，派发故�
   assert.equal((await x.board('rework', rework)).ok, false);
   assert.equal(task().state, 'open');
   x.services.tools.checkGuards = check;
-  assert.equal((await x.receipts())[0].stage, 'open');
+  assert.equal((await x.receipts())[0].stage, undefined);
+  const open = await x.proposalCard();
+  assert.deepEqual([open.state, open.rework.seq, open.deliveryProblem], ['open', rework.seq, true]);
+  assert.match(open.deliveryMessage, /审批|批准|派发/);
   assert.equal((await x.board('confirm', { ...x.proposal, retry_id: x.id })).ok, false);
   assert.equal((await x.board('rework', rework)).ok, false);
   assert.ok((await x.board('rework', { ...rework, expected_state: 'open' })).ok);
@@ -593,7 +473,10 @@ test('返工会话结束未交卷时，卡片提示核对而不把诊断或临�
   const reason = x.task().last_error;
   assert.match(reason, /未收到正式交付/);
   const items = (await x.board('list')).items.filter(e => e.intentId === x.id);
-  assert.deepEqual(items.map(e => [e.kind, e.deliveryProblem]), [['proposal', true], ['receipt', true]]);
+  assert.deepEqual(items.map(e => [e.kind, e.deliveryProblem]), [['proposal', true], ['receipt', undefined]]);
+  assert.match(items[0].deliveryMessage, /未.*交付/);
+  assert.equal(items[1].deliveryMessage, undefined);
+  assert.equal(items[1].state, 'rejected');
   const visible = JSON.stringify([items, await x.discussion({ action: 'list' })]);
   assert.ok(!visible.includes(reason) && !visible.includes('临时回复'));
   assert.equal((await x.board('rework', x.rework)).ok, false);
@@ -601,11 +484,20 @@ test('返工会话结束未交卷时，卡片提示核对而不把诊断或临�
 
 test('待验收、待返工的最新交付和原提议跨过群聊最近 200 条仍能操作，结单后自然退出', async t => {
   const x = await delivered(t);
+  // 关联只看引用，不能依赖幂等键恰好等于序号。
+  x.db.exec("UPDATE b_project_discussion SET dedup_key='decision-key' WHERE kind='decision'");
   x.db.exec(`WITH RECURSIVE n(i) AS (VALUES(20) UNION ALL SELECT i+1 FROM n WHERE i<230)
     INSERT INTO b_project_discussion(project_id,seq,kind,body,created_at) SELECT 'fixture',i,'message','后续交流',i FROM n`);
-  assert.equal((await x.receipts())[0].stage, 'submitted');
+  assert.equal((await x.receipts())[0].canReview, true);
+  assert.equal((await x.proposalCard()).quote.excerpt, '请修一下保存按钮');
   assert.ok((await x.board('review', x.reject)).ok);
-  assert.equal((await x.receipts())[0].stage, 'rejected');
+  assert.equal((await x.receipts())[0].state, 'rejected');
+  assert.equal((await x.proposalCard()).rework.seq, x.card.seq);
+  assert.ok((await x.board('rework', x.rework)).ok);
+  const live = await x.proposalCard();
+  assert.equal(live.state, 'delegated');
+  assert.equal(live.quote.excerpt, '请修一下保存按钮');
+  assert.equal(live.rework, undefined);
   assert.ok((await x.intent({ action: 'close', id: x.id, verdict: 'cancelled' })).ok);
   assert.deepEqual(await x.receipts(), []);
 });
@@ -765,12 +657,18 @@ test('审批途中重载保留待确认卡，凭据不能抢绑或代交，旧�
   const task = () => x.db.prepare('SELECT * FROM b_intents').get();
   const { id, submit_token: token } = task();
   assert.equal(task().child_session_id, null);
+  const waitingCard = (await x.board('list')).items.find(i => i.kind === 'proposal');
+  assert.equal(waitingCard.awaitingApproval, true);
+  assert.equal(waitingCard.deliveryProblem, undefined);
   assert.equal((await x.org({ action: 'bind', id, token, seat_id: 'peer' }, x.child)).ok, false);
   assert.equal((await x.intent({ action: 'submit', id, token, result: '伪造' }, x.child)).ok, false);
   x.reload();
   decision.resolve('allowed-once');
   assert.equal((await pending).ok, false);
   assert.equal(task().state, 'open');
+  const retry = (await x.board('list')).items.find(i => i.kind === 'proposal');
+  assert.equal(retry.deliveryProblem, true);
+  assert.match(retry.deliveryMessage, /审批.*中断/);
   assert.equal(x.subagentCalls.starts.length, 1);
   assert.ok((await x.board('confirm', { ...card, retry_id: id })).ok);
   assert.equal(x.subagentCalls.starts.length, 2);
@@ -778,9 +676,10 @@ test('审批途中重载保留待确认卡，凭据不能抢绑或代交，旧�
 
 test('审批中根目录改变直接停止，迟到的批准不能启动新目录的写任务', async t => {
   const x = await channel(t);
+  const other = createTempDir('mind-second-workspace-');
   const p = await x.propose();
   x.services.preExecute = () => 'ask';
-  x.services.approval = { request: () => { x.services.workingDirectory.get = () => 'other'; return 'allowed-once'; } };
+  x.services.approval = { request: () => { x.services.workingDirectory.get = () => other; return 'allowed-once'; } };
   const result = await x.board('confirm', { seq: p.seq, proposal_id: p.proposalId, work_directory: x.dir });
   assert.equal(result.ok, false);
   assert.equal(x.subagentCalls.starts.length, 1);

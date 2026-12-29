@@ -3,7 +3,26 @@
  * 组装成前端可直接 map 渲染的 JSON，不含任何 DOM/React 逻辑，便于纯函数单测。
  */
 
-import { receiptStage } from './discussion-store.js';
+import { canReviewReceipt, canReworkReceipt } from './discussion-store.js';
+
+// 只给本人返回固定文案，不向群聊或展示层复制宿主诊断、路径与凭据。
+function deliveryStatus(entry) {
+  if (entry.awaitingApproval) return { awaitingApproval: true };
+  if (!entry.intentLastError) return {};
+  if (entry.intentState === 'open') {
+    const message = /审批被中断/.test(entry.intentLastError) ? '审批中断，尚未执行。请核对后重新确认。'
+      : /未批准|取消审批/.test(entry.intentLastError) ? '宿主未批准派发。请核对权限后重新确认。'
+      : /模型/.test(entry.intentLastError) ? '派发未成功。请核对执行环境和成员模型设置。'
+      : '派发未成功。请检查宿主配置和派发权限。';
+    return { deliveryProblem: true, deliveryMessage: message };
+  }
+  if (entry.intentState !== 'delegated') return {};
+  const why = /HTTP 429\b/.test(entry.intentLastError) ? '模型限流或额度不足。'
+    : /达到输出上限/.test(entry.intentLastError) ? '执行已达输出上限。'
+    : /离线/.test(entry.intentLastError) ? '执行会话已离线。' : '';
+  return { deliveryProblem: true,
+    deliveryMessage: why + '尚未收到正式交付，请到「近况」核对现场和执行状态，必要时退回重派。' };
+}
 
 /** 把正文切成 text/code 段（只切完整闭合的 ``` 块；未闭合围栏原样保留为文本，不吞内容）。 */
 export function splitContentSegments(text) {
@@ -58,6 +77,12 @@ export function buildRoomView({
 } = {}) {
   const sorted = [...entries].sort((a, b) => Number(a.seq) - Number(b.seq));
   const bySeq = new Map(sorted.map((e) => [Number(e.seq), e]));
+  const rework = new Map();
+  if (boardOwner) for (const entry of sorted) {
+    if (canReworkReceipt(entry, bySeq.get(entry.inReplyToSeq))) {
+      rework.set(entry.inReplyToSeq, { seq: entry.seq, attempt: entry.attempt, note: entry.attemptNote });
+    }
+  }
   const items = [];
   let lastSeq = 0;
 
@@ -95,12 +120,13 @@ export function buildRoomView({
         state: e.intentState,
         ...(boardOwner && e.latestAttempt && { latestAttempt: e.latestAttempt }),
         ...(boardOwner && e.lessonHints === false && { lessonHints: false }),
-        ...(boardOwner && e.intentState === 'delegated' && e.intentLastError && { deliveryProblem: true }),
+        ...(boardOwner && deliveryStatus(e)),
+        ...(rework.has(seq) && { rework: rework.get(seq) }),
         inReplyToSeq: e.inReplyToSeq, quote: quoteFor(bySeq, e.inReplyToSeq),
       });
     } else if (e.kind === 'receipt' && e.meta?.channelWork) {
       const proposal = bySeq.get(e.inReplyToSeq);
-      const stage = boardOwner && receiptStage(e, proposal);
+      const canReview = boardOwner && canReviewReceipt(e, proposal);
       items.push({
         key: `m-${seq}`, kind: 'receipt', seq, createdAt, seatId: e.seatId, intentId: e.intentId,
         authorName: e.authorName ?? (proposal?.kind === 'proposal' && proposal.seatId === e.seatId
@@ -112,8 +138,7 @@ export function buildRoomView({
           refs: Array.isArray(e.attemptArtifacts)
             ? e.attemptArtifacts.map(a => a?.ref).filter(ref => typeof ref === 'string' && ref.trim()) : [],
         }),
-        ...(stage && { stage, proposalId: proposal.meta.id, scope: proposal.meta.scope, criteria: proposal.meta.criteria }),
-        ...(stage === 'delegated' && proposal.intentLastError && { deliveryProblem: true }),
+        ...(canReview && { canReview: true, proposalId: proposal.meta.id, criteria: proposal.meta.criteria }),
         inReplyToSeq: e.inReplyToSeq, quote: quoteFor(bySeq, e.inReplyToSeq),
       });
     } else if (e.kind === 'pass') {
