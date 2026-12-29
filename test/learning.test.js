@@ -259,6 +259,60 @@ test('用户引用原群回执时补入同一轮次，其他消息和非用户�
   assert.equal((await queue.run(true)).reviewed, 3);
 });
 
+test('引用回执后只回顾新增反馈，不把旧交付再当作提炼依据；新的复验办法可以入库', async t => {
+  const { db, model, queue, act } = fixture(t);
+  const a = await task(db);
+  a.submit();
+  assert.equal((await queue.run(true)).added, 1);
+  const receipt = appendDiscussionInTx(db, { projectId: 'alpha', kind: 'receipt', intentId: a.id, attempt: 1 });
+  const reply = body => appendDiscussionInTx(db, {
+    kind: 'message', projectId: 'alpha', ownerFeedback: true, inReplyToSeq: receipt.seq, body,
+  });
+  reply('请帮我复述一下这条回执中的核对结论');
+  let received;
+  model.review = async ({ records }) => {
+    received = records;
+    // 如果把原交付再发一次，模拟模型换一个标题重复提炼。
+    if (records[0].result) {
+      const copy = makeReply(records);
+      copy.lessons[0].title = '再次核实群聊投递';
+      return copy;
+    }
+    return { lessons: [] };
+  };
+  const followup = await queue.run(true);
+  assert.equal(followup.added, 0);
+  assert.equal(received[0].kind, 'feedback');
+  assert.match(received[0].feedback, /复述/);
+  assert.doesNotMatch(JSON.stringify(received), /额外通知已隔离/);
+  assert.equal((await act('list')).entries.length, 1);
+  reply('断网重连后重放同一通知，确认收件箱只新增一次');
+  model.review = async ({ records }) => ({ lessons: [{
+    ...lesson, event: records[0].id, basis: '断网重连后', title: '离线恢复后的投递核对', method: '重连时重放相同通知并核对接收次数',
+  }] });
+  assert.equal((await queue.run(true)).added, 1);
+  assert.equal((await act('list')).entries.length, 2);
+});
+
+test('已有候选后，空验收不再回放原交卷，带复验说明时只提供说明', async t => {
+  const { db, model, queue, calls } = fixture(t);
+  const a = await task(db);
+  a.submit();
+  assert.equal((await queue.run(true)).added, 1);
+  a.close();
+  assert.equal((await queue.run(true)).progressed, true);
+  assert.equal(calls.length, 1);
+  assert.equal(events(db).at(-1).outcome, 'no_material');
+  const b = await task(db);
+  b.submit({ lesson: { ...lesson, title: '核对第二条通知渠道' } });
+  b.close({ note: '模拟任务重派后收件箱保持不变' });
+  let evidence;
+  model.review = async ({ records }) => { evidence = records; return { lessons: [] }; };
+  assert.equal((await queue.run(true)).ok, true);
+  assert.equal(evidence.filter(r => r.result).length, 1, '同批交付只出现一次');
+  assert.equal(evidence.find(r => r.kind === 'done').verdictNote, '模拟任务重派后收件箱保持不变');
+});
+
 test('隔离批次、每日不限量、暂停/恢复和中断重试，失败响应体不落库', async t => {
   const { db, queue, model, clock, act } = fixture(t);
   for (let i = 0; i < 10; i++) {

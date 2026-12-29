@@ -40,6 +40,23 @@ function expire(db, now) {
   }
 }
 
+// 看板可以追溯完整交付，整理模型只取本次事件新增的依据。
+// 唯一的回看机会是先前交卷已回顾但没有形成候选，后来又通过了正式验收。
+function reviewMaterial(db, event) {
+  const record = workMaterial(db, event);
+  if (!record?.result || event.kind === 'submit') return record;
+  if (event.kind === 'done') {
+    const revisit = db.prepare(`SELECT 1 FROM b_learning_events WHERE ${same}
+      AND kind='submit' AND outcome='reviewed'
+      AND NOT EXISTS (SELECT 1 FROM b_lessons l JOIN b_learning_events e ON e.id=l.source_event
+        WHERE e.intent_id=? AND e.attempt=? AND e.seat_id=?)`)
+      .get(...argsOf(event), event.intent_id, event.attempt, event.seat_id);
+    if (revisit) return record;
+  }
+  delete record.result;
+  return record;
+}
+
 function nextBatch(db, now, manual) {
   // 仅测试状态或中断信息无法推出可靠经验，等进度说明、交付或反馈到达再合批。
   // 多次失败只隔离出错的记录，同单后续交付仍能整理。
@@ -61,7 +78,7 @@ function nextBatch(db, now, manual) {
   const records = [], events = [];
   let size = 2;
   for (const row of rows) {
-    const record = ['tool_ok','tool_error','interrupted'].includes(row.kind) ? null : workMaterial(db, row);
+    const record = ['tool_ok','tool_error','interrupted'].includes(row.kind) ? null : reviewMaterial(db, row);
     if (record && summaries.some(field => record[field])) {
       size += Buffer.byteLength(JSON.stringify(record)) + 1;
       if (size > 14000 || records.length >= 10) break;
@@ -88,7 +105,7 @@ function claim(db, model, now, manual) {
     if (!batch.meaningful) {
       const mark = db.prepare("UPDATE b_learning_events SET reviewed_at=?,outcome='no_material' WHERE id=?");
       for (const row of batch.events) mark.run(now, row.id);
-      return { progressed: true, skipped: '只有状态信号或材料涉及隐私，未调用模型' };
+      return { progressed: true, skipped: '没有可用的新工作摘要，未调用模型' };
     }
     const { provider, model: name } = settings.model ? settings : model.preferred?.() ?? {};
     if (!model.routes().some(r => r.provider === provider && r.model === name)) {
