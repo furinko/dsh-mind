@@ -222,6 +222,9 @@ test('【生产入口】派单没命中时成员可主动查经验，采用须�
   const use = { id: exp, application: '对照长尾样本的分布', ref: evidence.artifacts[0].ref };
   assert.match(prompt, /no_new_lesson/);
   assert.equal(h.registered.get('intent').parameters.properties.no_new_lesson.type, 'boolean');
+  assert.equal(h.registered.get('intent').parameters.properties.no_new_reason.maxLength, 160);
+  assert.match(prompt, /复现.*修复.*回归/);
+  assert.match(prompt, /症状.*recall|recall.*症状/);
   const submit = lesson_uses => h.act('second', { action: 'submit', id: second, ...evidence, lesson_uses, no_new_lesson: true });
   assert.equal((await submit([{ ...use, ref: 'missing' }])).ok, false);
   ok(await submit([use]));

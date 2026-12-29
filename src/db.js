@@ -24,11 +24,12 @@ import { LEARNING_DDL, LEARNING_TABLES } from './learning-schema.js';
  * - 27 归档候选 title / excerpt 两列
  * - 28 群聊房间设置与群成员表；讨论时间线补 author_name / meta
  * - 29 用户设置，30 工作事件、增量回顾、岗位经验与复用核验
+ * - 31 岗位经验的同义与补充关系，保留原始候选和独立核验
  *
  * 讨论时间线的 v16 库可能已有讨论表却没有 embedding 列。
  * 若把 embedding 迁移留在 v15，这类库会跳过它，缺失两列。
  */
-export const SCHEMA_VERSION = 30;
+export const SCHEMA_VERSION = 31;
 
 /**
  * 文档层（v19）：长文知识，与 `b_items` 分开存。
@@ -895,6 +896,7 @@ export const REQUIRED_SCHEMA_OBJECTS = [
   ...LEARNING_TABLES.map(table => 'table:' + table),
   'index:b_learning_queue', 'index:b_learning_active', 'index:b_learning_runs_time',
   'index:b_learning_attempt', 'index:b_lessons_post', 'index:b_lesson_uses_lesson',
+  'index:b_lesson_links_parent', 'index:b_lessons_match', 'index:b_lessons_source',
   // 索引（`b_items_live` 被 `catalog()` 的 INDEXED BY 点名，缺了必炸）
   'index:b_items_scope', 'index:b_items_live', 'index:b_items_pinned', 'index:b_items_cold',
   'index:b_edges_to', 'index:b_intents_state', 'index:b_intents_project',
@@ -1062,6 +1064,9 @@ function ensureSchema(db) {
   }
   if (current === 29) {
     current = 30;                      // 只建空表，从新工作开始，不扫描历史会话
+  }
+  if (current === 30) {
+    current = 31;                      // 增加空的归并关系表和索引，不替旧经验作语义判断
   }
   if (current === SCHEMA_VERSION) {
     // 版本号**只在梯子走完之后写一次**，各级迁移自己不写：

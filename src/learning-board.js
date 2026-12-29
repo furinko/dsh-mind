@@ -1,6 +1,7 @@
 // 只由看板认证后的本机用户访问。普通快照和模型工具没有这个管理入口。
 import { withTransaction } from './db.js';
-import { lessonStage, decideLesson, checkApplications } from './lessons.js';
+import { lessonStage, decideLesson, checkApplications, comparableLessons } from './lessons.js';
+import { isRoot, linkedEvidence, linkLessons, unlinkLesson } from './lesson-links.js';
 import { workMaterial, safeExcerpt } from './work-events.js';
 import { learningConfig, saveLearningConfig, suspendLesson } from './learning-policy.js';
 import { dailyUsage } from './learning-queue.js';
@@ -30,20 +31,27 @@ function status(db, queue, now) {
 function list(db, input) {
   const search = typeof input.query === 'string' ? input.query.trim().slice(0, 120) : '';
   const filter = ['post','project','withdrawn','disputed'].includes(input.filter) ? input.filter : '';
-  const condition = ` WHERE (instr(lower(l.title || ' ' || l.situation || ' ' || l.method || ' ' ||
-    l.post_id || ' ' || l.project_id || ' ' || l.seat_id || ' ' || e.intent_id),lower(?))>0) AND `
-    + (filter === 'disputed' ? "l.concern IS NOT NULL AND l.visibility<>'withdrawn'"
+  const children = `SELECT 1 FROM b_lesson_links x JOIN b_lessons c ON x.child_id=c.id
+    JOIN b_learning_events ce ON ce.id=c.source_event WHERE x.parent_id=l.id`;
+  const condition = ` WHERE ${isRoot('l')} AND (?='' OR instr(lower(l.title || ' ' || l.situation || ' ' || l.method || ' ' ||
+    l.post_id || ' ' || l.project_id || ' ' || l.seat_id || ' ' || e.intent_id),lower(?))>0 OR
+    EXISTS (${children} AND instr(lower(c.title || ' ' || c.situation || ' ' || c.method || ' ' ||
+      c.seat_id || ' ' || ce.intent_id),lower(?))>0)) AND `
+    + (filter === 'disputed' ? `(l.concern IS NOT NULL OR EXISTS (${children} AND c.concern IS NOT NULL)) AND l.visibility<>'withdrawn'`
       : filter ? 'l.visibility=?' : "l.visibility<>'withdrawn'");
-  const params = filter && filter !== 'disputed' ? [search, filter] : [search];
+  const params = [search, search, search];
+  if (filter && filter !== 'disputed') params.push(filter);
   const page = Number.isSafeInteger(input.page) ? Math.max(0, Math.min(input.page, 1e6)) : 0;
   const rows = db.prepare(head + condition + ' ORDER BY l.updated_at DESC,l.id LIMIT 21 OFFSET ?')
     .all(...params, page * 20);
-  const entries = rows.slice(0, 20).map(row => ({ ...row, ...lessonStage(db, row) }));
+  const groups = db.prepare(`SELECT COUNT(*) AS linkedCount, COUNT(*) FILTER (WHERE c.concern IS NOT NULL) AS flaggedCount
+    FROM b_lesson_links x JOIN b_lessons c ON c.id=x.child_id WHERE x.parent_id=?`);
+  const entries = rows.slice(0, 20).map(row => ({ ...row, ...lessonStage(db, row), ...groups.get(row.id) }));
   return { entries, page, more: rows.length > 20 };
 }
 
 function detail(db, id) {
-  const row = db.prepare(head + ' WHERE l.id=?').get(id);
+  const row = db.prepare(head + ` WHERE l.id=? AND ${isRoot('l')}`).get(id);
   if (!row) throw new Error('未找到经验');
   const event = db.prepare('SELECT * FROM b_learning_events WHERE id=?').get(row.source_event);
   const followups = db.prepare(`SELECT * FROM b_learning_events
@@ -56,7 +64,11 @@ function detail(db, id) {
   const uses = db.prepare(`SELECT u.*,a.verdict FROM b_lesson_uses u JOIN b_attempts a
     ON u.intent_id=a.intent_id AND u.attempt=a.attempt WHERE u.lesson_id=?
     ORDER BY (u.finding IS NULL) DESC,u.applied_at DESC LIMIT 100`).all(id);
-  return { lesson: { ...row, ...lessonStage(db, row) }, source: workMaterial(db, event), followups, uses };
+  const links = linkedEvidence(db, id);
+  const related = row.item_id || row.concern || row.visibility === 'withdrawn' || links.length || uses.length ? []
+    : comparableLessons(db, event, [row.title,row.situation,row.method].join(' '), id)
+      .map(({ id, title, method, limits, updated_at }) => ({ id, title, method, limits, updated_at }));
+  return { lesson: { ...row, ...lessonStage(db, row) }, source: workMaterial(db, event), followups, uses, links, related };
 }
 
 export async function learningAction(db, input, env) {
@@ -76,6 +88,11 @@ export async function learningAction(db, input, env) {
       case 'learning_sample': return result(await queue.sample());
       case 'learning_list': return result(list(db, input));
       case 'learning_detail': return result(detail(db, id));
+      case 'learning_link': return result(linkLessons(db, input, 'board'));
+      case 'learning_unlink': {
+        unlinkLesson(db, input);
+        return result();
+      }
       case 'learning_decide': {
         const r = decideLesson(db, input);
         if (r.itemId) env.embed?.schedule?.([r.itemId]);
@@ -85,7 +102,7 @@ export async function learningAction(db, input, env) {
         const reason = safeExcerpt(input.reason, 360);
         if (!reason || !id) throw new Error('请给出具体反例，不含敏感信息');
         withTransaction(db, () => {
-          const row = db.prepare("SELECT updated_at FROM b_lessons WHERE id=? AND visibility<>'withdrawn'").get(id);
+          const row = db.prepare(`SELECT l.updated_at FROM b_lessons l WHERE l.id=? AND l.visibility<>'withdrawn' AND ${isRoot('l')}`).get(id);
           if (!row || row.updated_at !== input.updatedAt) throw new Error('经验已变化，请刷新');
           suspendLesson(db, id, reason, Date.now());
         });

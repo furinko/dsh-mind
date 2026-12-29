@@ -84,7 +84,8 @@ export async function decideChannelWork(db, input, env, exec) {
   }
   function record(p, intentId = null) {
     appendDiscussionInTx(db, { projectId, kind: 'decision', actorSessionId: sessionId,
-      seatId: p.seatId, inReplyToSeq: seq, dedupKey: String(seq), intentId, attempt: intentId ? 0 : null });
+      seatId: p.seatId, inReplyToSeq: seq, dedupKey: String(seq), intentId, attempt: intentId ? 0 : null,
+      meta: intentId && input.lesson_hints === false ? { lessonHints: false } : null });
   }
   if (action === 'discussion_dismiss') {
     return withDiscussionTx(db, () => {

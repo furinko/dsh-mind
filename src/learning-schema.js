@@ -1,5 +1,5 @@
 // 工作事件只保存定位与必要的短摘要。批次持久化状态和租约，候选与采用凭据各有自己的身份。
-export const LEARNING_TABLES = ['b_learning_runs', 'b_learning_events', 'b_lessons', 'b_lesson_uses'];
+export const LEARNING_TABLES = ['b_learning_runs', 'b_learning_events', 'b_lessons', 'b_lesson_uses', 'b_lesson_links'];
 
 export const LEARNING_DDL = `
 CREATE TABLE IF NOT EXISTS b_learning_runs (
@@ -55,6 +55,19 @@ CREATE TABLE IF NOT EXISTS b_lessons (
   updated_at    INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS b_lessons_post ON b_lessons(post_id,visibility,project_id);
+CREATE INDEX IF NOT EXISTS b_lessons_match ON b_lessons(post_id,project_id,method);
+CREATE INDEX IF NOT EXISTS b_lessons_source ON b_lessons(source_event);
+
+-- 只折叠候选，不覆盖原文、权限、出处或采用证据。关系限制为单层，拆分不需要还原旧数据。
+CREATE TABLE IF NOT EXISTS b_lesson_links (
+  child_id    TEXT PRIMARY KEY NOT NULL REFERENCES b_lessons(id) ON DELETE CASCADE,
+  parent_id   TEXT NOT NULL REFERENCES b_lessons(id) ON DELETE CASCADE,
+  relation    TEXT NOT NULL CHECK(relation IN ('same','extension')),
+  origin      TEXT NOT NULL CHECK(origin IN ('member','review','exact','board')),
+  created_at  INTEGER NOT NULL,
+  CHECK(child_id <> parent_id)
+);
+CREATE INDEX IF NOT EXISTS b_lesson_links_parent ON b_lesson_links(parent_id,created_at);
 
 CREATE TABLE IF NOT EXISTS b_lesson_uses (
   intent_id    TEXT NOT NULL,

@@ -94,6 +94,7 @@ export function buildRoomView({
         proposalId: id, title, scope, criteria, displayName, intentId: e.intentId,
         state: e.intentState,
         ...(boardOwner && e.latestAttempt && { latestAttempt: e.latestAttempt }),
+        ...(boardOwner && e.lessonHints === false && { lessonHints: false }),
         ...(boardOwner && e.intentState === 'delegated' && e.intentLastError && { deliveryProblem: true }),
         inReplyToSeq: e.inReplyToSeq, quote: quoteFor(bySeq, e.inReplyToSeq),
       });
@@ -102,6 +103,8 @@ export function buildRoomView({
       const stage = boardOwner && receiptStage(e, proposal);
       items.push({
         key: `m-${seq}`, kind: 'receipt', seq, createdAt, seatId: e.seatId, intentId: e.intentId,
+        authorName: e.authorName ?? (proposal?.kind === 'proposal' && proposal.seatId === e.seatId
+          ? proposal.meta?.displayName : null),
         attempt: e.attempt, state: e.intentState, body: e.body, segments: splitContentSegments(e.body),
         ...(boardOwner && {
           reviewNote: e.attemptNote,

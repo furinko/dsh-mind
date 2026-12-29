@@ -171,7 +171,10 @@ remember { kind: "lesson", title: "…", derivedFrom: [{ id: "i_a", polarity: "s
 
 ## 派发与交卷
 - 长任务出现可复用的取舍、失败或修复时，用 \`intent checkpoint\` 带 id 和 note 简述现象、做法与检验。交卷可附 lesson，去掉项目细节和私人信息。已进工单的经验无需再抄一份到 remember。
-- 自己已回顾本次交付，只有已知方法或无可复用内容时可填 no_new_lesson=true。未回顾时省略，由后台按设置补查。新反馈仍会独立处理。
+- 读完材料发现异常或新风险，动手前用 recall 的 query 查症状、关键机制和边界。随单候选已经覆盖就不用重复查询。定位工具的查询不能替代对技术问题的查阅。
+- 判断价值看下一位同事能否据此避免误判或改变验证方法。复现了故障、有修复前后对照，或发现旧方法的适用边界时，即使自己本来就会，仍要留下可迁移的新增做法。仅复用则登记采用，不能改个标题再投稿。
+- 同一做法若已有 canExtend 标记的经验，用 lesson.related_id 引用原编号。新增验证填 relation=same，新增步骤或适用边界填 relation=extension。话题相近、机制不同或结论相反时分开留证。
+- 已回顾且确实没有增量可填 no_new_lesson=true。没有本轮采用或进展记录时附 no_new_reason 简述为何仅适用本次或已被覆盖。未回顾或依据不足时由后台按设置补查，允许零条。新反馈仍会独立处理。
 - 派单或 recall 返回的岗位经验仅供核实。实际采用时随 submit 附 lesson_uses，每条给出经验 id、实际做法 application 及本轮 artifacts 中对应的 ref。只看过的不要填。
 - 只有根 Lead 能建卡、开和归档席位、开立或重开项目、直接开单、派发、重开、标阻塞和关联 Team。\`intent open { project_id, title, criteria }\` 建单，\`intent delegate { id, seat_id }\` 派发。Team 只登记引用。
 - 多席位总单用 intent commission。只有绑定本次总单的负责人能在名单内 schedule 调度和 rework 退回。分工单只接受本次已绑定成员交卷。验收人 submit 给 verdict 和实测引用。总单由负责人确认最新复验后提交，Lead 终审。

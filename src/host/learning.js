@@ -5,6 +5,8 @@ const system = [
   '只提炼新增的做法、复验办法或适用边界。追问、复述请求、致谢或单纯表态没有新增工作事实，不能单独形成候选。不要把同一做法换个说法重复提交。',
   '没有可复用内容时返回 {"lessons":[]}。否则最多两条。只输出 JSON 对象，不要代码围栏、解释或额外键。',
   '每条必须形如 {"event":来源事件的数字id,"basis":"该事件 note、result、verdictNote 或 feedback 内连续的原文片段，4到48字","title":"独立标题，≤60字","situation":"适用条件，≤160字","method":"具体做法，≤360字","validation":"怎样复验，≤220字","limits":"适用边界，≤160字","general":true}。',
+  '输入为事件数组或 {records,known}。只从 records 取事件和 basis。known 是同岗位旧经验，仅供查重，不能作为本轮证据。完全覆盖且没有新增验证就跳过。',
+  '先比适用场景、机制、做法和边界。旧做法有独立新验证，在该条附 related_id 和 relation="same"。同一做法有新边界或新步骤，附 related_id 和 relation="extension"。related_id 必须原样取自 known 的 id。补充只写增量，不能重复已列出的 extensions。仅话题相似、独立方法或相反结论不合并，不附这两个键。',
   'basis 只用于本地核对。其他字段必须抽象到不包含个人或项目名称、原始引文、路径、账号、链接、标识符、执行命令或内部细节。只在脱敏且适合其他项目同岗位时将 general 设为 true。',
 ].join('\n');
 
@@ -37,9 +39,9 @@ export function createLearningModel(getService) {
       return out;
     } catch { return []; }
   }
-  async function review({ provider, model, records, signal }) {
+  async function review({ provider, model, records, known = [], signal }) {
     if (!routes().some(r => r.provider === provider && r.model === model)) throw new Error('route');
-    const text = JSON.stringify(records);
+    const text = JSON.stringify(known.length ? { records, known } : records);
     if (Buffer.byteLength(text) > 16384) throw new Error('oversize');
     signal.throwIfAborted();
     const call = await getService('llm').prepareCall({ provider, model, maxTokens: 1800 }, signal);

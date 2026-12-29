@@ -6,6 +6,8 @@ import { createRequire } from 'node:module';
 import { DatabaseSync } from 'node:sqlite';
 import { apply } from '../src/index.js';
 import { createChannelWorkers } from '../src/channel-work.js';
+import { readDiscussionEntry } from '../src/discussion-store.js';
+import { addLesson } from '../src/lessons.js';
 import { bindSeat, seatStatus, markAllSkillRefsStale } from '../src/org.js';
 import { createTempDir } from './helpers/temp-dir.js';
 
@@ -117,6 +119,47 @@ async function channel(t, seat = 'peer') {
     seat_id: 'peer', title: '修复保存按钮', write_scope: '仅 ui/save.js', criteria: '重复点击只保存一次', ...extra }, ctx);
   return { ...x, board, propose, child, post, count: () => x.db.prepare('SELECT COUNT(*) AS n FROM b_intents').get().n };
 }
+
+test('群聊仅主动查阅不预送候选，执行成员仍可查到。归档及旧版回执显示提议时的执行人', async t => {
+  const x = await channel(t);
+  assert.ok((await x.board('member', { seat_id: 'peer', display_name_override: '阿蓝' })).ok);
+  x.db.exec(`INSERT INTO b_learning_events(dedup_key,project_id,post_id,seat_id,intent_id,attempt,kind,created_at,eligible_at,reviewed_at)
+    VALUES('seed','fixture','planner','owner','prior',1,'submit',1,1,1)`);
+  const seed = x.db.prepare('SELECT * FROM b_learning_events').get();
+  const { id: exp } = addLesson(x.db, seed, { title: '保存按钮重复提交', situation: '双击保存按钮',
+    method: '只允许一个请求在途', validation: '检查请求次数', limits: '同一窗口' });
+  const p = await x.propose();
+  const card = { seq: p.seq, proposal_id: p.proposalId, work_directory: x.dir };
+  const original = x.services.subagents.startActivation;
+  x.services.subagents.startActivation = async () => { throw new Error('fixture'); };
+  const failed = await x.board('confirm', { ...card, lesson_hints: false });
+  assert.equal(failed.ok, false);
+  assert.equal((await x.board('list')).items.find(i => i.kind === 'proposal').lessonHints, false);
+  x.services.subagents.startActivation = original;
+  const r = await x.board('confirm', { ...card, retry_id: failed.id });
+  assert.ok(r.ok, r.reason);
+  const row = x.db.prepare('SELECT * FROM b_intents WHERE id=?').get(r.id);
+  const worker = { agent: { session: { id: row.child_session_id, header: { origin: 'subagent' } } } };
+  const prompt = x.subagentCalls.starts.at(-1).prompt[0].text;
+  assert.ok(!prompt.includes(exp) && !prompt.includes('只允许一个请求在途'));
+  assert.match(prompt, /recall/);
+  assert.ok((await x.org({ action: 'bind', id: r.id, token: row.submit_token, seat_id: 'peer' }, worker)).ok);
+  const found = await x.tools.recall.execute({ query: '保存按钮' }, worker);
+  assert.equal(found.lessons[0].id, exp);
+  const submitted = await x.intent({ action: 'submit', id: r.id, result: '双击只保存一次' }, worker);
+  assert.ok(submitted.ok, submitted.reason);
+  const receipt = (await x.board('list')).items.find(i => i.kind === 'receipt');
+  assert.equal(receipt.authorName, '阿蓝');
+  const review = await x.board('review', { seq: receipt.seq, intent_id: r.id, proposal_id: p.proposalId, attempt: 1, verdict: 'done' });
+  assert.ok(review.ok, review.reason);
+  assert.ok((await x.org({ action: 'archive', seat_id: 'peer' })).ok);
+  x.db.exec("UPDATE b_project_discussion SET author_name=NULL WHERE kind='receipt'");
+  assert.equal(readDiscussionEntry(x.db, 'fixture', receipt.seq).authorName, '阿蓝');
+  const reply = await x.board('post', { body: '收到', silent: true, reply_to_seq: receipt.seq });
+  const items = (await x.board('list')).items;
+  assert.equal(items.find(i => i.seq === receipt.seq).authorName, '阿蓝');
+  assert.equal(items.find(i => i.seq === reply.entry.seq).quote.authorName, '阿蓝');
+});
 
 test('群聊提议不派活，只有本人点原卡才派一次，工单交付回到原群', async t => {
   const x = await channel(t);

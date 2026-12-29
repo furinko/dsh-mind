@@ -68,7 +68,7 @@ const ENTRY_SELECT = `
   SELECT d.project_id, d.seq, d.kind, d.body, d.actor_session_id, d.seat_id,
          COALESCE(d.intent_id, choice.intent_id) AS intent_id, choice.seq AS decision_seq,
          d.in_reply_to_seq, d.attempt AS timeline_attempt, d.dedup_key, d.created_at,
-         d.author_name, d.meta,
+         d.author_name, d.meta, original.meta AS receipt_proposal, choice.meta AS decision_meta,
          i.state AS intent_state, i.last_error AS intent_last_error,
          CASE WHEN d.kind='proposal' AND i.project_id=d.project_id AND choice.attempt=0
               AND choice.in_reply_to_seq=d.seq AND choice.seat_id=d.seat_id THEN i.seat_id END AS work_seat,
@@ -80,6 +80,9 @@ const ENTRY_SELECT = `
     FROM b_project_discussion d
     LEFT JOIN b_project_discussion choice ON d.kind='proposal' AND choice.kind='decision'
       AND choice.project_id=d.project_id AND choice.dedup_key=CAST(d.seq AS TEXT)
+    LEFT JOIN b_project_discussion original ON d.kind='receipt' AND d.author_name IS NULL
+      AND original.project_id=d.project_id AND original.seq=d.in_reply_to_seq
+      AND original.kind='proposal' AND original.seat_id=d.seat_id
     LEFT JOIN b_intents i ON i.id = COALESCE(d.intent_id, choice.intent_id)
     LEFT JOIN b_attempts a ON a.intent_id = d.intent_id AND a.attempt = d.attempt
     LEFT JOIN b_attempts prior ON d.kind='receipt' AND prior.intent_id=a.intent_id
@@ -121,11 +124,13 @@ function toEntry(row) {
         : String(row.body ?? ''),
     actor: kind === 'discussion' ? 'lead' : seatId,
     actorSessionId: row.actor_session_id ?? null,
-    authorName: row.author_name ?? null,
+    // 旧版回执未冻结昵称。只从同群同席位的原提议补回，不能拿提出任务的 Lead 当执行人。
+    authorName: row.author_name ?? parseMeta(row.receipt_proposal)?.displayName ?? null,
     meta: parseMeta(row.meta),
     seatId,
     intentId: row.intent_id ?? null,
     ...(kind === 'proposal' && { workSeatId: row.work_seat, latestAttempt: numberOrNull(row.latest_attempt) }),
+    ...(kind === 'proposal' && parseMeta(row.decision_meta)?.lessonHints === false && { lessonHints: false }),
     ...(kind === 'receipt' && { attemptArtifacts: parseMeta(row.attempt_artifacts), previousNote: row.previous_note }),
     inReplyToSeq: anchor,
     // receipt 的状态跟着自己那次 attempt 的验收结论走，不被后续返工/验收串染。
@@ -274,11 +279,14 @@ export function projectDiscussionReceipt(db, input = {}) {
     SELECT seq FROM b_project_discussion WHERE intent_id = ? AND kind = 'receipt' AND attempt = ?
   `).get(intentId, attempt);
   if (existing) return readDiscussionEntry(db, dispatch.project_id, existing.seq);
+  const original = dispatch.channel_work && readDiscussionEntry(db, dispatch.project_id, dispatch.in_reply_to_seq);
   return appendDiscussionInTx(db, {
     projectId: dispatch.project_id,
     kind: 'receipt',
     body: null,
     seatId: dispatch.seat_id,
+    authorName: original?.kind === 'proposal' && original.seatId === dispatch.seat_id
+      ? original.meta?.displayName : null,
     meta: dispatch.channel_work ? { channelWork: true } : null,
     intentId,
     inReplyToSeq: dispatch.in_reply_to_seq,

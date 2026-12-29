@@ -1281,6 +1281,7 @@ window.__ModuleLoader__.load({
       const [sending, setSending] = React.useState(false);
       const [askSeq, setAskSeq] = React.useState(null);
       const [deciding, setDeciding] = React.useState(null);
+      const [manualLookup, setManualLookup] = React.useState({});
       const workRequest = React.useRef(null);
       const [review, setReview] = React.useState(null);
       const reviewPanel = React.useRef(null);
@@ -1568,6 +1569,7 @@ window.__ModuleLoader__.load({
         return runWorkAction(item, {
           action: confirm ? 'discussion_confirm' : 'discussion_dismiss',
           ...(confirm ? { work_directory: view.workDirectory } : {}),
+          ...(confirm && manualLookup[JSON.stringify([draftKey, item.proposalId])] ? { lesson_hints: false } : {}),
           ...(confirm && item.state === 'open' ? { retry_id: item.intentId } : {}),
         });
       }
@@ -1756,7 +1758,8 @@ window.__ModuleLoader__.load({
         const row = (label, text) => h('div', { style: { display: 'flex', alignItems: 'baseline', gap: 12 } },
           h('span', { style: { color: T.text3, fontSize: 12, flexShrink: 0 } }, label),
           h('span', { style: { whiteSpace: 'pre-wrap', minWidth: 0 } }, text));
-        const author = receipt ? nameOfSeat(item.seatId) : item.authorName;
+        const author = item.authorName || nameOfSeat(item.seatId);
+        const lookupKey = JSON.stringify([draftKey, item.proposalId]);
         return h('div', { 'data-mind-room-work': item.seq, style: {
           maxWidth: 560, padding: '12px 14px', margin: '2px auto', background: T.layer1, borderRadius: 12,
           border: '1px solid ' + (actionable ? T.brand : T.border), boxShadow: T.shadow, color: T.text,
@@ -1784,6 +1787,13 @@ window.__ModuleLoader__.load({
           '尚未收到正式交付，请到「近况」核对执行状态，必要时退回重派。') : null,
         proposalAction ? row('工作目录', view.workDirectory || '请先选择有工作目录的主会话') : null,
         proposalAction ? row('交付位置', '本项目群 · ' + projectId) : null,
+        proposalAction && pending ? row('岗位经验', h('button', {
+          type: 'button', style: QUOTE_BTN_STYLE, disabled: blocked,
+          'data-mind-lesson-hints': item.seq, 'aria-pressed': !manualLookup[lookupKey],
+          title: '本单和返工是否附上相关经验。两种方式都可主动查阅。',
+          onClick: () => setManualLookup(old => ({ ...old, [lookupKey]: !old[lookupKey] })),
+        }, manualLookup[lookupKey] ? '仅主动查阅' : '附带推荐'))
+          : !receipt && item.lessonHints === false ? row('岗位经验', '仅主动查阅') : null,
         editing ? h('div', { ref: reviewPanel, 'data-mind-review-panel': item.seq,
           style: { display: 'flex', flexDirection: 'column', gap: 7, borderRadius: T.radiusSm,
             padding: '10px 12px', background: reject ? T.dangerSoft : T.layer2 } },
@@ -3722,7 +3732,7 @@ window.__ModuleLoader__.load({
         setMessage(null);
         const result = await callPersonaAction(runBoardAction, null, payload);
         setMessage(result.ok ? { text: typeof success === 'function' ? success(result) : success } : { error: result.reason || '未能完成操作' });
-        await load();
+        if (!result.ok || payload.action !== 'learning_link') await load();
         setBusy(false);
         return result.ok;
       }
@@ -3747,7 +3757,7 @@ window.__ModuleLoader__.load({
         if (success) {
           open(null);
           await refresh();
-          if (prompt.payload.decision === 'withdraw') close();
+          if (prompt.payload.decision === 'withdraw' || prompt.payload.action === 'learning_link') close();
         }
       }
       const source = value.source || {};
@@ -3761,6 +3771,26 @@ window.__ModuleLoader__.load({
           label('进展', source.note), label('交付', source.result), label('验收', source.verdictNote), label('群内反馈', source.feedback),
           ...(value.followups || []).map((r, i) => h('div', { key: i },
             label(({ done: '验收通过', rejected: '验收退回', feedback: '群内反馈' })[r.kind], r.text || '无可展示的摘要')))),
+        ...(value.links || []).map(l => h('details', { key: l.id, style: { ...learningText, borderLeft: `2px solid ${T.border2}`, paddingLeft: 10 } },
+          h('summary', { style: { cursor: 'pointer' } },
+            (l.relation === 'same' ? '同一做法' : '补充做法') + ' · ' + l.title + (l.concern ? ' · 存疑' : '')),
+          label('来源', `${l.seat_id} · ${l.source_intent} 第 ${l.source_attempt} 轮 · ${({ member: '成员归并', review: '自动整理', exact: '正文相同', board: '手动归并' })[l.origin]}`),
+          label('范围', ({ post: '同岗位共享', project: '项目内', withdrawn: '已撤回' })[l.visibility]),
+          label('适用场景', l.situation), label('做法', l.method), label('验证方法', l.validation), label('适用边界', l.limits),
+          label('存疑', l.concern),
+          row.visibility !== 'withdrawn' && l.visibility !== 'withdrawn' ? btn('拆为独立候选', () => open({
+            title: `将「${l.title}」拆回独立候选？保留原编号和范围，原卡的采用记录不变。`,
+            payload: { action: 'learning_unlink', id: l.id, parent_id: id, updatedAt: l.updated_at },
+          })) : null)),
+        value.related?.length ? h('details', { style: learningText },
+          h('summary', { style: { cursor: 'pointer' } }, '归并到已有经验'),
+          ...value.related.map(r => h('div', { key: r.id, style: { display: 'grid', gap: 5, marginTop: 10 } },
+            h('strong', null, r.title), label('做法', r.method), label('适用边界', r.limits),
+            h('div', { style: learningRow }, ...[['same', '同一做法'], ['extension', '补充做法']].map(([relation, text]) =>
+              btn(text, () => open({
+                title: `将当前候选作为「${text}」归入「${r.title}」？保留来源，之后可以拆开。`,
+                payload: { action: 'learning_link', id, parent_id: r.id, relation, updatedAt: row.updated_at, parentUpdatedAt: r.updated_at },
+              }), 'secondary', { key: relation })))))) : null,
         ...(value.uses || []).map(u => h('div', { key: u.intent_id + '-' + u.attempt, style: { ...learningText, borderLeft: `2px solid ${T.border2}`, paddingLeft: 10 } },
           label('采用', `${u.project_id} · ${u.seat_id} · ${u.intent_id} 第 ${u.attempt} 轮`),
           label('实际做法', u.application), label('交付物', u.artifact),
@@ -3782,7 +3812,7 @@ window.__ModuleLoader__.load({
           row.visibility === 'post' || row.concern ? btn(row.concern ? '恢复项目内试用' : '仅保留在本项目', () =>
             open({ title: '仅在原项目继续推荐。这会退役已发布的岗位记忆。', payload: action('local') })) : null,
           !row.concern ? btn('标记存疑', () => open({ title: '给出反例后暂停推荐', payload: { action: 'learning_flag', id, updatedAt: row.updated_at }, input: 'reason' })) : null,
-          btn('撤回经验', () => open({ title: '停止后续推荐并退役对应岗位记忆？历史交付与核验记录仍保留。', payload: action('withdraw') }), 'danger')),
+          btn('撤回经验', () => open({ title: '停止推荐这条经验及其归并内容，并退役对应岗位记忆？历史交付与核验记录仍保留。', payload: action('withdraw') }), 'danger')),
         prompt ? h(Card, { style: { display: 'grid', gap: 8 } },
           h('div', { style: learningText }, prompt.title),
           prompt.input ? h('textarea', { 'aria-label': '核验证据', style: { ...learningField, resize: 'vertical' }, rows: 3,
@@ -3818,6 +3848,7 @@ window.__ModuleLoader__.load({
           h(Button, { size: 'sm', variant: 'ghost', 'aria-expanded': selected === r.id,
             onClick: () => setSelected(selected === r.id ? null : r.id) }, selected === r.id ? '收起' : '证据与管理')),
         h('div', { style: { ...learningText, color: T.text } }, r.method),
+        r.linkedCount ? h('div', { style: learningText }, `已归并 ${r.linkedCount} 条` + (r.flaggedCount ? ` · ${r.flaggedCount} 条存疑` : '')) : null,
         h('div', { style: learningText }, `${r.source_intent} · ${r.applied} 次采用 · ${r.verified} 次复验通过 · ${r.reuseSeats} 位其他成员成功复用`),
         selected === r.id ? h(LessonDetail, { id: r.id, runBoardAction, refresh: load, close: () => setSelected(null) }) : null)),
       !entries.length && !banner ? h(Empty, { icon: 'spark' }, !value ? '正在读取…' : query || filter || page ? '没有匹配的经验' : '成员可以随交付贡献经验。设置中的自动整理也会从新工作提炼候选。') : null,

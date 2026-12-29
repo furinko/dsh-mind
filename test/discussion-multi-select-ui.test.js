@@ -982,7 +982,7 @@ test('群聊确认卡展示范围、目录及验收，确认只提交原卡标�
     seatId: 'dev-p1', displayName: '开发乙', scope: 'ui/save.js', criteria: '只提交一次', state: 'pending' };
   const board = await openDiscussion({ room: { workDirectory: '/fixture', lead: { seatId: 'leader', displayName: 'Astra' },
     items: [userItem(1, '请修一下'), proposal, { ...proposal, seq: 3, proposalId: 'p3' },
-      { kind: 'receipt', seq: 4, state: 'submitted', body: '失败用例已修复', seatId: 'dev-p1', attempt: 2, intentId: 'i-1' }] } });
+      { kind: 'receipt', seq: 4, state: 'submitted', body: '失败用例已修复', seatId: 'dev-p1', authorName: '历史称呼', attempt: 2, intentId: 'i-1' }] } });
   assert.match(q(board.host, '[data-mind-at-chip="leader"]').textContent, /Astra.*Lead/);
   const lead = q(board.host, '[data-mind-room-member="leader"]');
   assert.match(lead.textContent, /主会话 · Lead/);
@@ -992,7 +992,7 @@ test('群聊确认卡展示范围、目录及验收，确认只提交原卡标�
   const card = q(board.host, '[data-mind-room-work="2"]');
   assert.match(card.textContent, /交付位置.*本项目群 · repos/);
   for (const text of ['修复双击', '开发乙', 'ui/save.js', '只提交一次', '/fixture', '等你确认']) assert.ok(card.textContent.includes(text), text);
-  assert.match(q(board.host, '[data-mind-room-work="4"]').textContent, /第 2 次交付.*待验收.*失败用例已修复/);
+  assert.match(q(board.host, '[data-mind-room-work="4"]').textContent, /历史称呼.*第 2 次交付.*待验收.*失败用例已修复/);
   q(card, '[data-mind-work-confirm]').click();
   await tick();
   const action = board.actionCalls.find(c => c.input.action === 'discussion_confirm').input;
@@ -1005,7 +1005,25 @@ test('群聊确认卡展示范围、目录及验收，确认只提交原卡标�
   assert.match(q(board.host, '[data-mind-room-work="3"]').textContent, /已拒绝/);
   q(board.host, '[data-mind-quote="4"]').click();
   await tick();
-  assert.match(q(board.host, '[data-mind-quote-draft]').textContent, /失败用例已修复/);
+  assert.match(q(board.host, '[data-mind-quote-draft]').textContent, /历史称呼.*失败用例已修复/);
+});
+
+test('单张提议可切换为仅主动查阅，同群的另一张提议默认仍附带岗位经验', async () => {
+  const proposal = { kind: 'proposal', seq: 2, proposalId: 'p2', title: '修复双击', authorName: 'Lead',
+    seatId: 'dev-p1', displayName: '开发乙', scope: 'ui/save.js', criteria: '只提交一次', state: 'pending' };
+  const board = await openDiscussion({ room: { workDirectory: '/fixture',
+    items: [userItem(1, '请修一下'), proposal, { ...proposal, seq: 3, proposalId: 'p3' }] } });
+  const button = seq => q(board.host, '[data-mind-lesson-hints="' + seq + '"]');
+  button(2).click();
+  await tick();
+  assert.match(button(2).textContent, /仅主动查阅/);
+  assert.match(button(3).textContent, /附带推荐/);
+  q(board.host, '[data-mind-work-confirm="2"]').click();
+  await tick();
+  const input = board.actionCalls.find(c => c.input.action === 'discussion_confirm').input;
+  assert.equal(input.lesson_hints, false);
+  assert.equal(input.proposal_id, 'p2');
+  board.unmount();
 });
 
 const makeReceipt = (extra = {}) => ({
@@ -2759,6 +2777,7 @@ test('无主会话也能在设置暂停自动整理，查看回顾并撤回经�
     source_intent: 't-2', source_attempt: 1, seat_id: 'local', project_id: 'project', post_id: 'dev',
     visibility: 'post', updated_at: 123 };
   let withdrawn = false;
+  let linked = true;
   let samples = 0;
   const board = await openSettings({ sessionId: null, boardAction: async (sid, input) => {
     assert.equal(sid, null);
@@ -2768,7 +2787,11 @@ test('无主会话也能在设置暂停自动整理，查看回顾并撤回经�
       case 'learning_config': config.enabled = input.enabled; return { ok: true };
       case 'learning_sample': samples++; return { ok: true, ...route, entries: [{ ...entry, shared: true }] };
       case 'learning_list': return { ok: true, entries: withdrawn ? [] : [entry] };
-      case 'learning_detail': return { ok: true, lesson: entry, source: { note: '确认消息仅到达目标群' }, uses: [] };
+      case 'learning_detail': return { ok: true, lesson: entry, source: { note: '确认消息仅到达目标群' }, uses: [],
+        links: linked ? [{ ...entry, id: 'extra', title: '重试补充', relation: 'extension', origin: 'review', updated_at: 88 }] : [],
+        related: linked ? [] : [{ ...entry, id: 'target', updated_at: 89 }] };
+      case 'learning_unlink': linked = false; return { ok: true };
+      case 'learning_link': linked = true; return { ok: true };
       case 'learning_decide': withdrawn = input.decision === 'withdraw'; return { ok: true };
       default: throw new Error(input.action);
     }
@@ -2796,6 +2819,27 @@ test('无主会话也能在设置暂停自动整理，查看回顾并撤回经�
   await tick(12);
   const button = label => qa(root, '[data-mind-lesson-detail] button').find(b => b.textContent === label);
   assert.match(root.textContent, /确认消息仅到达目标群/);
+  assert.match(root.textContent, /补充做法 · 重试补充/);
+  button('拆为独立候选').click();
+  await tick();
+  assert.equal(linked, true);
+  button('确认').click();
+  await tick(15);
+  assert.equal(linked, false);
+  const split = lastBoardActionCall(board, 'learning_unlink').input;
+  assert.deepEqual([split.id, split.parent_id, split.updatedAt], ['extra', 'fixture', 88]);
+  button('补充做法').click();
+  await tick();
+  assert.equal(linked, false);
+  button('确认').click();
+  await tick(15);
+  assert.equal(linked, true);
+  const merged = lastBoardActionCall(board, 'learning_link').input;
+  assert.deepEqual([merged.id, merged.parent_id, merged.relation, merged.updatedAt, merged.parentUpdatedAt],
+    ['fixture', 'target', 'extension', 123, 89]);
+  assert.equal(q(root, '[data-mind-lesson-detail]'), null);
+  q(root, '[data-mind-lesson] button').click();
+  await tick(12);
   button('撤回经验').click();
   await tick();
   assert.equal(withdrawn, false);

@@ -75,6 +75,9 @@ function makeCurrentDb(file) {
       VALUES('one','project-1','dev','seat-1','intent-1',1,'submit',1,1);
       INSERT INTO b_lessons(id,source_event,project_id,post_id,seat_id,title,situation,method,validation,limits,visibility,created_at,updated_at)
       VALUES('lesson',1,'project-1','dev','seat-1','title','when','how','check','unless','project',1,1);
+      INSERT INTO b_lessons(id,source_event,project_id,post_id,seat_id,title,situation,method,validation,limits,visibility,created_at,updated_at)
+      VALUES('extra',1,'project-1','dev','seat-1','title','when','another','check','unless','project',2,2);
+      INSERT INTO b_lesson_links VALUES('extra','lesson','extension','member',2);
       INSERT INTO b_lesson_uses(intent_id,attempt,lesson_id,project_id,seat_id,application,artifact,applied_at)
       VALUES('intent-2',1,'lesson','project-1','seat-2','step','test',1);
     `);
@@ -120,10 +123,11 @@ test('成功：按 DSH_HOME 默认路径在线备份，全部权威表逐表相�
   assert.ok(result.stdout.includes(`备份：${backup}`), result.stdout);
   assert.match(result.stdout, /integrity_check：源库 ok；备份 ok/);
   assert.match(result.stdout, new RegExp(`user_version：${SCHEMA_VERSION} === ${SCHEMA_VERSION}`));
-  for (const table of AUTHORITY_TABLES) {
-    assert.match(result.stdout, new RegExp(`${table}：1 === 1 行`));
+  const expected = Object.fromEntries(AUTHORITY_TABLES.map(table => [table, table === 'b_lessons' ? 2 : 1]));
+  for (const [table, count] of Object.entries(expected)) {
+    assert.match(result.stdout, new RegExp(`${table}：${count} === ${count} 行`));
   }
-  assert.deepEqual(counts(backup), Object.fromEntries(AUTHORITY_TABLES.map((table) => [table, 1])));
+  assert.deepEqual(counts(backup), expected);
   assert.deepEqual(readFileSync(source), bytesBefore, '备份过程不许改写源库主文件');
 
   // 同一默认目录再次运行必须生成另一个新文件，而不是复用或覆盖第一份。
@@ -141,12 +145,12 @@ test('权威表清单：v19–v23 的文档层、档案候选、负信号、访�
   assert.equal(AUTHORITY_TABLES.includes('b_docs_fts'), false);
 });
 
-test('权威表清单：协作、用户设置与岗位经验四表共 27 张，派生索引不在列', () => {
-  assert.equal(AUTHORITY_TABLES.length, 27);
+test('权威表清单含岗位经验归并关系，共 28 张，派生索引不在列', () => {
+  assert.equal(AUTHORITY_TABLES.length, 28);
   for (const table of [
     'b_work_plans', 'b_work_slices', 'b_work_route_events', 'b_commissions', 'b_commission_jobs',
     'b_group_members', 'b_group_rooms', 'b_mind_settings',
-    'b_learning_events', 'b_learning_runs', 'b_lessons', 'b_lesson_uses',
+    'b_learning_events', 'b_learning_runs', 'b_lessons', 'b_lesson_uses', 'b_lesson_links',
   ]) {
     assert.ok(AUTHORITY_TABLES.includes(table), `AUTHORITY_TABLES 缺少 ${table}`);
   }
@@ -162,7 +166,7 @@ test('失败：新表在源库与备份间行数或存在性不一致时必须�
     'b_docs', 'b_doc_candidates', 'b_not_applicable', 'b_access_log', 'b_skill_drafts',
     'b_work_plans', 'b_work_slices', 'b_work_route_events',
     'b_commissions', 'b_commission_jobs', 'b_group_members', 'b_group_rooms', 'b_mind_settings',
-    'b_learning_events', 'b_learning_runs', 'b_lessons', 'b_lesson_uses',
+    'b_learning_events', 'b_learning_runs', 'b_lessons', 'b_lesson_uses', 'b_lesson_links',
   ]) {
     // 源库有 1 行、备份 0 行
     assert.throws(

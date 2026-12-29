@@ -59,7 +59,8 @@ export async function reviewSample({ provider, model, sharing }, runOnce) {
     await prepare(db);
     const result = await runOnce(db);
     if (!result.ok) return result;
-    const entries = db.prepare('SELECT * FROM b_lessons ORDER BY rowid').all().map(row => verify(db, row));
+    const entries = db.prepare(`SELECT * FROM b_lessons WHERE id NOT IN (SELECT child_id FROM b_lesson_links)
+      ORDER BY rowid`).all().map(row => verify(db, row));
     return { ...result, entries, model, provider };
   } finally { db.close(); }
 }

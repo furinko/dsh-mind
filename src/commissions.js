@@ -193,7 +193,8 @@ function finish(db, c, caller, a) {
 function receive(db, a, caller) {
   const id = text(a.id), session = caller.callerSessionId;
   const input = { id, callerSessionId: session, token: a.token, result: a.result,
-    artifacts: a.artifacts, lessonUses: a.lesson_uses, lesson: a.lesson, noNewLesson: a.no_new_lesson };
+    artifacts: a.artifacts, lessonUses: a.lesson_uses, lesson: a.lesson,
+    noNewLesson: a.no_new_lesson, noNewReason: a.no_new_reason };
   const job = assignment(db, id);
   const parent = commission(db, job?.parent_id ?? id);
   need(!a.lesson_checks?.length || job?.review_round, '交付时仅独立复验工单可核验他人的经验');

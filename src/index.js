@@ -142,7 +142,7 @@ const MEMORY_HINT = [
 const WORK_PRACTICES = [
   '## 共同工作规范',
   '仅在获准执行时适用。开工先核对目标、权限和验收条件。按缺口主动用 recall 查项目决定、岗位经验，核对适用规则。已有材料足够就不重复查。',
-  '范围变化、遇到新风险或异常时，按实际问题再查。先核实旧方法的适用边界。新增知识先查重，拟建技能先查宿主目录，优先复用或提出修订建议。',
+  '范围变化、遇到新风险或异常时，按症状和关键机制再查经验，核实适用条件与反例。新增知识先查重，拟建技能先查宿主目录，优先复用或提出修订建议。',
   '有新证据就及时整理，区分本次例外与通用做法。保留反例，指出它影响的判断。项目决定交负责人核实，组织约定交 Lead 核实。',
   '交付区分实测、未验证和阻塞。召回不算采用，验收不等于独立复验。没有新认识就不写，不逐步汇报。工单经验的记录与复验按需查 mind-org。',
   '',
@@ -1147,16 +1147,21 @@ function collaborationTools(db, indexPath, env, host, commissions) {
           },
           note: { type: 'string', description: 'checkpoint 记录在途工单阶段性做法和验证，close rejected 填打回意见' },
           lesson: {
-            type: 'object', description: 'submit 可附经验候选。去掉人名、项目名、路径和凭据。适合跨项目才填 general=true。',
+            type: 'object', description: 'submit 时提交有实测依据、能帮同岗同事少踩坑的做法或新边界。自己早就知道也可以有价值。去掉人名、项目名、路径和凭据。适合跨项目才填 general=true。',
             properties: {
               title: { type: 'string', maxLength: 60 }, situation: { type: 'string', maxLength: 160 },
               method: { type: 'string', maxLength: 360 }, validation: { type: 'string', maxLength: 220 },
               limits: { type: 'string', maxLength: 160 }, general: { type: 'boolean' },
+              related_id: { type: 'string', description: '已知经验标有 canExtend 才能关联。填其原始 id，并填写 relation。' },
+              relation: { type: 'string', enum: ['same', 'extension'], description: '同一做法的新增验证用 same，新增步骤或适用边界用 extension。单纯采用仅填 lesson_uses。' },
             },
             required: ['title', 'situation', 'method', 'validation', 'limits', 'general'],
           },
           no_new_lesson: {
-            type: 'boolean', description: '仅本单执行者 submit 时可填。已回顾本次交付且无新增做法才填 true，省略由后台按设置补查。不影响新进展和后续反馈。',
+            type: 'boolean', description: '仅执行者已回顾本轮且无新增做法或边界才填 true。须有 lesson_uses、checkpoint 或 no_new_reason 支持，否则保留后台补查。',
+          },
+          no_new_reason: {
+            type: 'string', maxLength: 160, description: '无新增时简述本次为何不可迁移或已有做法如何覆盖，8 至 160 字。不要写私密信息。省略不阻塞交付。',
           },
           lesson_uses: {
             type: 'array', maxItems: 5, description: 'submit 只填确实采用的经验 id、实际做法及本轮 artifacts 中相同的 ref。',

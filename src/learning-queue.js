@@ -7,7 +7,8 @@ import { withTransaction } from './db.js';
 import { learningConfig } from './learning-policy.js';
 import { reviewSample } from './learning-sample.js';
 import { workMaterial } from './work-events.js';
-import { addLesson } from './lessons.js';
+import { addLesson, cleanLesson, comparableLessons } from './lessons.js';
+import { getRoot, visibleExtensions } from './lesson-links.js';
 
 const MINUTE = 60_000;
 const DEADLINE = 90_000;
@@ -94,6 +95,25 @@ function nextBatch(db, now, manual) {
   return { events, records, lastSeen, meaningful: records.some(r => r.id) };
 }
 
+// 同一次请求中的只读对照。不能用旧卡充当新事实，也不把其他成员的工单、反馈或来源发给模型。
+function comparisons(db, { events, records }) {
+  const known = [], versions = new Map();
+  const query = records.flatMap(r => [...summaries.map(field => r[field]), r.task]).filter(Boolean).join(' ');
+  for (const row of comparableLessons(db, events[0], query)) {
+    let entry;
+    try {
+      entry = { id: row.id, ...cleanLesson(row) };
+      const extensions = visibleExtensions(db, row.id, row.project_id, null).map(cleanLesson);
+      if (extensions.length) entry.extensions = extensions;
+    } catch { continue; }
+    if (Buffer.byteLength(JSON.stringify({ records, known: [...known, entry] })) > 16384) delete entry.extensions;
+    if (Buffer.byteLength(JSON.stringify({ records, known: [...known, entry] })) > 16384) continue;
+    known.push(entry);
+    versions.set(row.id, row.updated_at);
+  }
+  return { known, versions };
+}
+
 function claim(db, model, now, manual) {
   return withTransaction(db, () => {
     expire(db, now);
@@ -118,7 +138,7 @@ function claim(db, model, now, manual) {
     for (const event of batch.events) {
       if (!lock.run(id, event.id).changes) throw new Error('claim');
     }
-    return { ...batch, id, provider, model: name };
+    return { ...batch, ...comparisons(db, batch), id, provider, model: name };
   });
 }
 
@@ -128,17 +148,30 @@ function finish(db, batch, result, now) {
       .get(batch.id, now);
     if (!live) throw new Error('expired');
     if (!Array.isArray(result?.lessons) || result.lessons.length > 2) throw new Error('format');
-    let count = 0;
+    let count = 0, linked = 0;
     const stale = db.prepare(`SELECT 1 FROM b_learning_events WHERE ${same}
       AND id>? AND kind IN ('rejected','feedback')`).get(...argsOf(batch.events[0]), batch.lastSeen);
     if (stale) throw new Error('changed');
-    for (const lesson of result.lessons) {
+    // 所有引用一起校验，避免第一条补充更新主卡后误拒同一批的第二条。
+    const sources = result.lessons.map(lesson => {
       const source = batch.events.find(r => r.id === lesson?.event);
       const record = batch.records.find(r => r.id === lesson?.event);
       const basis = lesson?.basis;
       if (!source || !record || typeof basis !== 'string' || basis.trim().length < 4 || basis.length > 48 ||
           !summaries.some(field => record[field]?.includes(basis))) throw new Error('evidence');
-      if (addLesson(db, source, lesson, now).created) count++;
+      if (lesson.related_id != null || lesson.relation != null) {
+        if (!batch.versions.has(lesson.related_id) || !['same','extension'].includes(lesson.relation)) {
+          throw new Error('evidence');
+        }
+        const target = getRoot(db, lesson.related_id, source);
+        if (target?.updated_at !== batch.versions.get(lesson.related_id)) throw new Error('changed');
+      }
+      return source;
+    });
+    for (const [i, lesson] of result.lessons.entries()) {
+      const saved = addLesson(db, sources[i], lesson, now, 'review');
+      if (saved.created) count++;
+      if (saved.linkedId) linked++;
     }
     // 找到已有经验也算完成整理。只有确实没有候选的交卷才可能在首次验收后再看一次。
     const outcome = count ? 'learned' : result.lessons.length ? 'matched' : 'reviewed';
@@ -147,13 +180,13 @@ function finish(db, batch, result, now) {
       .run(now, outcome, batch.id).changes;
     if (changed !== batch.events.length) throw new Error('expired');
     db.prepare("UPDATE b_learning_runs SET status='done',finished_at=?,lesson_count=? WHERE id=?").run(now, count, batch.id);
-    return { ok: true, reviewed: changed, added: count };
+    return { ok: true, reviewed: changed, added: count, ...(linked ? { linked } : {}) };
   });
 }
 
 const errors = {
   route: '模型不可用，请检查 DSH 配置', oversize: '输入超过整理上限', format: '模型未返回合规的候选',
-  incomplete: '模型回复未完整结束', evidence: '来源或原文依据无法核对', changed: '出现新的反馈，等待合并回顾',
+  incomplete: '模型回复未完整结束', evidence: '来源或原文依据无法核对', changed: '出现新的反馈或对照经验已变化，等待合并回顾',
   expired: '批次超时，记录已保留',
 };
 
@@ -185,7 +218,8 @@ export function createLearningQueue(db, model, { now = Date.now, signal, log = (
     const abort = AbortSignal.any([controller.signal, deadline, ...(signal ? [signal] : [])]);
     active = (async () => {
       try {
-        const request = model.review({ provider: batch.provider, model: batch.model, records: batch.records, signal: abort });
+        const request = model.review({ provider: batch.provider, model: batch.model,
+          records: batch.records, known: batch.known, signal: abort });
         const result = await Promise.race([request, new Promise((_, reject) => {
           abort.addEventListener('abort', () => reject(new Error('abort')), { once: true });
           abort.throwIfAborted();

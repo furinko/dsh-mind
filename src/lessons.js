@@ -5,6 +5,7 @@ import { write } from './memory.js';
 import { safeExcerpt, sourceConcern, submission, workerTask } from './work-events.js';
 import { learningConfig, mayShare, stopSharing, suspendLesson } from './learning-policy.js';
 import { prepareLessonIndex } from './lesson-index.js';
+import { activeCandidate, getRoot, isRoot, linkLessons, visibleExtensions } from './lesson-links.js';
 
 function requireThat(condition, message) {
   if (!condition) throw new Error(message);
@@ -25,25 +26,47 @@ export function cleanLesson(input) {
 }
 
 // 一个候选只引用本批中的真实来源。不同项目不得通过标题合并。
-export function addLesson(db, event, input, now = Date.now()) {
+export function addLesson(db, event, input, now = Date.now(), origin = 'member') {
+  // 投稿失败仍可交卷，故插入和挂接必须有自己的回滚边界。
+  return withTransaction(db, () => insertLesson(db, event, input, now, origin));
+}
+
+function insertLesson(db, event, input, now, origin) {
   const value = cleanLesson(input);
   // 本轮被用户撤回后，不让尚在飞行的模型换个标题又把它发出去。
   const suppressed = db.prepare(`SELECT l.id FROM b_lessons l JOIN b_learning_events e ON e.id=l.source_event
     WHERE e.intent_id=? AND e.attempt=? AND e.seat_id=? AND l.visibility='withdrawn' LIMIT 1`)
     .get(event.intent_id, event.attempt, event.seat_id);
   if (suppressed) return { created: false };
-  const duplicate = db.prepare(`SELECT id FROM b_lessons WHERE project_id=? AND post_id=?
-    AND title=? AND situation=? AND method=? AND validation=? AND limits=?`)
-    .get(event.project_id, event.post_id, ...Object.values(value));
-  if (duplicate) return { id: duplicate.id, created: false };
+  // 同一材料重试保持幂等。四项正文逐字相同时，其他来源保留为独立证据。
+  // 其他语义判断必须由成员或本轮整理明确给出，不凭同一主题或相似词猜测。
+  const match = db.prepare(`SELECT l.id,l.title,l.source_event,l.visibility,l.concern,x.parent_id
+    FROM b_lessons l LEFT JOIN b_lesson_links x ON x.child_id=l.id
+    WHERE l.project_id=? AND l.post_id=? AND l.method=? AND l.situation=? AND l.validation=? AND l.limits=?
+    ORDER BY (l.source_event=?) DESC,(x.parent_id IS NULL) DESC,(l.title=?) DESC,l.created_at,l.id LIMIT 1`)
+    .get(event.project_id, event.post_id, value.method, value.situation, value.validation, value.limits, event.id, value.title);
+  if (match?.source_event === event.id) return { id: match.parent_id ?? match.id, created: false };
   const id = 'exp-' + randomUUID().slice(0, 12);
   const concern = sourceConcern(db, event);
   const shared = !concern && input.general === true && learningConfig(db).sharing && mayShare(db, event, value);
+  let parent, relation;
+  if (match && !concern) {
+    parent = getRoot(db, match.parent_id ?? match.id, event);
+    if (!parent || match.concern || match.visibility === 'withdrawn') return { created: false };
+    relation = 'same';
+    origin = 'exact';
+  } else if (!concern && (input.related_id != null || input.relation != null)) {
+    parent = getRoot(db, input.related_id, event);
+    requireThat(parent && ['same','extension'].includes(input.relation), '请核对同项目、同岗位的经验及关系');
+    relation = input.relation;
+  }
   db.prepare(`INSERT INTO b_lessons
     (id,source_event,project_id,post_id,seat_id,title,situation,method,validation,limits,visibility,concern,created_at,updated_at)
     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(id, event.id, event.project_id, event.post_id, event.seat_id,
     ...Object.values(value), shared ? 'post' : 'project', concern, now, now);
-  return { id, created: true, shared };
+  if (!parent) return { id, created: true, shared };
+  const link = linkLessons(db, { id, parent_id: parent.id, relation, updatedAt: now, parentUpdatedAt: parent.updated_at }, origin, now);
+  return { ...link, created: false };
 }
 
 // 在交卷事务内只结清执行者本人整理过的 submit。未处理的进展、后来验收和反馈各自排队。
@@ -54,12 +77,21 @@ export function contribute(db, input, id, attempt, now) {
   const source = submission(db, id, attempt);
   if (!source || !workerTask(db, input.callerSessionId, id)) return { lessonSkipped: true };
   let lesson;
+  let reason = '';
   if (provided) {
     try { lesson = addLesson(db, source, input.lesson, now); }
     catch { return { lessonSkipped: true }; }
+  } else {
+    // 查账本而非信任提交参数。同一人的上轮或其他工单不能代替这次回顾。
+    const documented = db.prepare(`SELECT 1 FROM b_lesson_uses WHERE intent_id=? AND attempt=? AND seat_id=?
+      UNION ALL SELECT 1 FROM b_learning_events WHERE intent_id=? AND attempt=? AND seat_id=?
+        AND kind='checkpoint' AND detail<>'' LIMIT 1`).get(id, attempt, source.seat_id, id, attempt, source.seat_id);
+    const raw = input.noNewReason;
+    if (typeof raw === 'string' && raw.length <= 160) reason = safeExcerpt(raw, 160);
+    if (!documented && reason.length < 8) return { lessonSkipped: true };
   }
-  db.prepare('UPDATE b_learning_events SET reviewed_at=?,outcome=? WHERE id=? AND reviewed_at IS NULL')
-    .run(now, provided ? 'member_lesson' : 'member_empty', source.id);
+  db.prepare('UPDATE b_learning_events SET reviewed_at=?,outcome=?,detail=? WHERE id=? AND reviewed_at IS NULL')
+    .run(now, provided ? 'member_lesson' : 'member_empty', reason, source.id);
   return provided ? { lesson } : {};
 }
 
@@ -79,12 +111,9 @@ export function lessonStage(db, row) {
   return { stage, ...stats };
 }
 
-const visible = `l.post_id=? AND (l.project_id=? OR l.visibility='post')
-  AND l.visibility<>'withdrawn' AND l.concern IS NULL AND
-  (l.item_id IS NULL OR EXISTS(SELECT 1 FROM b_items m WHERE m.id=l.item_id AND m.state='active'
-    AND m.kind='lesson' AND m.scope_kind='post' AND m.scope_id=l.post_id))`;
+const visible = `l.post_id=? AND (l.project_id=? OR l.visibility='post') AND ${activeCandidate('l')}`;
 
-export function suggestLessons(db, task, query, includeMethod = false) {
+export function suggestLessons(db, task, query, includeMethod = false, localOnly = false) {
   if (!task?.post_id || !task.project_id || !query) return [];
   const terms = analyzeText(String(query).slice(0, 400), { query: true });
   if (!terms.length) return [];
@@ -94,15 +123,44 @@ export function suggestLessons(db, task, query, includeMethod = false) {
     SELECT d.key AS lesson,SUM(d.value & ?) AS score FROM temp.mind_lesson_terms t
     CROSS JOIN json_each(t.hits) d
     WHERE t.post=? AND t.term IN (SELECT value FROM json_each(?)) GROUP BY d.key
-  ) SELECT l.*,e.intent_id AS source_intent FROM hits
-    CROSS JOIN b_lessons l ON l.id=hits.lesson JOIN b_learning_events e ON e.id=l.source_event
+  ), linked AS (
+    SELECT x.parent_id,l.id AS matched,hits.score,
+      ROW_NUMBER() OVER (PARTITION BY x.parent_id ORDER BY hits.score DESC,l.id) AS pos
+    FROM hits CROSS JOIN b_lesson_links x ON x.child_id=hits.lesson
+    CROSS JOIN b_lessons l ON l.id=x.child_id
     WHERE hits.score>0 AND ${visible}
-    ORDER BY hits.score DESC,l.updated_at DESC,l.id LIMIT 3`)
-    .all(includeMethod ? 3 : 2, task.post_id, JSON.stringify(terms), task.post_id, task.project_id);
-  return rows.map(row => ({
-    id: row.id, title: row.title, situation: row.situation, method: row.method,
-    validation: row.validation, limits: row.limits, stage: lessonStage(db, row).stage,
-  }));
+  ), ranked AS (
+    SELECT lesson AS root,NULL AS matched,score FROM hits
+      WHERE score>0 AND lesson NOT IN (SELECT child_id FROM b_lesson_links)
+    UNION ALL SELECT parent_id,matched,score FROM linked WHERE pos=1
+  ) SELECT l.*,e.intent_id AS source_intent,r.matched FROM ranked r
+    CROSS JOIN b_lessons l ON l.id=r.root JOIN b_learning_events e ON e.id=l.source_event
+    WHERE ${localOnly ? "l.post_id=? AND l.project_id=? AND " + activeCandidate('l') : visible}
+    ORDER BY r.score DESC,l.updated_at DESC,l.id,r.matched LIMIT 6`)
+    .all(includeMethod ? 3 : 2, task.post_id, JSON.stringify(terms), task.post_id, task.project_id, task.post_id, task.project_id);
+  // 一组最多两行（主卡、最高分的归并项），取前六即可确定前三组。不能靠堆积同义材料抬高分数。
+  return rows.filter((r, i) => rows.findIndex(x => x.id === r.id) === i).slice(0, 3).map(row => {
+    const extensions = visibleExtensions(db, row.id, task.project_id, row.matched);
+    return {
+      id: row.id, title: row.title, situation: row.situation, method: row.method,
+      validation: row.validation, limits: row.limits, stage: lessonStage(db, row).stage,
+      ...(row.project_id === task.project_id ? { canExtend: true } : {}),
+      ...(extensions.length ? { extensions } : {}),
+    };
+  });
+}
+
+// 先看同轮真正采用和已投稿的做法，剩余名额才按内容找。只向本项目的整理流程开放。
+export function comparableLessons(db, event, query, exclude = null) {
+  const key = [event.intent_id, event.attempt, event.seat_id];
+  const used = db.prepare(`SELECT lesson_id AS id FROM b_lesson_uses
+    WHERE intent_id=? AND attempt=? AND seat_id=? ORDER BY lesson_id LIMIT 5`).all(...key);
+  const submitted = db.prepare(`SELECT COALESCE(x.parent_id,l.id) AS id FROM b_learning_events e
+    JOIN b_lessons l ON l.source_event=e.id LEFT JOIN b_lesson_links x ON x.child_id=l.id
+    WHERE e.intent_id=? AND e.attempt=? AND e.seat_id=? ORDER BY e.id DESC,l.id LIMIT 5`).all(...key);
+  const ids = new Set([...used, ...submitted, ...suggestLessons(db, event, query, true, true)].map(r => r.id));
+  ids.delete(exclude);
+  return [...ids].map(id => getRoot(db, id, event)).filter(Boolean).slice(0, 5);
 }
 
 // 经验是可选参考。检索故障不替换为其他岗位的结果，也不把数据库错误放进派单消息。
@@ -136,7 +194,7 @@ export function recordApplications(db, input, id, attempt, artifacts, now) {
   const refs = new Set(JSON.parse(artifacts).map(a => a.ref));
   for (const use of uses) {
     const lesson = typeof use?.id === 'string' && db.prepare(`SELECT l.id FROM b_lessons l
-      WHERE l.id=? AND ${visible}`).get(use.id, task.post_id, task.project_id);
+      WHERE l.id=? AND ${visible} AND ${isRoot('l')}`).get(use.id, task.post_id, task.project_id);
     requireThat(lesson, '经验不可用，请核对岗位、项目或撤回状态');
     const application = safeExcerpt(use.application, 400);
     requireThat(application && refs.has(use.ref), '需说明实际做法并引用本轮登记的交付物');
@@ -221,7 +279,7 @@ export function checkApplications(db, id, attempt, checks, reviewer, now) {
 
 export function decideLesson(db, { id, decision, updatedAt }, now = Date.now()) {
   return withTransaction(db, () => {
-    const row = db.prepare('SELECT * FROM b_lessons WHERE id=?').get(id);
+    const row = db.prepare(`SELECT l.* FROM b_lessons l WHERE l.id=? AND ${isRoot('l')}`).get(id);
     requireThat(row && row.visibility !== 'withdrawn' && updatedAt === row.updated_at, '经验已变化，请刷新');
     const time = Math.max(now, row.updated_at + 1);
     if (decision === 'resume') {
@@ -238,6 +296,10 @@ export function decideLesson(db, { id, decision, updatedAt }, now = Date.now()) 
     }
     if (decision === 'withdraw' || decision === 'local') {
       stopSharing(db, id, time);
+      // 收回整组时不清除补充自己的存疑状态。日后拆分也不能重新扩大范围。
+      db.prepare(`UPDATE b_lessons SET visibility=?,updated_at=MAX(updated_at+1,?)
+        WHERE id IN (SELECT child_id FROM b_lesson_links WHERE parent_id=?) AND visibility<>'withdrawn'`)
+        .run(decision === 'withdraw' ? 'withdrawn' : 'project', time, id);
       db.prepare(`UPDATE b_lessons SET visibility=?,item_id=NULL,concern=NULL,updated_at=? WHERE id=?`)
         .run(decision === 'withdraw' ? 'withdrawn' : 'project', time, id);
       return { ok: true };
