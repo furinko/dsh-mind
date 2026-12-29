@@ -21,6 +21,7 @@
 
 import { invokeSubagent as delegateSubagent, subagentContextProblem } from './delegate.js';
 import { callerIsRoot } from './caller.js';
+import { dispatchGroupTool } from './group-dispatch.js';
 
 const NO_SKILLS_SERVICE = '宿主无 skills 服务';
 const NO_SYSTEM_PROMPT_SERVICE = '宿主无 systemPrompt 服务';
@@ -37,6 +38,7 @@ const DEFAULT_SKILL_SOURCE = 'runtime';
  *   registerCommands: (commands: {label:string, definition:any}[]) => {registered:number, failed?:string[], reason?:string},
  *   effect: (fn: () => any, label?: string) => any,
  *   getService: (name: string) => any,
+ *   dispatchGroupTool: (input: object, launch: Function) => Promise<any>,
  *   on: (event: string, handler: (...args:any[])=>any, options?: {prepend?:boolean}) => any,
  *   inject: (names: string[], callback: ()=>any) => any,
  *   registerRoutes: (routes: any[], label?: string) => {registered:boolean, reason?:string},
@@ -250,6 +252,7 @@ export function createHostAdapter(ctx) {
      * @returns {any}
      */
     getService,
+    dispatchGroupTool: (input, launch) => dispatchGroupTool(ctx, getService, input, launch),
 
     /**
      * 订阅宿主事件：每次现场读取 ctx.on，原样传入 event/handler（同一函数引用），

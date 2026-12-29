@@ -769,6 +769,7 @@ test('host-p3 生产入口：apply 经适配层同步挂看板双路由；GET/HE
     { kind: 'on', event: 'session/event' },
     { kind: 'on', event: 'agent/inbox/inserted' },
     { kind: 'on', event: 'agent/created' },
+    { kind: 'on', event: 'agent/disposed' },
     { kind: 'on', event: 'agent/pre-step', options: { prepend: true } },
     { kind: 'effect', label: 'mind-discussion-command' },
     { kind: 'effect', label: 'mind-board-command' },
@@ -781,9 +782,9 @@ test('host-p3 生产入口：apply 经适配层同步挂看板双路由；GET/HE
     { kind: 'on', event: 'agent/disposed' },
     { kind: 'on', event: 'session/event' },
     { kind: 'on', event: 'skills/change' },
-  ], '效果、事件（含 roomService 桥接的 4 个订阅）与 agents 注入的注册顺序保持真实接线顺序');
+  ], '效果、事件（含 roomService 桥接的 5 个订阅）与 agents 注入的注册顺序保持真实接线顺序');
   assert.equal(h.effects.length, 5, 'mind-resources + 两条命令 + 看板路由 + 头像路由共 5 个 effect，房间服务挂进 mind-resources 不新增 effect');
-  assert.equal([...h.listenerLists.values()].reduce((n, list) => n + list.length, 0), 10, '群聊桥接 4 条 + index.js 6 条事件监听');
+  assert.equal([...h.listenerLists.values()].reduce((n, list) => n + list.length, 0), 11, '群聊桥接 5 条 + index.js 6 条事件监听');
 
   const snapshot = async (method, url = '/mind-board/snapshot') => {
     const out = { status: null, headers: null, body: undefined, ended: false };
@@ -1115,11 +1116,11 @@ test('host-p3 生产入口：session/event 与 skills/change 经适配层订阅�
   });
   await settle();
   assert.deepEqual(h.sequence.filter((s) => s.kind === 'on').map((s) => s.event), [
-    'session/event', 'agent/inbox/inserted', 'agent/created', 'agent/pre-step',
+    'session/event', 'agent/inbox/inserted', 'agent/created', 'agent/disposed', 'agent/pre-step',
     'agent/inbox/claimed', 'agent/inbox/inserted', 'agent/created', 'agent/disposed', 'session/event', 'skills/change',
-  ], '事件订阅经适配层且顺序包含群聊桥接的 4 条订阅');
+  ], '事件订阅经适配层且顺序包含群聊桥接的 5 条订阅');
   assert.deepEqual([...h.handlers.keys()], [
-    'session/event', 'agent/inbox/inserted', 'agent/created', 'agent/pre-step', 'agent/inbox/claimed', 'agent/disposed', 'skills/change',
+    'session/event', 'agent/inbox/inserted', 'agent/created', 'agent/disposed', 'agent/pre-step', 'agent/inbox/claimed', 'skills/change',
   ], 'handlers 索引键按首次注册顺序去重排列');
   assert.equal(h.listenerLists.get('session/event').length, 2, 'session/event 同时挂着房间桥接与主索引两条监听');
   const eventHandler = h.handlers.get('session/event');

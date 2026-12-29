@@ -496,6 +496,25 @@ test('无新增需要可核对的依据，填空话不挡交付也不静默丢�
   assert.equal(calls.length, 4);
 });
 
+test('v31 升级不猜旧归并数，不虚构执行会话，重复打开结果一致', t => {
+  const path = join(createTempDir('mind-runs-'), 'legacy.db');
+  const { db } = fixture(t, { path });
+  db.exec(`DROP TABLE b_channel_runs;
+    ALTER TABLE b_learning_runs DROP COLUMN linked_count;
+    INSERT INTO b_learning_runs(id,started_at,lease_until,status,model,event_count)
+    VALUES('earlier',1,2,'done','mock',3); PRAGMA user_version=31`);
+  db.close();
+  for (let i = 0; i < 2; i++) {
+    const next = openIndex(path);
+    try {
+      assert.equal(next.prepare('PRAGMA user_version').get().user_version, 32);
+      assert.equal(next.prepare('SELECT count(*) n FROM b_channel_runs').get().n, 0);
+      const row = next.prepare("SELECT * FROM b_learning_runs WHERE id='earlier'").get();
+      assert.deepEqual([row.event_count, row.lesson_count, row.linked_count], [3, 0, null]);
+    } finally { next.close(); }
+  }
+});
+
 test('v30 原有经验和采用证据完整升级，关系表为空，不代替成员判断', async t => {
   const path = join(createTempDir('mind-links-'), 'before.db');
   const { db } = fixture(t, { path });
@@ -509,7 +528,7 @@ test('v30 原有经验和采用证据完整升级，关系表为空，不代替�
   db.exec('DROP TABLE b_lesson_links; DROP INDEX b_lessons_match; DROP INDEX b_lessons_source; PRAGMA user_version=30');
   db.close();
   const upgraded = fixture(t, { path });
-  assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version, 31);
+  assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version, 32);
   assert.deepEqual(upgraded.db.prepare('SELECT * FROM b_lesson_uses').all(), rows);
   assert.equal((await upgraded.act('detail', { id })).lesson.stage, 'reused');
   assert.equal(upgraded.db.prepare('SELECT COUNT(*) n FROM b_lesson_links').get().n, 0);

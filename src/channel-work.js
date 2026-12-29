@@ -6,39 +6,81 @@ import { randomUUID } from 'node:crypto';
 import { callerIsRoot, callerSessionId, workDirectory } from './host/caller.js';
 import { appendDiscussionInTx, readDiscussionEntry, receiptStage, withDiscussionTx } from './discussion-store.js';
 import { getGroupMember } from './room-store.js';
-import { liveReadiness, projectProblem, releaseSeatIfBound, seatProblem } from './org.js';
+import { liveReadiness, projectProblem, seatProblem } from './org.js';
+import { channelTransition, WAITING_FOR_APPROVAL } from './channel-transition.js';
 import { openIntent, delegateIntent, closeIntent, reopenIntent, REWORK_NOTE_MAX } from './intents.js';
 
 // 普通派单会唤醒父会话。群单只借用本次调用的根环境，正式回执统一由 submitIntent 投影。
-export function createChannelWorkers(db, bridge) {
-  // startActivation 返回前就会触发 agent/created。先登记，重派时也保留旧句柄的隔离。
-  const workers = new Set(db.prepare(`SELECT i.child_session_id FROM b_intents i
+export function createChannelWorkers(db, bridge, env = {}) {
+  const starting = new Set();
+  // 只保护在途及待验收的工单。重派后旧轮无权继续工作，结单不改变以后的普通会话语义。
+  const lookup = db.prepare(`SELECT i.id,i.state,i.child_session_id FROM b_intents i
+    WHERE i.id=(SELECT intent_id FROM b_channel_runs WHERE child_session_id=?)
+      AND i.state IN ('delegated','submitted')`);
+  const active = db.prepare(`SELECT i.id,i.child_session_id AS sid,i.state,i.delegated_at,i.last_error FROM b_intents i
     JOIN b_project_discussion d ON d.intent_id=i.id AND d.kind='decision'
-    WHERE i.child_session_id IS NOT NULL`).all().map(row => row.child_session_id));
-
-  async function dispatch(exec, payload, { id, token }) {
+    WHERE i.state IN ('delegated','submitted')`).all();
+  // v31 只有工单当前指针，按确凿的在途身份恢复。历史已结单不补写。
+  for (const row of active) {
+    if (!row.sid) {
+      // 新版先登记执行者再启动。只有明确未过审批的单能确定没有副作用。
+      if (row.last_error === WAITING_FOR_APPROVAL) db.prepare(`UPDATE b_intents
+        SET state='open',submit_token=NULL,delegated_at=NULL,last_error='审批被中断，尚未执行，请重新确认'
+        WHERE id=? AND state='delegated' AND child_session_id IS NULL AND last_error=?`)
+        .run(row.id, WAITING_FOR_APPROVAL);
+      continue;
+    }
+    db.prepare('INSERT OR IGNORE INTO b_channel_runs VALUES(?,?,?)').run(row.sid, row.id, row.delegated_at ?? Date.now());
+    if (row.state === 'delegated' && bridge?.isBusy?.(row.sid) === false) ended(row.sid, 'offline');
+  }
+  function worker(sid) {
+    if (!sid || !db.isOpen) return null;
+    const row = lookup.get(sid);
+    if (!row) return null;
+    return { id: row.id, writable: row.state === 'delegated' && row.child_session_id === sid };
+  }
+  function ended(sid, kind) {
+    if (!worker(sid)?.writable) return;
+    const why = ({ aborted: '已中止', 'max-tokens': '达到输出上限', refusal: '未继续执行',
+      offline: '已离线', error: '异常结束' })[kind] ?? '已结束';
+    db.prepare(`UPDATE b_intents SET last_error=?,last_activity_at=?
+      WHERE state='delegated' AND child_session_id=? AND last_error IS NULL
+      AND id=(SELECT intent_id FROM b_channel_runs WHERE child_session_id=?)`)
+      .run('执行会话' + why + '，未收到正式交付，请核对现场后重试', Date.now(), sid, sid);
+  }
+  async function dispatch(exec, payload, { id, token, seatId }) {
     const childId = randomUUID();
-    workers.add(childId);
+    const directory = workDirectory(env, exec);
+    // 审批可能等待用户，启动前重新核实原单和工作目录，并在 agent/created 前登记。
+    const admit = () => withDiscussionTx(db, () => {
+      if (!directory || directory !== workDirectory(env, exec) || env.signal?.aborted ||
+          channelTransition(db, id, 'launch', { seatId }).error) throw new Error('派发条件已变化');
+      const claimed = db.prepare(`UPDATE b_intents SET child_session_id=?,last_error=NULL
+        WHERE id=? AND state='delegated' AND seat_id=? AND submit_token=? AND child_session_id IS NULL`)
+        .run(childId, id, seatId, token);
+      if (!claimed.changes) throw new Error('工单已变化');
+      db.prepare('INSERT INTO b_channel_runs VALUES(?,?,?)').run(childId, id, Date.now());
+      starting.add(childId);
+    });
     let activation;
     try {
-      activation = await bridge.startWork({ parentSessionId: callerSessionId(exec), childId, payload, exec });
-    } catch {
-      workers.delete(childId);
-      return { ok: false, error: '宿主未能启动隔离的群聊工单，未转发给主会话' };
-    }
-    // 记录宿主已接收的执行会话，席位仍由 org bind 绑定。不能改写更晚的一次派发。
-    db.prepare(`UPDATE b_intents SET child_session_id=?
-      WHERE id=? AND submit_token=? AND child_session_id IS NULL`).run(childId, id, token);
-    // 只投影明确交卷的内容，绝不把工作会话末尾的文字、诊断信息或凭据发进群。
-    activation.result.then(() => {
-      if (!db.isOpen) return;
-      db.prepare(`UPDATE b_intents SET last_error=?, last_activity_at=?
-        WHERE id=? AND child_session_id=? AND submit_token=? AND state='delegated'`)
-        .run('执行会话已结束，未收到正式交付，请核对现场后重试', Date.now(), id, childId, token);
-    }).catch(() => { /* 插件可能已卸载 */ });
+      activation = await bridge.startWork({ parentSessionId: callerSessionId(exec), childId, payload, exec, admit,
+        signal: env.signal });
+    } catch (error) {
+      if (db.isOpen && starting.has(childId)) withDiscussionTx(db, () => {
+        const reset = db.prepare(`UPDATE b_intents SET child_session_id=NULL WHERE id=? AND state='delegated'
+          AND submit_token=? AND child_session_id=? AND NOT EXISTS
+          (SELECT 1 FROM b_seats WHERE seat_id=? AND session_id=?)`).run(id, token, childId, seatId, childId);
+        if (reset.changes) db.prepare('DELETE FROM b_channel_runs WHERE child_session_id=?').run(childId);
+      });
+      return { ok: false, error: error?.publicReason ?? '宿主未能启动隔离的群聊工单，未转发给主会话' };
+    } finally { starting.delete(childId); }
+    // 迟到的结束通知只补本轮缺少的诊断，绝不将工作会话的输出带进群。
+    activation.result.then(result => ended(childId, result?.stopReason))
+      .catch(() => env.log?.('[mind] 群单执行结束对账失败'));
     return { ok: true };
   }
-  return { dispatch, isWorker: sid => workers.has(sid) };
+  return { dispatch, worker, ended, starting: sid => starting.has(sid), isWorker: sid => !!worker(sid) };
 }
 
 export async function decideChannelWork(db, input, env, exec) {
@@ -79,7 +121,8 @@ export async function decideChannelWork(db, input, env, exec) {
       const { intentId: id } = current();
       const { submit_token: token } = db.prepare('SELECT submit_token FROM b_intents WHERE id=?').get(id);
       if (token && note.includes(token)) return fail('请移除验收意见中的交卷凭据');
-      return { action, ...closeIntent(db, { id, verdict: input.verdict, note, callerIsLead: true, callerSessionId: sessionId }) };
+      return { action, ...closeIntent(db, { id, verdict: input.verdict, note, callerIsLead: true,
+        callerSessionId: sessionId, childBusy: env.childBusy }) };
     });
   }
   function record(p, intentId = null) {
@@ -100,7 +143,7 @@ export async function decideChannelWork(db, input, env, exec) {
   const seatId = p.seatId;
   const delivery = env.delivery(exec);
   const readiness = await liveReadiness(db, env, exec, { projectId, seatIds: [seatId] });
-  const caller = { callerIsLead: true, callerSessionId: sessionId, readiness };
+  const caller = { callerIsLead: true, callerSessionId: sessionId, readiness, childBusy: env.childBusy };
   const claim = withDiscussionTx(db, () => {
     // 技能复验期间可能发生第二次点击、拒绝、切换目录或项目归档。
     const latest = current();
@@ -124,17 +167,10 @@ export async function decideChannelWork(db, input, env, exec) {
     const model = member?.modelOverride;
     let id = latest.intentId;
     if (rework) {
-      // 原会话可能在交卷后仍有工具调用。确认它已停稳才重开，启动失败后仍可在原回执上显式重试。
-      const { child_session_id: child } = db.prepare('SELECT child_session_id FROM b_intents WHERE id=?').get(id);
-      const settled = child ? env.childBusy?.(child) === false : latest.intentState === 'open';
-      if (!settled) {
-        return fail('尚未确认上轮执行会话已结束，请稍后再试');
-      }
       if (latest.intentState === 'rejected') {
         const reopened = reopenIntent(db, { id, ...caller });
         if (!reopened.ok) return fail(reopened.reason);
       }
-      if (child) releaseSeatIfBound(db, seatId, child);
     } else if (!id) {
       id = openIntent(db, { ...caller, projectId, title: p.meta.title,
         criteria: '改动范围限于 ' + p.meta.scope + '\n验收条件 ' + p.meta.criteria }).id;

@@ -85,7 +85,7 @@ export function bindOrder(db, { id, token, seat_id }, sessionId, parent) {
     if (!order || (seat_id && order.seat_id !== seat_id)) {
       throw new Error(`绑定授权失败：任务 ${id}、席位 ${seat_id} 与 token 不匹配，或任务不在 delegated 状态`);
     }
-    if (order.child_session_id && order.child_session_id !== sessionId
+    if (order.child_session_id !== sessionId
         && db.prepare("SELECT 1 FROM b_project_discussion WHERE kind='decision' AND intent_id=?").get(id)) {
       throw new Error('授权失败：只有本次群聊工单的执行会话可以绑定');
     }

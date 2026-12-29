@@ -9,7 +9,7 @@
 import { randomUUID } from 'node:crypto';
 
 const nonEmpty = (value) => value !== undefined && value !== null && value !== '';
-const passiveContext = new Set(['runtime-context', 'ptc-mode', 'time-context']);
+const passiveContext = new Set(['runtime-context', 'ptc-mode', 'time-context', 'skill-catalog', 'agent-instructions']);
 
 function inboxIsEmpty(agent) {
   try {
@@ -18,11 +18,21 @@ function inboxIsEmpty(agent) {
   } catch { return false; }
 }
 
-// 执行者需要正常编辑、绑定和交卷。只隔离代理之间的通信和转派，避免唤醒无关私聊。
-function workGuard(execution) {
-  if (['send_message', 'interrupt_agent', 'subagent'].includes(execution?.name)) {
-    return '项目群工单只通过 intent submit 交付，请勿联系父会话、其他代理或另行派发。';
-  }
+// 仅授予工单所需的工具。宿主自己的目录、审批、命令策略仍然生效。
+const workTools = new Set([
+  'read', 'read_image', 'glob', 'grep', 'edit', 'write', 'str_replace_editor', 'apply_patch',
+  'bash', 'pwsh', 'job_output', 'job_list', 'job_kill', 'run_code', 'load_workspace_dependencies',
+  'web_fetch', 'web_search', 'document_convert', 'document_recalculate', 'document_render',
+  'skill', 'recall', 'remember', 'correct', 'forget', 'promote',
+]);
+function workGuard(execution, work) {
+  if (!work) return;
+  if (work.writable === false) return '项目群工单已交卷或已更换执行会话，请停止操作。';
+  const { name, arguments: args } = execution ?? {};
+  if (workTools.has(name)) return;
+  if (args?.id === work.id && ((name === 'org' && args?.action === 'bind')
+      || (name === 'intent' && ['checkpoint','submit','show','block','unblock'].includes(args?.action)))) return;
+  return '项目群工单只允许本单操作，通过 intent submit 交付，请勿联系其他会话或另行派发。';
 }
 
 function toAgentOptions(model) {
@@ -51,7 +61,7 @@ function errorDiagnostic(err) {
   }
 }
 
-export function createGroupBridge({ getService, on, installGuard, childBusy, listAgents, hasSkills } = {}) {
+export function createGroupBridge({ getService, on, installGuard, childBusy, listAgents, hasSkills, dispatchGroupTool } = {}) {
   const subagents = () => (typeof getService === 'function' ? getService('subagents') : undefined);
 
   function rootAgent(parentSessionId) {
@@ -67,33 +77,18 @@ export function createGroupBridge({ getService, on, installGuard, childBusy, lis
     }
   }
 
-  async function startWork({ parentSessionId, childId, payload, exec }) {
+  async function startWork(input) {
+    const { parentSessionId, childId, payload, exec, admit } = input;
     const parent = rootAgent(parentSessionId);
     if (!parent || parent !== exec?.agent || exec.signal?.aborted) throw new Error('执行窗口不可用');
-    // 官方 subagent 工具固定 delivery=parent。改用同一宿主服务前，仍核验工具可用性与调用方守卫。
-    const tools = getService?.('tools');
-    const definition = tools?.get?.('subagent', parent);
-    if (!definition || (exec.toolStep && !exec.toolStep.declares?.(definition))
-        || typeof tools.checkGuards !== 'function') throw new Error('无法核验派发权限');
-    const callId = 'mind-work-' + childId;
-    const denial = tools.checkGuards({
-      name: 'subagent', arguments: Object.freeze({ ...payload }), definition, agent: parent,
-      callId, rootCallId: callId, token: Symbol(), signal: exec.signal,
-      ...(exec.toolStep ? { toolStep: exec.toolStep } : {}),
+    return dispatchGroupTool(input, (options, signal) => {
+      if (parent !== rootAgent(parentSessionId) || signal.aborted) throw new Error('执行窗口已变化');
+      admit();
+      return startSession({ parentSessionId, childId, label: '项目群执行', text: payload.prompt, options, signal });
     });
-    if (denial !== undefined) throw new Error('宿主拒绝派发');
-    if (payload.provider) {
-      const routes = getService?.('subagentModelSelection')?.allowedRoutes?.() ?? [parent.model?.current?.()];
-      if (!routes.some(r => r?.provider === payload.provider && r.model === payload.model)) {
-        throw new Error('该模型不在宿主允许的派发范围内');
-      }
-    }
-    // 父会话的子代理目录无需显示群里的任务标题。
-    return startSession({ parentSessionId, childId, label: '项目群执行', text: payload.prompt,
-      model: payload.provider ? payload : defaultModel(), signal: exec.signal });
   }
 
-  async function startSession({ parentSessionId, childId, label, text, model, signal } = {}) {
+  async function startSession({ parentSessionId, childId, label, text, model, options, signal } = {}) {
     const parent = rootAgent(parentSessionId);
     if (!parent) {
       throw new Error(`父会话 ${String(parentSessionId)} 不存在、缺少会话头或不是根会话，无法启动子代理`);
@@ -113,7 +108,7 @@ export function createGroupBridge({ getService, on, installGuard, childBusy, lis
       prompt: [{ type: 'text', text: String(text) }],
       delivery: 'caller',
       signal: signal ?? new AbortController().signal,
-      ...(agentOptions ? { agentOptions } : {}),
+      ...(options ?? (agentOptions ? { agentOptions } : {})),
     });
     const normalizeOk = (res) => ({
       text: textFromBlocks(res?.output),
@@ -152,8 +147,8 @@ export function createGroupBridge({ getService, on, installGuard, childBusy, lis
     return subagents().selectModel(childId, model, { kind: 'user' }, new AbortController().signal);
   }
 
-  function interrupt(childId) {
-    return subagents().interrupt(childId, { kind: 'user' });
+  function interrupt(childId, ancestor) {
+    return subagents().interrupt(childId, ancestor ? { kind: 'ancestor', agent: ancestor } : { kind: 'user' });
   }
 
   function isBusy(childId) {
@@ -171,11 +166,10 @@ export function createGroupBridge({ getService, on, installGuard, childBusy, lis
   } = {}) {
     let disposed = false;
     const disposers = [];
-    let guardDisposers = [];
+    const guardDisposers = new Map();
     let turnTexts = new Map();
     let sessionModels = new Map();
     let lastEndSeq = new Map();
-    let guardedAgents = new WeakSet();
     const withdrawnWakes = new WeakMap();
 
     const reportGuardError = (sid, err) => {
@@ -187,23 +181,23 @@ export function createGroupBridge({ getService, on, installGuard, childBusy, lis
     // guard 挂在单个 Agent 句柄的 ctx 上，冷恢复同一 sessionId 会换新句柄，故按对象实例去重。
     const ensureGuard = (agent, sid, payload, fromInbox) => {
       try {
-        if (!agent || !sid || guardedAgents.has(agent)) return;
+        if (!agent || !sid || guardDisposers.has(agent)) return;
         const working = isWorkSession?.(sid);
         if (!working && !isManagedSession?.(sid)) return;
-        const policy = working ? workGuard : getGuardPolicy?.(sid, agent);
+        const policy = working ? execution => workGuard(execution, isWorkSession(sid)) : getGuardPolicy?.(sid, agent);
         if (typeof policy !== 'function') return;
-        guardedAgents.add(agent);
+        guardDisposers.set(agent, null);
         let guardDisposer;
         try {
           guardDisposer = installGuard(agent, policy);
         } catch (err) {
-          guardedAgents.delete(agent);
+          guardDisposers.delete(agent);
           if (fromInbox && payload?.message?.id && typeof agent.inbox?.remove === 'function') {
             try { agent.inbox.remove(payload.message.id); } catch { /* 撤回失败仍须上报 guard 错误 */ }
           }
           throw err;
         }
-        if (typeof guardDisposer === 'function') guardDisposers.push(guardDisposer);
+        if (typeof guardDisposer === 'function') guardDisposers.set(agent, guardDisposer);
       } catch (err) {
         reportGuardError(sid, err);
         if (!fromInbox && isWorkSession?.(sid)) throw err;
@@ -321,19 +315,21 @@ export function createGroupBridge({ getService, on, installGuard, childBusy, lis
       } catch { /* 撤回失败不外抛给宿主事件总线 */ }
     };
 
+    const releaseGuard = ({ agent } = {}) => {
+      const release = guardDisposers.get(agent);
+      guardDisposers.delete(agent);
+      try { release?.(); } catch (err) { reportGuardError(agent?.session?.id, err); }
+    };
     const disposeAll = () => {
       if (disposed) return;
       disposed = true;
       for (const dispose of disposers.splice(0)) {
         try { dispose(); } catch { /* 单条清理失败不影响其余清理 */ }
       }
-      for (const dispose of guardDisposers.splice(0)) {
-        try { dispose(); } catch { /* 单条清理失败不影响其余清理 */ }
-      }
+      for (const agent of guardDisposers.keys()) releaseGuard({ agent });
       turnTexts = new Map();
       sessionModels = new Map();
       lastEndSeq = new Map();
-      guardedAgents = new WeakSet();
     };
 
     try {
@@ -341,6 +337,7 @@ export function createGroupBridge({ getService, on, installGuard, childBusy, lis
         ['session/event', handleSessionEvent],
         ['agent/inbox/inserted', handleInboxInserted],
         ['agent/created', handleAgentCreated],
+        ['agent/disposed', releaseGuard],
         ['agent/pre-step', handlePreStep, { prepend: true }],
       ]) {
         const dispose = on(event, handler, options);
@@ -404,5 +401,6 @@ export function createGroupBridgeFromHost(host) {
     childBusy: (sid) => host.childBusy(sid),
     listAgents: () => host.listAgents(),
     hasSkills: () => host.hasSkills(),
+    dispatchGroupTool: host.dispatchGroupTool,
   });
 }

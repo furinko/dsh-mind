@@ -26,6 +26,7 @@ import { DISPATCH_PENDING_NOTE, projectDiscussionReceipt, readDiscussionEntry } 
 import { withTransaction as transact } from './db.js';
 import { assignment, commission, guardJob, requireOwner } from './commission-scope.js';
 import { noteSubmission, noteVerdict } from './work-events.js';
+import { channelTransition, WAITING_FOR_APPROVAL } from './channel-transition.js';
 import { applications, recordApplications, checkApplications, lessonHints, contribute } from './lessons.js';
 
 // 委派、重派、返工都只带同一群请求和一层引用，不传整段聊天或主会话记录。
@@ -236,7 +237,7 @@ export function submitIntent(db, input = {}) {
     ).get(row.seat_id, input.callerSessionId);
     if (bound) auth = 'seat';
   }
-  if (!auth && (!channel || !row.child_session_id) && input.token && row.submit_token
+  if (!auth && !channel && input.token && row.submit_token
       && String(input.token) === String(row.submit_token)) {
     auth = 'token';
   }
@@ -698,12 +699,18 @@ export async function delegateIntent(db, input = {}) {
   const token = (input.makeToken ?? newSubmitToken)();
 
   // 5 **先写库再派发**：派发成功而库没写，子代理交卷时会找不到任务。
-  const claim = db.prepare(`
-    UPDATE b_intents SET state = 'delegated', seat_id = ?, project_id = ?, child_session_id = NULL,
-      submit_token = ?, submit_auth = NULL, last_error = NULL, delegated_at = ?, last_activity_at = ?,
-      blocked_reason = NULL, blocked_at = NULL
-    WHERE id = ? AND state = 'open'
-  `).run(seatId, projectId, token, now, now, key);
+  const claim = transact(db, () => {
+    const transition = channelTransition(db, key, 'delegate', { ...input, seatId });
+    if (transition.error) return transition;
+    transition.release?.();
+    return db.prepare(`
+      UPDATE b_intents SET state = 'delegated', seat_id = ?, project_id = ?, child_session_id = NULL,
+        submit_token = ?, submit_auth = NULL, last_error = ?, delegated_at = ?, last_activity_at = ?,
+        blocked_reason = NULL, blocked_at = NULL
+      WHERE id = ? AND state = 'open'
+    `).run(seatId, projectId, token, context.length ? WAITING_FOR_APPROVAL : null, now, now, key);
+  });
+  if (claim.error) return { ...claim.error, woken: false };
   if (!claim.changes) {
     return { ok: false, id: key, woken: false, reason: `任务 ${key} 已不在 open 状态，未重复派发` };
   }
@@ -739,7 +746,7 @@ export async function delegateIntent(db, input = {}) {
   let dispatched;
   try {
     dispatched = context.length
-      ? await input.delegateChannel(dispatchArgs, { id: key, token })
+      ? await input.delegateChannel(dispatchArgs, { id: key, token, seatId })
       : await input.delegate(dispatchArgs);
   } catch (e) {
     dispatched = { ok: false, error: `派发失败：${e?.message ?? e}` };
@@ -831,12 +838,17 @@ export function closeIntent(db, input = {}) {
         reason: `任务 ${key} 当前状态是 ${row.state}，cancelled 只适用于 open / delegated / rejected`,
       };
     }
-    const r = db.prepare(`
-      UPDATE b_intents SET state = 'cancelled', closed_at = ?, last_error = NULL, last_activity_at = ?
-      WHERE id = ? AND state IN ('open','delegated','rejected')
-    `).run(now, now, key);
-    if (!r.changes) return { ok: false, id: key, state: row.state, reason: `任务 ${key} 的状态在验收前被改了，本次未写入` };
-    return { ok: true, id: key, state: 'cancelled', closed_at: now };
+    return transact(db, () => {
+      const transition = channelTransition(db, key, verdict, input);
+      if (transition.error) return transition.error;
+      const r = db.prepare(`
+        UPDATE b_intents SET state = 'cancelled', closed_at = ?, last_error = NULL, last_activity_at = ?
+        WHERE id = ? AND state = ?
+      `).run(now, now, key, row.state);
+      if (!r.changes) return { ok: false, id: key, state: row.state, reason: `任务 ${key} 的状态在验收前被改了，本次未写入` };
+      transition.release?.();
+      return { ok: true, id: key, state: 'cancelled', closed_at: now };
+    });
   }
 
   let decidedByRole = 'lead';
@@ -875,6 +887,8 @@ export function closeIntent(db, input = {}) {
           `项目负责人不能自审：任务 ${key} 是负责人本人交卷或本人责任席位，只能由 Lead 验收`,
         );
       }
+      const transition = channelTransition(db, key, verdict, input);
+      if (transition.error) return transition.error;
       const a = db.prepare(`
         UPDATE b_attempts
         SET verdict = ?, note = ?, decided_at = ?, decided_by_role = ?,
@@ -895,6 +909,7 @@ export function closeIntent(db, input = {}) {
         WHERE id = ? AND state = 'submitted'
       `).run(verdict, closedAt, now, key);
       if (!r.changes) throw new IntentWriteConflict(`任务 ${key} 的状态在判定与写入之间被改了（并发验收？），本次未写入`);
+      transition.release?.();
       return { ok: true, id: key, state: verdict, closed_at: closedAt, attempt: Number(current.attempt) };
     });
   } catch (e) {
@@ -918,13 +933,18 @@ export function reopenIntent(db, input = {}) {
   const problem = projectProblem(db, row.project_id, input.readiness);
   if (problem) return { ok: false, id: key, state: row.state, reason: problem };
   const now = input.now ?? Date.now();
-  const r = db.prepare(`
-    UPDATE b_intents SET state = 'open', closed_at = NULL, blocked_reason = NULL, blocked_at = NULL,
-      last_activity_at = ?
-    WHERE id = ? AND state = 'rejected'
-  `).run(now, key);
-  if (!r.changes) return { ok: false, id: key, state: row.state, reason: `任务 ${key} 的状态在重开前被改了，本次未写入` };
-  return { ok: true, id: key, state: 'open', closed_at: null };
+  return transact(db, () => {
+    const transition = channelTransition(db, key, 'reopen', input);
+    if (transition.error) return transition.error;
+    const r = db.prepare(`
+      UPDATE b_intents SET state = 'open', closed_at = NULL, blocked_reason = NULL, blocked_at = NULL,
+        last_activity_at = ?
+      WHERE id = ? AND state = 'rejected'
+    `).run(now, key);
+    if (!r.changes) return { ok: false, id: key, state: row.state, reason: `任务 ${key} 的状态在重开前被改了，本次未写入` };
+    transition.release?.();
+    return { ok: true, id: key, state: 'open', closed_at: null };
+  });
 }
 
 /**
@@ -953,7 +973,9 @@ export function requeueIntent(db, input = {}) {
       reason: `任务 ${key} 尚未记录执行子会话 id，无法确认旧代理已停；未退回重派（如需放弃可取消后重开）`,
     };
   }
-  const busy = typeof input.childBusy === 'function' ? input.childBusy(row.child_session_id) : undefined;
+  const transition = channelTransition(db, key, 'requeue', input);
+  if (transition.error) return transition.error;
+  const busy = transition.release ? false : input.childBusy?.(row.child_session_id);
   if (busy !== false) {
     return {
       ok: false, id: key, state: row.state,
@@ -1002,6 +1024,7 @@ export async function retryDelegatedIntent(db, input = {}) {
     callerIsLead: input.callerIsLead,
     readiness: input.readiness,
     checkDispatch: input.checkDispatch,
+    childBusy: input.childBusy,
     delegate: input.delegate,
     delegateChannel: input.delegateChannel,
     provider: input.provider,

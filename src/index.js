@@ -1209,7 +1209,8 @@ function collaborationTools(db, indexPath, env, host, commissions) {
       output: out({ type: 'object', properties: { action: { type: 'string' } } }),
       async execute(args = {}, args2) {
         const a = args ?? {};
-        const caller = { callerIsLead: callerIsRoot(args2), callerSessionId: callerSessionId(args2) };
+        const caller = { callerIsLead: callerIsRoot(args2), callerSessionId: callerSessionId(args2),
+          childBusy: env.childBusy, interruptChild: sid => env.interruptChild(sid, args2) };
         // intent 错误回执：缺失的 id（undefined）不写入，避免宿主 render 前拒绝非 lossless JSON；提供过的 id 原样保留。
         const errorReceipt = (action, id, reason) => ({ ok: false, action, ...(id === undefined ? {} : { id }), reason });
         if (['commission', 'schedule', 'rework'].includes(a.action)) {
@@ -1272,7 +1273,7 @@ function collaborationTools(db, indexPath, env, host, commissions) {
           try {
             return {
               ok: true, action: 'reopen',
-              ...reopenIntent(db, { id: a.id, callerIsLead: caller.callerIsLead,
+              ...reopenIntent(db, { id: a.id, ...caller,
                 readiness: caller.callerIsLead ? await liveReadiness(db, env, args2, { intentId: a.id }) : undefined }),
             };
           } catch (e) {
@@ -1284,7 +1285,7 @@ function collaborationTools(db, indexPath, env, host, commissions) {
             return {
               action: 'requeue',
               ...requeueIntent(db, {
-                id: a.id, callerIsLead: caller.callerIsLead, childBusy: (sid) => host.childBusy(sid),
+                id: a.id, ...caller,
               }),
             };
           } catch (e) {
@@ -1518,8 +1519,10 @@ function registerMind(host, db, indexPath, embeddingScheduler, mode, signal, lif
     hasSkills: host.hasSkills,
     checkDispatch: (exec) => checkSubagentContext(env, exec),
     invokeSubagent: host.invokeSubagent,
+    childBusy: sid => channelWorkers?.starting(sid) || host.childBusy(sid),
     delivery: args2 => ({
       hasSkills: host.hasSkills(),
+      childBusy: env.childBusy,
       checkDispatch: () => env.checkDispatch(args2),
       delegateChannel: (payload, task) => channelWorkers.dispatch(args2, payload, task),
       delegate: payload => host.invokeSubagent(payload, {
@@ -1540,7 +1543,8 @@ function registerMind(host, db, indexPath, embeddingScheduler, mode, signal, lif
   let personaSettings = null;
   if (collaboration) {
     const groupBridge = createGroupBridgeFromHost(host);
-    channelWorkers = createChannelWorkers(db, groupBridge);
+    channelWorkers = createChannelWorkers(db, groupBridge, env);
+    env.interruptChild = (sid, exec) => groupBridge.interrupt(sid, exec.agent);
     const getLeadModelInfo = (sessionId = null) => {
       try {
         const sid = sessionId || groupBridge.resolveRootSessionId(null);
@@ -1574,7 +1578,7 @@ function registerMind(host, db, indexPath, embeddingScheduler, mode, signal, lif
       bridge: groupBridge,
       deps: {
         postNameFor,
-        isWorkSession: channelWorkers.isWorker,
+        isWorkSession: channelWorkers.worker,
         personaSettings,
         getLeadModelInfo,
         seatReadyError: async (projectId, seatIds, exec) => {
@@ -1637,7 +1641,7 @@ function registerMind(host, db, indexPath, embeddingScheduler, mode, signal, lif
         checkDispatch: env.checkDispatch,
         invokeSubagent: env.invokeSubagent,
         delivery: env.delivery,
-        childBusy: (sid) => host.childBusy(sid),
+        childBusy: env.childBusy,
         roomService,
         log: env.log,
       },
@@ -1829,6 +1833,7 @@ function registerMind(host, db, indexPath, embeddingScheduler, mode, signal, lif
       if (dispose) { readOnlyGuards.delete(id); dispose(); }
       const result = clearSeatBinding(db, id);
       commissions?.ended(id);
+      channelWorkers?.ended(id, 'offline');
       if (result.cleared) {
         log.info(`[mind] agent/disposed → 清理 ${result.cleared} 个席位绑定：${result.seatIds.join(', ')}`);
       }
@@ -1891,6 +1896,10 @@ function registerMind(host, db, indexPath, embeddingScheduler, mode, signal, lif
       } catch (e) {
         log.warn(`[mind] 记录子会话运行期错误失败：${e?.message ?? e}`);
       }
+    }
+    if (channelWorkers && event?.type === 'turn/end') {
+      try { channelWorkers.ended(session?.header?.id ?? session?.id, event.data?.reason?.kind); }
+      catch (e) { log.warn(`[mind] 群单结束对账失败：${e?.message ?? e}`); }
     }
     try {
       const result = replaySession(db, { id: session.header?.id ?? session.id, events: [event] }, {

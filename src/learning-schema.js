@@ -11,6 +11,7 @@ CREATE TABLE IF NOT EXISTS b_learning_runs (
   model         TEXT NOT NULL,
   event_count   INTEGER NOT NULL,
   lesson_count  INTEGER NOT NULL DEFAULT 0,
+  linked_count  INTEGER,
   error         TEXT
 );
 CREATE INDEX IF NOT EXISTS b_learning_runs_time ON b_learning_runs(started_at);

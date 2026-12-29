@@ -41,6 +41,7 @@ export const AUTHORITY_TABLES = Object.freeze([
   // v28：群聊房间设置与群成员持久会话
   'b_group_members',
   'b_group_rooms',
+  'b_channel_runs',
   // v29：用户级 KV 设置（人设卡与头像配置等）
   'b_mind_settings',
   ...LEARNING_TABLES,

@@ -11,9 +11,10 @@ import { createGroupBridge } from '../src/host/group-bridge.js';
 function makeBus({ nonFunctionDisposer = false } = {}) {
   const listeners = new Map();
   const removedEvents = [];
-  const on = (event, fn) => {
+  const on = (event, fn, options) => {
     if (!listeners.has(event)) listeners.set(event, new Set());
-    listeners.get(event).add(fn);
+    if (options?.prepend) listeners.set(event, new Set([fn, ...listeners.get(event)]));
+    else listeners.get(event).add(fn);
     if (nonFunctionDisposer) return undefined;
     return () => {
       listeners.get(event)?.delete(fn);
@@ -28,8 +29,7 @@ function makeBus({ nonFunctionDisposer = false } = {}) {
     emit,
     preStep: (payload, next) => {
       const handlers = [...(listeners.get('agent/pre-step') ?? [])];
-      assert.equal(handlers.length, 1);
-      return handlers[0](payload, next);
+      return handlers.reduceRight((dispatch, handle) => () => handle(payload, dispatch), next)();
     },
     removedEvents,
     count: (event) => listeners.get(event)?.size ?? 0,
@@ -612,9 +612,12 @@ test('group-bridge subscribe：dispose 注销订阅、调用 guard disposer、�
   assert.equal(ends.length, 1);
   assert.equal(guardCalls.length, 1);
 
+  bus.emit('agent/disposed', { agent });
+  bus.emit('agent/disposed', { agent });
+  assert.equal(guardDisposed, 1, '单个句柄释放不等整个插件卸载');
   dispose();
   assert.equal(guardDisposed, 1, 'dispose 时清理已安装的 guard disposer');
-  assert.deepEqual(bus.removedEvents.sort(), ['agent/created', 'agent/inbox/inserted', 'agent/pre-step', 'session/event']);
+  assert.deepEqual(bus.removedEvents.sort(), ['agent/created', 'agent/disposed', 'agent/inbox/inserted', 'agent/pre-step', 'session/event']);
 
   dispose();
   dispose();
@@ -679,20 +682,30 @@ test('group-bridge subscribe：model/selection 记录的模型随 turn/end 上�
 
 function setupWake() {
   const { bridge, bus } = setup();
+  let phase = 'idle';
   const dispose = bridge.subscribe({
     isManagedSession: id => id === 'room',
     isWorkSession: id => id === 'work',
     shouldSuppressSettled: () => true,
   });
-  const { inbox } = makeAgentFixture('parent', { nextStep: [], nextTurn: [] }).agent;
-  const agent = { ...makeRoot(), status: 'idle', inbox };
-  const insert = (senderSessionId = 'room', kind = 'subagent-settled') =>
-    bus.emit('agent/inbox/inserted', { agent, message: { id: 'notice', source: { kind, senderSessionId } } });
+  const inbox = { nextStep: [], nextTurn: [], remove(id) {
+    for (const queue of [this.nextStep, this.nextTurn]) {
+      const index = queue?.findIndex(m => m.id === id) ?? -1;
+      if (index >= 0) { queue.splice(index, 1); return true; }
+    }
+    return false;
+  } };
+  const agent = { ...makeRoot(), get status() { return phase; }, inbox };
+  const insert = (senderSessionId = 'room', kind = 'subagent-settled') => {
+    const message = { id: 'notice', source: { kind, senderSessionId } };
+    (inbox.nextTurn ?? inbox.nextStep).push(message);
+    bus.emit('agent/inbox/inserted', { agent, message });
+  };
   const start = (turn = 3) => bus.emit('session/event', agent.session, { type: 'turn/start', data: { turn } });
   const context = { kind: 'enter', messages: ['runtime-context', 'ptc-mode', 'time-context'].map(kind => ({ source: { kind } })) };
   const step = (overrides, next = async () => context) =>
     bus.preStep({ agent, turn: 3, step: 1, messages: [], ...overrides }, next);
-  return { insert, start, step, agent, context, dispose };
+  return { insert, start, step, agent, context, dispose, running() { phase = 'running'; } };
 }
 
 test('群聊回执撤回后，宿主同步唤起的空首步仅含环境信息时不进入模型', async () => {
@@ -714,13 +727,13 @@ test('群聊回执撤回后，宿主同步唤起的空首步仅含环境信息�
 test('群聊撤回不影响其它句柄、下一轮、忙碌中、撤回失败和没有同步唤醒的插入', async () => {
   for (const variant of ['other', 'running', 'failed', 'queued', 'subagent', 'expired', 'turn', 'step', 'newHandle', 'noStart', 'missingQueue']) {
     const h = setupWake();
-    if (variant === 'running') h.agent.status = 'running';
+    if (variant === 'running') h.running();
     if (variant === 'failed') h.agent.inbox.remove = () => false;
     if (variant === 'missingQueue') delete h.agent.inbox.nextTurn;
     if (variant === 'queued') h.agent.inbox.nextStep.push({ id: 'pending' });
     if (variant === 'subagent') h.agent.session.header.origin = 'subagent';
     h.insert(variant === 'other' ? 'unmanaged' : 'room');
-    h.agent.status = 'running';
+    h.running();
     h.agent.inbox.nextStep.length = 0;
     if (variant === 'expired') await Promise.resolve();
     if (variant !== 'noStart') h.start();
@@ -752,4 +765,43 @@ test('群聊撤回遇到已领取消息、外部注入、守卫拒绝、取消�
     assert.equal(result, decision, variant);
     if (variant === 'nextTurn' || variant === 'nextStep') assert.deepEqual(h.agent.inbox[variant], [user]);
   }
+});
+
+test('真实队列出队与多监听首步：群单空唤醒不进模型，用户消息和普通代理仍各进一次', async () => {
+  const { bridge, bus } = setup();
+  const queue = [];
+  const inbox = { nextStep: [], nextTurn: queue, remove(id) {
+    const index = queue.findIndex(m => m.id === id);
+    return index >= 0 && queue.splice(index, 1).length === 1;
+  } };
+  let phase = 'idle', turns = 0, downstream = 0;
+  const calls = [];
+  const agent = { ...makeRoot(), get status() { return phase; }, inbox };
+  for (const kind of ['skill-catalog','agent-instructions']) {
+    bus.on('agent/pre-step', async (_, next) => {
+      downstream++;
+      const decision = await next();
+      return { ...decision, messages: [{ source: { kind } }, ...decision.messages] };
+    });
+  }
+  bridge.subscribe({ isWorkSession: sid => sid === 'worker' });
+  async function send(kind, senderSessionId) {
+    const message = { id: ++turns, source: { kind, senderSessionId } };
+    queue.push(message);
+    bus.emit('agent/inbox/inserted', { agent, message });
+    phase = 'running';
+    bus.emit('session/event', agent.session, { type: 'turn/start', data: { turn: turns } });
+    const messages = queue.splice(0);
+    const decision = await bus.preStep({ agent, messages, turn: turns, step: 1 }, async () => ({ kind: 'enter', messages }));
+    if (decision.kind === 'enter' && decision.messages.length) calls.push(decision.messages.at(-1).source.kind);
+    bus.emit('session/event', agent.session, { type: 'turn/end' });
+    phase = 'idle';
+  }
+  await send('subagent-settled', 'worker');
+  await send('agent-message', 'worker');
+  assert.deepEqual(calls, []);
+  assert.equal(downstream, 4);
+  await send('user', 'worker');
+  await send('agent-message', 'ordinary');
+  assert.deepEqual(calls, ['user', 'agent-message']);
 });

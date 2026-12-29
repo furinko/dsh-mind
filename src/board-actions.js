@@ -44,6 +44,7 @@ export function executeBoardAction(db, input = {}, args2 = {}, env = {}) {
   const caller = {
     callerIsLead: callerIsRoot(args2),
     callerSessionId: callerSessionId(args2),
+    childBusy: env.childBusy,
   };
   const denied = () => ({ ok: false, action, reason: `看板动作 ${action} 只允许有宿主会话身份的根 Lead；子代理与缺少会话身份的调用均被拒绝` });
   try {

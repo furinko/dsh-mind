@@ -25,11 +25,12 @@ import { LEARNING_DDL, LEARNING_TABLES } from './learning-schema.js';
  * - 28 群聊房间设置与群成员表；讨论时间线补 author_name / meta
  * - 29 用户设置，30 工作事件、增量回顾、岗位经验与复用核验
  * - 31 岗位经验的同义与补充关系，保留原始候选和独立核验
+ * - 32 群单每次派发的执行会话，自动整理批次的实际归并数
  *
  * 讨论时间线的 v16 库可能已有讨论表却没有 embedding 列。
  * 若把 embedding 迁移留在 v15，这类库会跳过它，缺失两列。
  */
-export const SCHEMA_VERSION = 31;
+export const SCHEMA_VERSION = 32;
 
 /**
  * 文档层（v19）：长文知识，与 `b_items` 分开存。
@@ -306,6 +307,13 @@ function ensureExtraTables(db) {
   ensureRoomTables(db);
   db.exec(DDL_MIND_SETTINGS);
   db.exec(LEARNING_DDL);
+  if (!db.prepare('PRAGMA table_info(b_learning_runs)').all().some(c => c.name === 'linked_count')) {
+    withTransaction(db, () => {
+      if (!db.prepare('PRAGMA table_info(b_learning_runs)').all().some(c => c.name === 'linked_count')) {
+        db.exec('ALTER TABLE b_learning_runs ADD COLUMN linked_count INTEGER');
+      }
+    });
+  }
 }
 
 /** scope 的种类。`org` 全局；`project` 项目内；`seat` 席位私有；`post` 岗位级（跨项目）。 */
@@ -666,7 +674,7 @@ const ALL_TABLES = [
   'b_work_plans', 'b_work_slices', 'b_work_route_events',
   'b_commissions', 'b_commission_jobs',
   // v28：群聊房间设置与群成员
-  'b_group_members', 'b_group_rooms',
+  'b_group_members', 'b_group_rooms', 'b_channel_runs',
   // v29：用户级 KV 设置
   'b_mind_settings',
   ...LEARNING_TABLES,
@@ -892,7 +900,7 @@ export const REQUIRED_SCHEMA_OBJECTS = [
   'table:b_doc_revisions', 'table:b_seat_skill_overrides',
   // v26 Work Plan 路由账本
   'table:b_work_plans', 'table:b_work_slices', 'table:b_work_route_events',
-  'table:b_group_members', 'table:b_group_rooms', 'table:b_mind_settings',
+  'table:b_group_members', 'table:b_group_rooms', 'table:b_channel_runs', 'table:b_mind_settings',
   ...LEARNING_TABLES.map(table => 'table:' + table),
   'index:b_learning_queue', 'index:b_learning_active', 'index:b_learning_runs_time',
   'index:b_learning_attempt', 'index:b_lessons_post', 'index:b_lesson_uses_lesson',
@@ -1067,6 +1075,9 @@ function ensureSchema(db) {
   }
   if (current === 30) {
     current = 31;                      // 增加空的归并关系表和索引，不替旧经验作语义判断
+  }
+  if (current === 31) {
+    current = 32;                      // 不猜历史归并数，不从会话内容推断旧轮次
   }
   if (current === SCHEMA_VERSION) {
     // 版本号**只在梯子走完之后写一次**，各级迁移自己不写：

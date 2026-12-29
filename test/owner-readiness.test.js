@@ -24,7 +24,8 @@ function host(t) {
     MIND_POSTS_DIR: join(dir, 'posts'), MIND_EMBED_MODEL: '', MIND_EMBED_ENDPOINT: '' });
   const agent = { id: 'root', session: { id: 'root', header: { cwd: 'old' } } };
   const definition = { name: 'skill', host: 'independent' };
-  const exec = { agent, signal: new AbortController().signal, toolStep: { declares: t => t === definition } };
+  const subagent = { name: 'subagent', host: 'independent', parameters: { properties: { provider: {}, model: {} } } };
+  const exec = { agent, signal: new AbortController().signal, toolStep: { declares: t => t === definition || t === subagent } };
   const calls = [], events = {}, eventLists = {}, tools = {}, routes = {}, commands = {}, disposers = [];
   const subagentCalls = { starts: [], prompts: [] };
   const sections = {};
@@ -45,10 +46,35 @@ function host(t) {
       return { ...item, content: 'fixture' };
     },
   };
+  // 只模拟公开 SDK 分段接口。真实 pipeline 的独立离线验证不依赖真库、网络或模型。
+  const dispatchConfig = { provider: 'spawn', toolName: 'subagent', modelSelection: true };
+  class ToolExecutionPipeline {
+    constructor(ctx, source) { this.source = source; }
+    async prepare(input) {
+      const exec = { ...input, definition: this.source.get(input.name, input.agent, input.toolStep),
+        deferContext() {}, concludeTurn() {} };
+      const policy = await services.preExecute?.(exec) ?? 'allow';
+      if (policy === 'deny' || policy === 'ask' && await services.approval?.request(exec) !== 'allowed-once'
+          || services.tools.checkGuards(exec) !== undefined) return { kind: 'post-result', result: { isError: true }, exec };
+      return { kind: 'dispatch', exec };
+    }
+    async dispatch(exec) {
+      const value = await exec.definition.execute(exec.arguments, exec);
+      return { kind: 'post-result', result: { isError: false, value } };
+    }
+    async complete(exec, outcome) { return outcome.result; }
+  }
   const services = {
+    dispatchConfig,
+    loader: {
+      entries: () => [{ options: { name: '@deepseek-ai/dsh-tool-subagent' }, fiber: { effectiveConfig: dispatchConfig } }],
+      import: async name => name === '@deepseek-ai/dsh-tools/pipeline' ? { ToolExecutionPipeline } : {},
+    },
     skills,
     agents: { get: id => id === agent.session.id ? agent : undefined, list: () => [agent] },
     subagents: {
+      resolveMaxDepth: configured => configured ?? 3,
+      getProvider: () => ({ name: 'spawn', continuable: true }),
       startActivation(spec) {
         subagentCalls.starts.push(spec);
         return { childId: spec.childId, result: new Promise(() => {}) };
@@ -62,23 +88,39 @@ function host(t) {
     },
     systemPrompt: { section(section) { sections[section.name] = section.text; } },
     workingDirectory: { host: () => undefined, ensure: async () => dir, get: () => dir },
-    tools: { setRoot() {}, get: () => definition, checkGuards() {}, async execute(batch) {
+    tools: { setRoot() {}, get: name => name === 'subagent' ? subagent : definition, checkGuards() {}, async execute(batch) {
       calls.push(batch);
       return { results: [{ callId: batch.calls[0].id, result: { isError: false, value: { kind: 'activation', name: 'child' } } }] };
     } },
     webServer: { register(route) { routes[route.path] = route.handler; } },
     commands: { register(command) { commands[command.name] = command.handler; } },
   };
-  apply({ get: n => services[n], tools: { register(tool) { tools[tool.name] = tool; } },
-    on(n, handler) {
-      events[n] = handler;
-      (eventLists[n] ??= []).push(handler);
-    }, effect(fn) { disposers.push(fn()); } });
-  const emitAll = (n, ...args) => { for (const fn of [...(eventLists[n] ?? [])]) fn(...args); };
+  function install() {
+    apply({ get: n => services[n], tools: { register(tool) { tools[tool.name] = tool; } },
+      on(n, handler, options) {
+        const list = eventLists[n] ??= [];
+        if (options?.prepend) list.unshift(handler); else list.push(handler);
+        events[n] = (...args) => emitAll(n, ...args);
+        return () => { const at = list.indexOf(handler); if (at >= 0) list.splice(at, 1); };
+      }, effect(fn) { disposers.push(fn()); } });
+  }
+  const emitAll = (n, ...args) => {
+    for (const fn of [...(eventLists[n] ?? [])]) {
+      try { fn(...args); } catch (e) {
+        if (n === 'agent/created') throw e;
+        t.diagnostic('listener failure ' + e.message);
+      }
+    }
+  };
+  function unload() {
+    for (const dispose of disposers.splice(0).reverse()) dispose?.();
+    for (const list of Object.values(eventLists)) list.length = 0;
+  }
+  install();
   const db = new DatabaseSync(process.env.MIND_INDEX_DB);
   t.after(() => {
     db.close();
-    for (const dispose of disposers.reverse()) dispose?.();
+    unload();
     for (const key of Object.keys(process.env)) if (!(key in prev)) delete process.env[key];
     Object.assign(process.env, prev);
   });
@@ -103,7 +145,8 @@ function host(t) {
     return value;
   };
   const catalog = (ctx = exec) => sections['mind:catalog'](ctx);
-  return { db, dir, services, skills, state, calls, subagentCalls, org, owner, exec, intent, discussion, command, action, scan, board, events, emitAll, catalog, tools, sections };
+  return { db, dir, services, skills, state, calls, subagentCalls, org, owner, exec, intent, discussion, command, action, scan, board, events, emitAll, catalog, tools, sections,
+    reload() { unload(); install(); } };
 }
 
 async function channel(t, seat = 'peer') {
@@ -253,6 +296,96 @@ async function delivered(t) {
   return { ...x, id, task, token, worker, proposal, receipts, card, reject, rework };
 }
 
+test('群单所有验收和重开入口都查停稳，改派不能换人，解绑只针对本轮', async t => {
+  const x = await delivered(t);
+  const { id, worker } = x;
+  const { agents } = x.services;
+  const get = agents.get;
+  const busy = () => { agents.get = sid => sid === worker.agent.session.id ? { status: 'running' } : get(sid); };
+  busy();
+  const close = { action: 'close', id, verdict: 'done' };
+  for (const r of [await x.board('review', x.reject), await x.intent(close), await x.action(close)]) {
+    assert.equal(r.ok, false);
+    assert.match(r.reason, /停止|停稳/);
+  }
+  assert.equal(x.task().state, 'submitted');
+  agents.get = get;
+  assert.ok((await x.board('review', x.reject)).ok);
+  assert.equal(x.db.prepare("SELECT session_id FROM b_seats WHERE seat_id='owner'").get().session_id, null);
+  busy();
+  for (const run of [x.intent, x.action, x.command]) {
+    assert.equal((await run({ action: 'reopen', id })).ok, false);
+  }
+  agents.get = get;
+  assert.ok((await x.intent({ action: 'reopen', id })).ok);
+  const dispatch = seat_id => x.intent({ action: 'delegate', id, seat_id });
+  assert.match((await dispatch('peer')).reason, /原.*席位/);
+  busy();
+  assert.equal((await dispatch('owner')).ok, false);
+  assert.equal(x.task().state, 'open');
+  agents.get = get;
+  assert.ok((await dispatch('owner')).ok);
+  assert.equal(x.task().seat_id, 'owner');
+  assert.equal(x.subagentCalls.starts.length, 3);
+});
+
+test('群单取消先中断，只在确实停稳后解绑并结案', async t => {
+  const x = await channel(t);
+  const p = await x.propose();
+  const { id } = await x.board('confirm', { seq: p.seq, proposal_id: p.proposalId, work_directory: x.dir });
+  const row = () => x.db.prepare('SELECT * FROM b_intents WHERE id=?').get(id);
+  const sid = row().child_session_id;
+  const child = { session: { id: sid, header: { origin: 'subagent' } }, status: 'running' };
+  assert.ok((await x.org({ action: 'bind', id, token: row().submit_token, seat_id: 'peer' }, { agent: child })).ok);
+  const get = x.services.agents.get;
+  x.services.agents.get = id => id === sid ? child : get(id);
+  const interrupts = [];
+  x.services.subagents.interrupt = id => interrupts.push(id);
+  const cancel = () => x.intent({ action: 'close', id, verdict: 'cancelled' });
+  assert.equal((await cancel()).ok, false);
+  assert.deepEqual(interrupts, [sid]);
+  assert.equal(row().state, 'delegated');
+  child.status = 'idle';
+  assert.ok((await cancel()).ok);
+  assert.equal(row().state, 'cancelled');
+  assert.equal(x.db.prepare("SELECT session_id FROM b_seats WHERE seat_id='peer'").get().session_id, null);
+});
+
+test('重载保留旧轮隔离，在途无交卷也提示；反复结束不抹掉具体诊断', async t => {
+  const x = await delivered(t);
+  assert.ok((await x.board('review', x.reject)).ok);
+  assert.ok((await x.board('rework', x.rework)).ok);
+  const prev = x.worker.agent.session.id;
+  const current = x.task().child_session_id;
+  const get = x.services.agents.get;
+  x.services.agents.get = sid => sid === current ? { status: 'running' } : get(sid);
+  x.reload();
+  const removed = [];
+  x.emitAll('agent/inbox/inserted', { agent: { ...x.exec.agent, inbox: { remove(id) { removed.push(id); return true; } } },
+    message: { id: 'late', source: { kind: 'agent-message', senderSessionId: prev } } });
+  assert.deepEqual(removed, ['late']);
+  const end = (id, kind, error) => x.emitAll('session/event', { id, header: { id, origin: 'subagent' } },
+    { seq: 8, type: 'turn/end', data: { reason: { kind, error } } });
+  end(prev, 'completed');
+  assert.equal(x.task().last_error, null);
+  for (const kind of ['completed', 'aborted', 'max-tokens', 'refusal']) {
+    end(current, kind);
+    assert.match(x.task().last_error, /未.*交/);
+    x.db.prepare('UPDATE b_intents SET last_error=NULL WHERE id=?').run(x.id);
+  }
+  end(current, 'error', { code: 'QUOTA', status: 429, message: '机密响应正文' });
+  end(current, 'completed');
+  assert.match(x.task().last_error, /QUOTA.*429/);
+  assert.doesNotMatch(x.task().last_error, /机密/);
+  x.services.agents.get = get;
+  x.reload();
+  assert.match(x.task().last_error, /QUOTA.*429/);
+  x.db.prepare('UPDATE b_intents SET last_error=NULL WHERE id=?').run(x.id);
+  x.reload();
+  assert.match(x.task().last_error, /未.*交/);
+  assert.equal(x.subagentCalls.starts.length, 3);
+});
+
 test('本人从原群打回后显式返工，复用工单与席位，逐轮留证，旧会话和旧卡片不能越轮交付或验收', async t => {
   const x = await delivered(t);
   const { id, task, worker, receipts, card, reject, rework } = x;
@@ -400,8 +533,16 @@ test('群聊执行者首包前阻断私信，交付只回原群，普通代理�
   const task = await x.board('confirm', { seq: p.seq, proposal_id: p.proposalId, work_directory: x.dir });
   assert.ok(task.ok, task.reason);
   assert.equal(policies.length, 1);
-  for (const name of ['send_message', 'subagent', 'interrupt_agent']) assert.match(policies[0]({ name }), /项目群/);
-  for (const name of ['edit', 'org', 'intent']) assert.equal(policies[0]({ name }), undefined);
+  for (const name of ['send_message', 'subagent', 'subagent_fork', 'interrupt_agent', 'unknown_transfer']) {
+    assert.match(policies[0]({ name }), /项目群/);
+  }
+  for (const name of ['edit', 'recall', 'bash', 'skill']) assert.equal(policies[0]({ name }), undefined);
+  for (const [name, action] of [['org','bind'], ['intent','submit'], ['intent','checkpoint']]) {
+    assert.equal(policies[0]({ name, arguments: { action, id: task.id } }), undefined);
+  }
+  for (const [name, action] of [['org','open'], ['intent','delegate'], ['intent','close']]) {
+    assert.match(policies[0]({ name, arguments: { action, id: task.id } }), /项目群/);
+  }
   const { submit_token: token } = x.db.prepare('SELECT submit_token FROM b_intents WHERE id=?').get(task.id);
   const bind = { action: 'bind', id: task.id, token, seat_id: 'peer' };
   assert.equal((await x.org(bind, x.child)).ok, false);
@@ -427,6 +568,13 @@ test('群聊执行者首包前阻断私信，交付只回原群，普通代理�
   assert.deepEqual(items.filter(i => i.kind === 'receipt').map(i => i.body), ['正式回执']);
   assert.equal(items.find(i => i.kind === 'proposal').state, 'submitted');
   assert.doesNotMatch(JSON.stringify(items), /工作会话内部文字/);
+  assert.match(policies[0]({ name: 'write' }), /交卷/);
+  assert.ok((await x.intent({ action: 'close', id: task.id, verdict: 'done' })).ok);
+  assert.equal(policies[0]({ name: 'send_message' }), undefined);
+  assert.equal(restarted.isWorker(agent.id), false);
+  x.reload();
+  relay('after-close', 'agent-message', agent.id);
+  assert.deepEqual(removed, ['progress', 'late', 'settled']);
 });
 
 test('群聊工单未交卷可在看板重派，原执行者迟到的结束事件不影响新工单且不唤醒主窗口', async t => {
@@ -464,6 +612,79 @@ test('群聊工单未交卷可在看板重派，原执行者迟到的结束事�
   assert.doesNotMatch(row().last_error, /内部信息/);
   assert.equal((await x.board('list')).items.some(i => i.kind === 'receipt'), false);
   assert.deepEqual([x.count(), x.calls.length], [1, 0]);
+});
+
+test('群卡派单遵守宿主决定、审批和守卫，撤销配置不派发，批准后保留预设、深度和模型限制', async t => {
+  const x = await channel(t);
+  const p = await x.propose();
+  const card = { seq: p.seq, proposal_id: p.proposalId, work_directory: x.dir };
+  const steps = [];
+  const { services } = x;
+  const loader = services.loader;
+  const submit = async () => {
+    const result = await x.board('confirm', card);
+    card.retry_id ??= result.id;
+    return result;
+  };
+  services.preExecute = () => { steps.push('pre'); return 'deny'; };
+  assert.equal((await submit()).ok, false);
+  assert.deepEqual(steps, ['pre']);
+  services.preExecute = () => { steps.push('pre'); return 'ask'; };
+  assert.equal((await submit()).ok, false);
+  services.approval = { request: () => { steps.push('ask'); return 'rejected'; } };
+  assert.equal((await submit()).ok, false);
+  delete services.loader;
+  assert.equal((await submit()).ok, false);
+  services.loader = loader;
+  services.approval.request = () => { steps.push('ask'); return 'allowed-once'; };
+  services.tools.checkGuards = exec => {
+    if (exec.name === 'subagent') { steps.push('guard'); exec.deferContext({}); exec.concludeTurn(); }
+  };
+  Object.assign(services.dispatchConfig, { maxDepth: 2, agentPreset: 'standard', agentOptions: { maxTokens: 1234 } });
+  services.subagentModelSelection = { defaultRoute: () => ({ provider: 'local', model: 'test' }) };
+  services.dispatchConfig.modelSelection = false;
+  assert.equal(x.subagentCalls.starts.length, 1);
+  const started = await submit();
+  assert.ok(started.ok, started.reason);
+  assert.deepEqual(steps.slice(-3), ['pre','ask','guard']);
+  const spec = x.subagentCalls.starts.at(-1);
+  assert.deepEqual([spec.delivery, spec.agentPreset, spec.maxDepth, spec.agentOptions],
+    ['caller', 'standard', 2, { maxTokens: 1234 }]);
+});
+
+test('审批途中重载保留待确认卡，凭据不能抢绑或代交，旧批准不会重启写任务', async t => {
+  const x = await channel(t);
+  const p = await x.propose();
+  const card = { seq: p.seq, proposal_id: p.proposalId, work_directory: x.dir };
+  const waiting = Promise.withResolvers();
+  const decision = Promise.withResolvers();
+  x.services.preExecute = () => 'ask';
+  x.services.approval = { request: () => { waiting.resolve(); return decision.promise; } };
+  const pending = x.board('confirm', card);
+  await waiting.promise;
+  const task = () => x.db.prepare('SELECT * FROM b_intents').get();
+  const { id, submit_token: token } = task();
+  assert.equal(task().child_session_id, null);
+  assert.equal((await x.org({ action: 'bind', id, token, seat_id: 'peer' }, x.child)).ok, false);
+  assert.equal((await x.intent({ action: 'submit', id, token, result: '伪造' }, x.child)).ok, false);
+  x.reload();
+  decision.resolve('allowed-once');
+  assert.equal((await pending).ok, false);
+  assert.equal(task().state, 'open');
+  assert.equal(x.subagentCalls.starts.length, 1);
+  assert.ok((await x.board('confirm', { ...card, retry_id: id })).ok);
+  assert.equal(x.subagentCalls.starts.length, 2);
+});
+
+test('审批中根目录改变直接停止，迟到的批准不能启动新目录的写任务', async t => {
+  const x = await channel(t);
+  const p = await x.propose();
+  x.services.preExecute = () => 'ask';
+  x.services.approval = { request: () => { x.services.workingDirectory.get = () => 'other'; return 'allowed-once'; } };
+  const result = await x.board('confirm', { seq: p.seq, proposal_id: p.proposalId, work_directory: x.dir });
+  assert.equal(result.ok, false);
+  assert.equal(x.subagentCalls.starts.length, 1);
+  assert.equal(x.db.prepare('SELECT count(*) n FROM b_channel_runs').get().n, 0);
 });
 
 test('群聊确认时宿主禁派、执行守卫不可用或根窗口变更都不得转发给其他主会话', async t => {

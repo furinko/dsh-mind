@@ -43,6 +43,12 @@ export function ensureRoomTables(db) {
     db.exec('ALTER TABLE b_group_members ADD COLUMN model_override TEXT');
   }
   db.exec(DDL_GROUP_ROOMS);
+  // 即使未交卷，重派后也能识别原执行者。只存身份，活性、授权仍以当前工单为准。
+  db.exec(`CREATE TABLE IF NOT EXISTS b_channel_runs (
+    child_session_id TEXT PRIMARY KEY NOT NULL,
+    intent_id TEXT NOT NULL,
+    started_at INTEGER NOT NULL
+  )`);
 }
 
 const ROOM_DEFAULTS = Object.freeze({

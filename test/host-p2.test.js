@@ -971,7 +971,7 @@ test('host-p2 log：缺 logger 不抛；有 logger 原样转发并保留 this；
   assert.doesNotThrow(() => guarded.log.warn('z'));
 });
 
-test('host-p2/P3 createHostAdapter：只暴露 19 个最小能力成员，不泄漏 raw ctx / get', () => {
+test('host-p2/P3 createHostAdapter：只暴露 20 个最小能力成员，不泄漏 raw ctx / get', () => {
   const ctx = {
     get() { return undefined; },
     logger: { info() {}, warn() {} },
@@ -979,12 +979,12 @@ test('host-p2/P3 createHostAdapter：只暴露 19 个最小能力成员，不泄
   };
   const host = createHostAdapter(ctx);
   assert.deepEqual(Object.keys(host).sort(), [
-    'agentEffect', 'childBusy', 'effect', 'getService', 'hasSkills', 'inject', 'installAgentGuard',
+    'agentEffect', 'childBusy', 'dispatchGroupTool', 'effect', 'getService', 'hasSkills', 'inject', 'installAgentGuard',
     'invokeSubagent', 'isSessionLive', 'listAgents', 'log', 'on', 'pendingInboxMessages',
     'registerCommands', 'registerPromptSections', 'registerRoutes', 'registerSkills',
     'registerTools', 'withdrawInboxMessage',
   ]);
-  assert.equal(Object.keys(host).length, 19);
+  assert.equal(Object.keys(host).length, 20);
   assert.deepEqual(Object.keys(host.log).sort(), ['info', 'warn']);
   assert.equal(host.ctx, undefined);
   assert.equal(host.get, undefined);
