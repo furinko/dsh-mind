@@ -100,6 +100,8 @@ test('两种模式共享同一份查证与引用规则，协作指令单独追�
   assert.match(memory, /只读 recall/);
   assert.match(memory, /当前接口.*历史行为/);
   assert.match(memory, /本轮所需.*旧案例/);
+  assert.match(memory, /私聊.*共享/);
+  assert.doesNotMatch(memory, /共同工作规范|intent checkpoint|lesson_uses|lesson_checks|skill_mine|report op=/);
   assert.ok(rules('full').startsWith(memory + '\n'));
 });
 

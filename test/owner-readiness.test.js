@@ -101,7 +101,7 @@ function host(t) {
     return value;
   };
   const catalog = (ctx = exec) => sections['mind:catalog'](ctx);
-  return { db, dir, services, skills, state, calls, subagentCalls, org, owner, exec, intent, discussion, command, action, scan, board, events, emitAll, catalog, tools };
+  return { db, dir, services, skills, state, calls, subagentCalls, org, owner, exec, intent, discussion, command, action, scan, board, events, emitAll, catalog, tools, sections };
 }
 
 async function channel(t, seat = 'peer') {
@@ -495,6 +495,9 @@ test('群聊 Lead 与普通成员只读项目和组织共享资料，同名私�
   await x.board('post', { seat_ids: ['peer'], body: '读一下' });
   const peer = { agent: { session: { id: x.subagentCalls.starts.at(-1).childId, header: { origin: 'subagent' } } } };
   for (const actor of [x.child, peer]) {
+    assert.equal(x.sections['mind:extract'](actor), '', '群内只读发言不注入写记忆、工单或经验整理指令');
+    assert.equal(x.sections['mind:workflow'](actor), '');
+    assert.match(x.catalog(actor), /只.*共享/);
     const recall = extra => x.tools.recall.execute({ query: '保存用例', ...extra }, actor);
     const r = await recall({});
     assert.deepEqual(r.items.map(i => i.title), ['保存用例 双击']);

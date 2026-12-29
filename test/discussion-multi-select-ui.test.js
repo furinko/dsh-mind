@@ -14,6 +14,9 @@ import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import { parseHTML } from 'linkedom';
 import { splitContentSegments } from '../src/room-view.js';
+import { openIndex } from '../src/db.js';
+import { executeBoardAction } from '../src/board-actions.js';
+import { addLesson } from '../src/lessons.js';
 
 const CLIENT = readFileSync(new URL('../ui/client.js', import.meta.url), 'utf8');
 const tick = async (rounds = 8) => {
@@ -2802,6 +2805,52 @@ test('无主会话也能在设置暂停自动整理，查看回顾并撤回经�
   assert.equal(lastBoardActionCall(board, 'learning_decide').input.updatedAt, 123);
   assert.equal(q(root, '[data-mind-lesson]'), null);
   board.unmount();
+});
+
+test('经验详情通过真实看板动作恢复原推荐，过期确认不会清除更新的反例', async t => {
+  const db = openIndex(':memory:');
+  t.after(() => db.close());
+  db.exec(`INSERT INTO b_learning_events
+    (dedup_key,project_id,post_id,seat_id,intent_id,attempt,kind,detail,created_at,eligible_at)
+    VALUES ('example','sample-project','dev','sample-author','sample-order',1,'checkpoint','一条交付',1,1)`);
+  const event = db.prepare('SELECT * FROM b_learning_events').get();
+  const { id } = addLesson(db, event, {
+    title: '核对收件箱', situation: '群聊有多个投递渠道', method: '比较各渠道投递数',
+    validation: '只有目标收到一次', limits: '须覆盖所有渠道', general: true,
+  }, 1);
+  const row = () => db.prepare('SELECT * FROM b_lessons WHERE id=?').get(id);
+  const actor = { boardOwner: true, agent: { session: { id: 'board', header: {} } } };
+  const run = input => executeBoardAction(db, input, actor, { learning: {} });
+  const flag = reason => run({ action: 'learning_flag', id, updatedAt: row().updated_at, reason });
+  const published = await run({ action: 'learning_decide', id, updatedAt: row().updated_at, decision: 'publish' });
+  assert.ok(published.itemId, published.reason);
+  assert.ok((await flag('多投递了一次')).ok);
+  const board = mountBoard({ boardAction: async (_sid, input) => run(input) });
+  t.after(() => board.unmount());
+  await tick();
+  const root = board.host;
+  tabButton(root, '记忆').click();
+  await tick();
+  q(root, '[data-mind-lessons-open]').click();
+  await tick(12);
+  q(root, '[data-mind-lesson] button').click();
+  await tick(12);
+  const button = label => qa(root, '[data-mind-lesson-detail] button').find(b => b.textContent === label);
+  button('恢复同岗位推荐').click();
+  await tick();
+  assert.ok((await flag('补充复验发现漏投')).ok);
+  button('确认').click();
+  await tick(15);
+  assert.equal(row().concern, '补充复验发现漏投');
+  assert.match(root.textContent, /经验已变化/);
+  button('恢复同岗位推荐').click();
+  await tick();
+  button('确认').click();
+  await tick(15);
+  assert.equal(row().concern, null);
+  assert.equal(row().item_id, published.itemId);
+  assert.equal(button('恢复同岗位推荐'), undefined);
+  assert.ok(button('标记存疑'));
 });
 
 async function dispatchFileChange(board, input, file) {

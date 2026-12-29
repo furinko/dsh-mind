@@ -140,9 +140,11 @@ function finish(db, batch, result, now) {
           !summaries.some(field => record[field]?.includes(basis))) throw new Error('evidence');
       if (addLesson(db, source, lesson, now).created) count++;
     }
+    // 找到已有经验也算完成整理。只有确实没有候选的交卷才可能在首次验收后再看一次。
+    const outcome = count ? 'learned' : result.lessons.length ? 'matched' : 'reviewed';
     const changed = db.prepare(`UPDATE b_learning_events SET reviewed_at=?,outcome=?
       WHERE run_id=? AND reviewed_at IS NULL`)
-      .run(now, count ? 'learned' : 'reviewed', batch.id).changes;
+      .run(now, outcome, batch.id).changes;
     if (changed !== batch.events.length) throw new Error('expired');
     db.prepare("UPDATE b_learning_runs SET status='done',finished_at=?,lesson_count=? WHERE id=?").run(now, count, batch.id);
     return { ok: true, reviewed: changed, added: count };

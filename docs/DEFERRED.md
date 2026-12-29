@@ -22,7 +22,7 @@
 |---|---|---|
 | `closed_at` | 已写可读：`getIntent`/`closeIntent` 返回 `closedAt`；仅未用于 `intent list` 排序 | `intent list` 需要按完成时间排序时 |
 | `tool_verify_at` | `remember`/`correct`/去重合并可写入（`toolVerifyAt → tool_verify_at`）；过期的诊断在 `health`/`maintain` 标 stale，不降成熟度 | 出现“工具过期要降级”的真实场景 |
-| 自动提炼与 `maturity` 自运转 | 自动提炼、冲突归因与后台自动处置仍未实现；只读体检已有 `runMaintain`/`health` 与 `scripts/maintain.mjs`（可挂外部计划任务） | 有稳定抽取质量与可归因反馈后，再实现自动管线 |
+| 通用记忆自动提炼与 `maturity` 自运转 | 完整模式已支持[按工单整理岗位经验](LEARNING.md)。普通对话尚未自动提炼，通用记忆的冲突归因与自动处置仍待设计。已有只读体检 `runMaintain`、`health` 和 `scripts/maintain.mjs` | 有稳定抽取质量与可归因反馈后再评估 |
 | `## 待处理` 的 ⏳ 行不带项目前缀 | 只有 id | 多项目并行、id 不足以定位时 |
 | 召回只有词面 | **默认**仍只有词面 bigram；可选语义通道 v17 已落地（`embed.js`，未配 `MIND_EMBED_ENDPOINT/MODEL` 时零开销、全走词面） | 有真实误召回/漏召回查询集与 provider 成本数据后再调阈值权重 |
 | **按人/按项目归档岗位经验** | 岗位级条目的 `owner` **默认是 `lead`**，写入时显式填 `owner: project:<id>` 才会投影到所属项目 | 出现"按项目回看某岗位经验"的真实需求时——那需要补写 `owner`，或改 remember 的缺省（缺省一改，旧数据仍不投影，得同时想清楚迁移） |

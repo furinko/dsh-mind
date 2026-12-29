@@ -748,6 +748,7 @@ window.__ModuleLoader__.load({
             h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', fontSize: 11.5, color: T.text3 } },
               h('span', { style: { fontFamily: T.mono, fontSize: 11 } }, r.scope),
               r.state && r.state !== 'active' ? h(Badge, { tone: stateTone(r.state) }, r.state) : null,
+              r.recommendationPaused ? h(Badge, { tone: 'warn' }, '暂停推荐') : null,
               h('span', { style: { marginLeft: 'auto' } }, open ? '点击标题收起' : '点击标题看详情')),
             open ? h('div', {
               'data-mind-memory-detail': r.id,
@@ -3696,7 +3697,7 @@ window.__ModuleLoader__.load({
       color: T.text, background: T.layer1, border: `1px solid ${T.border2}`, borderRadius: T.radiusSm,
       padding: '6px 10px', fontFamily: T.font, fontSize: 12, minWidth: 0, maxWidth: '100%', boxSizing: 'border-box',
     };
-    const lessonStages = { candidate: '候选', verified: '已验证', reused: '已复用', mature: '成熟', disputed: '存疑' };
+    const lessonStages = { candidate: '候选', verified: '已验证', reused: '已复用', mature: '多人复验', disputed: '存疑' };
     const learningStatus = { running: '整理中', done: '已完成', failed: '失败', expired: '已超时', cancelled: '已暂停' };
 
     function useLearningBoard(runBoardAction, request) {
@@ -3776,6 +3777,8 @@ window.__ModuleLoader__.load({
                   }), 'secondary', { key: f }))))),
         row.visibility === 'withdrawn' ? null : h('div', { style: learningRow },
           !row.item_id && !row.concern ? btn('收入岗位记忆', () => open({ title: '确认将这条经验写入同岗位跨项目可查的记忆？', payload: action('publish') })) : null,
+          row.concern && row.visibility === 'post' ? btn('恢复同岗位推荐', () =>
+            open({ title: '已核实这条经验仍然适用？将重新检查脱敏条件，保留原编号和核验记录。', payload: action('resume') })) : null,
           row.visibility === 'post' || row.concern ? btn(row.concern ? '恢复项目内试用' : '仅保留在本项目', () =>
             open({ title: '仅在原项目继续推荐。这会退役已发布的岗位记忆。', payload: action('local') })) : null,
           !row.concern ? btn('标记存疑', () => open({ title: '给出反例后暂停推荐', payload: { action: 'learning_flag', id, updatedAt: row.updated_at }, input: 'reason' })) : null,
@@ -3855,7 +3858,7 @@ window.__ModuleLoader__.load({
       }
       const btn = (text, onClick, options) => h(Button, { size: 'sm', disabled: busy, onClick, ...options }, text);
       return h(Panel, { title: '自动整理', icon: 'spark',
-        subtitle: '分批回顾执行进展、交付和验收，提炼岗位经验。',
+        subtitle: '成员先整理，后台分批补查遗漏的交付和新增的进展、验收与反馈。',
         actions: btn('刷新', load, { variant: 'ghost' }) },
       banner,
       config ? h(Card, { 'data-mind-learning-settings': true, style: { display: 'grid', gap: 12 } },

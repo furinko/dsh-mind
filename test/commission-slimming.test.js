@@ -167,6 +167,97 @@ test('【生产入口】mind:extract 对子代理不再下发 report 指令，�
   assert.ok(subText.length < rootText.length, '子代理版必须比根版更短');
 });
 
+test('【生产入口】Lead、负责人、执行和复验成员共享一份简短工作规范，按权限分流', async t => {
+  const h = await fixture(t);
+  const get = id => h.sections['mind:extract'].text(h.ctx(id));
+  const base = get('writer');
+  assert.match(base, /## 共同工作规范/);
+  assert.match(base, /开工.*recall.*项目.*岗位/);
+  assert.match(base, /新风险.*异常.*再查/);
+  assert.match(base, /技能.*先查.*目录.*修订/);
+  assert.match(base, /提议.*决定.*本次.*长期/);
+  assert.match(base, /私聊.*共享/);
+  assert.match(base, /没有新.*不写/);
+  assert.doesNotMatch(base, /skill_mine|work_plan|report op=/);
+  const common = base.split('## 共同工作规范\n')[1].split('\n\n')[0];
+  assert.ok(common.length < 430, '常驻段只写工作习惯，操作细节留给按需技能和工单');
+  for (const id of ['lead', 'owner', 'writer', 'qa']) {
+    assert.equal(countOf(get(id), common), 1, id);
+    assert.match(get(id), /未验证/);
+  }
+  assert.match(h.skills['mind-org'].content, /lesson_uses.*application.*ref/);
+  assert.match(h.skills['mind-org'].content, /lesson_checks.*counterexample/);
+  assert.match(h.skills['mind-memory'].content, /讨论.*决定/);
+});
+
+test('【生产入口】派单没命中时成员可主动查经验，采用须关联本轮产物，独立复验另计', async t => {
+  const h = await fixture(t);
+  const recall = (id, query) => h.registered.get('recall').execute({ query }, h.ctx(id));
+  const start = async (seat, title) => {
+    const { id } = ok(await h.act('lead', { action: 'open', project_id: 'p', title, criteria: '对照预期复测' }));
+    ok(await h.act('lead', { action: 'delegate', id, seat_id: seat }));
+    assert.equal(await h.bind(seat), id);
+    return id;
+  };
+  const first = await start('writer', '核实耗时分布');
+  const contribution = {
+    title: '分位数的核对', situation: '样本存在极端耗时', method: '对照百分位数和直方图观察长尾',
+    validation: '加入一个极端值重新计算', limits: '数据太少时避免推算', general: false,
+  };
+  const submitted = ok(await h.act('writer', { action: 'submit', id: first, ...evidence, lesson: contribution }));
+  const { id: exp } = submitted.lesson;
+  const outcome = id => h.db.prepare("SELECT outcome FROM b_learning_events WHERE kind='submit' AND intent_id=?").get(id).outcome;
+  assert.equal(outcome(first), 'member_lesson');
+  ok(await h.act('lead', { action: 'close', id: first, verdict: 'done' }));
+  ok(await h.org({ action: 'open', project_id: 'p', seat_id: 'second', post_id: 'writer' }));
+  const second = await start('second', '排查导出卡顿');
+  const prompt = h.seen.at(-1).prompt;
+  assert.ok(!prompt.includes(exp));
+  assert.match(prompt, /recall.*query.*lesson_uses.*application.*artifacts.*ref/);
+  assert.equal((await recall('reader', '直方图')).lessons, undefined);
+  const result = ok(await recall('second', '直方图'));
+  assert.deepEqual(result.lessons.map(l => [l.id, l.stage]), [[exp, 'candidate']]);
+  assert.equal(result.lessons[0].method, contribution.method);
+  assert.equal(h.db.prepare('SELECT count(*) n FROM b_lesson_uses').get().n, 0);
+  const use = { id: exp, application: '对照长尾样本的分布', ref: evidence.artifacts[0].ref };
+  assert.match(prompt, /no_new_lesson/);
+  assert.equal(h.registered.get('intent').parameters.properties.no_new_lesson.type, 'boolean');
+  const submit = lesson_uses => h.act('second', { action: 'submit', id: second, ...evidence, lesson_uses, no_new_lesson: true });
+  assert.equal((await submit([{ ...use, ref: 'missing' }])).ok, false);
+  ok(await submit([use]));
+  assert.equal(outcome(second), 'member_empty', '实际采用旧办法与没有新心得可以同时成立');
+  const review = () => h.db.prepare('SELECT finding FROM b_lesson_uses WHERE lesson_id=?').get(exp);
+  assert.equal(review().finding, null);
+  const check = { id: exp, finding: 'confirmed', evidence: '复跑样本加入离群值，分组结果一致' };
+  const close = { action: 'close', id: second, verdict: 'done', lesson_checks: [check] };
+  assert.equal((await h.act('second', close)).ok, false);
+  assert.equal(review().finding, null);
+  ok(await h.act('lead', close));
+  assert.equal(review().finding, 'confirmed');
+});
+
+test('【生产入口】经验检索异常不挂住派单和交付，主动查询区分故障与没有命中', async t => {
+  const h = await fixture(t);
+  const { id } = ok(await h.act('lead', { action: 'open', project_id: 'p', title: '复核导入结果', criteria: '记录结果' }));
+  // 倒排索引属于插件的连接，在 app 已经打开的主库连接上模拟查询失败。
+  const prepare = DatabaseSync.prototype.prepare;
+  const broken = t.mock.method(DatabaseSync.prototype, 'prepare', function (sql) {
+    if (sql.includes('FROM temp.mind_lesson_epochs')) throw new Error('临时表不可用 /private/path');
+    return prepare.call(this, sql);
+  });
+  ok(await h.act('lead', { action: 'delegate', id, seat_id: 'writer' }));
+  assert.match(h.seen.at(-1).prompt, /岗位经验暂不可查/);
+  assert.equal(await h.bind('writer'), id);
+  const recall = () => h.registered.get('recall').execute({ query: '导入结果' }, h.ctx('writer'));
+  const result = ok(await recall());
+  assert.match(result.lessonWarning, /岗位经验暂不可查/);
+  assert.doesNotMatch(JSON.stringify(result), /private/);
+  broken.mock.restore();
+  assert.equal(ok(await recall()).lessonWarning, undefined);
+  ok(await h.act('writer', { action: 'submit', id, ...evidence }));
+  ok(await h.act('lead', { action: 'close', id, verdict: 'done' }));
+});
+
 test('【生产入口】M2 全链路首包与终审文本：总单判据不机械复制进作者子单、QA 保留完整判据并带门面断言规矩、去重复终审', async (t) => {
   const h = await fixture(t);
   const { act, seen } = h;

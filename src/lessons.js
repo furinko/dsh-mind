@@ -4,6 +4,7 @@ import { analyzeText, withTransaction } from './db.js';
 import { write } from './memory.js';
 import { safeExcerpt, sourceConcern, submission, workerTask } from './work-events.js';
 import { learningConfig, mayShare, stopSharing, suspendLesson } from './learning-policy.js';
+import { prepareLessonIndex } from './lesson-index.js';
 
 function requireThat(condition, message) {
   if (!condition) throw new Error(message);
@@ -45,13 +46,21 @@ export function addLesson(db, event, input, now = Date.now()) {
   return { id, created: true, shared };
 }
 
-// 随交付提出经验，无需另一轮模型推理。格式问题不能阻断交付。
+// 在交卷事务内只结清执行者本人整理过的 submit。未处理的进展、后来验收和反馈各自排队。
+// 未表态、代交、投稿不合格都保留自动整理机会。明确提交 lesson 时优先校验它。
 export function contribute(db, input, id, attempt, now) {
-  if (!input.lesson) return {};
+  const provided = input.lesson !== undefined;
+  if (!provided && input.noNewLesson !== true) return {};
   const source = submission(db, id, attempt);
   if (!source || !workerTask(db, input.callerSessionId, id)) return { lessonSkipped: true };
-  try { return { lesson: addLesson(db, source, input.lesson, now) }; }
-  catch { return { lessonSkipped: true }; }
+  let lesson;
+  if (provided) {
+    try { lesson = addLesson(db, source, input.lesson, now); }
+    catch { return { lessonSkipped: true }; }
+  }
+  db.prepare('UPDATE b_learning_events SET reviewed_at=?,outcome=? WHERE id=? AND reviewed_at IS NULL')
+    .run(now, provided ? 'member_lesson' : 'member_empty', source.id);
+  return provided ? { lesson } : {};
 }
 
 export function lessonStage(db, row) {
@@ -77,31 +86,39 @@ const visible = `l.post_id=? AND (l.project_id=? OR l.visibility='post')
 
 export function suggestLessons(db, task, query, includeMethod = false) {
   if (!task?.post_id || !task.project_id || !query) return [];
-  const terms = new Set(analyzeText(String(query).slice(0, 400), { query: true }));
-  if (!terms.size) return [];
-  const rows = db.prepare(`SELECT l.*,e.intent_id AS source_intent FROM b_lessons l
-    JOIN b_learning_events e ON e.id=l.source_event WHERE ${visible}
-    ORDER BY l.updated_at DESC,l.id`).iterate(task.post_id, task.project_id);
-  const best = [];
-  const overlap = text => analyzeText(text, { query: true }).reduce((n, word) => n + Number(terms.has(word)), 0);
-  for (const row of rows) {
-    const score = 2 * overlap(row.title + ' ' + row.situation) + (includeMethod ? overlap(row.method) : 0);
-    if (!score || (best.length === 3 && score <= best[2].score)) continue;
-    best.push({ row, score });
-    best.sort((a, b) => b.score - a.score);
-    if (best.length > 3) best.pop();
+  const terms = analyzeText(String(query).slice(0, 400), { query: true });
+  if (!terms.length) return [];
+  prepareLessonIndex(db, task.post_id);
+  // 固定从命中的经验编号开始。普通 JOIN 会让 SQLite 先按 post_id 遍历全部经验。
+  const rows = db.prepare(`WITH hits AS (
+    SELECT d.key AS lesson,SUM(d.value & ?) AS score FROM temp.mind_lesson_terms t
+    CROSS JOIN json_each(t.hits) d
+    WHERE t.post=? AND t.term IN (SELECT value FROM json_each(?)) GROUP BY d.key
+  ) SELECT l.*,e.intent_id AS source_intent FROM hits
+    CROSS JOIN b_lessons l ON l.id=hits.lesson JOIN b_learning_events e ON e.id=l.source_event
+    WHERE hits.score>0 AND ${visible}
+    ORDER BY hits.score DESC,l.updated_at DESC,l.id LIMIT 3`)
+    .all(includeMethod ? 3 : 2, task.post_id, JSON.stringify(terms), task.post_id, task.project_id);
+  return rows.map(row => ({
+    id: row.id, title: row.title, situation: row.situation, method: row.method,
+    validation: row.validation, limits: row.limits, stage: lessonStage(db, row).stage,
+  }));
+}
+
+// 经验是可选参考。检索故障不替换为其他岗位的结果，也不把数据库错误放进派单消息。
+export function lessonHints(db, task, query, includeMethod = false) {
+  try {
+    const lessons = suggestLessons(db, task, query, includeMethod);
+    return lessons.length ? { lessons } : {};
+  } catch {
+    return { lessonWarning: '岗位经验暂不可查。若影响结论，说明依据缺口。' };
   }
-  return best.map(({ row }) => ({
-      id: row.id, title: row.title, situation: row.situation, method: row.method,
-      validation: row.validation, limits: row.limits, stage: lessonStage(db, row).stage,
-    }));
 }
 
 export function workerLessons(db, sessionId, query, id = null) {
   const task = workerTask(db, sessionId, id);
   if (!task) return {};
-  const lessons = suggestLessons(db, task, query ?? task.title + ' ' + task.criteria, query != null);
-  return lessons.length ? { lessons } : {};
+  return lessonHints(db, task, query ?? task.title + ' ' + task.criteria, query != null);
 }
 
 function boundedList(value) {
@@ -207,6 +224,18 @@ export function decideLesson(db, { id, decision, updatedAt }, now = Date.now()) 
     const row = db.prepare('SELECT * FROM b_lessons WHERE id=?').get(id);
     requireThat(row && row.visibility !== 'withdrawn' && updatedAt === row.updated_at, '经验已变化，请刷新');
     const time = Math.max(now, row.updated_at + 1);
+    if (decision === 'resume') {
+      requireThat(row.concern && row.visibility === 'post', '只能恢复已暂停的同岗位推荐');
+      requireThat(learningConfig(db).sharing && mayShare(db, row, cleanLesson(row)),
+        '共享已暂停或脱敏检查未通过，可选择仅在本项目试用');
+      if (row.item_id) {
+        const item = db.prepare(`SELECT 1 FROM b_items WHERE id=? AND state='active' AND kind='lesson'
+          AND scope_kind='post' AND scope_id=? AND source_ref=?`).get(row.item_id, row.post_id, id);
+        requireThat(item, '原记忆已退役或发生变化，不能恢复原推荐');
+      }
+      db.prepare('UPDATE b_lessons SET concern=NULL,updated_at=? WHERE id=?').run(time, id);
+      return { ok: true };
+    }
     if (decision === 'withdraw' || decision === 'local') {
       stopSharing(db, id, time);
       db.prepare(`UPDATE b_lessons SET visibility=?,item_id=NULL,concern=NULL,updated_at=? WHERE id=?`)

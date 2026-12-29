@@ -27,6 +27,7 @@ import { DISPATCH_PENDING_NOTE } from './discussion-store.js';
 import { callerIsRoot } from './host/caller.js';
 import { listExternalSkillFiles } from './skill-mine.js';
 import { listPlans } from './workflow.js';
+import { PAUSED_LESSON_SQL } from './learning-policy.js';
 
 /** 路由前缀。一条 exact 路由 + 一个路径，够用就不开第二种。 */
 export const BOARD_PATH = '/mind-board/snapshot';
@@ -70,8 +71,8 @@ export function boardSnapshot(db, opts = {}) {
   }
   const whereSql = `WHERE ${where.join(' AND ')}`;
   const recent = db.prepare(`
-    SELECT id, kind, title, scope_kind, scope_id, state, updated_at, if_wrong
-    FROM b_items
+    SELECT id, kind, title, scope_kind, scope_id, state, updated_at, if_wrong, ${PAUSED_LESSON_SQL} AS paused
+    FROM b_items i
     ${whereSql}
     ORDER BY updated_at DESC, id DESC LIMIT ?
   `).all(...params, TITLE_LIMIT);
@@ -115,6 +116,7 @@ export function boardSnapshot(db, opts = {}) {
         id: r.id, kind: r.kind, title: r.title,
         scope: r.scope_kind === 'org' ? 'org' : `${r.scope_kind}:${r.scope_id}`,
         state: r.state, updatedAt: Number(r.updated_at),
+        ...(r.paused && { recommendationPaused: true }),
         hasIfWrong: Boolean(r.if_wrong),
       })),
       query,

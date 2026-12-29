@@ -2,6 +2,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { openIndex, withTransaction } from '../src/db.js';
+import { recall } from '../src/recall.js';
+import { serialize } from '../src/embed.js';
+import { headlines } from '../src/headlines.js';
 import { openSeat } from '../src/org.js';
 import { openIntent, delegateIntent, submitIntent, closeIntent, getIntent } from '../src/intents.js';
 import { bindOrder } from '../src/commission-scope.js';
@@ -10,8 +13,9 @@ import { createWorkObserver, checkpoint, safeExcerpt } from '../src/work-events.
 import { createLearningModel } from '../src/host/learning.js';
 import { createLearningQueue } from '../src/learning-queue.js';
 import { saveLearningConfig } from '../src/learning-policy.js';
-import { addLesson, workerLessons } from '../src/lessons.js';
+import { addLesson, suggestLessons, workerLessons } from '../src/lessons.js';
 import { executeBoardAction } from '../src/board-actions.js';
+import { boardSnapshot } from '../src/board.js';
 import { createTempDir } from './helpers/temp-dir.js';
 
 const route = { provider: 'fixture', model: 'small' };
@@ -136,8 +140,9 @@ test('跨项目只给同岗位脱敏做法，召回、采用、验收、独立�
   assert.equal((await act('decide', { id, updatedAt: row.updated_at, decision: 'local' })).ok, false);
   row = (await act('list', { filter: 'disputed' })).entries[0];
   assert.equal(row.stage, 'disputed');
-  assert.equal(db.prepare('SELECT state FROM b_items WHERE id=?').get(archived.itemId).state, 'retired');
+  assert.equal(db.prepare('SELECT state FROM b_items WHERE id=?').get(archived.itemId).state, 'active');
   assert.ok((await act('decide', { id, updatedAt: row.updated_at, decision: 'withdraw' })).ok);
+  assert.equal(db.prepare('SELECT state FROM b_items WHERE id=?').get(archived.itemId).state, 'retired');
   assert.equal((await act('list')).entries.length, 0);
 });
 
@@ -309,8 +314,14 @@ test('已有候选后，空验收不再回放原交卷，带复验说明时只�
   let evidence;
   model.review = async ({ records }) => { evidence = records; return { lessons: [] }; };
   assert.equal((await queue.run(true)).ok, true);
-  assert.equal(evidence.filter(r => r.result).length, 1, '同批交付只出现一次');
+  assert.deepEqual(evidence.map(r => r.kind), ['done'], '成员已交经验，只整理新增复验意见');
+  assert.equal(evidence[0].result, undefined);
   assert.equal(evidence.find(r => r.kind === 'done').verdictNote, '模拟任务重派后收件箱保持不变');
+  const c = await task(db);
+  c.submit();
+  c.close({ note: '独立复验完成' });
+  assert.ok((await queue.run(true)).ok);
+  assert.equal(evidence.filter(r => r.result).length, 1, '成员未整理时同批交付仍然出现一次');
 });
 
 test('隔离批次、每日不限量、暂停/恢复和中断重试，失败响应体不落库', async t => {
@@ -438,7 +449,130 @@ test('敏感材料在截长前整段排除；整理配置损坏或明确不记�
   assert.equal(calls.length, 0);
 });
 
-test('认证用户负面回执会暂停推荐和退役已发布的岗位记忆；撤回后不因异步改写而再次出现', async t => {
+test('成员投稿、确认无新增都完成本次交付整理，后续反馈、验收意见和未处理的进展仍可回顾', async t => {
+  const { db, queue, model } = fixture(t);
+  const batches = [];
+  model.review = async ({ records }) => { batches.push(records); return { lessons: [] }; };
+  const a = await task(db);
+  a.submit({ lesson });
+  assert.equal(events(db)[0].outcome, 'member_lesson');
+  a.close();
+  await queue.run(true);
+  assert.equal(batches.length, 0);
+  assert.equal(events(db).filter(e => !e.reviewed_at).length, 0);
+  const b = await task(db, 'helper');
+  checkpoint(db, b.session, b.id, '复测离线断连，观察重新投递');
+  b.submit({ noNewLesson: true });
+  assert.equal(events(db).at(-1).outcome, 'member_empty');
+  b.close({ note: '独立验证跨窗口投递成功' });
+  const receipt = appendDiscussionInTx(db, { projectId: 'alpha', kind: 'receipt', intentId: b.id, attempt: 1 });
+  appendDiscussionInTx(db, { projectId: 'alpha', kind: 'message', ownerFeedback: true,
+    body: '还可以从另一端核对', inReplyToSeq: receipt.seq });
+  assert.equal((await queue.run(true)).added, 0);
+  assert.equal(batches.length, 1);
+  assert.deepEqual(batches[0].map(e => e.kind), ['checkpoint', 'done', 'feedback']);
+  assert.ok(batches[0].every(e => !e.result));
+  assert.equal(db.prepare('SELECT count(*) n FROM b_lessons').get().n, 1);
+});
+
+test('未表态、错误数据和仅凭交卷口令代交均不能让后台跳过未整理的交付', async t => {
+  const { db, calls, queue } = fixture(t);
+  for (const fields of [{}, { noNewLesson: 'true' }, { noNewLesson: true, lesson: { title: '缺少方法' } }]) {
+    const a = await task(db);
+    assert.ok(a.submit(fields).ok);
+    assert.equal(events(db).at(-1).reviewed_at, null);
+    assert.ok((await queue.run(true)).ok);
+    a.close();
+    await queue.run(true);
+  }
+  const a = await task(db, 'proxy');
+  const token = db.prepare('SELECT submit_token FROM b_intents WHERE id=?').get(a.id).submit_token;
+  const proxy = a.submit({ callerSessionId: null, token, noNewLesson: true });
+  assert.ok(proxy.ok, proxy.reason);
+  assert.equal(events(db).at(-1).reviewed_at, null);
+  assert.ok((await queue.run(true)).ok);
+  assert.equal(calls.length, 4);
+});
+
+test('回顾旧故障、提问与本轮直接报告故障分开处理，新旧候选遵循同一判断', async t => {
+  const { db, act } = fixture(t);
+  const a = await task(db);
+  const { lesson: { id } } = a.submit({ lesson });
+  a.close();
+  const receipt = appendDiscussionInTx(db, { projectId: 'alpha', kind: 'receipt', intentId: a.id, attempt: 1 });
+  const feedback = body => appendDiscussionInTx(db, {
+    projectId: 'alpha', kind: 'message', body, ownerFeedback: true, inReplyToSeq: receipt.seq,
+  });
+  feedback('上次测试失败的问题这次已经修好了');
+  feedback('测试失败的问题已解决');
+  feedback('发错人了吗？');
+  feedback('能讲讲之前的复验失败吗？');
+  const source = events(db)[0];
+  const second = addLesson(db, source, { ...lesson, title: '按接收端核对投递' });
+  for (const key of [id, second.id]) assert.equal((await act('detail', { id: key })).lesson.concern, null);
+  assert.equal(events(db).filter(e => e.kind === 'feedback').length, 4);
+  feedback('这次还是发错人了！');
+  const third = addLesson(db, source, { ...lesson, title: '核对重复的投递' });
+  for (const key of [id, second.id, third.id]) assert.ok((await act('detail', { id: key })).lesson.concern);
+});
+
+test('暂停时保留正式记忆与原编号，停止检索、标题和推荐，复核后可原位恢复', async t => {
+  const { db, act } = fixture(t);
+  const a = await task(db);
+  const b = await task(db, 'other', 'beta');
+  const { lesson: { id } } = a.submit({ lesson });
+  a.close();
+  const detail = async () => (await act('detail', { id })).lesson;
+  const pub = await act('decide', { id, decision: 'publish', updatedAt: (await detail()).updated_at });
+  const viewer = { member: 'other', projects: ['beta'] };
+  const lookup = () => recall(db, { query: '群聊交付', viewer }).items.map(r => r.id);
+  const titles = () => headlines(db, { query: '群聊交付', viewer, titlesOnly: true }).items.map(r => r.id);
+  const queryVector = Float32Array.of(1, 0);
+  db.prepare('UPDATE b_items SET embedding=?, pinned=1 WHERE id=?').run(serialize(queryVector), pub.itemId);
+  const semantic = () => recall(db, { query: 'unrelated', viewer, queryVector }).items.map(r => r.id);
+  const pins = () => headlines(db, { query: 'unrelated', viewer }).items.map(r => r.id);
+  const exact = () => recall(db, { ids: [pub.itemId], enforceScope: true, viewer }).items[0];
+  const state = () => db.prepare('SELECT state,updated_at FROM b_items WHERE id=?').get(pub.itemId);
+  const before = state();
+  assert.deepEqual(lookup(), [pub.itemId]);
+  assert.deepEqual(titles(), [pub.itemId]);
+  assert.deepEqual(semantic(), [pub.itemId]);
+  assert.deepEqual(pins(), [pub.itemId]);
+  const old = (await detail()).updated_at;
+  assert.ok((await act('flag', { id, updatedAt: old, reason: '另一个收件箱也收到了' })).ok);
+  assert.deepEqual(state(), before);
+  assert.deepEqual(lookup(), []);
+  assert.deepEqual(titles(), []);
+  assert.deepEqual(semantic(), []);
+  assert.deepEqual(pins(), []);
+  assert.deepEqual(workerLessons(db, b.session, '群聊'), {});
+  assert.equal(exact().recommendationPaused, true);
+  const preview = boardSnapshot(db).memory.recent.find(i => i.id === pub.itemId);
+  assert.equal(preview.recommendationPaused, true);
+  assert.doesNotMatch(JSON.stringify(preview), /另一个收件箱也收到了/);
+  assert.doesNotMatch(JSON.stringify(exact()), /另一个收件箱也收到了/);
+  assert.equal((await act('decide', { id, decision: 'resume', updatedAt: old })).ok, false);
+  const updatedAt = (await detail()).updated_at;
+  await act('config', { sharing: false });
+  assert.equal((await act('decide', { id, decision: 'resume', updatedAt })).ok, false);
+  assert.deepEqual(lookup(), []);
+  await act('config', { sharing: true });
+  assert.ok((await act('decide', { id, decision: 'resume', updatedAt })).ok);
+  assert.equal((await detail()).item_id, pub.itemId);
+  assert.deepEqual(state(), before);
+  assert.deepEqual(lookup(), [pub.itemId]);
+  assert.deepEqual(titles(), [pub.itemId]);
+  assert.deepEqual(semantic(), [pub.itemId]);
+  assert.deepEqual(pins(), [pub.itemId]);
+  assert.equal(exact().recommendationPaused, undefined);
+  assert.equal(workerLessons(db, b.session, '群聊').lessons[0].id, id);
+  assert.ok((await act('flag', { id, updatedAt: (await detail()).updated_at, reason: '再次发现异常' })).ok);
+  db.prepare("UPDATE b_items SET state='superseded' WHERE id=?").run(pub.itemId);
+  assert.equal((await act('decide', { id, decision: 'resume', updatedAt: (await detail()).updated_at })).ok, false);
+  assert.equal(state().state, 'superseded', '不能恢复已被独立更正的旧记忆');
+});
+
+test('认证用户直接报告投递错误只暂停推荐，明确撤回才退役，异步回顾不能再次发布', async t => {
   const { db, queue, act, model } = fixture(t);
   const a = await task(db);
   const { lesson: { id } } = a.submit({ lesson });
@@ -455,17 +589,16 @@ test('认证用户负面回执会暂停推荐和退役已发布的岗位记忆�
   const detail = await act('detail', { id });
   assert.equal(detail.lesson.stage, 'disputed');
   assert.equal(detail.followups.at(-1).text, '发错人了，另一个会话也收到了');
-  assert.equal(db.prepare('SELECT state FROM b_items WHERE id=?').get(published.itemId).state, 'retired');
-  const original = model.review;
+  assert.equal(db.prepare('SELECT state FROM b_items WHERE id=?').get(published.itemId).state, 'active');
   let resolve;
-  model.review = req => new Promise(done => { resolve = async () => {
-    const data = await original(req);
-    data.lessons[0].title = '再次生成相似的群聊交付建议';
-    done(data);
+  model.review = ({ records }) => new Promise(done => { resolve = () => {
+    const event = records.find(e => e.feedback?.includes('发错人'));
+    done({ lessons: [{ ...lesson, event: event.id, basis: '发错人了', title: '再次生成相似的群聊交付建议' }] });
   }; });
   const running = queue.run(true);
   const updatedAt = (await act('detail', { id })).lesson.updated_at;
   assert.equal((await act('decide', { id, updatedAt, decision: 'withdraw' })).ok, true);
+  assert.equal(db.prepare('SELECT state FROM b_items WHERE id=?').get(published.itemId).state, 'retired');
   await resolve();
   assert.equal((await running).added, 0);
   assert.equal((await act('list')).entries.length, 0);
@@ -517,4 +650,43 @@ test('岗位检索保留早期经验，屏蔽其他项目中已知的人名与�
   assert.deepEqual(result.lessons.map(r => r.id), [id]);
   assert.deepEqual(workerLessons(db, b.session, '群聊').lessons.map(r => r.id), [id]);
   assert.equal((await act('detail', { id })).lesson.applied, 0);
+});
+
+test('岗位词项只在本连接建立和增补，回滚、撤回、跨连接新增与更正不会留下错误命中', async t => {
+  const path = join(createTempDir('mind-terms-'), 'work.db');
+  const { db } = fixture(t, { path });
+  const author = await task(db);
+  author.submit({ lesson });
+  const source = events(db)[0];
+  const scope = { post_id: 'dev', project_id: 'alpha' };
+  const find = (q, method = true) => suggestLessons(db, scope, q, method).map(l => l.title);
+  const add = (conn, title) => addLesson(conn, source, { ...lesson, title, general: false }).id;
+  assert.deepEqual(find('投递记录', false), [], '首包只匹配场景与标题');
+  assert.deepEqual(find('投递记录'), [lesson.title]);
+  assert.equal(db.prepare("SELECT count(*) n FROM main.sqlite_schema WHERE name LIKE 'mind_lesson_%'").get().n, 0);
+  const termCount = () => db.prepare('SELECT count(*) n FROM temp.mind_lesson_terms').get().n;
+  const before = termCount();
+  assert.ok(before > 0);
+  assert.throws(() => withTransaction(db, () => {
+    add(db, '重复发送告警');
+    assert.deepEqual(find('发送告警'), ['重复发送告警']);
+    throw new Error('回滚模拟');
+  }), /回滚模拟/);
+  assert.equal(termCount(), before);
+  const id = add(db, '超时重试');
+  assert.deepEqual(find('发送告警'), []);
+  assert.deepEqual(find('超时重试'), ['超时重试']);
+  assert.ok(termCount() > before);
+  const changes = () => db.prepare('SELECT total_changes() n').get().n;
+  const prior = changes();
+  assert.deepEqual(find('超时重试'), ['超时重试']);
+  assert.equal(changes(), prior, '重复查询不得重建索引');
+  db.prepare("UPDATE b_lessons SET title='超时复核' WHERE id=?").run(id);
+  assert.deepEqual(find('重试'), []);
+  assert.deepEqual(find('复核'), ['超时复核']);
+  const other = fixture(t, { path }).db;
+  add(other, '跨端通知');
+  assert.deepEqual(find('跨端'), ['跨端通知']);
+  other.prepare("UPDATE b_lessons SET visibility='withdrawn' WHERE id=?").run(id);
+  assert.deepEqual(find('复核'), []);
 });

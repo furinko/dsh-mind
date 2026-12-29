@@ -7,7 +7,14 @@ import { workSessionId } from './host/learning.js';
 import { flagSource } from './learning-policy.js';
 
 const blocked = /(?:请勿|不要|不许|不得|禁止|别)(?:记录|保存|归档|提炼|记住|记忆|记下|存档|沉淀|记到|记入|学这)|不留痕|(?:do not|don't) (?:save|record|store|remember|learn)/i;
-const negative = /(?:依然|仍然|还是|又)?(?:发错(?:了|人|群|地方|对象|会话)|投错|收件人(?:错|不对)|重复发送了|泄露了|测试失败|复验失败|验收不通过|没(?:有)?修好|结果不对|不符合要求|不能复现|无法复现|明确反例)/;
+// 只把开头独立、直接的故障陈述作为暂停提醒。历史叙述、问句和其他反馈仍保留给本轮回顾。
+// 此信号既不算独立反例，也不能改写正式记忆。入队与稍后生成候选必须用同一判据。
+const directFault = /^(?:这次|本次|现在)?(?:依然|仍然|还是|又)?(?:发错(?:人|群|地方|对象|会话)?|投错|收件人(?:错|不对)|重复发送|泄露|测试失败|复验失败|验收不通过|没(?:有)?修好|结果不对|不符合要求|不能复现|无法复现|明确反例)了?(?:$|[。！!，,、\n])/u;
+const feedbackWarning = '回执开头疑似报告故障，待核实';
+function reportsFault(body) {
+  const text = String(body ?? '').trim();
+  return directFault.test(text) && !/[?？]/u.test(text);
+}
 const personal = /[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]|(?:^|\W)(?:\+?\d[ ()-]*){9,}(?!\d)|(?:^|\D)(?:\d{1,3}\.){3}\d{1,3}(?:\D|$)|(?:^|[^\w])(?:~|\.\.?)?[\\/][\w.-]+[\\/]|(?:账号|帐号|验证码|访问令牌|身份证|银行卡|手机号|家庭住址|机密|仅限内部|保密|私钥|授权码|access[_ -]?key|client[_ -]?secret|authorization\s*[:=])/i;
 const sensitive = /[\u0000-\u0008\u000b\u000c\u000e-\u001f]|(?:[A-Z]:[\\/]|\\\\|\/(?:home|Users|root|var|private|tmp|mnt)\/)|\b(?:https?:\/\/|www\.)|\b(?:sk-|ghp_|AKIA|eyJ)[a-zA-Z0-9_./+-]{8,}|(?:bearer\s+|password|api[_ -]?key|token|cookie|密钥|口令|密码|凭据|私聊|私信|-----BEGIN )|[\w.+-]+@[\w.-]+\.[a-z]{2,}|[\da-zA-Z_+/=-]{32,}/i;
 
@@ -64,7 +71,7 @@ export function noteReceiptReply(db, { projectId, inReplyToSeq, body, now }, seq
   const source = submission(db, ref.intent_id, ref.attempt);
   if (source?.project_id !== projectId) return;
   enqueue(db, source, ref.attempt, 'feedback', String(seq), seq, now);
-  if (negative.test(body)) flagSource(db, ref.intent_id, ref.attempt, '用户回复回执指出问题，待复核', now);
+  if (reportsFault(body)) flagSource(db, ref.intent_id, ref.attempt, feedbackWarning, now);
 }
 
 // 在提交候选时再次检查整轮结论，避免旧进展和迟到的交付摘要重新放出已被质疑的做法。
@@ -76,7 +83,7 @@ export function sourceConcern(db, event) {
     ON d.project_id=e.project_id AND d.seq=CAST(e.detail AS INTEGER)
     WHERE e.intent_id=? AND e.attempt=? AND e.kind='feedback' AND d.kind='message' AND d.seat_id IS NULL`)
     .all(intent_id, attempt);
-  return replies.some(r => negative.test(r.body)) ? '用户回复回执指出问题，待复核' : null;
+  return replies.some(r => reportsFault(r.body)) ? feedbackWarning : null;
 }
 
 function currentAttempt(db, id) {

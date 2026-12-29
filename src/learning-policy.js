@@ -51,6 +51,14 @@ export function mayShare(db, event, value) {
     .some(v => compact.includes(v.normalize('NFKC').toLowerCase().replace(/\s/g, '')));
 }
 
+// b_lessons.item_id 唯一。候选暂停时从所有推荐路径排除关联正文，按 id 查历史仍可核实。
+// 用 b_items 的别名 i，避免把来源项目的反馈内容传给跨项目调用者。
+export const PAUSED_LESSON_SQL = `(i.kind='lesson' AND EXISTS (
+  SELECT 1 FROM b_lessons l WHERE l.item_id=i.id AND l.concern IS NOT NULL
+))`;
+export const SEARCHABLE_ITEM_SQL = `i.state IN ('active','disputed') AND NOT ${PAUSED_LESSON_SQL}`;
+
+// 仅限本人确认“仅保留在本项目”或“撤回经验”。
 export function stopSharing(db, id, now) {
   // 只退役本功能自己发布的记忆，不沿更正链去修改另一条用户记忆。
   db.prepare(`UPDATE b_items SET state='retired',updated_at=? WHERE id=
@@ -58,7 +66,6 @@ export function stopSharing(db, id, now) {
 }
 
 export function suspendLesson(db, id, reason, now) {
-  stopSharing(db, id, now);
   db.prepare(`UPDATE b_lessons SET concern=?,updated_at=MAX(updated_at+1,?) WHERE id=? AND visibility<>'withdrawn'`)
     .run(reason, now, id);
 }

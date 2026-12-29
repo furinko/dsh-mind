@@ -13,6 +13,7 @@
 import { maturity, readSteps } from './maturity.js';
 import { scopeKey, viewerScopes, selectQueryTerms } from './db.js';
 import { cosine, deserialize } from './embed.js';
+import { PAUSED_LESSON_SQL, SEARCHABLE_ITEM_SQL } from './learning-policy.js';
 
 /**
  * `kinds` 一个名字最多对应多少条×多少阶段的权重项。
@@ -98,6 +99,7 @@ export function recall(db, q) {
         ...(steps.length && { steps }),
         ifWrong: r.if_wrong ?? null,        // v4 前的老条目是 NULL，正常返回
         state: r.state,
+        ...(r.paused && { recommendationPaused: true }),
         stage: m.stage,                 // 对外契约不变：仍是字符串
         ...(stale ? { stale: true, staleReason: '工具复验期已过' } : {}),
         why: explain(r, m.stage, stale, m.because, hitsOf(r, qbis)),
@@ -148,7 +150,7 @@ function coldScopeRows(db, expr, scopes, per) {
   const stmt = db.prepare(`
     SELECT ${FULL_COLUMNS}, i.search_text AS search_text, bm25(b_fts) AS score
     FROM b_fts JOIN b_items i ON i.rowid = b_fts.rowid
-    WHERE b_fts MATCH ? AND i.state IN ('active','disputed') AND i.scope_kind = ? AND i.scope_id = ?
+    WHERE b_fts MATCH ? AND ${SEARCHABLE_ITEM_SQL} AND i.scope_kind = ? AND i.scope_id = ?
     ORDER BY bm25(b_fts) LIMIT ?
   `);
   for (const s of scopes) {
@@ -260,7 +262,7 @@ function normalizeTitle(text) {
  */
 function byIds(db, ids) {
   const ph = ids.map(() => '?').join(',');
-  return db.prepare(`SELECT ${FULL_COLUMNS} FROM b_items WHERE id IN (${ph})`).all(...ids);
+  return db.prepare(`SELECT ${FULL_COLUMNS}, ${PAUSED_LESSON_SQL} AS paused FROM b_items i WHERE i.id IN (${ph})`).all(...ids);
 }
 
 /**
@@ -306,7 +308,7 @@ function byQuery(db, q) {
   let rows = db.prepare(`
     SELECT ${FULL_COLUMNS}, i.search_text AS search_text, bm25(b_fts) AS score
     FROM b_fts JOIN b_items i ON i.rowid = b_fts.rowid
-    WHERE b_fts MATCH ? AND i.state IN ('active','disputed') AND (${cond})
+    WHERE b_fts MATCH ? AND ${SEARCHABLE_ITEM_SQL} AND (${cond})
     ORDER BY bm25(b_fts) LIMIT ?
   `).all(expr, ...scopes.flatMap((s) => [s.kind, s.id]), fetch);
 
@@ -345,8 +347,8 @@ function byQuery(db, q) {
 function fuseVector(db, rows, queryVector, scopes, minScore) {
   const cond = scopes.map(() => '(scope_kind = ? AND scope_id = ?)').join(' OR ');
   const candidates = db.prepare(`
-    SELECT id, embedding FROM b_items
-    WHERE embedding IS NOT NULL AND state IN ('active','disputed') AND (${cond})
+    SELECT id, embedding FROM b_items i
+    WHERE embedding IS NOT NULL AND ${SEARCHABLE_ITEM_SQL} AND (${cond})
   `).all(...scopes.flatMap((s) => [s.kind, s.id]));
 
   const scored = [];
@@ -424,7 +426,7 @@ function explain(r, stage, stale, because, hits = []) {
   const whyNot = because === 'refuted' ? '（证据被推翻）'
     : because === 'stale_evidence' ? '（证据已失效）'
       : '';
-  const staleTag = stale ? ' · 待复验' : '';
+  const staleTag = r.paused ? ' · 已暂停推荐，仅供追溯' : stale ? ' · 待复验' : '';
   // 命中词只说"为什么是这条"——比 bm25 数值有用（那个是负数且不直观）。
   // 没有词面命中就不附，别留一段空尾巴。
   const hitTag = hits.length ? ` · 命中${hits.map((b) => `「${b}」`).join('')}` : '';

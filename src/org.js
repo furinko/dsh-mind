@@ -17,6 +17,7 @@ import { intentReadScope } from './intent-scope.js';
 import { promptLines } from './headlines.js';
 import { CHANNEL_LEAD } from './room-store.js';
 import { turnHeadlines } from './turn-context.js';
+import { SEARCHABLE_ITEM_SQL } from './learning-policy.js';
 import { allSeatSkillOverrides, applySeatSkillOverrides, effectiveSeatSkills } from './skill-mounts.js';
 import { hasSkillResolver, resolveSkills, skillView } from './host/skill-view.js';
 import { callerIsRoot } from './host/caller.js';
@@ -761,8 +762,8 @@ function currentContextBlock(db, { projectHint, visible, scope, shownIds }) {
   }
   if (visible) {
     const pinned = db.prepare(`
-      SELECT id, title, scope_kind, scope_id FROM b_items
-      WHERE pinned = 1 AND state IN ('active','disputed') ORDER BY updated_at DESC
+      SELECT id, title, scope_kind, scope_id FROM b_items i
+      WHERE pinned = 1 AND ${SEARCHABLE_ITEM_SQL} ORDER BY updated_at DESC
     `).all().filter((row) => visible.has(scopeKey(row.scope_kind, row.scope_id)));
     for (const item of pinned.slice(0, 3)) lines.push(`钉住：[${item.id}] ${item.title}`);
   }

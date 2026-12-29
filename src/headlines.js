@@ -9,6 +9,7 @@
  * @module mind/headlines
  */
 import { scopeKey, viewerScopes, queryTokens, selectQueryTokens, ftsTerm, analyzeText } from './db.js';
+import { SEARCHABLE_ITEM_SQL } from './learning-policy.js';
 
 /** 图扩展最多占几个名额。高 degree 节点不限槽会把词面命中全挤掉。 */
 const GRAPH_SLOTS = 5;
@@ -125,7 +126,7 @@ function lexicalHits(db, query, scopes, limit, passage = false) {
     const rows = db.prepare(`
       SELECT i.id, i.title, i.kind, i.scope_kind, i.scope_id, i.updated_at, i.search_text, bm25(b_fts) AS score
       FROM b_fts JOIN b_items i ON i.rowid = b_fts.rowid
-      WHERE b_fts MATCH ? AND i.state IN ('active','disputed') AND (${cond.sql})
+      WHERE b_fts MATCH ? AND ${SEARCHABLE_ITEM_SQL} AND (${cond.sql})
       ORDER BY bm25(b_fts) LIMIT ?
     `).all(expr, ...cond.params, Math.max(limit * 4, 24));
     // 长段的等距抽词会切碎专名。沿用 BM25 顺序，要求标题三词命中，或标题两词且全文五词。
@@ -156,12 +157,12 @@ function lexicalHits(db, query, scopes, limit, passage = false) {
     // 只在可见范围内计算 IDF，保留首条得分 40% 以上的候选。平局沿用 bm25 顺序。
     const total = Number(db.prepare(`
       SELECT COUNT(*) AS n FROM b_items i
-      WHERE i.state IN ('active','disputed') AND (${cond.sql})
+      WHERE ${SEARCHABLE_ITEM_SQL} AND (${cond.sql})
     `).get(...cond.params).n);
     const N = Math.max(1, total);
     const dfStmt = db.prepare(`
       SELECT COUNT(*) AS n FROM b_fts JOIN b_items i ON i.rowid = b_fts.rowid
-      WHERE b_fts MATCH ? AND i.state IN ('active','disputed') AND (${cond.sql})
+      WHERE b_fts MATCH ? AND ${SEARCHABLE_ITEM_SQL} AND (${cond.sql})
     `);
     const weights = bis.map((term) => {
       const df = Number(dfStmt.get(term, ...cond.params).n);
@@ -186,8 +187,8 @@ function lexicalHits(db, query, scopes, limit, passage = false) {
 function pinnedHits(db, scopes) {
   const cond = scopePairs(scopes);
   return db.prepare(`
-    SELECT id, title, kind, scope_kind, scope_id, updated_at FROM b_items
-    WHERE pinned = 1 AND state IN ('active','disputed') AND (${cond.sql})
+    SELECT id, title, kind, scope_kind, scope_id, updated_at FROM b_items i
+    WHERE pinned = 1 AND ${SEARCHABLE_ITEM_SQL} AND (${cond.sql})
     ORDER BY updated_at DESC LIMIT 5
   `).all(...cond.params);
 }
@@ -208,7 +209,7 @@ function graphHits(db, seeds, scopes, limit) {
     return db.prepare(`
       SELECT i.id, i.title, i.kind, i.scope_kind, i.scope_id, i.updated_at
       FROM b_edges e JOIN b_items i ON i.id = e.to_id
-      WHERE e.from_id IN (${iph}) AND i.state IN ('active','disputed') AND (${cond.sql})
+      WHERE e.from_id IN (${iph}) AND ${SEARCHABLE_ITEM_SQL} AND (${cond.sql})
       ORDER BY e.weight DESC LIMIT ?
     `).all(...ids, ...cond.params, limit);
   } catch {

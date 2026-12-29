@@ -20,6 +20,12 @@
  */
 export const SKILL_SOURCE = 'runtime';
 
+/** 记忆模式与协作模式都可能处理个人对话。org 可被其他成员读取。 */
+export const MEMORY_BOUNDARIES = [
+  '讨论中的提议、追问和倾向不算决定。本次要求只在本次生效，明确约定长期适用才记为长期规则。',
+  '私聊原文、个人细节和历史授权不写入共享范围。org 对其他成员可见。范围不明先不写。',
+].join('\n');
+
 /** 常驻提示和按需技能共用，单条与批量都按同一份字段说明填写。 */
 export const REMEMBER_FIELDS = [
   '- `kind` 用 fact / preference / decision / lesson / method / tool。',
@@ -28,7 +34,7 @@ export const REMEMBER_FIELDS = [
   '- `evidence` 逐字摘录 ≤50 字，长定位放 `sourceRef`。',
   '- `ifWrong` 写明判断有误时会改变的具体行为。',
   '- `supports` 传关联任务 ID 数组，无关联也要传 []。',
-  '- `scope` 按适用面选 org、project:<项目>、post:<岗位> 或 seat:<项目>/<席位>。通用偏好由 Lead 写 org，preference 只有确属某项目时才写 project。lesson 必须显式指定范围。',
+  '- `scope` 选获准的最小范围 org、project:<项目>、post:<岗位> 或 seat:<项目>/<席位>。仅明确可共享的通用偏好由 Lead 写 org，项目偏好 preference 写 project。lesson 必须显式指定范围。',
   '- 记忆和文档的写权限相同。根 Lead 可写全部，默认 org。子会话须有活跃绑定，默认写自己席位，也可写本岗位，项目范围限该项目负责人。工作目录不授予权限。',
 ].join('\n');
 
@@ -44,7 +50,9 @@ export const SKILLS = {
 **记的是"下次能用上的判断"，不是"这次做了什么"。**
 
 ## 什么时候该记（逐条判断，不要对整个任务下结论）
-- 用户明确表态、纠正你，或定下一个偏好
+${MEMORY_BOUNDARIES}
+
+- 用户明确拍板、纠正或定偏好，记录实际适用对象和期限
 - 你做了一个判断，并且**自己验证过**（跑过、读过码、查过文件）
 - 你发现某处说法与现状不一致（文档过期、路径不存在、接口变了）
 - 你踩到一个可复用的坑
@@ -53,7 +61,7 @@ export const SKILLS = {
 - 过程流水账（"我先看了 A 又看了 B"）
 - 你自己的猜测，没有验证
 - 一次性的、下次不会再遇到的东西
-- 已经有一条几乎一样的记忆 —— 先 \`recall\` 查，别堆重复
+- 先用已有上下文或 \`recall\` 查重。已有相同结论就复用，补充证据保留适用条件，反例须注明反驳哪项判断
 
 ## 写入字段
 ${REMEMBER_FIELDS}
@@ -144,7 +152,7 @@ remember { kind: "lesson", title: "…", derivedFrom: [{ id: "i_a", polarity: "s
 
   'mind-org': {
     description: '席位和项目的权限、就绪核验、交接与返工',
-    whenToUse: '需要建项目或岗位、诊断席位、移交或裁决工单时。已收到绑定与交卷指令的执行者按需查阅。',
+    whenToUse: '建项目或岗位、核实席位、移交或裁决工单、贡献岗位经验、登记采用与独立复验时按需查阅。',
     content: `
 # 项目、席位和工作单
 
@@ -156,8 +164,14 @@ remember { kind: "lesson", title: "…", derivedFrom: [{ id: "i_a", polarity: "s
 - 席位是岗位在项目中的职责。用 \`org open { seat_id, post_id, project_id }\` 开设。\`org list\` 和 \`org project_list\` 可带 \`project_id\` 只查本项目。活完且无未结单才可 \`org archive\`，归档保留历史。
 - 负责人未就绪，先在工作根会话修复岗位、技能、预设和权限，\`org reindex\` 后复验再原参重试。待复验不能当 ready。不能借其他席位或讨论绕过。已有任务仍能绑定、交卷、验收。
 
+## 工作中积累的知识
+- 先看已有经验与技能的适用条件、版本和反例。经验帮助判断，方法说明怎么做，技能供人按名查阅，工具才执行操作。复用次数不能决定作业规则。
+- 能补充已有方法时说明修订点。确需新技能才提出用途、前提、步骤、验收和例外。未经授权不改岗位卡、不发布技能、不扩大权限。
+- 本次例外留在工单。项目共同决定交负责人核实，组织约定交 Lead 核实。通用方法须先去除来源项目和个人信息，无法脱敏就不分享。
+
 ## 派发与交卷
 - 长任务出现可复用的取舍、失败或修复时，用 \`intent checkpoint\` 带 id 和 note 简述现象、做法与检验。交卷可附 lesson，去掉项目细节和私人信息。已进工单的经验无需再抄一份到 remember。
+- 自己已回顾本次交付，只有已知方法或无可复用内容时可填 no_new_lesson=true。未回顾时省略，由后台按设置补查。新反馈仍会独立处理。
 - 派单或 recall 返回的岗位经验仅供核实。实际采用时随 submit 附 lesson_uses，每条给出经验 id、实际做法 application 及本轮 artifacts 中对应的 ref。只看过的不要填。
 - 只有根 Lead 能建卡、开和归档席位、开立或重开项目、直接开单、派发、重开、标阻塞和关联 Team。\`intent open { project_id, title, criteria }\` 建单，\`intent delegate { id, seat_id }\` 派发。Team 只登记引用。
 - 多席位总单用 intent commission。只有绑定本次总单的负责人能在名单内 schedule 调度和 rework 退回。分工单只接受本次已绑定成员交卷。验收人 submit 给 verdict 和实测引用。总单由负责人确认最新复验后提交，Lead 终审。
