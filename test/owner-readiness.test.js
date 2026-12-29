@@ -114,6 +114,34 @@ test('群单召回可见补充，以它的编号提交和核验，拆开后证�
   assert.equal(independent.uses[0].evidence, payload.evidence);
 });
 
+test('派单只预览补充，按编号主动查看正文时重新核对可见性和绑定', async t => {
+  const x = await channel(t);
+  const original = seedMethod(x);
+  const event = x.db.prepare("SELECT * FROM b_learning_events WHERE dedup_key='seed'").get();
+  const add = n => addLesson(x.db, event, { title: '保存按钮离线重发' + n, situation: '断网恢复时',
+    method: '原请求编号匹配' + n, validation: '断网重发后对照记录总数', limits: '仅同一窗口',
+    related_id: original, relation: 'extension' }).linkedId;
+  const extra = add(1);
+  const p = await x.propose();
+  const res = await x.board('confirm', { seq: p.seq, proposal_id: p.proposalId, work_directory: x.dir });
+  assert.ok(res.ok, res.reason);
+  const prompt = x.subagentCalls.starts.at(-1).prompt[0].text;
+  assert.ok(prompt.includes(extra) && prompt.includes('保存按钮离线重发1') && prompt.includes('仅同一窗口'));
+  assert.doesNotMatch(prompt, /原请求编号匹配|断网重发后对照记录总数|断网恢复时/);
+  const row = x.db.prepare('SELECT * FROM b_intents WHERE id=?').get(res.id);
+  const worker = { agent: { session: { id: row.child_session_id, header: { origin: 'subagent' } } } };
+  const read = () => x.tools.recall.execute({ query: extra }, worker);
+  assert.equal((await read()).lessons, undefined);
+  assert.ok((await x.org({ action: 'bind', id: res.id, token: row.submit_token, seat_id: 'peer' }, worker)).ok);
+  add(2); add(3); add(4);
+  const result = await read();
+  assert.deepEqual(result.items, []);
+  const match = result.lessons[0].extensions[0];
+  assert.deepEqual([match.id, match.method, match.validation], [extra, '原请求编号匹配1', '断网重发后对照记录总数']);
+  x.db.prepare("UPDATE b_lessons SET concern='反例' WHERE id=?").run(original);
+  assert.equal((await read()).lessons, undefined);
+});
+
 test('群聊仅主动查阅不预送候选，执行成员仍可查到。归档及旧版回执显示提议时的执行人', async t => {
   const x = await channel(t);
   assert.ok((await x.board('member', { seat_id: 'peer', display_name_override: '阿蓝' })).ok);

@@ -29,7 +29,7 @@ import { sessionBlock, renderPending, skillEpoch, markAllSkillRefsStale, noteSki
 import { boardSkillView, catalogSkillResults, forgetSkillScope, hasSkillSnapshot, requiresSkillScope, skillView } from './host/skill-view.js';
 import { createCommissions } from './commissions.js';
 import { createWorkObserver, checkpoint, workErrorParts } from './work-events.js';
-import { workerLessons } from './lessons.js';
+import { isLessonQuery, workerLessons } from './lessons.js';
 import { createLearningQueue } from './learning-queue.js';
 import { createLearningModel } from './host/learning.js';
 import { bindDelivery, bindOrder } from './commission-scope.js';
@@ -141,10 +141,9 @@ const MEMORY_HINT = [
 // 成员主动判断何时检索。装配提示不触发查询、模型调用或工单。
 const WORK_PRACTICES = [
   '## 共同工作规范',
-  '仅在获准执行时适用。开工先核对目标、权限和验收条件。按缺口主动用 recall 查项目决定、岗位经验，核对适用规则。已有材料足够就不重复查。',
-  '范围变化、遇到新风险或异常时，按症状和关键机制再查经验，核实适用条件与反例。新增知识先查重，拟建技能先查宿主目录，优先复用或提出修订建议。',
-  '有新证据就及时整理，区分本次例外与通用做法。保留反例，指出它影响的判断。项目决定交负责人核实，组织约定交 Lead 核实。',
-  '交付区分实测、未验证和阻塞。召回不算采用，验收不等于独立复验。没有新认识就不写，不逐步汇报。工单经验的记录与复验按需查 mind-org。',
+  '获准开工先核对目标、权限和验收条件，按缺口用 recall 查项目决定与岗位规则。新风险或异常按症状再查，材料足够就停。',
+  '知识先查重，技能先查目录再提修订。及时整理证据与反例，没有新认识就不写。项目决定交负责人，组织约定交 Lead 核实。',
+  '交付说清实测、未验证和阻塞。召回不算采用，验收不等于独立复验。按需查 mind-org。',
   '',
 ].join('\n');
 const REPORT_HINT_LINE = '仅在获准执行的任务中，立项、定稿、交卷、验收、阻塞和结项用 report op=node 生成事实，交付 markdown。待拍板事项用 op=pending。只报进展、产物和下一棒。';
@@ -496,7 +495,7 @@ function memoryTools(db, env, collaboration) {
       name: 'recall',
       description:
         '只读查询跨会话记录。先前事实或偏好无法从当前材料确定时，用 ids 核对正文或用 query 搜特征词。可用 projects 限定项目。need=false 跳过。'
-        + (collaboration ? '绑定工单后可按新发现的问题用 query 主动查同岗位经验 lessons。mode=continue 取项目目标、交接和未结任务。' : ''),
+        + (collaboration ? '绑定工单后可用 query 按症状或完整 exp- 编号查同岗位经验 lessons 和补充正文。mode=continue 取项目目标、交接和未结任务。' : ''),
       parameters: {
         type: 'object',
         properties: {
@@ -520,7 +519,7 @@ function memoryTools(db, env, collaboration) {
           items: { type: 'array' },
           ...(collaboration && {
             tasks: { type: 'array' }, memory: { type: 'array' },
-            lessons: { type: 'array', description: '已绑定工单的同岗位经验，按场景核实后再采用。只有这里的 exp- 编号可用于 lesson_uses。' },
+            lessons: { type: 'array', description: '已绑定工单的同岗位经验，按场景核实后再采用。采用补充用 extensions 中对应的 exp- 编号。' },
             lessonWarning: { type: 'string', description: '岗位经验检索不可用，其他记忆查询结果仍可用' },
             project: { oneOf: [{ type: 'object' }, { type: 'null' }] }, projectId: { type: 'string' },
           }),
@@ -553,6 +552,11 @@ function memoryTools(db, env, collaboration) {
           return { ...context, mode: 'continue', ...(args.reason ? { reason: args.reason } : {}) };
         }
 
+        const searchLessons = collaboration && !args.cross_seat && !args.ids && args.query && !viewer.lead && viewer.member;
+        // 已知编号按绑定与可见性直查，不把内部编号发给向量服务。
+        if (searchLessons && isLessonQuery(args.query)) {
+          return { ok: true, mode: 'search', items: [], ...workerLessons(db, callerSessionId(args2), args.query) };
+        }
         // **权重的另一维在 `kinds` 的名字里**：每一项必须带 `kind`，否则 `weightTable` 整批作废。
         const kinds = KINDS.flatMap((kind) => Object.entries(MATURITY_WEIGHT)
           .map(([stage, weight]) => ({ kind, stage, weight })));
@@ -585,8 +589,7 @@ function memoryTools(db, env, collaboration) {
         }
         return {
           ok: true, mode: 'search', ...result,
-          ...(collaboration && !args.cross_seat && !args.ids && args.query && !viewer.lead && viewer.member
-            ? workerLessons(db, callerSessionId(args2), args.query) : {}),
+          ...(searchLessons ? workerLessons(db, callerSessionId(args2), args.query) : {}),
           ...(args.cross_seat ? {
             items: shapeCrossSeat(result.items),
             note: '跨席位查询只回标题，正文仍按当前视角核验权限',
@@ -1164,7 +1167,7 @@ function collaborationTools(db, indexPath, env, host, commissions) {
             type: 'string', maxLength: 160, description: '无新增时简述本次为何不可迁移或已有做法如何覆盖，8 至 160 字。不要写私密信息。省略不阻塞交付。',
           },
           lesson_uses: {
-            type: 'array', description: 'submit 最多 5 条。仅填 lessons 中实际采用的 exp- 编号、做法 application 和本轮 artifacts 中相同的 ref。不要填普通记忆 i_ 编号。lessonUsesSkipped 表示整批未登记，交付成功后无需重交。',
+            type: 'array', description: 'submit 最多 5 条。仅填 lessons 中实际采用的 exp- 编号（补充用 extensions 自己的编号）、做法 application 和本轮 artifacts 中相同的 ref。不要填普通记忆 i_ 编号。lessonUsesSkipped 表示整批未登记，交付成功后无需重交。',
             items: { type: 'object', properties: {
               id: { type: 'string' }, application: { type: 'string' }, ref: { type: 'string' },
             } },

@@ -100,13 +100,14 @@ export function contribute(db, input, id, attempt, now) {
 export function lessonStage(db, row) {
   const stats = db.prepare(`WITH uses AS (
     SELECT u.seat_id,u.intent_id, a.verdict='done' AND u.finding='confirmed' AS verified,
-      u.seat_id<>? AND u.intent_id<>? AS other
+      u.seat_id<>l.seat_id AND u.intent_id<>e.intent_id AS other
     FROM b_lesson_uses u JOIN b_attempts a ON a.intent_id=u.intent_id AND a.attempt=u.attempt
+    JOIN b_lessons l ON l.id=u.lesson_id JOIN b_learning_events e ON e.id=l.source_event
     WHERE u.lesson_id=?)
     SELECT COUNT(*) AS applied,COUNT(*) FILTER (WHERE verified) AS verified,
       COUNT(DISTINCT seat_id) FILTER (WHERE verified AND other) AS reuseSeats,
       COUNT(DISTINCT intent_id) FILTER (WHERE verified AND other) AS reuseTasks FROM uses`)
-    .get(row.seat_id, row.source_intent, row.id);
+    .get(row.id);
   const { reuseSeats: seats, reuseTasks: tasks } = stats;
   const stage = row.concern ? 'disputed'
     : seats >= 2 && tasks >= 2 ? 'mature' : seats ? 'reused' : stats.verified ? 'verified' : 'candidate';
@@ -115,8 +116,38 @@ export function lessonStage(db, row) {
 
 const visible = `l.post_id=? AND (l.project_id=? OR l.visibility='post') AND ${activeCandidate('l')}`;
 
+// 只识别完整的岗位经验编号，普通关键词继续走原检索。
+export const isLessonQuery = query => typeof query === 'string' && /^exp-[0-9a-f]{8}-[0-9a-f]{3}$/.test(query.trim());
+
+// 查正文和登记采用必须经过同一条可见性检查。只允许主卡或有独立做法的补充。
+function visibleMethod(db, task, id) {
+  if (typeof id !== 'string') return null;
+  return db.prepare(`SELECT p.*,l.id AS matched FROM b_lessons l
+    LEFT JOIN b_lesson_links x ON x.child_id=l.id
+    JOIN b_lessons p ON p.id=COALESCE(x.parent_id,l.id)
+    WHERE l.id=? AND ${visible} AND (x.child_id IS NULL OR x.relation='extension')
+      AND p.project_id=l.project_id AND p.post_id=l.post_id
+      AND (p.project_id=? OR p.visibility='post') AND ${activeCandidate('p')} AND ${isRoot('p')}`)
+    .get(id, task.post_id, task.project_id, task.project_id);
+}
+
+function presentLesson(db, task, row) {
+  const extensions = visibleExtensions(db, row.id, task.project_id, row.matched);
+  for (const extra of extensions) extra.stage = lessonStage(db, extra).stage;
+  return {
+    id: row.id, title: row.title, situation: row.situation, method: row.method,
+    validation: row.validation, limits: row.limits, stage: lessonStage(db, row).stage,
+    ...(row.project_id === task.project_id ? { canExtend: true } : {}),
+    ...(extensions.length ? { extensions } : {}),
+  };
+}
+
 export function suggestLessons(db, task, query, includeMethod = false, localOnly = false) {
   if (!task?.post_id || !task.project_id || !query) return [];
+  if (includeMethod && !localOnly && isLessonQuery(query)) {
+    const found = visibleMethod(db, task, query.trim());
+    return found ? [presentLesson(db, task, found)] : [];
+  }
   const terms = analyzeText(String(query).slice(0, 400), { query: true });
   if (!terms.length) return [];
   prepareLessonIndex(db, task.post_id);
@@ -135,21 +166,14 @@ export function suggestLessons(db, task, query, includeMethod = false, localOnly
     SELECT lesson AS root,NULL AS matched,score FROM hits
       WHERE score>0 AND lesson NOT IN (SELECT child_id FROM b_lesson_links)
     UNION ALL SELECT parent_id,matched,score FROM linked WHERE pos=1
-  ) SELECT l.*,e.intent_id AS source_intent,r.matched FROM ranked r
-    CROSS JOIN b_lessons l ON l.id=r.root JOIN b_learning_events e ON e.id=l.source_event
+  ) SELECT l.*,r.matched FROM ranked r
+    CROSS JOIN b_lessons l ON l.id=r.root
     WHERE ${localOnly ? "l.post_id=? AND l.project_id=? AND " + activeCandidate('l') : visible}
     ORDER BY r.score DESC,l.updated_at DESC,l.id,r.matched LIMIT 6`)
     .all(includeMethod ? 3 : 2, task.post_id, JSON.stringify(terms), task.post_id, task.project_id, task.post_id, task.project_id);
   // 一组最多两行（主卡、最高分的归并项），取前六即可确定前三组。不能靠堆积同义材料抬高分数。
-  return rows.filter((r, i) => rows.findIndex(x => x.id === r.id) === i).slice(0, 3).map(row => {
-    const extensions = visibleExtensions(db, row.id, task.project_id, row.matched);
-    return {
-      id: row.id, title: row.title, situation: row.situation, method: row.method,
-      validation: row.validation, limits: row.limits, stage: lessonStage(db, row).stage,
-      ...(row.project_id === task.project_id ? { canExtend: true } : {}),
-      ...(extensions.length ? { extensions } : {}),
-    };
-  });
+  return rows.filter((r, i) => rows.findIndex(x => x.id === r.id) === i).slice(0, 3)
+    .map(row => presentLesson(db, task, row));
 }
 
 // 先看同轮真正采用和已投稿的做法，剩余名额才按内容找。只向本项目的整理流程开放。
@@ -212,19 +236,12 @@ function insertApplications(db, input, id, attempt, artifacts, now) {
   for (const use of uses) {
     requireThat(typeof use?.id !== 'string' || !use.id.startsWith('i_'),
       '普通记忆不能登记为岗位经验。仅可用随单或 recall 返回的 lessons 中的 exp- 编号。');
-    // 使用时重查两层范围和暂停状态，不能沿旧召回结果绕过撤回，也不允许给同义来源单独记分。
-    const lesson = typeof use?.id === 'string' && db.prepare(`SELECT l.id FROM b_lessons l
-      LEFT JOIN b_lesson_links x ON x.child_id=l.id LEFT JOIN b_lessons p ON p.id=x.parent_id
-      WHERE l.id=? AND ${visible} AND (x.child_id IS NULL OR
-        (x.relation='extension' AND p.project_id=l.project_id AND p.post_id=l.post_id
-          AND (p.project_id=? OR p.visibility='post') AND ${activeCandidate('p')} AND ${isRoot('p')}))`)
-      .get(use.id, task.post_id, task.project_id, task.project_id);
-    requireThat(lesson, '经验不可用，请核对岗位、项目或撤回状态');
+    requireThat(visibleMethod(db, task, use?.id), '经验不可用，请核对岗位、项目或撤回状态');
     const application = safeExcerpt(use.application, 400);
     requireThat(application && refs.has(use.ref), '需说明实际做法并引用本轮登记的交付物');
     db.prepare(`INSERT INTO b_lesson_uses
       (intent_id,attempt,lesson_id,project_id,seat_id,application,artifact,applied_at)
-      VALUES(?,?,?,?,?,?,?,?)`).run(id, attempt, lesson.id, task.project_id, task.seat_id, application, use.ref, now);
+      VALUES(?,?,?,?,?,?,?,?)`).run(id, attempt, use.id, task.project_id, task.seat_id, application, use.ref, now);
   }
 }
 

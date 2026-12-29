@@ -180,12 +180,14 @@ test('【生产入口】Lead、负责人、执行和复验成员共享一份简�
   assert.match(base, /没有新.*不写/);
   assert.doesNotMatch(base, /skill_mine|work_plan|report op=/);
   const common = base.split('## 共同工作规范\n')[1].split('\n\n')[0];
-  assert.ok(common.length < 430, '常驻段只写工作习惯，操作细节留给按需技能和工单');
+  assert.ok(common.length < 180, '常驻段只写工作习惯，操作细节留给按需技能和工单');
   for (const id of ['lead', 'owner', 'writer', 'qa']) {
     assert.equal(countOf(get(id), common), 1, id);
     assert.match(get(id), /未验证/);
   }
   assert.match(h.skills['mind-org'].content, /lesson_uses.*application.*ref/);
+  assert.match(h.skills['mind-org'].content, /extensions.*编号/);
+  assert.match(h.skills['mind-org'].content, /lessonUsesSkipped.*无需重交/);
   assert.match(h.skills['mind-org'].content, /lesson_checks.*counterexample/);
   assert.match(h.skills['mind-memory'].content, /讨论.*决定/);
 });
@@ -225,6 +227,10 @@ test('【生产入口】派单没命中时成员可主动查经验，采用须�
   assert.equal(h.registered.get('intent').parameters.properties.no_new_reason.maxLength, 160);
   assert.match(prompt, /复现.*修复.*回归/);
   assert.match(prompt, /症状.*recall|recall.*症状/);
+  const hints = prompt.split('\n').filter(line => /lesson|recall|checkpoint|已有经验/.test(line));
+  assert.ok(hints.length <= 2 && hints.join('').length <= 230, '首包保留主动查阅、交付与回顾提示，归并细则只写在技能');
+  assert.match(prompt, /mind-org/);
+  assert.doesNotMatch(prompt, /related_id|relation=|no_new_reason/);
   const submit = lesson_uses => h.act('second', { action: 'submit', id: second, ...evidence, lesson_uses, no_new_lesson: true });
   assert.match(prompt, /lessons.*exp-.*i_/);
   assert.match(h.registered.get('intent').parameters.properties.lesson_uses.description, /lessons.*exp-/);
