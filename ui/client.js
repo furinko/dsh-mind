@@ -296,9 +296,22 @@ window.__ModuleLoader__.load({
 [data-mind-board="root"] [data-mind-ui="form-status"] { font-size: 11.5px; color: ${T.text3}; line-height: 1.5; flex: 1 1 100%; }
 [data-mind-board="root"] [data-mind-ui="form-status"][data-mind-ready="true"] { color: ${T.text2}; }
 
-[data-mind-board="root"] summary { cursor: pointer; }
+[data-mind-board="root"] summary { cursor: pointer; list-style: none; }
+[data-mind-board="root"] summary::-webkit-details-marker { display: none; }
+[data-mind-board="root"] summary::marker { content: ''; }
 [data-mind-board="root"] summary:hover { color: ${T.brand}; }
 [data-mind-board="root"] summary:focus-visible { outline: 2px solid ${T.brand}; outline-offset: 2px; border-radius: 4px; }
+[data-mind-board="root"] details[data-mind-ui="disclosure"] > summary { display: flex; align-items: center; gap: 6px; min-width: 0; color: ${T.text2}; }
+[data-mind-board="root"] details[data-mind-ui="disclosure"] > summary:hover,
+[data-mind-board="root"] details[data-mind-ui="disclosure"] > summary:focus-visible { color: ${T.brand}; }
+[data-mind-board="root"] [data-mind-ui="disclosure-chevron"] { display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto; color: ${T.text3}; transition: transform 120ms ease, color 120ms ease; }
+[data-mind-board="root"] details[data-mind-ui="disclosure"][open] > summary [data-mind-ui="disclosure-chevron"],
+[data-mind-board="root"] [data-mind-disclosure-toggle][aria-expanded="true"] [data-mind-ui="disclosure-chevron"] { transform: rotate(90deg); color: ${T.brand}; }
+[data-mind-board="root"] details[data-mind-ui="disclosure"] > summary:hover [data-mind-ui="disclosure-chevron"],
+[data-mind-board="root"] details[data-mind-ui="disclosure"] > summary:focus-visible [data-mind-ui="disclosure-chevron"],
+[data-mind-board="root"] [data-mind-disclosure-toggle]:hover [data-mind-ui="disclosure-chevron"],
+[data-mind-board="root"] [data-mind-disclosure-toggle]:focus-visible [data-mind-ui="disclosure-chevron"] { color: ${T.brand}; }
+[data-mind-board="root"] [data-mind-ui="disclosure-body"] { margin-top: 8px; min-width: 0; }
 
 [data-mind-board="root"] :focus-visible { outline: 2px solid ${T.brand}; outline-offset: 2px; }
 [data-mind-board="root"] [data-mind-ui="search-input"]:focus-visible { outline: none; }
@@ -420,6 +433,49 @@ window.__ModuleLoader__.load({
       }, h(PanelHead, { title, subtitle, icon, actions }), children);
     }
 
+    /**
+     * 统一的可折叠分区：收起控件固定在分区头右侧（在刷新/新建等分区操作之后），
+     * 文案统一为「收起/展开」+ 图标方向；收起时分区专属操作随正文隐藏，仅保留标题、副标题、
+     * 状态摘要与展开按钮；正文完全不渲染（只留 aria-controls 的隐藏空壳），展开后分区自身状态仍在。
+     */
+    function CollapsibleSection({ id, name, title, subtitle, icon, actions, status, collapsed, onToggle, children, bodyProps, toggleProps, ...rest }) {
+      const bodyId = `mind-settings-${id}-body`;
+      const toggle = h(Button, {
+        variant: 'secondary', size: 'sm',
+        'data-mind-collapse-toggle': id, 'data-mind-disclosure-toggle': true,
+        'aria-expanded': collapsed ? 'false' : 'true', 'aria-controls': bodyId,
+        'aria-label': `${collapsed ? '展开' : '收起'}${name || title}`,
+        onClick: onToggle, ...(toggleProps || {}),
+      },
+      h('span', { 'data-mind-ui': 'disclosure-chevron', 'aria-hidden': true }, h(Icon, { name: 'chevronRight', size: 12 })),
+      collapsed ? '展开' : '收起');
+      const headActions = h('span', {
+        'data-mind-section-actions': true,
+        style: { display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', minWidth: 0 },
+      }, !collapsed && actions ? actions : null, status || null, toggle);
+      const { style: bodyStyle, ...bodyRest } = bodyProps || {};
+      return h(Panel, { ...rest, 'data-mind-section': id, icon, title, subtitle, actions: headActions },
+        collapsed
+          // aria-controls 的落点始终存在；收起时只留空壳并隐藏，正文与其控件完全不渲染。
+          ? h('div', { id: bodyId, hidden: true, 'data-mind-collapse-placeholder': id, style: { display: 'none' } })
+          : h('div', {
+            ...bodyRest, id: bodyId, 'data-mind-collapse-body': id,
+            style: { minWidth: 0, ...(bodyStyle || {}) },
+          }, children));
+    }
+
+    /** 统一的二级披露：原生 details 保持键盘展开，箭头与一级分区同向（右→展开为下）。 */
+    function Disclosure({ title, children, style, bodyStyle, ...rest }) {
+      return h('details', {
+        'data-mind-ui': 'disclosure',
+        style: { fontSize: 12, color: T.text2, lineHeight: 1.65, ...style }, ...rest,
+      },
+      h('summary', { 'data-mind-ui': 'disclosure-summary' },
+        h('span', { 'data-mind-ui': 'disclosure-chevron', 'aria-hidden': true }, h(Icon, { name: 'chevronRight', size: 12 })),
+        h('span', { style: { minWidth: 0, overflowWrap: 'anywhere' } }, title)),
+      h('div', { 'data-mind-ui': 'disclosure-body', style: { minWidth: 0, ...(bodyStyle || {}) } }, children));
+    }
+
     function Card({ children, style, ...rest }) {
       return h('div', {
         'data-mind-ui': 'card', ...rest,
@@ -448,7 +504,7 @@ window.__ModuleLoader__.load({
       }, children);
     }
 
-    for (const plain of [Icon, Badge, Button, Banner, PanelHead, Panel, Card, Empty, FilterChip]) {
+    for (const plain of [Icon, Badge, Button, Banner, PanelHead, Panel, CollapsibleSection, Disclosure, Card, Empty, FilterChip]) {
       plain.__plain = true;
     }
 
@@ -954,6 +1010,7 @@ window.__ModuleLoader__.load({
               h(Badge, { tone: kindTone(r.kind), 'data-mind-kind': r.kind }, r.kind),
               h('button', {
                 type: 'button', 'data-mind-memory-row': r.id, 'data-mind-ui': 'row-title', 'aria-expanded': open ? 'true' : 'false',
+                'aria-controls': 'mind-memory-detail-' + r.id,
                 onClick: () => setOpenId(open ? null : r.id),
                 style: { textAlign: 'left', fontSize: 13, fontWeight: 550, lineHeight: 1.5 },
               },
@@ -971,7 +1028,7 @@ window.__ModuleLoader__.load({
               r.state && r.state !== 'active' ? h(Badge, { tone: stateTone(r.state) }, r.state) : null,
               r.recommendationPaused ? h(Badge, { tone: 'warn' }, '暂停推荐') : null),
             open ? h('div', {
-              'data-mind-memory-detail': r.id, 'data-mind-ui': 'memory-detail',
+              id: 'mind-memory-detail-' + r.id, 'data-mind-memory-detail': r.id, 'data-mind-ui': 'memory-detail',
             },
             it ? h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' } },
               h('span', { style: { fontFamily: T.mono, fontSize: 11, color: T.text3 } }, it.id),
@@ -982,7 +1039,8 @@ window.__ModuleLoader__.load({
             it ? h('div', { 'data-mind-ui': 'memory-field' }, h('span', { 'data-mind-ui': 'memory-field-label' }, '错了会怎样：'), it.ifWrong || '未填写') : null,
             it && it.sourceRef ? h('div', { 'data-mind-ui': 'memory-field' }, h('span', { 'data-mind-ui': 'memory-field-label' }, '来源定位：'), h('span', { style: { fontFamily: T.mono, fontSize: 11.5 } }, it.sourceRef)) : null,
             !it && d?.status === 'loading' ? h('span', { style: { color: T.text3 } }, '正在经认证接口读取正文…') : null,
-            !it && (!d || d.status === 'fallback') ? h('span', { style: { color: T.text3 } }, `当前环境未开放认证详情接口，先显示元数据；正文可在对话用 recall(ids) 按 ${r.id} 核对。`) : null) : null);
+            !it && (!d || d.status === 'fallback') ? h('span', { style: { color: T.text3 } }, `当前环境未开放认证详情接口，先显示元数据；正文可在对话用 recall(ids) 按 ${r.id} 核对。`) : null)
+              : h('div', { id: 'mind-memory-detail-' + r.id, hidden: true, 'data-mind-memory-detail-placeholder': r.id }));
           }))),
 
         h(Panel, {
@@ -1997,11 +2055,9 @@ window.__ModuleLoader__.load({
         receipt ? null : row('改动范围', item.scope),
         !receipt || canReview ? row('验收条件', item.criteria) : null,
         item.previousNote ? (canReview ? row('上轮要求', item.previousNote)
-          : h('details', { style: { fontSize: 12, color: T.text2 } },
-            h('summary', { style: { cursor: 'pointer' } }, '上轮要求'),
+          : h(Disclosure, { style: { fontSize: 12, color: T.text2 }, title: '上轮要求' },
             h('div', { style: { whiteSpace: 'pre-wrap' } }, item.previousNote))) : null,
-        receipt && item.refs?.length ? h('details', { style: { fontSize: 12, color: T.text2 } },
-          h('summary', { style: { cursor: 'pointer' } }, '产物引用 · ' + item.refs.length),
+        receipt && item.refs?.length ? h(Disclosure, { style: { fontSize: 12, color: T.text2 }, title: '产物引用 · ' + item.refs.length },
           h('div', { style: { fontFamily: T.mono, whiteSpace: 'pre-wrap' } }, item.refs.join('\n'))) : null,
         item.reviewNote ? row(item.state === 'rejected' ? '打回意见' : '验收意见', item.reviewNote) : null,
         !receipt && item.deliveryMessage ? h('div', { style: { color: T.warn, fontSize: 12 } }, item.deliveryMessage) : null,
@@ -2196,7 +2252,7 @@ window.__ModuleLoader__.load({
       };
 
       const settingsPanelNode = settingsOpen ? h('div', {
-        'data-mind-room-settings': true,
+        id: 'mind-room-settings-panel', 'data-mind-room-settings': true,
         style: {
           display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 12, fontSize: 12, color: T.text2,
           padding: '8px 14px', borderBottom: `1px solid ${T.border}`, background: T.layer1, flexShrink: 0,
@@ -2233,7 +2289,8 @@ window.__ModuleLoader__.load({
         },
         h('option', { value: 'medium' }, '适中'),
         h('option', { value: 'light' }, '淡'),
-        h('option', { value: 'off' }, '关闭')))) : null;
+        h('option', { value: 'off' }, '关闭'))))
+        : h('div', { id: 'mind-room-settings-panel', hidden: true, 'data-mind-room-settings-placeholder': true });
 
       const noticeBarNode = (readOnly || projectEnded || noticeText) ? h('div', {
         style: {
@@ -2348,15 +2405,21 @@ window.__ModuleLoader__.load({
       }, waitingLabel) : null,
       h('div', { style: { marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' } },
         h('button', {
-          type: 'button', 'data-mind-room-members-toggle': true, 'aria-pressed': memberRailOpen ? 'true' : 'false',
-          onClick: () => setMemberRailOpen((v) => !v), title: memberRailOpen ? '收起右侧成员列表' : '展开成员列表',
+          type: 'button', 'data-mind-room-members-toggle': true, 'data-mind-disclosure-toggle': true,
+          'aria-expanded': memberRailOpen ? 'true' : 'false', 'aria-controls': 'mind-room-member-rail',
+          'aria-label': memberRailOpen ? '收起群成员栏' : '展开群成员栏',
+          onClick: () => setMemberRailOpen((v) => !v), title: memberRailOpen ? '收起群成员栏' : '展开群成员栏',
           style: quietIconBtn(memberRailOpen),
-        }, h(Icon, { name: 'people', size: 13 }), `${participants.length}`),
+        }, h(Icon, { name: 'people', size: 13 }), `${participants.length}`,
+        h('span', { 'data-mind-ui': 'disclosure-chevron', 'aria-hidden': true }, h(Icon, { name: 'chevronRight', size: 11 }))),
         h('button', {
-          type: 'button', 'data-mind-room-settings-toggle': true, 'aria-expanded': settingsOpen ? 'true' : 'false',
+          type: 'button', 'data-mind-room-settings-toggle': true, 'data-mind-disclosure-toggle': true,
+          'aria-expanded': settingsOpen ? 'true' : 'false', 'aria-controls': 'mind-room-settings-panel',
+          'aria-label': settingsOpen ? '收起房间设置' : '展开房间设置',
           onClick: () => setSettingsOpen((v) => !v),
           style: quietIconBtn(settingsOpen),
-        }, '房间设置'),
+        }, h('span', { 'data-mind-ui': 'disclosure-chevron', 'aria-hidden': true }, h(Icon, { name: 'chevronRight', size: 11 })),
+        settingsOpen ? '收起房间设置' : '展开房间设置'),
         h(Button, {
           variant: 'ghost', size: 'sm', icon: 'refresh', 'data-mind-room-refresh': true,
           onClick: () => load(), disabled: loading || !projectId || !sessionId,
@@ -2545,7 +2608,7 @@ window.__ModuleLoader__.load({
       };
 
       const railNode = memberRailOpen ? h('aside', {
-        'data-mind-room-member-rail': true, 'aria-label': '群成员列表',
+        id: 'mind-room-member-rail', 'data-mind-room-member-rail': true, 'aria-label': '群成员列表',
         style: {
           width: 224, flexShrink: 0, background: T.layer1, borderLeft: `1px solid ${T.border}`,
           display: 'flex', flexDirection: 'column', minHeight: 0,
@@ -2579,7 +2642,8 @@ window.__ModuleLoader__.load({
       },
       railMembers.length === 0 ? h('div', { style: { padding: '14px 8px', fontSize: 11.5, color: T.text3, textAlign: 'center' } },
         participants.length === 0 ? '还没有席位成员' : '没有匹配的成员') : null,
-      railMembers.map(renderRailMember))) : null;
+      railMembers.map(renderRailMember)))
+        : h('div', { id: 'mind-room-member-rail', hidden: true, 'data-mind-room-member-rail-placeholder': true });
 
       return h('div', {
         ref: roomRootRef,
@@ -3408,7 +3472,7 @@ window.__ModuleLoader__.load({
         })));
     }
 
-    function LeadSettingsSection({ ctx, pickerNode }) {
+    function LeadSettingsSection({ ctx, pickerNode, collapsed, onToggleCollapsed }) {
       const { config, call, refresh, setError, setNotice, openPicker, uploadFile, mutate } = ctx;
       const leadJson = JSON.stringify(normalizeLeadPersona(config.leadPersona));
       const [lead, setLead] = React.useState(() => normalizeLeadPersona(config.leadPersona));
@@ -3443,10 +3507,11 @@ window.__ModuleLoader__.load({
       const myAvatarObj = userAvatarId ? (config.avatars || []).find((a) => a && a.id === userAvatarId) : null;
       const myAvatarUrl = myAvatarObj?.url || (userAvatarId ? `/mind-avatar/${encodeURIComponent(userAvatarId)}` : '');
 
-      return h(Panel, {
-        'data-mind-set-lead': true, icon: 'spark', title: 'Lead 会话人设（私聊陪伴）',
+      return h(CollapsibleSection, {
+        id: 'lead', name: 'Lead 会话人设', 'data-mind-set-lead': true, icon: 'spark', title: 'Lead 会话人设（私聊陪伴）',
         subtitle: '只对主会话日常聊天口吻生效，改完下一轮即生效；派工单、写代码正文、工具参数和 JSON 输出仍按规范执行，岗位/路由规则优先。',
-        actions: saving ? h(Badge, { tone: 'brand' }, '保存中…') : null,
+        status: saving ? h(Badge, { tone: 'brand' }, '保存中…') : null,
+        collapsed: Boolean(collapsed), onToggle: () => onToggleCollapsed('lead'),
       },
         h('div', { style: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' } },
           h(Button, {
@@ -3504,7 +3569,7 @@ window.__ModuleLoader__.load({
         pickerNode || null);
     }
 
-    function MountsSettingsSection({ ctx }) {
+    function MountsSettingsSection({ ctx, collapsed, onToggleCollapsed }) {
       const { config, mutate, setNotice } = ctx;
       const presets = Array.isArray(config.presets) ? config.presets : [];
       const allCards = allPersonaCards(config);
@@ -3526,8 +3591,6 @@ window.__ModuleLoader__.load({
       React.useEffect(() => {
         setBindingsDraft((cur) => (JSON.stringify(cur) === bindingsJson ? cur : JSON.parse(bindingsJson)));
       }, [bindingsJson]);
-      const [open, setOpen] = React.useState(true);
-
       const mountRecommended = async () => {
         const seen = new Set();
         const merged = [];
@@ -3570,16 +3633,13 @@ window.__ModuleLoader__.load({
         [dataAttr]: true, 'data-mind-ui': 'input', value: String(value ?? ''), onChange, style: { ...SETTINGS_INPUT_STYLE, flex: '1 1 150px' },
       }, allCards.map((c) => h('option', { key: c.id, value: c.id }, `${c.name || c.id}${c.origin === 'user' ? '（我的）' : ''}`)));
 
-      return h(Panel, {
-        'data-mind-set-mounts': true, icon: 'shield', title: '群聊人设挂载（默认不挂载）',
+      return h(CollapsibleSection, {
+        id: 'mounts', name: '群聊人设挂载', 'data-mind-set-mounts': true, icon: 'shield', title: '群聊人设挂载（默认不挂载）',
         subtitle: '出厂预设不会自动挂到任何人或模型上。挂载后，群聊里对应成员在房间人设浓度非「关闭」时才套用该人设。',
-        actions: h(Button, {
-          variant: 'secondary', size: 'sm', 'data-mind-mounts-toggle': true,
-          'aria-expanded': open ? 'true' : 'false', 'aria-label': open ? '收起群聊人设挂载' : '展开群聊人设挂载',
-          onClick: () => setOpen((v) => !v),
-        }, open ? '收起' : '展开'),
+        collapsed: Boolean(collapsed), onToggle: () => onToggleCollapsed('mounts'),
+        toggleProps: { 'data-mind-mounts-toggle': true },
+        bodyProps: { 'data-mind-mounts-body': true, style: { display: 'flex', flexDirection: 'column', gap: 12 } },
       },
-        open ? h('div', { 'data-mind-mounts-body': true, style: { display: 'flex', flexDirection: 'column', gap: 12 } },
         h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
           h(Button, { variant: 'primary', size: 'sm', icon: 'spark', 'data-mind-mount-recommended': true, onClick: mountRecommended }, '按推荐模型一键挂载'),
           h(Button, {
@@ -3661,10 +3721,10 @@ window.__ModuleLoader__.load({
               setBindingsDraft((cur) => [...cur, { seatId: firstFree?.seatId || '', personaId: defaultCardId }]);
             },
           }, '+ 添加席位绑定'),
-          h(Button, { variant: 'primary', size: 'sm', icon: 'check', 'data-mind-bindings-save': true, onClick: saveBindings }, '保存席位绑定')))) : null);
+          h(Button, { variant: 'primary', size: 'sm', icon: 'check', 'data-mind-bindings-save': true, onClick: saveBindings }, '保存席位绑定'))));
     }
 
-    function PersonaLibrarySection({ ctx }) {
+    function PersonaLibrarySection({ ctx, pickerNode, collapsed, onToggleCollapsed }) {
       const { config, call, mutate, refresh, setError, setNotice, openPicker, uploadFile } = ctx;
       const presets = Array.isArray(config.presets) ? config.presets : [];
       const userCards = Array.isArray(config.userCards) ? config.userCards : [];
@@ -3841,12 +3901,14 @@ window.__ModuleLoader__.load({
         onPick: (avId) => patchEditor({ avatarId: avId }),
       });
 
-      return h(Panel, {
-        'data-mind-set-cards': true, icon: 'folder', title: '人设卡库（内置预设与我的卡）',
+      return h(CollapsibleSection, {
+        id: 'cards', name: '人设卡库', 'data-mind-set-cards': true, icon: 'folder', title: '人设卡库（内置预设与我的卡）',
         subtitle: `内置预设 ${presets.length} 张（只读，可复制为我的卡后改文案）· 我的卡 ${userCards.length} 张`,
         actions: h(Button, { variant: 'primary', size: 'sm', icon: 'spark', 'data-mind-new-card': true, onClick: openNewEditor }, '+ 新建人设卡'),
+        collapsed: Boolean(collapsed), onToggle: () => onToggleCollapsed('cards'),
       },
 
+        pickerNode || null,
         h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(240px, 1fr))', gap: 10 } },
           [
             ...presets.map((c) => renderCardItem(c, true)),
@@ -3926,9 +3988,8 @@ window.__ModuleLoader__.load({
           h(Button, { variant: 'ghost', size: 'sm', 'data-mind-editor-cancel': true, onClick: () => setEditor(null) }, '取消'))) : null);
     }
 
-    function IoSettingsSection({ ctx }) {
+    function IoSettingsSection({ ctx, collapsed, onToggleCollapsed }) {
       const { config, mutate, setNotice } = ctx;
-      const [open, setOpen] = React.useState(false);
       const [text, setText] = React.useState('');
 
       const exportJson = () => {
@@ -3950,15 +4011,13 @@ window.__ModuleLoader__.load({
         setNotice('已生成导出 JSON，可在文本框全选复制，或点「复制文本」');
       };
 
-      return h(Panel, {
-        'data-mind-io': true, icon: 'folder', title: '导入 / 导出卡包',
+      return h(CollapsibleSection, {
+        id: 'io', name: '导入 / 导出卡包', 'data-mind-io': true, icon: 'folder', title: '导入 / 导出卡包',
         subtitle: '支持单张卡对象、{ personas: [...] } 或数组 JSON；导入后成为「我的卡」，不覆盖内置预设。',
-        actions: h(Button, {
-          variant: 'secondary', size: 'sm', 'data-mind-io-toggle': true,
-          'aria-expanded': open ? 'true' : 'false', onClick: () => setOpen((v) => !v),
-        }, open ? '收起导入/导出' : '展开导入/导出'),
+        collapsed: Boolean(collapsed), onToggle: () => onToggleCollapsed('io'),
+        toggleProps: { 'data-mind-io-toggle': true },
+        bodyProps: { 'data-mind-io-body': true, style: { display: 'flex', flexDirection: 'column', gap: 8 } },
       },
-        open ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
           h('textarea', {
             'data-mind-io-text': true, 'data-mind-ui': 'input', rows: 8, value: text,
             placeholder: '在这里粘贴人设卡 JSON 后点「导入为我的卡」，或点下方「导出我的卡与挂载配置」生成 JSON。',
@@ -3980,7 +4039,7 @@ window.__ModuleLoader__.load({
                 const ok = await writeClipboard(text);
                 setNotice(ok ? '已复制到剪贴板' : '当前环境无法写入剪贴板，请手动全选文本框复制');
               },
-            }, '复制文本'))) : null);
+            }, '复制文本')));
     }
 
     const learningRow = { display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 8, minWidth: 0 };
@@ -4058,7 +4117,7 @@ window.__ModuleLoader__.load({
         ? `${entry.authorName}（${entry.seat_id}）` : entry.seat_id;
       const label = (name, text) => text ? h('div', { style: learningText },
         h('span', { style: { color: T.text3, marginRight: 8 } }, name), text) : null;
-      return h('div', { 'data-mind-lesson-detail': id, style: { display: 'grid', gap: 8, borderTop: `1px solid ${T.border}`, paddingTop: 10 } },
+      return h('div', { 'data-mind-lesson-detail': id, id: 'mind-lesson-detail-' + id, style: { display: 'grid', gap: 8, borderTop: `1px solid ${T.border}`, paddingTop: 10 } },
         label('适用场景', row.situation), label('验证方法', row.validation), label('适用边界', row.limits),
         row.concern ? h(Banner, { tone: 'warn' }, '已暂停推荐 · ' + row.concern) : null,
         h('div', { style: { ...learningText, padding: 10, borderRadius: T.radiusSm, background: T.layer2 } },
@@ -4068,9 +4127,10 @@ window.__ModuleLoader__.load({
             label(({ done: '验收通过', rejected: '验收退回', feedback: '群内反馈' })[r.kind], r.text || '无可展示的摘要')))),
         value.links?.some(l => l.relation === 'extension') ? h('div', { style: learningText },
           `本组共 ${value.groupApplied} 笔采用 · ${value.groupVerified} 笔复验通过。主卡和补充各自核验。`) : null,
-        ...(value.links || []).map(l => h('details', { key: l.id, style: { ...learningText, borderLeft: `2px solid ${T.border2}`, paddingLeft: 10 } },
-          h('summary', { style: { cursor: 'pointer' } },
-            (l.relation === 'same' ? '同一做法' : '补充做法') + ' · ' + l.title + (l.concern ? ' · 存疑' : '')),
+        ...(value.links || []).map(l => h(Disclosure, {
+          key: l.id, style: { ...learningText, borderLeft: `2px solid ${T.border2}`, paddingLeft: 10 },
+          title: (l.relation === 'same' ? '同一做法' : '补充做法') + ' · ' + l.title + (l.concern ? ' · 存疑' : ''),
+        },
           l.relation === 'extension'
             ? label('独立核验', `${lessonStages[l.stage]} · ${l.applied} 次采用 · ${l.verified} 次复验通过`)
             : label('核验', '同一做法的采用与复验记在主卡'),
@@ -4083,8 +4143,7 @@ window.__ModuleLoader__.load({
             title: `将「${l.title}」拆回独立候选？拆分后${l.visibility === 'post' ? '同岗位共享' : '仅限本项目'}，原卡的采用记录不变。`,
             payload: { action: 'learning_unlink', id: l.id, parent_id: id, updatedAt: l.updated_at },
           })) : null)),
-        value.related?.length ? h('details', { style: learningText },
-          h('summary', { style: { cursor: 'pointer' } }, '归并到已有经验'),
+        value.related?.length ? h(Disclosure, { style: learningText, title: '归并到已有经验' },
           ...value.related.map(r => h('div', { key: r.id, style: { display: 'grid', gap: 5, marginTop: 10 } },
             h('strong', null, r.title), label('做法', r.method), label('适用边界', r.limits),
             h('div', { style: learningRow }, ...[['same', '同一做法'], ['extension', '补充做法']].map(([relation, text]) =>
@@ -4147,8 +4206,12 @@ window.__ModuleLoader__.load({
           h(Badge, { tone: r.concern ? 'warn' : r.reuseSeats ? 'success' : 'brand' }, lessonStages[r.stage]),
           h('strong', { style: { color: T.text, fontSize: 13, flex: '1 1 170px', overflowWrap: 'anywhere' } }, r.title),
           h('span', { style: learningText }, r.post_id + ' · ' + ({ post: '同岗位共享', project: '项目内', withdrawn: '已撤回' })[r.visibility]),
-          h(Button, { size: 'sm', variant: 'ghost', 'aria-expanded': selected === r.id,
-            onClick: () => setSelected(selected === r.id ? null : r.id) }, selected === r.id ? '收起' : '证据与管理')),
+          h(Button, { size: 'sm', variant: 'ghost', 'data-mind-lesson-toggle': r.id, 'data-mind-disclosure-toggle': true,
+            'aria-expanded': selected === r.id ? 'true' : 'false',
+            'aria-controls': 'mind-lesson-detail-' + r.id,
+            onClick: () => setSelected(selected === r.id ? null : r.id) },
+          h('span', { 'data-mind-ui': 'disclosure-chevron', 'aria-hidden': true }, h(Icon, { name: 'chevronRight', size: 12 })),
+          selected === r.id ? '收起证据与管理' : '展开证据与管理')),
         h('div', { style: { ...learningText, color: T.text } }, r.method),
         r.linkedCount ? h('div', { style: learningText }, `已归并 ${r.linkedCount} 条` + (r.flaggedCount ? ` · ${r.flaggedCount} 条存疑` : '')) : null,
         h('div', { style: learningText }, `${r.source_intent} · ${r.linkedCount ? '主卡 ' : ''}${r.applied} 次采用 · ${r.verified} 次复验通过 · ${r.reuseSeats} 位其他成员成功复用`),
@@ -4199,11 +4262,12 @@ window.__ModuleLoader__.load({
         btn('下一页', () => go(page + 1), { disabled: !value?.more || busy })) : null);
     }
 
-    function PrivateReviewSettings({ runBoardAction }) {
+    function PrivateReviewSettings({ runBoardAction, collapsed, onToggleCollapsed }) {
       const { value, busy, banner, load, send } = useLearningBoard(runBoardAction, { action: 'private_status' });
-      return h(Panel, { title: 'Lead 私聊回顾', icon: 'memory',
+      return h(CollapsibleSection, { id: 'private', name: 'Lead 私聊回顾', title: 'Lead 私聊回顾', icon: 'memory',
         subtitle: '换主会话也能接续。只提醒待办数量，Lead 按需读取漏掉的原文。',
-        actions: h(Button, { size: 'sm', variant: 'ghost', onClick: load }, '刷新') },
+        actions: h(Button, { size: 'sm', variant: 'ghost', onClick: load }, '刷新'),
+        collapsed: Boolean(collapsed), onToggle: () => onToggleCollapsed('private') },
       banner,
       value ? h(Card, { 'data-mind-private-settings': true, style: { display: 'grid', gap: 8 } },
         h('div', { style: learningRow },
@@ -4214,21 +4278,21 @@ window.__ModuleLoader__.load({
         h('div', { style: learningText }, '不在后台调用模型。主动查阅会将原文带入当前私聊。关闭后停止登记新消息和私聊工具访问，原有记录可在「记忆 → 私聊记忆」管理。')) : null);
     }
 
-    function MemberLearningSettings({ runBoardAction }) {
+    function MemberLearningSettings({ runBoardAction, collapsed, onToggleCollapsed }) {
       const { value, busy, banner, load, send } = useLearningBoard(runBoardAction, { action: 'learning_status' });
       const reviews = value?.reviews || [];
       const gaps = value?.gaps || [];
       const evidence = value?.evidence || [];
       const lookup = { hit: '主动查阅有命中', miss: '主动查阅未命中', unavailable: '查阅暂不可用' };
-      const summary = { cursor: 'pointer', color: T.brand };
       const line = { paddingTop: 8 };
       const status = r => r.outcome === 'member_lesson'
         ? (r.adopted ? '沿用并提交经验' : '已提交经验') : r.adopted ? '沿用已有经验' : '无新增';
       const label = r => `${r.intent_id} 第 ${r.attempt} 轮 · ${r.seat_id}`;
       const count = reviews.length;
-      return h(Panel, { title: '成员学习', icon: 'spark',
+      return h(CollapsibleSection, { id: 'learning', name: '成员学习', title: '成员学习', icon: 'spark',
         subtitle: '成员在工作中查阅同岗经验，交卷时回顾。只有实际采用、交付通过且有独立证据，才算复验通过。',
-        actions: h(Button, { size: 'sm', variant: 'ghost', disabled: busy, onClick: load }, '刷新') },
+        actions: h(Button, { size: 'sm', variant: 'ghost', disabled: busy, onClick: load }, '刷新'),
+        collapsed: Boolean(collapsed), onToggle: () => onToggleCollapsed('learning') },
       banner,
       value ? h(Card, { 'data-mind-learning-settings': true, style: { display: 'grid', gap: 12 } },
         h('div', { style: learningRow },
@@ -4242,31 +4306,36 @@ window.__ModuleLoader__.load({
               onChange: e => send({ action: 'learning_sharing', sharing: e.target.checked }, '已保存经验分享范围') }),
             '允许成员将明确标为通用、通过脱敏检查的新经验分享给其他项目同岗位'),
           '关闭后仍可在本项目同岗留存。已分享的经验可在「记忆 → 岗位经验」单独收回。'),
-        h('details', { style: learningText, 'data-mind-member-reviews': true },
-          h('summary', { style: summary }, '成员交卷回顾'),
+        h(Disclosure, { style: learningText, title: '成员交卷回顾', 'data-mind-member-reviews': true },
           ...gaps.map(r => h('div', { key: r.id, style: { ...line, color: T.warn } }, label(r) + ' · 尚未完成回顾')),
           ...reviews.map(r => h('div', { key: r.id, style: line },
             label(r) + ' · ' + (r.review_prompts ? '提醒 ' + r.review_prompts + ' 次后补交' : '首次提交') + ' · ' + status(r),
             lookup[r.lookup] ? ' · ' + lookup[r.lookup] : null,
             r.reason ? h('div', null, r.reason) : null)),
           !count && !gaps.length ? '暂无成员回执' : null),
-        h('details', { style: learningText, 'data-mind-member-evidence': true },
-          h('summary', { style: summary }, '最近验收与反馈'),
+        h(Disclosure, { style: learningText, title: '最近验收与反馈', 'data-mind-member-evidence': true },
           ...evidence.map(r => h('div', { key: r.id, style: line },
             label(r) + ' · ' + ({ done: '验收通过', rejected: '已退回', feedback: '用户反馈' })[r.kind],
             r.text ? h('div', null, r.text) : null)),
           !evidence.length ? '暂无验收记录' : null),
-        value.history?.length ? h('details', { style: learningText, 'data-mind-learning-history': true },
-          h('summary', { style: summary }, '历史批次（只读）'),
+        value.history?.length ? h(Disclosure, { style: learningText, title: '历史批次（只读）', 'data-mind-learning-history': true },
           ...value.history.map((r, i) => h('div', { key: i, style: line },
             `${ago(r.started_at)} · ${learningStatus[r.status]} · ${r.model} · ${r.event_count} 条记录`,
             r.status === 'done' ? ' · ' + learningCounts(r.lesson_count, r.linked_count) : null,
-            r.error ? h('div', { style: { color: T.warn } }, r.error) : null))) : null)
+            r.error ? h('div', { style: { color: T.warn } }, r.error) : null)))
+        : null)
         : !banner ? h(Empty, { icon: 'clock' }, '正在读取成员学习记录…') : null);
     }
 
     function SettingsTab(props) {
       const { sessionId, runBoardAction } = props;
+      const [localCollapsed, setLocalCollapsed] = React.useState({});
+      const collapsedSections = props.collapsedSections || localCollapsed;
+      const isSectionCollapsed = (id) => Boolean(collapsedSections && collapsedSections[id]);
+      const toggleSection = (id) => {
+        if (typeof props.onToggleSection === 'function') props.onToggleSection(id);
+        else setLocalCollapsed((cur) => ({ ...cur, [id]: !cur[id] }));
+      };
       const [config, setConfig] = React.useState(null);
       const [loading, setLoading] = React.useState(true);
       const [error, setError] = React.useState(null);
@@ -4399,8 +4468,8 @@ window.__ModuleLoader__.load({
         'data-mind-settings-root': true,
         style: { display: 'flex', flexDirection: 'column', gap: 14, minWidth: 0 },
       },
-      h(MemberLearningSettings, { runBoardAction }),
-      h(PrivateReviewSettings, { runBoardAction }),
+      h(MemberLearningSettings, { runBoardAction, collapsed: isSectionCollapsed('learning'), onToggleCollapsed: toggleSection }),
+      h(PrivateReviewSettings, { runBoardAction, collapsed: isSectionCollapsed('private'), onToggleCollapsed: toggleSection }),
       h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' } },
         h('div', { style: { fontSize: 12, color: T.text3 } }, '人设与头像设置即时写入本机 mind-data；模型规则与席位绑定可先在本地草稿编辑再保存。'),
         typeof props.onGoRoom === 'function' ? h(Button, { variant: 'ghost', size: 'sm', 'data-mind-settings-go-room': true, onClick: () => props.onGoRoom() }, '去群聊看看') : null),
@@ -4413,11 +4482,10 @@ window.__ModuleLoader__.load({
             h('span', { style: { fontSize: 12.5, color: T.text2 } }, '尚未读到人设配置。'),
             h(Button, { variant: 'secondary', size: 'sm', 'data-mind-settings-retry': true, onClick: () => refresh(false) }, '重新读取')))
         : [
-          h(LeadSettingsSection, { key: 'lead', ctx, pickerNode: myAvatarPickerNode }),
-          otherPickerNode,
-          h(MountsSettingsSection, { key: 'mounts', ctx }),
-          h(PersonaLibrarySection, { key: 'cards', ctx }),
-          h(IoSettingsSection, { key: 'io', ctx }),
+          h(LeadSettingsSection, { key: 'lead', ctx, pickerNode: myAvatarPickerNode, collapsed: isSectionCollapsed('lead'), onToggleCollapsed: toggleSection }),
+          h(MountsSettingsSection, { key: 'mounts', ctx, collapsed: isSectionCollapsed('mounts'), onToggleCollapsed: toggleSection }),
+          h(PersonaLibrarySection, { key: 'cards', ctx, pickerNode: otherPickerNode, collapsed: isSectionCollapsed('cards'), onToggleCollapsed: toggleSection }),
+          h(IoSettingsSection, { key: 'io', ctx, collapsed: isSectionCollapsed('io'), onToggleCollapsed: toggleSection }),
         ]);
     }
     SettingsTab.__processAvatarFile = defaultProcessAvatarFile;
@@ -4606,6 +4674,8 @@ window.__ModuleLoader__.load({
       const [loading, setLoading] = React.useState(false);
       const [refreshId, setRefreshId] = React.useState(0);
       const [selected, setTab] = React.useState('now');
+      // 设置页分区的折叠选择只在本次 BoardView 会期内按分区记住（纯内存，不写浏览器存储）。
+      const [settingsCollapsed, setSettingsCollapsed] = React.useState({});
       // 跨页签保留，按项目与当前根会话隔离，关闭面板即释放。草稿内容不写入浏览器存储。
       const [roomDrafts, setRoomDrafts] = React.useState(() => new Map());
       const [draftIds] = React.useState(() => new WeakMap());
@@ -4788,6 +4858,8 @@ window.__ModuleLoader__.load({
                     : tab === 'settings' ? h(SettingsTab, {
                       sessionId, runBoardAction: props.runBoardAction, onGoRoom: () => setTab('discussion'),
                       processAvatarFile: props.processAvatarFile,
+                      collapsedSections: settingsCollapsed,
+                      onToggleSection: (id) => setSettingsCollapsed((cur) => ({ ...cur, [id]: !cur[id] })),
                     })
                       : h(SkillsTab, {
                         data, sessionId, runBoardAction: props.runBoardAction, ui: skillsUi, setUi: setSkillsUi, onRefresh: load,

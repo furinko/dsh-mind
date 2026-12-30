@@ -1105,11 +1105,14 @@ test('记忆：六类徽章分色、行降噪为末端箭头、清除搜索/筛�
   const title = q(root, '[data-mind-memory-row="i_lesson"]');
   assert.equal(title.tagName, 'BUTTON');
   assert.equal(title.getAttribute('aria-expanded'), 'false');
+  assert.equal(title.getAttribute('aria-controls'), 'mind-memory-detail-i_lesson');
+  assert.equal(q(root, '#mind-memory-detail-i_lesson').hasAttribute('hidden'), true, '收起时 aria-controls 目标为隐藏空壳');
   title.click();
   await tick(12);
   assert.equal(q(root, '[data-mind-memory-row="i_lesson"]').getAttribute('aria-expanded'), 'true');
   const detail = q(root, '[data-mind-memory-detail="i_lesson"]');
   assert.ok(detail);
+  assert.equal(detail.getAttribute('id'), 'mind-memory-detail-i_lesson');
   assert.match(detail.textContent, /完整正文第一行/);
   assert.match(detail.textContent, /<script>window\.__xss=1<\/script>/, 'HTML 只作文本展示');
   assert.equal(detail.querySelector('script'), null);
@@ -1278,8 +1281,13 @@ test('设置：六个分区统一为分区卡片，收起展开保持结构与�
   assert.match(q(host, '[data-mind-model-rules]').textContent, /有未保存修改/);
 
   const io = q(host, '[data-mind-io-toggle]');
-  assert.equal(io.getAttribute('aria-expanded'), 'false');
+  assert.equal(io.getAttribute('aria-expanded'), 'true', '导入导出默认展开，与其它分区一致');
+  assert.equal(q(host, '[data-mind-io-text]').getAttribute('data-mind-ui'), 'input');
   io.click();
+  await tick();
+  assert.equal(q(host, '[data-mind-io-toggle]').getAttribute('aria-expanded'), 'false');
+  assert.equal(q(host, '[data-mind-io-text]'), null);
+  q(host, '[data-mind-io-toggle]').click();
   await tick();
   assert.equal(q(host, '[data-mind-io-text]').getAttribute('data-mind-ui'), 'input');
   assert.equal(q(host, '[data-mind-io-toggle]').getAttribute('aria-expanded'), 'true');
@@ -2282,9 +2290,23 @@ test('项目完结不冻结聊天：已完结项目可继续发言；服务端�
 test('房间设置：接话方式 / 接力上限（1–12 整数校验）/ 人设浓度改动调 discussion_settings 带对应 patch 并立即 load', async () => {
   const board = await openDiscussion({ room: { items: [userItem(1, '历史')] } });
   assert.equal(q(board.host, '[data-mind-room-settings]'), null, '默认折叠房间设置');
-  q(board.host, '[data-mind-room-settings-toggle]').click();
+  const settingsToggle = q(board.host, '[data-mind-room-settings-toggle]');
+  assert.equal(settingsToggle.getAttribute('data-mind-disclosure-toggle'), 'true');
+  assert.equal(settingsToggle.getAttribute('aria-expanded'), 'false');
+  assert.equal(settingsToggle.getAttribute('aria-label'), '展开房间设置');
+  assert.equal(settingsToggle.textContent, '展开房间设置');
+  assert.ok(q(settingsToggle, '[data-mind-ui="disclosure-chevron"]'));
+  assert.equal(settingsToggle.getAttribute('aria-controls'), 'mind-room-settings-panel');
+  assert.equal(q(board.host, '#mind-room-settings-panel').hasAttribute('hidden'), true, '收起时 aria-controls 目标为隐藏空壳');
+  settingsToggle.click();
   await tick();
   assert.ok(q(board.host, '[data-mind-room-settings]'), '展开房间设置');
+  const openedSettingsToggle = q(board.host, '[data-mind-room-settings-toggle]');
+  assert.equal(openedSettingsToggle.getAttribute('aria-expanded'), 'true');
+  assert.equal(openedSettingsToggle.getAttribute('aria-label'), '收起房间设置');
+  assert.equal(openedSettingsToggle.textContent, '收起房间设置');
+  assert.equal(q(board.host, '[data-mind-room-settings]').getAttribute('id'), 'mind-room-settings-panel');
+  assert.equal(q(board.host, '#mind-room-settings-panel').hasAttribute('hidden'), false);
 
   await selectOption(board, q(board.host, '[data-mind-setting-reply-mode]'), 'all');
   let settingsCalls = board.actionCalls.filter((c) => c.input.action === 'discussion_settings');
@@ -3312,8 +3334,24 @@ test('无主会话可管分享、查成员交卷及只读历史、拆分归并�
   q(root, '[data-mind-lessons-open]').click();
   await tick(12);
   assert.doesNotMatch(root.textContent, /确认消息仅到达目标群/);
-  q(root, '[data-mind-lesson] button').click();
+  const lessonToggle = q(root, '[data-mind-lesson] button');
+  assert.equal(lessonToggle.getAttribute('data-mind-disclosure-toggle'), 'true');
+  assert.equal(lessonToggle.getAttribute('aria-expanded'), 'false');
+  assert.equal(lessonToggle.textContent, '展开证据与管理');
+  assert.ok(q(lessonToggle, '[data-mind-ui="disclosure-chevron"]'));
+  lessonToggle.click();
   await tick(12);
+  const openedLessonToggle = q(root, '[data-mind-lesson] button');
+  assert.equal(openedLessonToggle.getAttribute('aria-expanded'), 'true');
+  assert.equal(openedLessonToggle.textContent, '收起证据与管理');
+  const detailNode = q(root, '[data-mind-lesson-detail="fixture"]');
+  assert.ok(detailNode.getAttribute('id'));
+  assert.equal(openedLessonToggle.getAttribute('aria-controls'), detailNode.getAttribute('id'));
+  const linkDisclosure = q(detailNode, 'details[data-mind-ui="disclosure"]');
+  assert.ok(linkDisclosure, '经验项 details 统一为 Disclosure');
+  assert.equal(linkDisclosure.tagName, 'DETAILS');
+  assert.ok(q(linkDisclosure, 'summary [data-mind-ui="disclosure-chevron"]'));
+  assert.match(q(linkDisclosure, 'summary').textContent, /补充做法 · 重试补充/);
   const button = label => qa(root, '[data-mind-lesson-detail] button').find(b => b.textContent === label);
   assert.match(root.textContent, /确认消息仅到达目标群/);
   assert.match(root.textContent, /青鸟（local）/);
@@ -3516,6 +3554,208 @@ test('设置页：群聊人设挂载可收起再展开，未保存草稿不丢',
   assert.equal(q(host, '[data-mind-rule-keyword]').value, 'unsaved-keyword', '未保存关键词保留');
   assert.match(q(host, '[data-mind-model-rules]').textContent, /有未保存修改/, '未保存标记保留');
   assert.equal(boardActionCalls(board, 'persona_mount_save').length, savesBefore, '展开不触发保存');
+  board.unmount();
+});
+
+test('设置页：六个顶层分区统一折叠控件与状态策略（默认展开/刷新提示不重置/会期内记住/草稿与选择器保留/收起无可聚焦正文）', async () => {
+  const boardAction = async (sid, input) => {
+    if (input.action === 'private_status') return { ok: true, enabled: true, pending: 0, empty: 0, saved: 0, dismissed: 0 };
+    if (input.action === 'learning_status') return { ok: true, sharing: true, reviews: [], gaps: [], evidence: [], history: [] };
+    return { ok: false, reason: '未预期的动作 ' + input.action };
+  };
+  const board = await openSettings({ sessionId: null, boardAction });
+  const { host } = board;
+  const ids = ['learning', 'private', 'lead', 'mounts', 'cards', 'io'];
+  const names = {
+    learning: '成员学习', private: 'Lead 私聊回顾', lead: 'Lead 会话人设',
+    mounts: '群聊人设挂载', cards: '人设卡库', io: '导入 / 导出卡包',
+  };
+  const focusablesIn = (section) => [...section.querySelectorAll('button, input, select, textarea, a[href], [tabindex]')];
+  const toggleOf = (id) => q(host, `[data-mind-collapse-toggle="${id}"]`);
+  const collapse = async (id) => { toggleOf(id).click(); await tick(); };
+  const expand = async (id) => { toggleOf(id).click(); await tick(); };
+
+  assert.equal(qa(host, '[data-mind-settings-root] [data-mind-section]').length, 6, '六个顶层分区全部接入统一可折叠组件');
+  for (const id of ids) {
+    const section = q(host, `[data-mind-section="${id}"]`);
+    assert.ok(section, id);
+    assert.equal(section.getAttribute('data-mind-ui'), 'card');
+    assert.equal(section.getAttribute('data-mind-card-kind'), 'section');
+    const toggle = toggleOf(id);
+    assert.ok(toggle, id + ' 有统一收起控件');
+    assert.equal(toggle.getAttribute('data-mind-ui'), 'button');
+    assert.equal(toggle.getAttribute('data-mind-disclosure-toggle'), 'true');
+    assert.equal(toggle.getAttribute('aria-expanded'), 'true', id + ' 默认展开');
+    assert.equal(toggle.getAttribute('aria-label'), '收起' + names[id]);
+    assert.equal(toggle.textContent, '收起');
+    assert.ok(q(toggle, '[data-mind-ui="disclosure-chevron"]'), id + ' 带统一方向箭头');
+    const actions = q(section, '[data-mind-ui="section-actions"]');
+    const wrapper = q(actions, '[data-mind-section-actions]');
+    assert.ok(wrapper, id + ' 分区头操作区');
+    assert.equal(wrapper.children[wrapper.children.length - 1], toggle, id + ' 收起控件固定在操作区最右');
+    const bodyId = toggle.getAttribute('aria-controls');
+    const body = q(section, '#' + bodyId);
+    assert.ok(body, id + ' aria-controls 指向正文');
+    assert.equal(body.getAttribute('data-mind-collapse-body'), id);
+  }
+  const actionLabels = (id) => [...q(host, `[data-mind-section="${id}"] [data-mind-ui="section-actions"]`).querySelectorAll('button')]
+    .map((b) => (b.getAttribute('data-mind-collapse-toggle') ? '收起' : b.textContent));
+  assert.deepEqual(actionLabels('learning'), ['刷新', '收起'], '分区操作在前、收起在后');
+  assert.deepEqual(actionLabels('private'), ['刷新', '收起']);
+  assert.deepEqual(actionLabels('cards'), ['+ 新建人设卡', '收起']);
+  assert.deepEqual(actionLabels('lead'), ['收起']);
+  assert.deepEqual(actionLabels('mounts'), ['收起']);
+  assert.deepEqual(actionLabels('io'), ['收起']);
+  assert.equal(toggleOf('mounts'), q(host, '[data-mind-mounts-toggle]'), '旧挂载开关选择器兼容');
+  assert.equal(toggleOf('io'), q(host, '[data-mind-io-toggle]'), '旧导入导出开关选择器兼容');
+  assert.ok(q(host, '[data-mind-mounts-body]'));
+  assert.ok(q(host, '[data-mind-model-rules]'));
+  assert.ok(q(host, '[data-mind-io-text]'), '导入导出默认展开');
+
+  // 六个分区逐一收起/展开：收起后正文不渲染，仅剩展开按钮可聚焦
+  for (const id of ids) {
+    await collapse(id);
+    const section = q(host, `[data-mind-section="${id}"]`);
+    const toggle = toggleOf(id);
+    assert.equal(toggle.getAttribute('aria-expanded'), 'false', id + ' 可收起');
+    assert.equal(toggle.getAttribute('aria-label'), '展开' + names[id]);
+    assert.equal(toggle.textContent, '展开');
+    assert.equal(q(section, '[data-mind-collapse-body]'), null, id + ' 收起后正文不渲染');
+    const placeholder = q(section, `#mind-settings-${id}-body`);
+    assert.ok(placeholder, 'aria-controls 目标始终存在');
+    assert.equal(placeholder.hasAttribute('data-mind-collapse-placeholder'), true);
+    assert.equal(placeholder.hasAttribute('hidden'), true);
+    assert.equal(placeholder.childNodes.length, 0, '收起后正文子节点不渲染');
+    assert.ok(q(section, '[data-mind-ui="section-title"]'), id + ' 收起后标题仍在');
+    assert.ok(q(section, '[data-mind-ui="section-subtitle"]'), id + ' 收起后副标题仍在');
+    assert.deepEqual(focusablesIn(section), [toggle], id + ' 收起后仅展开按钮可聚焦，正文控件不可 Tab');
+    toggle.click();
+    await tick();
+    assert.equal(toggleOf(id).getAttribute('aria-expanded'), 'true', id + ' 可再次展开');
+    assert.ok(q(host, `#mind-settings-${id}-body`), id + ' 展开恢复正文');
+  }
+
+  // 各类未保存状态：挂载草稿、导入文本、卡编辑器、头像选择器
+  q(host, '[data-mind-rule-add]').click();
+  await tick();
+  await setValue(board, q(host, '[data-mind-rule-keyword]'), 'draft-keep');
+  await setValue(board, q(host, '[data-mind-io-text]'), '{"name":"draft-json"}');
+  q(host, '[data-mind-new-card]').click();
+  await tick();
+  await setValue(board, q(host, '[data-mind-editor-name]'), '草稿卡');
+  q(host, '[data-mind-my-avatar-pick]').click();
+  await tick();
+  assert.ok(q(host, '[data-mind-set-lead] [data-mind-avatar-picker]'));
+  await collapse('lead');
+  assert.equal(q(host, '[data-mind-avatar-picker]'), null, '收起 Lead 后头像选择器不渲染');
+  await expand('lead');
+  assert.ok(q(host, '[data-mind-set-lead] [data-mind-avatar-picker]'), '展开 Lead 后头像选择器状态仍在');
+  q(host, '[data-mind-set-lead] [data-mind-avatar-picker-close]').click();
+  await tick();
+  q(host, '[data-mind-card-pick-avatar="deepseek-fish"]').click();
+  await tick();
+  assert.ok(q(host, '[data-mind-section="cards"] [data-mind-avatar-picker]'), '卡头像选择器归属人设卡库分区');
+  await collapse('cards');
+  assert.equal(q(host, '[data-mind-avatar-picker]'), null, '收起卡库后其中头像选择器不渲染');
+  assert.equal(q(host, '[data-mind-editor-name]'), null, '收起卡库后编辑器不渲染');
+  await expand('cards');
+  assert.equal(q(host, '[data-mind-editor-name]').value, '草稿卡', '卡编辑器草稿保留');
+  assert.ok(q(host, '[data-mind-section="cards"] [data-mind-avatar-picker]'), '卡库选择器状态保留');
+
+  // 配置刷新（含成功/失败提示）不改变已选折叠状态，挂载草稿仍在
+  await collapse('mounts');
+  await collapse('io');
+  q(host, '[data-mind-lead-enabled]').click();
+  await tick(15);
+  assert.ok(q(host, '[role="status"]'), '保存成功提示显示');
+  assert.equal(toggleOf('mounts').getAttribute('aria-expanded'), 'false', '配置刷新不改折叠状态');
+  assert.equal(toggleOf('io').getAttribute('aria-expanded'), 'false');
+  board.personaServer.beforeCall = (input) => (input.action === 'lead_persona_save'
+    ? { ok: false, reason: '模拟保存失败' } : undefined);
+  q(host, '[data-mind-lead-enabled]').click();
+  await tick(15);
+  assert.match(alertText(host), /模拟保存失败/);
+  assert.equal(toggleOf('mounts').getAttribute('aria-expanded'), 'false', '错误提示不改折叠状态');
+  assert.equal(toggleOf('io').getAttribute('aria-expanded'), 'false');
+  board.personaServer.beforeCall = null;
+  await expand('mounts');
+  assert.equal(q(host, '[data-mind-rule-keyword]').value, 'draft-keep', '收起/刷新/报错后挂载草稿仍在');
+  assert.ok(q(host, '[data-mind-editor-name]'), '卡编辑器草稿仍在');
+  assert.equal(q(host, '[data-mind-io-text]'), null, '已收起的导入导出正文不渲染');
+  await expand('io');
+  assert.equal(q(host, '[data-mind-io-text]').value, '{"name":"draft-json"}', '导入导出收起再展开草稿保留');
+
+  // 切走页签再回来：同一 BoardView 会期内按分区记住（纯内存）
+  await collapse('mounts');
+  await collapse('io');
+  tabButton(host, '记忆').click();
+  await tick();
+  assert.equal(q(host, '[data-mind-settings-root]'), null, '切走设置页即卸载');
+  tabButton(host, '设置').click();
+  await tick(15);
+  assert.equal(toggleOf('mounts').getAttribute('aria-expanded'), 'false', '切回设置沿用本次会期的折叠选择');
+  assert.equal(toggleOf('io').getAttribute('aria-expanded'), 'false');
+  assert.equal(toggleOf('lead').getAttribute('aria-expanded'), 'true');
+  assert.equal(q(host, '[data-mind-rule-keyword]'), null, '折叠分区正文仍不渲染');
+  await expand('mounts');
+  assert.ok(q(host, '[data-mind-model-rules]'), '展开后分区恢复');
+  board.unmount();
+
+  // 新的 BoardView 会期重新默认展开（不写 localStorage/不持久化）
+  const fresh = await openSettings({ sessionId: null, boardAction });
+  for (const id of ids) {
+    assert.equal(q(fresh.host, `[data-mind-collapse-toggle="${id}"]`).getAttribute('aria-expanded'), 'true', '新会期重新默认展开：' + id);
+  }
+  fresh.unmount();
+});
+
+test('设置内嵌套披露统一为 details 组件：默认收起、同向 chevron、summary 可聚焦；岗位经验按钮式披露对齐', async () => {
+  const board = await openSettings({ sessionId: null, boardAction: async (sid, input) => {
+    if (input.action === 'private_status') return { ok: true, enabled: true, pending: 0, empty: 0, saved: 0, dismissed: 0 };
+    if (input.action === 'learning_status') return {
+      ok: true, sharing: true,
+      reviews: [{ id: 1, intent_id: 'job-a', attempt: 1, seat_id: 'peer', outcome: 'member_lesson', lookup: 'hit' }],
+      gaps: [],
+      evidence: [{ id: 2, intent_id: 'job-a', attempt: 1, seat_id: 'peer', kind: 'done', text: '验收通过' }],
+      history: [{ status: 'done', model: 'm', event_count: 1, lesson_count: 0, linked_count: 0 }],
+    };
+    return { ok: false, reason: '未预期的动作 ' + input.action };
+  } });
+  const { host } = board;
+  for (const sel of ['[data-mind-member-reviews]', '[data-mind-member-evidence]', '[data-mind-learning-history]']) {
+    const el = q(host, sel);
+    assert.ok(el, sel);
+    assert.equal(el.tagName, 'DETAILS');
+    assert.equal(el.getAttribute('data-mind-ui'), 'disclosure');
+    assert.equal(el.hasAttribute('open'), false, '二级明细默认收起');
+    const summary = q(el, 'summary');
+    assert.ok(summary, '原生 summary 保持键盘可展开');
+    assert.equal(summary.getAttribute('data-mind-ui'), 'disclosure-summary');
+    assert.ok(q(summary, '[data-mind-ui="disclosure-chevron"]'), '统一 chevron');
+    assert.ok(q(summary, '[data-mind-ui="disclosure-chevron"] svg'), 'chevron 使用统一图标');
+    assert.ok(q(el, '[data-mind-ui="disclosure-body"]'), '二级披露正文容器');
+  }
+  assert.match(q(host, '[data-mind-member-reviews] summary').textContent, /成员交卷回顾/);
+  assert.match(q(host, '[data-mind-member-evidence] summary').textContent, /最近验收与反馈/);
+  assert.match(q(host, '[data-mind-learning-history] summary').textContent, /历史批次（只读）/);
+  const styleText = q(host, '[data-mind-ui-style]').textContent;
+  assert.match(styleText, /summary::-webkit-details-marker\s*\{\s*display:\s*none/, '隐藏浏览器默认 marker');
+  assert.match(styleText, /details\[data-mind-ui="disclosure"\]\[open\] > summary \[data-mind-ui="disclosure-chevron"\]/, 'details 展开时 chevron 旋转');
+  assert.match(styleText, /\[data-mind-disclosure-toggle\]\[aria-expanded="true"\] \[data-mind-ui="disclosure-chevron"\]/, '按钮式披露展开时同向旋转');
+  assert.match(styleText, /\[data-mind-disclosure-toggle\]:focus-visible \[data-mind-ui="disclosure-chevron"\]/, '按钮式披露焦点样式');
+  assert.match(styleText, /details\[data-mind-ui="disclosure"\] > summary:focus-visible \[data-mind-ui="disclosure-chevron"\]/, 'details 焦点样式');
+  // 分区内错误提示：收起时随正文不渲染，展开后仍保留
+  const sharingBox = q(host, '[data-mind-learning-sharing]');
+  sharingBox.checked = false;
+  sharingBox.dispatchEvent(new board.window.Event('change', { bubbles: true }));
+  await tick(12);
+  assert.match(q(host, '[data-mind-section="learning"] [role="alert"]').textContent, /未预期的动作 learning_sharing/);
+  q(host, '[data-mind-collapse-toggle="learning"]').click();
+  await tick();
+  assert.equal(q(host, '[data-mind-section="learning"] [role="alert"]'), null, '收起时正文里的错误提示不渲染');
+  q(host, '[data-mind-collapse-toggle="learning"]').click();
+  await tick();
+  assert.match(q(host, '[data-mind-section="learning"] [role="alert"]').textContent, /未预期的动作 learning_sharing/, '展开后错误提示仍在');
   board.unmount();
 });
 
@@ -3956,9 +4196,7 @@ test('人设导入导出（附加）：导出剥离 avatarUrl 且含挂载配置
   });
   const { host } = board;
 
-  assert.equal(q(host, '[data-mind-io-text]'), null, '导入导出默认折叠');
-  q(host, '[data-mind-io-toggle]').click();
-  await tick();
+  assert.ok(q(host, '[data-mind-io-text]'), '导入导出默认展开');
   const ta = q(host, '[data-mind-io-text]');
   assert.ok(ta);
 
@@ -4187,8 +4425,17 @@ test('QQ 风群聊布局：右侧群成员栏带搜索过滤与折叠开关，�
 
   const rail = q(room, '[data-mind-room-member-rail]');
   assert.ok(rail, '默认展开右侧群成员栏');
+  assert.equal(rail.getAttribute('id'), 'mind-room-member-rail');
   assert.match(rail.textContent, /群成员（3）/);
   assert.equal(qa(rail, '[data-mind-room-member]').length, 3, '右侧栏列出全部 3 名成员');
+  const membersToggle = q(room, '[data-mind-room-members-toggle]');
+  assert.equal(membersToggle.getAttribute('data-mind-disclosure-toggle'), 'true');
+  assert.equal(membersToggle.getAttribute('aria-expanded'), 'true');
+  assert.equal(membersToggle.getAttribute('aria-controls'), 'mind-room-member-rail');
+  assert.equal(membersToggle.getAttribute('aria-label'), '收起群成员栏');
+  assert.equal(membersToggle.getAttribute('aria-pressed'), null, '披露态使用 aria-expanded 而非 aria-pressed');
+  assert.ok(q(membersToggle, '[data-mind-ui="disclosure-chevron"]'));
+  assert.equal(q(room, '#mind-room-member-rail').tagName, 'ASIDE');
 
   // 成员搜索框过滤
   const filterInput = q(rail, '[data-mind-member-filter]');
@@ -4214,6 +4461,9 @@ test('QQ 风群聊布局：右侧群成员栏带搜索过滤与折叠开关，�
   q(room, '[data-mind-room-members-toggle]').click();
   await tick();
   assert.equal(q(room, '[data-mind-room-member-rail]'), null, '点击成员数按钮收起右侧栏');
+  assert.equal(q(room, '[data-mind-room-members-toggle]').getAttribute('aria-expanded'), 'false');
+  assert.equal(q(room, '[data-mind-room-members-toggle]').getAttribute('aria-label'), '展开群成员栏');
+  assert.equal(q(room, '#mind-room-member-rail').hasAttribute('hidden'), true, '收起时 aria-controls 目标为隐藏空壳');
   q(room, '[data-mind-room-members-toggle]').click();
   await tick();
   assert.ok(q(room, '[data-mind-room-member-rail]'), '再次点击展开右侧栏');
