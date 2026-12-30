@@ -4050,6 +4050,7 @@ window.__ModuleLoader__.load({
     };
     const lessonStages = { candidate: '候选', verified: '已验证', reused: '已复用', mature: '多人复验', disputed: '存疑' };
     const learningStatus = { running: '未完成', done: '已完成', failed: '失败', expired: '已超时', cancelled: '已暂停' };
+    const lessonDetailStyle = { display: 'grid', gap: 8, borderTop: `1px solid ${T.border}`, paddingTop: 10 };
 
     function useLearningBoard(runBoardAction, request) {
       const [value, setValue] = React.useState(null);
@@ -4101,7 +4102,8 @@ window.__ModuleLoader__.load({
       const open = next => { setNote(''); setPrompt(next); };
       const btn = (label, onClick, variant = 'secondary', extra = {}) => h(Button,
         { size: 'sm', disabled: busy, variant, onClick, ...extra }, label);
-      if (!row) return banner || h(Empty, { icon: 'clock' }, '正在读取证据…');
+      if (!row) return h('div', { 'data-mind-lesson-detail': id, id: 'mind-lesson-detail-' + id, style: lessonDetailStyle },
+        banner || h(Empty, { icon: 'clock' }, '正在读取证据…'));
       const action = decision => ({ action: 'learning_decide', id, updatedAt: row.updated_at, decision });
       async function confirm() {
         const success = await send({ ...prompt.payload,
@@ -4117,7 +4119,7 @@ window.__ModuleLoader__.load({
         ? `${entry.authorName}（${entry.seat_id}）` : entry.seat_id;
       const label = (name, text) => text ? h('div', { style: learningText },
         h('span', { style: { color: T.text3, marginRight: 8 } }, name), text) : null;
-      return h('div', { 'data-mind-lesson-detail': id, id: 'mind-lesson-detail-' + id, style: { display: 'grid', gap: 8, borderTop: `1px solid ${T.border}`, paddingTop: 10 } },
+      return h('div', { 'data-mind-lesson-detail': id, id: 'mind-lesson-detail-' + id, style: lessonDetailStyle },
         label('适用场景', row.situation), label('验证方法', row.validation), label('适用边界', row.limits),
         row.concern ? h(Banner, { tone: 'warn' }, '已暂停推荐 · ' + row.concern) : null,
         h('div', { style: { ...learningText, padding: 10, borderRadius: T.radiusSm, background: T.layer2 } },
@@ -4215,7 +4217,10 @@ window.__ModuleLoader__.load({
         h('div', { style: { ...learningText, color: T.text } }, r.method),
         r.linkedCount ? h('div', { style: learningText }, `已归并 ${r.linkedCount} 条` + (r.flaggedCount ? ` · ${r.flaggedCount} 条存疑` : '')) : null,
         h('div', { style: learningText }, `${r.source_intent} · ${r.linkedCount ? '主卡 ' : ''}${r.applied} 次采用 · ${r.verified} 次复验通过 · ${r.reuseSeats} 位其他成员成功复用`),
-        selected === r.id ? h(LessonDetail, { id: r.id, runBoardAction, refresh: load, close: () => setSelected(null) }) : null)),
+        selected === r.id
+          ? h(LessonDetail, { id: r.id, runBoardAction, refresh: load, close: () => setSelected(null) })
+          // aria-controls 的落点始终存在；收起时只留空壳并隐藏，与记忆行/房间设置一致。
+          : h('div', { id: 'mind-lesson-detail-' + r.id, hidden: true, 'data-mind-lesson-detail-placeholder': r.id }))),
       !entries.length && !banner ? h(Empty, { icon: 'spark' }, !value ? '正在读取…' : query || filter || page ? '没有匹配的经验' : '成员可以在交卷时留下经核对的做法，供同岗查阅和复验。') : null,
       page || value?.more ? h('div', { style: learningRow },
         h(Button, { size: 'sm', disabled: !page, onClick: () => setPage(page - 1) }, '上一页'),

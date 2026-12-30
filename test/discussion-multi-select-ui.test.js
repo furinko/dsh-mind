@@ -3339,6 +3339,13 @@ test('无主会话可管分享、查成员交卷及只读历史、拆分归并�
   assert.equal(lessonToggle.getAttribute('aria-expanded'), 'false');
   assert.equal(lessonToggle.textContent, '展开证据与管理');
   assert.ok(q(lessonToggle, '[data-mind-ui="disclosure-chevron"]'));
+  const collapsedDetail = q(root, '#mind-lesson-detail-fixture');
+  assert.ok(collapsedDetail, '默认收起时 aria-controls 目标仍存在');
+  assert.equal(lessonToggle.getAttribute('aria-controls'), 'mind-lesson-detail-fixture');
+  assert.equal(collapsedDetail.getAttribute('data-mind-lesson-detail-placeholder'), 'fixture');
+  assert.equal(collapsedDetail.hasAttribute('hidden'), true, '默认收起时目标为隐藏容器');
+  assert.equal(collapsedDetail.childNodes.length, 0, '默认收起时目标为空');
+  assert.equal(qa(collapsedDetail, 'button, input, select, textarea, a[href], [tabindex]').length, 0, '隐藏空目标没有可聚焦控件');
   lessonToggle.click();
   await tick(12);
   const openedLessonToggle = q(root, '[data-mind-lesson] button');
@@ -3347,6 +3354,10 @@ test('无主会话可管分享、查成员交卷及只读历史、拆分归并�
   const detailNode = q(root, '[data-mind-lesson-detail="fixture"]');
   assert.ok(detailNode.getAttribute('id'));
   assert.equal(openedLessonToggle.getAttribute('aria-controls'), detailNode.getAttribute('id'));
+  assert.equal(q(root, '[data-mind-lesson-detail-placeholder]'), null, '展开后不再显示收起占位');
+  assert.equal(detailNode.hasAttribute('hidden'), false);
+  assert.ok(detailNode.childNodes.length > 0, '展开后目标内出现内容');
+  assert.match(detailNode.textContent, /确认消息仅到达目标群/);
   const linkDisclosure = q(detailNode, 'details[data-mind-ui="disclosure"]');
   assert.ok(linkDisclosure, '经验项 details 统一为 Disclosure');
   assert.equal(linkDisclosure.tagName, 'DETAILS');
@@ -3401,6 +3412,11 @@ test('无主会话可管分享、查成员交卷及只读历史、拆分归并�
   assert.deepEqual([merged.id, merged.parent_id, merged.relation, merged.updatedAt, merged.parentUpdatedAt],
     ['fixture', 'target', 'extension', 123, 89]);
   assert.equal(q(root, '[data-mind-lesson-detail]'), null);
+  const collapsedAgain = q(root, '#mind-lesson-detail-fixture');
+  assert.ok(collapsedAgain, '收起后 aria-controls 目标仍存在');
+  assert.equal(collapsedAgain.getAttribute('data-mind-lesson-detail-placeholder'), 'fixture');
+  assert.equal(collapsedAgain.hasAttribute('hidden'), true);
+  assert.equal(collapsedAgain.childNodes.length, 0, '收起后目标回空');
   q(root, '[data-mind-lesson] button').click();
   await tick(12);
   button('撤回经验').click();
