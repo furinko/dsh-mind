@@ -127,7 +127,206 @@ window.__ModuleLoader__.load({
       success: { bg: T.successSoft, fg: T.success, border: 'transparent', dot: T.success },
       warn: { bg: T.warnSoft, fg: T.warn, border: 'transparent', dot: T.warn },
       danger: { bg: T.dangerSoft, fg: T.danger, border: 'transparent', dot: T.danger },
+      teal: {
+        bg: `color-mix(in srgb, ${T.success} 16%, transparent)`,
+        fg: `color-mix(in srgb, ${T.success} 55%, ${T.brand})`,
+        border: 'transparent',
+        dot: `color-mix(in srgb, ${T.success} 60%, ${T.brand})`,
+      },
+      violet: {
+        bg: `color-mix(in srgb, ${T.brand} 16%, transparent)`,
+        fg: `color-mix(in srgb, ${T.brand} 55%, ${T.danger})`,
+        border: 'transparent',
+        dot: `color-mix(in srgb, ${T.brand} 55%, ${T.danger})`,
+      },
     };
+
+    /** 记忆类型 → 徽章色调。六类各有一套色相，颜色全部由宿主主题变量混合得到。 */
+    const KIND_TONE = {
+      fact: 'neutral', preference: 'success', decision: 'warn',
+      lesson: 'brand', method: 'teal', tool: 'violet',
+    };
+    const kindTone = (kind) => KIND_TONE[kind] || 'neutral';
+
+    /**
+     * 心智空间自己的样式表：随 BoardView 挂载渲染在根节点内，随卸载一起移除。
+     * 所有选择器都限定在 [data-mind-board="root"] 下，颜色只引用宿主 --dsw-* 变量（经 T 里的回退值）。
+     * 默认、hover、active、focus-visible 与 reduced-motion 全走这里，组件内只留布局与数据。
+     */
+    const MIND_UI_CSS = `
+[data-mind-board="root"] [data-mind-ui="topbar"] { padding: 14px 18px 10px; display: flex; flex-direction: column; gap: 10px; min-width: 0; box-sizing: border-box; }
+[data-mind-board="root"] [data-mind-ui="title"] { margin: 0; font-size: 20px; line-height: 26px; font-weight: 700; letter-spacing: 0.2px; color: ${T.text}; }
+[data-mind-board="root"] [data-mind-ui="subtitle"] { font-size: 12px; line-height: 1.5; color: ${T.text2}; margin-top: 2px; overflow-wrap: anywhere; }
+[data-mind-board="root"] [data-mind-ui="brand-mark"] { width: 38px; height: 38px; border-radius: 12px; background: ${T.brandSoft}; color: ${T.brand}; display: flex; align-items: center; justify-content: center; flex: 0 0 auto; }
+[data-mind-board="root"] [data-mind-ui="tabs"] { box-sizing: border-box; min-width: 0; scrollbar-width: thin; scrollbar-color: ${T.border2} transparent; }
+[data-mind-board="root"] [data-mind-ui="tab"] { border: 1px solid transparent; background: transparent; color: ${T.text2}; font-weight: 600; transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease; }
+[data-mind-board="root"] [data-mind-ui="tab"]:hover { background-image: linear-gradient(${T.hover}, ${T.hover}); color: ${T.text}; }
+[data-mind-board="root"] [data-mind-ui="tab"]:active { background-image: linear-gradient(${T.hover}, ${T.hover}); }
+[data-mind-board="root"] [data-mind-ui="tab"][data-mind-active="true"] { background: ${T.brandSoft}; border-color: ${T.brand}; color: ${T.brand}; }
+[data-mind-board="root"] [data-mind-ui="tab"][data-mind-active="true"]:hover { background-image: linear-gradient(${T.hover}, ${T.hover}); }
+[data-mind-board="root"] [data-mind-ui="tab"]:focus-visible { outline: 2px solid ${T.brand}; outline-offset: -2px; border-radius: 8px; }
+[data-mind-board="root"] [data-mind-ui="tab"] [data-mind-ui="tab-count"] { background: ${T.layer2}; color: ${T.text3}; font-weight: 600; }
+[data-mind-board="root"] [data-mind-ui="tab"][data-mind-active="true"] [data-mind-ui="tab-count"] { background: ${T.brand}; color: ${T.primaryFg}; }
+
+[data-mind-board="root"] [data-mind-ui="button"] { border: 1px solid transparent; background-color: ${T.layer1}; color: ${T.text}; transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease, box-shadow 120ms ease, transform 80ms ease; }
+[data-mind-board="root"] [data-mind-ui="button"][data-mind-variant="primary"] { background-color: ${T.primary}; color: ${T.primaryFg}; border-color: transparent; font-weight: 600; box-shadow: ${T.shadow}; }
+[data-mind-board="root"] [data-mind-ui="button"][data-mind-variant="secondary"] { background-color: ${T.layer1}; color: ${T.text}; border-color: ${T.border2}; }
+[data-mind-board="root"] [data-mind-ui="button"][data-mind-variant="ghost"] { background-color: transparent; color: ${T.text2}; border-color: transparent; }
+[data-mind-board="root"] [data-mind-ui="button"][data-mind-variant="danger"] { background-color: ${T.dangerSoft}; color: ${T.danger}; border-color: ${T.danger}; }
+[data-mind-board="root"] [data-mind-ui="button"]:not(:disabled):hover { background-image: linear-gradient(${T.hover}, ${T.hover}); color: ${T.text}; }
+[data-mind-board="root"] [data-mind-ui="button"][data-mind-variant="primary"]:not(:disabled):hover { background-color: ${T.primaryHover}; background-image: none; color: ${T.primaryFg}; }
+[data-mind-board="root"] [data-mind-ui="button"][data-mind-variant="danger"]:not(:disabled):hover { color: ${T.danger}; }
+[data-mind-board="root"] [data-mind-ui="button"]:not(:disabled):active { transform: translateY(1px); }
+[data-mind-board="root"] [data-mind-ui="button"]:focus-visible { outline: 2px solid ${T.brand}; outline-offset: 2px; }
+
+[data-mind-board="root"] [data-mind-ui="chip"] { border: 1px solid ${T.border}; background: transparent; color: ${T.text2}; font-weight: 500; transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease, transform 80ms ease; }
+[data-mind-board="root"] [data-mind-ui="chip"]:hover { background-image: linear-gradient(${T.hover}, ${T.hover}); color: ${T.text}; border-color: ${T.border2}; }
+[data-mind-board="root"] [data-mind-ui="chip"][data-mind-active="true"] { background: ${T.brandSoft}; color: ${T.brand}; border-color: ${T.brand}; font-weight: 600; }
+[data-mind-board="root"] [data-mind-ui="chip"]:active { transform: translateY(1px); }
+[data-mind-board="root"] [data-mind-ui="chip"]:focus-visible { outline: 2px solid ${T.brand}; outline-offset: 2px; }
+
+[data-mind-board="root"] [data-mind-ui="card"] { background: ${T.layer1}; border: 1px solid ${T.border}; border-radius: ${T.radius}; box-shadow: ${T.shadow}; padding: 12px 14px; min-width: 0; transition: background-color 140ms ease, border-color 140ms ease, box-shadow 140ms ease; }
+[data-mind-board="root"] [data-mind-card-kind="section"] { display: flex; flex-direction: column; gap: 12px; padding: 14px 16px; }
+[data-mind-board="root"] [data-mind-card-kind="section"] [data-mind-ui="card"] { background: ${T.bg}; box-shadow: none; border-radius: ${T.radiusSm}; }
+[data-mind-board="root"] [data-mind-ui="card"][data-mind-tone="brand"] { border-left: 3px solid ${T.brand}; }
+[data-mind-board="root"] [data-mind-ui="card"][data-mind-tone="success"] { border-left: 3px solid ${T.success}; }
+[data-mind-board="root"] [data-mind-ui="card"][data-mind-tone="warn"] { border-left: 3px solid ${T.warn}; }
+[data-mind-board="root"] [data-mind-ui="card"][data-mind-tone="danger"] { border-left: 3px solid ${T.danger}; }
+[data-mind-board="root"] [data-mind-ui="card"][data-mind-interactive="true"] { cursor: pointer; }
+[data-mind-board="root"] [data-mind-ui="card"][data-mind-interactive="true"]:hover { border-color: ${T.border2}; background-image: linear-gradient(${T.hover}, ${T.hover}); }
+[data-mind-board="root"] [data-mind-ui="card"][data-mind-interactive="true"]:active { background-image: linear-gradient(${T.hover}, ${T.hover}); }
+[data-mind-board="root"] [data-mind-ui="card"][data-mind-interactive="true"]:focus-within { border-color: ${T.brand}; }
+[data-mind-board="root"] [data-mind-avatar-cell] { transition: border-color 120ms ease, box-shadow 120ms ease; }
+[data-mind-board="root"] [data-mind-avatar-cell]:hover { background-image: linear-gradient(${T.hover}, ${T.hover}); }
+[data-mind-board="root"] [data-mind-avatar-cell]:focus-within { box-shadow: 0 0 0 2px ${T.brandSoft}; }
+
+[data-mind-board="root"] [data-mind-ui="section-head"] { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; flex-wrap: wrap; flex-shrink: 0; }
+[data-mind-board="root"] [data-mind-ui="section-heading"] { display: flex; align-items: center; gap: 8px; min-width: 0; }
+[data-mind-board="root"] [data-mind-ui="section-icon"] { color: ${T.text3}; display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; border-radius: 8px; background: ${T.layer2}; flex: 0 0 auto; }
+[data-mind-board="root"] [data-mind-ui="section-text"] { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+[data-mind-board="root"] [data-mind-ui="section-title"] { margin: 0; font-size: 14px; line-height: 1.4; font-weight: 650; color: ${T.text}; letter-spacing: 0.1px; }
+[data-mind-board="root"] [data-mind-ui="section-subtitle"] { font-size: 12px; line-height: 1.55; color: ${T.text2}; }
+[data-mind-board="root"] [data-mind-ui="section-actions"] { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+
+[data-mind-board="root"] [data-mind-ui="empty"] { display: flex; align-items: flex-start; gap: 9px; padding: 14px 12px; border-radius: ${T.radius}; border: 1px dashed ${T.border2}; color: ${T.text3}; font-size: 12px; line-height: 1.55; }
+[data-mind-board="root"] [data-mind-ui="empty"][data-mind-variant="inline"] { padding: 2px; border: none; background: transparent; }
+[data-mind-board="root"] [data-mind-ui="empty-body"] { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+[data-mind-board="root"] [data-mind-ui="empty-actions"] { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+[data-mind-board="root"] [data-mind-ui="input"] { color: ${T.text}; background: ${T.bg}; border: 1px solid ${T.border2}; border-radius: ${T.radiusSm}; transition: border-color 120ms ease, box-shadow 120ms ease, background-color 120ms ease; }
+[data-mind-board="root"] [data-mind-ui="input"]:hover { border-color: ${T.brand}; }
+[data-mind-board="root"] [data-mind-ui="input"]:focus-visible { outline: 2px solid ${T.brand}; outline-offset: 1px; border-color: ${T.brand}; }
+[data-mind-board="root"] [data-mind-ui="input"]:disabled { opacity: 0.6; cursor: not-allowed; }
+
+[data-mind-board="root"] [data-mind-ui="search"] { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-radius: ${T.radiusSm}; background: ${T.bg}; border: 1px solid ${T.border2}; transition: border-color 120ms ease, box-shadow 120ms ease; }
+[data-mind-board="root"] [data-mind-ui="search"]:hover { border-color: ${T.brand}; }
+[data-mind-board="root"] [data-mind-ui="search"]:focus-within { border-color: ${T.brand}; box-shadow: 0 0 0 2px ${T.brandSoft}; }
+[data-mind-board="root"] [data-mind-ui="search-input"] { flex: 1 1 auto; min-width: 0; border: none; background: transparent; color: ${T.text}; font-family: ${T.font}; font-size: 12.5px; line-height: 20px; outline: none; }
+[data-mind-board="root"] [data-mind-ui="search-input"]:focus-visible { outline: none; }
+
+[data-mind-board="root"] [data-mind-ui="metrics-panel"] { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 10px; border-radius: ${T.radius}; background: ${T.layer1}; border: 1px solid ${T.border}; box-shadow: ${T.shadow}; }
+[data-mind-board="root"] [data-mind-ui="metrics-grid"] { display: grid; grid-template-columns: repeat(auto-fit, minmax(118px, 1fr)); gap: 8px; flex: 1 1 480px; min-width: 0; }
+[data-mind-board="root"] [data-mind-ui="metric"] { display: flex; flex-direction: column; gap: 2px; padding: 8px 11px; border-radius: ${T.radiusSm}; background: ${T.bg}; border: 1px solid ${T.border}; min-width: 0; }
+[data-mind-board="root"] [data-mind-ui="metric-label"] { font-size: 11.5px; color: ${T.text3}; line-height: 1.4; }
+[data-mind-board="root"] [data-mind-ui="metric-value"] { font-size: 20px; line-height: 1.25; font-weight: 650; color: ${T.text}; font-variant-numeric: tabular-nums; }
+[data-mind-board="root"] [data-mind-ui="metric"][data-mind-tone="brand"] { border-left: 3px solid ${T.brand}; }
+[data-mind-board="root"] [data-mind-ui="metric"][data-mind-tone="brand"] [data-mind-ui="metric-value"] { color: ${T.brand}; }
+[data-mind-board="root"] [data-mind-ui="metric"][data-mind-tone="success"] { border-left: 3px solid ${T.success}; }
+[data-mind-board="root"] [data-mind-ui="metric"][data-mind-tone="success"] [data-mind-ui="metric-value"] { color: ${T.success}; }
+[data-mind-board="root"] [data-mind-ui="metric"][data-mind-tone="warn"] { border-left: 3px solid ${T.warn}; }
+[data-mind-board="root"] [data-mind-ui="metric"][data-mind-tone="warn"] [data-mind-ui="metric-value"] { color: ${T.warn}; }
+[data-mind-board="root"] [data-mind-ui="metric"][data-mind-tone="danger"] { border-left: 3px solid ${T.danger}; }
+[data-mind-board="root"] [data-mind-ui="metric"][data-mind-tone="danger"] [data-mind-ui="metric-value"] { color: ${T.danger}; }
+[data-mind-board="root"] [data-mind-ui="metrics-meta"] { margin-left: auto; flex: 1 1 160px; text-align: right; font-size: 11.5px; color: ${T.text3}; line-height: 1.55; }
+
+[data-mind-board="root"] [data-mind-ui="task-head"] { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+[data-mind-board="root"] [data-mind-ui="task-id"] { font-family: ${T.mono}; font-size: 11px; color: ${T.text3}; background: ${T.layer2}; padding: 1px 6px; border-radius: 5px; }
+[data-mind-board="root"] [data-mind-ui="task-title"] { font-size: 13.5px; font-weight: 650; color: ${T.text}; flex: 1 1 180px; min-width: 0; line-height: 1.45; overflow-wrap: anywhere; }
+[data-mind-board="root"] [data-mind-ui="criteria"] { font-size: 12px; color: ${T.text2}; line-height: 1.6; overflow-wrap: anywhere; }
+[data-mind-board="root"] [data-mind-ui="criteria-label"] { color: ${T.text3}; }
+[data-mind-board="root"] [data-mind-ui="result-block"] { font-size: 12.5px; color: ${T.text}; line-height: 1.65; background: ${T.layer2}; border-radius: ${T.radiusSm}; padding: 8px 10px; white-space: pre-wrap; overflow-wrap: anywhere; }
+[data-mind-board="root"] [data-mind-ui="task-actions"] { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding-top: 2px; }
+[data-mind-board="root"] [data-mind-ui="task-meta"] { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 11.5px; color: ${T.text3}; line-height: 1.55; }
+[data-mind-board="root"] [data-mind-ui="owner"] { color: ${T.text2}; font-weight: 600; overflow-wrap: anywhere; }
+
+[data-mind-board="root"] [data-mind-ui="project-head"] { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+[data-mind-board="root"] [data-mind-ui="project-name"] { font-size: 14px; font-weight: 650; color: ${T.text}; overflow-wrap: anywhere; }
+[data-mind-board="root"] [data-mind-ui="project-goal"] { font-size: 12.5px; color: ${T.text2}; line-height: 1.6; overflow-wrap: anywhere; }
+[data-mind-board="root"] [data-mind-ui="project-foot"] { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 11.5px; color: ${T.text3}; border-top: 1px solid ${T.border}; padding-top: 7px; }
+[data-mind-board="root"] [data-mind-ui="project-owner"] { color: ${T.text2}; font-weight: 500; overflow-wrap: anywhere; }
+[data-mind-board="root"] [data-mind-ui="next-step"] { display: flex; align-items: baseline; gap: 6px; font-size: 12px; line-height: 1.55; color: ${T.text}; background: ${T.brandSoft}; border-left: 2px solid ${T.brand}; border-radius: ${T.radiusSm}; padding: 6px 9px; overflow-wrap: anywhere; }
+[data-mind-board="root"] [data-mind-ui="next-step-label"] { font-weight: 600; color: ${T.brand}; flex: 0 0 auto; }
+
+[data-mind-board="root"] [data-mind-ui="query-toolbar"] { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+[data-mind-board="root"] [data-mind-ui="filter-groups"] { display: flex; flex-direction: column; gap: 8px; padding-top: 10px; border-top: 1px solid ${T.border}; }
+[data-mind-board="root"] [data-mind-ui="filter-group"] { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+[data-mind-board="root"] [data-mind-ui="filter-label"] { font-size: 11.5px; color: ${T.text3}; min-width: 32px; }
+
+[data-mind-board="root"] [data-mind-ui="memory-head"] { display: flex; align-items: center; gap: 8px; min-width: 0; }
+[data-mind-board="root"] [data-mind-ui="row-title"] { display: flex; align-items: center; gap: 6px; flex: 1 1 auto; min-width: 0; padding: 0; background: transparent; border: none; color: ${T.text}; font-family: ${T.font}; cursor: pointer; }
+[data-mind-board="root"] [data-mind-ui="row-title"]:hover { color: ${T.brand}; }
+[data-mind-board="root"] [data-mind-ui="row-title"]:focus-visible { outline: 2px solid ${T.brand}; outline-offset: 2px; border-radius: 4px; }
+[data-mind-board="root"] [data-mind-ui="row-chevron"] { display: inline-flex; align-items: center; color: ${T.text3}; flex: 0 0 auto; opacity: 0.55; transition: transform 120ms ease, opacity 120ms ease, color 120ms ease; }
+[data-mind-board="root"] [data-mind-memory-row][aria-expanded="true"] [data-mind-ui="row-chevron"] { transform: rotate(90deg); opacity: 1; color: ${T.brand}; }
+[data-mind-board="root"] [data-mind-memory-item]:hover [data-mind-ui="row-chevron"],
+[data-mind-board="root"] [data-mind-memory-item]:focus-within [data-mind-ui="row-chevron"] { opacity: 1; color: ${T.brand}; }
+[data-mind-board="root"] [data-mind-ui="memory-time"] { font-size: 11px; color: ${T.text3}; flex: 0 0 auto; }
+[data-mind-board="root"] [data-mind-ui="memory-meta"] { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 11.5px; color: ${T.text3}; }
+[data-mind-board="root"] [data-mind-ui="memory-scope"] { font-family: ${T.mono}; font-size: 11px; color: ${T.text3}; }
+[data-mind-board="root"] [data-mind-ui="memory-detail"] { display: flex; flex-direction: column; gap: 8px; margin-top: 2px; padding-top: 10px; border-top: 1px solid ${T.border}; font-size: 12px; color: ${T.text2}; line-height: 1.65; }
+[data-mind-board="root"] [data-mind-ui="memory-body"] { background: ${T.layer2}; border-radius: ${T.radiusSm}; padding: 10px 12px; color: ${T.text}; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.7; }
+[data-mind-board="root"] [data-mind-ui="memory-field"] { overflow-wrap: anywhere; }
+[data-mind-board="root"] [data-mind-ui="memory-field-label"] { color: ${T.text3}; font-weight: 500; }
+
+[data-mind-board="root"] [data-mind-ui="tag"] { display: inline-flex; align-items: center; gap: 4px; padding: 2px 6px 2px 9px; border-radius: 999px; font-size: 11.5px; line-height: 18px; box-sizing: border-box; }
+[data-mind-board="root"] [data-mind-ui="tag"][data-mind-tone="brand"] { background: ${T.brandSoft}; color: ${T.brand}; }
+[data-mind-board="root"] [data-mind-ui="tag"][data-mind-tone="success"] { background: ${T.successSoft}; color: ${T.success}; }
+[data-mind-board="root"] [data-mind-ui="tag-remove"] { border: none; background: transparent; color: inherit; cursor: pointer; padding: 0 3px; font-size: 12px; line-height: 1; border-radius: 4px; min-width: 16px; min-height: 16px; }
+[data-mind-board="root"] [data-mind-ui="tag-remove"]:hover { background-image: linear-gradient(${T.hover}, ${T.hover}); }
+[data-mind-board="root"] [data-mind-ui="tag-remove"]:focus-visible { outline: 2px solid currentColor; outline-offset: 1px; }
+[data-mind-board="root"] [data-mind-ui="tag-restore"] { border: 1px dashed ${T.border2}; background: transparent; color: ${T.text2}; border-radius: 999px; padding: 1px 8px; font-size: 11.5px; cursor: pointer; }
+[data-mind-board="root"] [data-mind-ui="tag-restore"]:hover { border-color: ${T.brand}; color: ${T.brand}; background-image: linear-gradient(${T.hover}, ${T.hover}); }
+[data-mind-board="root"] [data-mind-ui="tag-restore"]:focus-visible { outline: 2px solid ${T.brand}; outline-offset: 2px; }
+
+[data-mind-board="root"] [data-mind-ui="form-grid"] { display: flex; align-items: flex-start; gap: 10px; flex-wrap: wrap; }
+[data-mind-board="root"] [data-mind-ui="field"] { display: flex; flex-direction: column; gap: 4px; min-width: 0; flex: 1 1 190px; }
+[data-mind-board="root"] [data-mind-ui="field-label"] { font-size: 11.5px; font-weight: 600; color: ${T.text2}; letter-spacing: 0.1px; }
+[data-mind-board="root"] [data-mind-ui="field-hint"] { font-size: 11px; color: ${T.text3}; line-height: 1.45; }
+[data-mind-board="root"] [data-mind-ui="form-actions"] { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; align-self: flex-end; padding-bottom: 1px; }
+[data-mind-board="root"] [data-mind-ui="form-status"] { font-size: 11.5px; color: ${T.text3}; line-height: 1.5; flex: 1 1 100%; }
+[data-mind-board="root"] [data-mind-ui="form-status"][data-mind-ready="true"] { color: ${T.text2}; }
+
+[data-mind-board="root"] summary { cursor: pointer; }
+[data-mind-board="root"] summary:hover { color: ${T.brand}; }
+[data-mind-board="root"] summary:focus-visible { outline: 2px solid ${T.brand}; outline-offset: 2px; border-radius: 4px; }
+
+[data-mind-board="root"] :focus-visible { outline: 2px solid ${T.brand}; outline-offset: 2px; }
+[data-mind-board="root"] [data-mind-ui="search-input"]:focus-visible { outline: none; }
+
+@media (max-width: 1024px) {
+  [data-mind-board="root"] [data-mind-ui="topbar"] { padding: 12px 12px 8px; gap: 8px; }
+  [data-mind-board="root"] [data-mind-ui="title"] { font-size: 18px; line-height: 24px; }
+  [data-mind-board="root"] [data-mind-ui="brand-mark"] { width: 34px; height: 34px; border-radius: 10px; }
+  [data-mind-board="root"] [data-mind-ui="card"][data-mind-card-kind="section"] { padding: 12px; }
+  [data-mind-board="root"] [data-mind-ui="metrics-panel"] { padding: 8px; }
+  [data-mind-board="root"] [data-mind-ui="content"],
+  [data-mind-board="root"] [data-mind-ui="content"][data-mind-view="discussion"],
+  [data-mind-board="root"] [data-mind-ui="content"][data-mind-view="docs"] { padding-left: 12px; padding-right: 12px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-mind-board="root"] *,
+  [data-mind-board="root"] *::before,
+  [data-mind-board="root"] *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+  [data-mind-board="root"] [data-mind-ui="button"]:not(:disabled):active,
+  [data-mind-board="root"] [data-mind-ui="chip"]:active { transform: none; }
+}
+`;
 
     const ICONS = {
       overview: ['M3 3h7v7H3z', 'M14 3h7v4h-7z', 'M14 11h7v10h-7z', 'M3 14h7v7H3z'],
@@ -152,6 +351,7 @@ window.__ModuleLoader__.load({
         'M12 15.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7z',
         'M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z',
       ],
+      chevronRight: ['M9 6l6 6-6 6'],
     };
 
     function Icon({ name, size = 16, strokeWidth = 1.7, style }) {
@@ -163,9 +363,10 @@ window.__ModuleLoader__.load({
       }, paths.map((d, i) => h('path', { key: i, d })));
     }
 
-    function Badge({ tone = 'neutral', dot = false, children, style }) {
+    function Badge({ tone = 'neutral', dot = false, children, style, ...rest }) {
       const c = TONES[tone] ?? TONES.neutral;
       return h('span', {
+        'data-mind-ui': 'badge', 'data-mind-tone': tone, ...rest,
         style: {
           display: 'inline-flex', alignItems: 'center', gap: 5, padding: '1px 8px', borderRadius: 999,
           fontSize: 11, fontWeight: 500, lineHeight: '18px', whiteSpace: 'nowrap',
@@ -175,22 +376,17 @@ window.__ModuleLoader__.load({
     }
 
     function Button({ variant = 'secondary', size = 'md', icon, children, style, disabled, ...rest }) {
-      const variants = {
-        primary: { background: T.primary, color: T.primaryFg, border: '1px solid transparent' },
-        secondary: { background: T.layer1, color: T.text, border: `1px solid ${T.border2}` },
-        ghost: { background: 'transparent', color: T.text2, border: '1px solid transparent' },
-        danger: { background: T.dangerSoft, color: T.danger, border: `1px solid ${T.danger}` },
-      };
-      const v = variants[variant] ?? variants.secondary;
+      const v = ['primary', 'secondary', 'ghost', 'danger'].includes(variant) ? variant : 'secondary';
       return h('button', {
-        type: 'button', disabled: Boolean(disabled), ...rest,
+        type: 'button', disabled: Boolean(disabled),
+        'data-mind-ui': 'button', 'data-mind-variant': v, 'data-mind-size': size, ...rest,
         style: {
           display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 6,
           padding: size === 'sm' ? '4px 9px' : '6px 12px', fontSize: size === 'sm' ? 12 : 12.5,
           fontWeight: 500, lineHeight: '18px', borderRadius: T.radiusSm,
           cursor: disabled ? 'not-allowed' : 'pointer', opacity: disabled ? 0.48 : 1,
-          fontFamily: T.font, whiteSpace: 'nowrap', transition: 'background 120ms ease, opacity 120ms ease',
-          ...v, ...style,
+          fontFamily: T.font, whiteSpace: 'nowrap',
+          ...style,
         },
       }, icon ? h(Icon, { name: icon, size: 14 }) : null, children);
     }
@@ -207,50 +403,52 @@ window.__ModuleLoader__.load({
       }, h(Icon, { name: tone === 'danger' ? 'alert' : tone === 'warn' ? 'alert' : 'spark', size: 14, style: { marginTop: 2 } }), h('span', { style: { minWidth: 0 } }, children));
     }
 
-    function Panel({ title, subtitle, icon, actions, children, style }) {
-      return h('section', { style: { display: 'flex', flexDirection: 'column', gap: 10, minWidth: 0, ...style } },
-        h('div', { style: { display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap', flexShrink: 0 } },
-          h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 } },
-            icon ? h('span', { style: { color: T.text3, display: 'inline-flex' } }, h(Icon, { name: icon, size: 16 })) : null,
-            h('div', { style: { display: 'flex', flexDirection: 'column', gap: 1, minWidth: 0 } },
-              h('h3', { style: { margin: 0, fontSize: 13, fontWeight: 600, color: T.text, letterSpacing: 0.1 } }, title),
-              subtitle ? h('div', { style: { fontSize: 11.5, color: T.text3, lineHeight: 1.5 } }, subtitle) : null)),
-          actions ? h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' } }, actions) : null),
-        children);
+    function PanelHead({ title, subtitle, icon, actions }) {
+      return h('div', { 'data-mind-ui': 'section-head' },
+        h('div', { 'data-mind-ui': 'section-heading' },
+          icon ? h('span', { 'data-mind-ui': 'section-icon' }, h(Icon, { name: icon, size: 15 })) : null,
+          h('div', { 'data-mind-ui': 'section-text' },
+            h('h3', { 'data-mind-ui': 'section-title' }, title),
+            subtitle ? h('div', { 'data-mind-ui': 'section-subtitle' }, subtitle) : null)),
+        actions ? h('div', { 'data-mind-ui': 'section-actions' }, actions) : null);
+    }
+
+    function Panel({ title, subtitle, icon, actions, children, style, ...rest }) {
+      return h('section', {
+        'data-mind-ui': 'card', 'data-mind-card-kind': 'section', ...rest,
+        style: { minWidth: 0, ...style },
+      }, h(PanelHead, { title, subtitle, icon, actions }), children);
     }
 
     function Card({ children, style, ...rest }) {
       return h('div', {
-        ...rest,
+        'data-mind-ui': 'card', ...rest,
         style: {
-          background: T.layer1, border: `1px solid ${T.border}`, borderRadius: T.radius,
-          boxShadow: T.shadow, padding: '12px 14px', minWidth: 0, ...style,
+          minWidth: 0, ...style,
         },
       }, children);
     }
 
-    function Empty({ icon = 'inbox', children }) {
+    function Empty({ icon = 'inbox', children, actions = null, variant = 'box', ...rest }) {
       return h('div', {
-        style: {
-          display: 'flex', alignItems: 'center', gap: 9, padding: '14px 12px', borderRadius: T.radius,
-          border: `1px dashed ${T.border2}`, color: T.text3, fontSize: 12, lineHeight: 1.55,
-        },
-      }, h(Icon, { name: icon, size: 15 }), h('span', null, children));
+        'data-mind-ui': 'empty', 'data-mind-variant': variant, ...rest,
+      }, h(Icon, { name: icon, size: 15, style: { marginTop: 2 } }),
+      h('div', { 'data-mind-ui': 'empty-body' },
+        h('span', { 'data-mind-ui': 'empty-text' }, children),
+        actions ? h('div', { 'data-mind-ui': 'empty-actions' }, actions) : null));
     }
 
     function FilterChip({ active, onClick, children, ...rest }) {
       return h('button', {
-        type: 'button', onClick, ...rest,
+        type: 'button', onClick, 'data-mind-ui': 'chip', 'data-mind-active': active ? 'true' : 'false', ...rest,
         style: {
           padding: '3px 10px', borderRadius: 999, fontSize: 11.5, lineHeight: '18px', cursor: 'pointer',
-          fontFamily: T.font, fontWeight: active ? 600 : 500,
-          background: active ? T.brandSoft : 'transparent', color: active ? T.brand : T.text2,
-          border: `1px solid ${active ? T.brand : T.border}`, transition: 'background 120ms ease, color 120ms ease',
+          fontFamily: T.font,
         },
       }, children);
     }
 
-    for (const plain of [Icon, Badge, Button, Banner, Panel, Card, Empty, FilterChip]) {
+    for (const plain of [Icon, Badge, Button, Banner, PanelHead, Panel, Card, Empty, FilterChip]) {
       plain.__plain = true;
     }
 
@@ -375,17 +573,17 @@ window.__ModuleLoader__.load({
         const gaps = Array.isArray(plan.gaps) ? plan.gaps : [];
         const progress = plan.progress || null;
         return h(Card, {
-          key: plan.id, 'data-mind-workflow-plan': plan.id,
+          key: plan.id, 'data-mind-workflow-plan': plan.id, 'data-mind-tone': planTone(plan.status),
           style: { display: 'flex', flexDirection: 'column', gap: 9, borderColor: T.border },
         },
-        h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
-          h('span', { style: { fontFamily: T.mono, fontSize: 11, color: T.text3, background: T.layer2, padding: '1px 6px', borderRadius: 5 } }, plan.id),
-          h('span', { style: { fontSize: 13.5, fontWeight: 600, color: T.text, flex: '1 1 200px', minWidth: 0, lineHeight: 1.45 } }, plan.goal),
+        h('div', { 'data-mind-ui': 'task-head' },
+          h('span', { 'data-mind-ui': 'task-id' }, plan.id),
+          h('span', { 'data-mind-ui': 'task-title' }, plan.goal),
           h(Badge, { tone: 'neutral' }, plan.profile || 'standard'),
           h(Badge, { tone: planTone(plan.status), dot: true }, plan.status === 'done' ? '已收口' : plan.status === 'blocked' ? '阻塞' : plan.status === 'promoted' ? '已立项' : '进行中'),
           plan.revision > 1 ? h(Badge, { tone: 'warn' }, `修订 r${plan.revision}`) : null,
           (plan.projectId ?? plan.project_id) ? h(Badge, { tone: 'brand' }, `项目 ${plan.projectId ?? plan.project_id}`) : null),
-        h('div', { style: { display: 'flex', gap: 10, flexWrap: 'wrap', fontSize: 11.5, color: T.text3 } },
+        h('div', { 'data-mind-ui': 'task-meta' },
           h('span', null, `切片 ${slices.filter((s) => s.status === 'done').length}/${slices.length}`),
           h('span', null, `轮次 ${plan.roundCount ?? plan.round_count ?? 0}/${plan.maxRounds ?? plan.max_rounds ?? '—'}`),
           h('span', null, `连续停滞 ${plan.stallCount ?? plan.stall_count ?? 0}/${plan.maxStalls ?? plan.max_stalls ?? '—'}`),
@@ -486,44 +684,50 @@ window.__ModuleLoader__.load({
 
         h('div', {
           'data-mind-overview-summary': true,
-          style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', padding: '8px 10px', borderRadius: T.radiusSm, background: T.layer1, border: `1px solid ${T.border}`, fontSize: 12 },
+          'data-mind-ui': 'metrics-panel',
         },
-        h(Badge, { tone: totals.submitted > 0 ? 'brand' : 'neutral' }, `待验收 ${totals.submitted ?? 0}`),
-        h(Badge, { tone: totals.staleDelegated > 0 ? 'warn' : (totals.delegated > 0 ? 'brand' : 'neutral') }, `在途未回 ${totals.delegated ?? 0}`),
-        h(Badge, { tone: (totals.rejected ?? 0) > 0 ? 'warn' : 'neutral' }, `已打回 ${totals.rejected ?? 0}`),
-        h(Badge, { tone: (totals.blocked ?? 0) > 0 ? 'danger' : 'neutral' }, `阻塞 ${totals.blocked ?? 0}`),
-        h('span', { style: { marginLeft: 'auto', fontSize: 11.5, color: T.text3 } },
+        h('div', { 'data-mind-ui': 'metrics-grid' },
+          ...[
+            ['待验收', totals.submitted ?? 0, totals.submitted > 0 ? 'brand' : 'neutral'],
+            ['在途未回', totals.delegated ?? 0, totals.staleDelegated > 0 ? 'warn' : (totals.delegated > 0 ? 'brand' : 'neutral')],
+            ['已打回', totals.rejected ?? 0, (totals.rejected ?? 0) > 0 ? 'warn' : 'neutral'],
+            ['阻塞', totals.blocked ?? 0, (totals.blocked ?? 0) > 0 ? 'danger' : 'neutral'],
+          ].map(([label, value, tone]) => h('div', {
+            key: label, 'data-mind-ui': 'metric', 'data-mind-tone': tone, 'aria-label': `${label} ${value}`,
+          },
+          h('span', { 'data-mind-ui': 'metric-label' }, label),
+          h('span', { 'data-mind-ui': 'metric-value' }, String(value))))),
+        h('div', { 'data-mind-ui': 'metrics-meta' },
           totals.staleDelegated > 0 ? `${totals.staleDelegated} 条超时在途 · ` : '', `活跃席位 ${totals.activeSeats ?? seats.length} · 未结 ${totals.liveTasks ?? 0}`)),
 
-        h(Panel, {
+        submitted.length === 0 && delegated.length === 0 && rejected.length === 0
+          ? h(Panel, { title: '待办任务', icon: 'inbox', subtitle: '当前没有待验收、在途或打回的任务' },
+            h(Empty, { icon: 'check', variant: 'inline' }, '派活后，成员交卷会出现在这里；通过会写入验收记录，打回必须写清修改要求。'))
+          : null,
+
+        submitted.length === 0 ? null : h(Panel, {
           title: '需要你处理的', icon: 'inbox',
-          subtitle: submitted.length > 0 ? '交卷已到：可以先看结论和产物，再决定通过或打回' : '没有等待验收的交卷',
+          subtitle: '交卷已到：可以先看结论和产物，再决定通过或打回',
         },
-        submitted.length === 0
-          ? h(Empty, { icon: 'inbox' }, '派活后成员交卷会出现在这里；通过会写入验收记录，打回必须写清修改要求。')
-          : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 10 } }, submitted.map((t) => {
+        h('div', { style: { display: 'flex', flexDirection: 'column', gap: 10 } }, submitted.map((t) => {
             const artifacts = Array.isArray(t.artifacts) ? t.artifacts : [];
             const resultText = t.resultText || t.resultHead || '';
-            return h(Card, { key: t.id, 'data-mind-task': t.id, style: { display: 'flex', flexDirection: 'column', gap: 9 } },
-              h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
-                h('span', { style: { fontFamily: T.mono, fontSize: 11, color: T.text3, background: T.layer2, padding: '1px 6px', borderRadius: 5 } }, t.id),
-                h('span', { style: { fontSize: 13.5, fontWeight: 600, color: T.text, flex: '1 1 180px', minWidth: 0, lineHeight: 1.45 } }, t.title),
+            return h(Card, { key: t.id, 'data-mind-task': t.id, 'data-mind-tone': 'brand', style: { display: 'flex', flexDirection: 'column', gap: 9 } },
+              h('div', { 'data-mind-ui': 'task-head' },
+                h('span', { 'data-mind-ui': 'task-id' }, t.id),
+                h('span', { 'data-mind-ui': 'task-title' }, t.title),
                 t.project ? h(Badge, { tone: 'neutral' }, t.project) : null,
                 h(Badge, { tone: 'brand', dot: true }, t.seat ? `交卷席位 ${t.seat}` : '交卷待验收')),
-              t.criteria ? h('div', { style: { fontSize: 12, color: T.text2, lineHeight: 1.6 } }, h('span', { style: { color: T.text3 } }, '验收标准：'), t.criteria) : null,
-              resultText ? h('div', {
-                style: {
-                  fontSize: 12.5, color: T.text, lineHeight: 1.65, background: T.layer2, borderRadius: T.radiusSm,
-                  padding: '8px 10px', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere',
-                },
-              }, resultText, t.resultTruncated ? h('span', { style: { color: T.text3 } }, ' …（已截断，完整内容请在对话里看）') : null) : null,
+              t.criteria ? h('div', { 'data-mind-ui': 'criteria' }, h('span', { 'data-mind-ui': 'criteria-label' }, '验收标准：'), t.criteria) : null,
+              resultText ? h('div', { 'data-mind-ui': 'result-block' },
+                resultText, t.resultTruncated ? h('span', { style: { color: T.text3 } }, ' …（已截断，完整内容请在对话里看）') : null) : null,
               artifacts.length > 0 ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 4 } },
                 h('div', { style: { fontSize: 11.5, color: T.text3, fontWeight: 500 } }, `交付物 · ${t.artifactCount ?? artifacts.length}`),
                 artifacts.map((a, i) => h('div', { key: i, style: { fontSize: 11.5, lineHeight: 1.55, display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'baseline' } },
                   h(Badge, { tone: 'neutral' }, a.kind || 'other'),
                   h('span', { style: { fontFamily: T.mono, color: T.text, overflowWrap: 'anywhere' } }, a.ref),
                   a.note ? h('span', { style: { color: T.text3 } }, `— ${a.note}`) : null))) : null,
-              h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', paddingTop: 2 } },
+              h('div', { 'data-mind-ui': 'task-actions' },
                 h(Button, {
                   variant: 'primary', icon: 'check', 'data-mind-action': 'approve', 'data-intent-id': t.id,
                   disabled: Boolean(busy), onClick: () => act(t.id, { action: 'close', id: t.id, verdict: 'done' }, () => `已验收通过 ${t.id}`),
@@ -547,9 +751,9 @@ window.__ModuleLoader__.load({
                 value: rejectNote, disabled: Boolean(busy),
                 onChange: (e) => setRejectNote(e.target.value),
                 placeholder: '写清哪里没达标、怎样才算改好（必填）',
+                'data-mind-ui': 'input',
                 style: {
-                  resize: 'vertical', fontFamily: T.font, fontSize: 12.5, lineHeight: 1.55, color: T.text,
-                  background: T.layer1, border: `1px solid ${T.border2}`, borderRadius: T.radiusSm, padding: '8px 10px',
+                  resize: 'vertical', fontFamily: T.font, fontSize: 12.5, lineHeight: 1.55, padding: '8px 10px',
                 },
               }),
               h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
@@ -567,13 +771,13 @@ window.__ModuleLoader__.load({
 
         rejected.length > 0 ? h(Panel, { title: '已打回', icon: 'undo', subtitle: '可重开为待派活状态，再重新派给席位' },
           h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } }, rejected.map((t) => h(Card, {
-            key: t.id, 'data-mind-rejected-task': t.id,
+            key: t.id, 'data-mind-rejected-task': t.id, 'data-mind-tone': 'warn',
             style: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', padding: '10px 12px' },
           },
           h('div', { style: { display: 'flex', flexDirection: 'column', gap: 3, minWidth: 0, flex: '1 1 220px' } },
-            h('div', { style: { display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' } },
-              h('span', { style: { fontFamily: T.mono, fontSize: 11, color: T.text3 } }, t.id),
-              h('span', { style: { fontSize: 13, fontWeight: 600, color: T.text } }, t.title),
+            h('div', { 'data-mind-ui': 'task-head' },
+              h('span', { 'data-mind-ui': 'task-id' }, t.id),
+              h('span', { 'data-mind-ui': 'task-title' }, t.title),
               t.seat ? h(Badge, { tone: 'neutral' }, t.seat) : null),
             t.lastNote ? h('div', { style: { fontSize: 11.5, color: T.text2, lineHeight: 1.55 } }, `打回理由：${t.lastNote}`) : null,
             error?.taskId === t.id ? h(Banner, { tone: 'danger', role: 'alert', style: { overflowWrap: 'anywhere' } }, error.message) : null),
@@ -582,56 +786,56 @@ window.__ModuleLoader__.load({
             disabled: Boolean(busy), onClick: () => act(t.id, { action: 'reopen', id: t.id }, () => `已重开 ${t.id}，可重新派活`),
           }, busy === `reopen:${t.id}` ? '处理中…' : '重新打开'))))) : null,
 
-        h(Panel, {
+        delegated.length === 0 ? null : h(Panel, {
           title: '派出去还没回', icon: 'send',
-          subtitle: delegated.length > 0 ? '按最后活动时间排序；超过 24 小时提醒你留意' : '没有在途任务',
+          subtitle: '按最后活动时间排序；超过 24 小时提醒你留意',
         },
-        delegated.length === 0
-          ? h(Empty, { icon: 'send' }, '派活后，等待成员回应的任务会列在这里。')
-          : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
+        h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
             ...delegated.map((t) => h(Card, {
-              key: t.id, style: { display: 'flex', flexDirection: 'column', gap: 5, padding: '10px 12px' },
+              key: t.id, 'data-mind-tone': t.stale ? 'warn' : 'brand',
+              style: { display: 'flex', flexDirection: 'column', gap: 6, padding: '10px 12px' },
             },
-            h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
-              h('span', { style: { width: 7, height: 7, borderRadius: 4, background: t.stale ? T.warn : T.brand, flex: '0 0 auto' } }),
-              h('span', { style: { fontFamily: T.mono, fontSize: 11, color: T.text3 } }, t.id),
-              h('span', { style: { fontSize: 13, fontWeight: 600, color: T.text, flex: '1 1 200px', minWidth: 0 } }, t.title),
+            h('div', { 'data-mind-ui': 'task-head' },
+              h('span', { 'data-mind-ui': 'task-id' }, t.id),
+              h('span', { 'data-mind-ui': 'task-title' }, t.title),
               t.stale ? h(Badge, { tone: 'warn', dot: true }, '超时未回') : h(Badge, { tone: 'brand', dot: true }, '在途')),
-            h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 11.5, color: T.text3 } },
-              h('span', null, `${t.seat ?? '—'} · ${t.hours} 小时前活动`),
+            h('div', { 'data-mind-ui': 'task-meta' },
+              h('span', null, h('span', { 'data-mind-ui': 'owner' }, t.seat ?? '—'), ` · ${t.hours} 小时前活动`),
               t.project ? h('span', null, `· ${t.project}`) : null,
               t.blockedReason ? h(Badge, { tone: 'danger' }, `阻塞：${t.blockedReason}`) : null,
               t.lastError ? h('span', { style: { color: T.danger } }, `最近错误：${t.lastError}`) : null),
-            h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', marginTop: 2 } },
+            h('div', { 'data-mind-ui': 'task-actions' },
               h(Button, {
-                variant: 'ghost', size: 'sm', icon: 'undo', 'data-mind-action': 'retry', 'data-intent-id': t.id,
+                variant: 'secondary', size: 'sm', icon: 'undo', 'data-mind-action': 'retry', 'data-intent-id': t.id,
                 disabled: Boolean(busy) || !sessionId,
                 onClick: () => act(t.id, { action: 'retry', id: t.id }, `已退回并重新派发 ${t.id}`),
               }, busy === `retry:${t.id}` ? '处理中…' : '退回重派'),
-              h('span', { style: { fontSize: 11, color: T.text3 } }, '确认原执行已停稳后退回待派并重派，附现场核查说明')))))),
+              h('span', { style: { fontSize: 11, color: T.text3, lineHeight: 1.5, flex: '1 1 200px' } }, '确认原执行已停稳后退回待派并重派，附现场核查说明')))))),
 
         h(Panel, { title: '项目', icon: 'folder', subtitle: projects.length > 0 ? `${projects.length} 个项目` : '尚未立项' },
           projects.length === 0
-            ? h(Empty, { icon: 'folder' }, '在对话里用 org / project_open 立项后，这里会显示目标、负责人和下一步。')
+            ? h(Empty, { icon: 'folder', variant: 'inline' }, '在对话里用 org / project_open 立项后，这里会显示目标、负责人和下一步。')
             : h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: 10 } }, projects.map((p) => h(Card, {
-              key: p.projectId, style: { display: 'flex', flexDirection: 'column', gap: 8 },
+              key: p.projectId, 'data-mind-tone': p.state === 'active' ? 'success' : p.state === 'done' ? 'neutral' : 'warn',
+              style: { display: 'flex', flexDirection: 'column', gap: 9 },
             },
-            h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
-              h('span', { style: { fontSize: 13.5, fontWeight: 600, color: T.text } }, p.projectId),
+            h('div', { 'data-mind-ui': 'project-head' },
+              h('span', { 'data-mind-ui': 'project-name' }, p.projectId),
               h(Badge, { tone: p.state === 'active' ? 'success' : p.state === 'done' ? 'neutral' : 'warn', dot: true },
                 p.state === 'active' ? '进行中' : p.state === 'done' ? '已完成' : p.state),
               p.discussionSeq ? h('span', { style: { fontSize: 11, color: T.text3, marginLeft: 'auto' } }, `讨论 #${p.discussionSeq} · ${ago(p.discussionActivityAt)}`) : null),
-            h('div', { style: { fontSize: 12.5, color: T.text2, lineHeight: 1.6, overflowWrap: 'anywhere' } }, p.goal),
-            p.nextAction ? h('div', { style: { fontSize: 12, color: T.text, lineHeight: 1.55, background: T.layer2, borderRadius: T.radiusSm, padding: '6px 9px' } }, `下一步：${p.nextAction}`) : null,
-            h('div', { style: { display: 'flex', gap: 12, flexWrap: 'wrap', fontSize: 11.5, color: T.text3 } },
+            h('div', { 'data-mind-ui': 'project-goal' }, p.goal),
+            p.nextAction ? h('div', { 'data-mind-ui': 'next-step' },
+              h('span', { 'data-mind-ui': 'next-step-label' }, '下一步：'), h('span', null, p.nextAction)) : null,
+            h('div', { 'data-mind-ui': 'project-foot' },
               p.state === 'active' && p.ownerReady === false
                 ? h('span', { style: { color: T.warn, overflowWrap: 'anywhere' } }, ownerNotice(data, p, translate))
-                : h('span', null, `负责人 ${p.owner ?? '—'}`),
+                : h('span', { 'data-mind-ui': 'project-owner' }, `负责人 ${p.owner ?? '—'}`),
               h('span', null, `未结 ${p.openTasks ?? 0} 条`)))))),
 
         h(Panel, { title: '席位', icon: 'people', subtitle: seats.length > 0 ? `${seats.length} 个活跃席位 · ${translate('discussion.snapshot')}` : '本机没有活跃席位' },
           seats.length === 0
-            ? h(Empty, { icon: 'people' }, '用 org open 创建席位并绑定会话后，这里会显示岗位与在线状态。')
+            ? h(Empty, { icon: 'people', variant: 'inline' }, '用 org open 创建席位并绑定会话后，这里会显示岗位与在线状态。')
             : h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 10 } }, seats.map((s) => h(Card, {
               key: `${s.project}/${s.seatId}`, style: { display: 'flex', alignItems: 'center', gap: 10, padding: '10px 12px' },
             },
@@ -688,9 +892,18 @@ window.__ModuleLoader__.load({
       ].filter(([, n]) => n > 0) : [];
 
       const selectStyle = {
-        color: T.text, background: T.layer1, border: `1px solid ${T.border2}`, borderRadius: T.radiusSm,
         padding: '3px 8px', fontFamily: T.font, fontSize: 12, lineHeight: '20px', maxWidth: '100%', minWidth: 0,
       };
+      const hasFilter = kind !== 'all' || scope !== 'all';
+      const clearQuery = () => onSearch?.('');
+      const clearFilters = () => { setKind('all'); setScope('all'); };
+      const resetAll = () => { onSearch?.(''); setKind('all'); setScope('all'); };
+      const emptyActions = [];
+      if (query) emptyActions.push(h(Button, { key: 'clear-search', variant: 'secondary', size: 'sm', 'data-mind-empty-clear-search': true, onClick: clearQuery }, '清除搜索'));
+      if (hasFilter) emptyActions.push(h(Button, { key: 'clear-filters', variant: 'secondary', size: 'sm', 'data-mind-empty-clear-filters': true, onClick: clearFilters }, '清除筛选'));
+      const emptyText = recent.length === 0
+        ? (query ? `没有标题包含「${query}」的记忆。` : '当前筛选没有匹配的可读记忆。')
+        : '当前筛选没有匹配的记忆，换个类型或范围试试。';
 
       return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 14, minWidth: 0 } },
         h(Panel, {
@@ -704,73 +917,70 @@ window.__ModuleLoader__.load({
         },
         mem.embedding?.failed ? h(Banner, { tone: 'warn', role: 'status' },
           '最近一次向量请求失败，仍可用关键词检索。' + (mem.embedding.pending ? `${mem.embedding.pending} 条记忆待补向量。` : '')) : null,
-        h('div', {
-          style: { display: 'flex', alignItems: 'center', gap: 8, padding: '6px 10px', borderRadius: T.radiusSm, background: T.layer1, border: `1px solid ${T.border2}` },
-        },
-        h('span', { style: { color: T.text3, display: 'inline-flex' } }, h(Icon, { name: 'search', size: 15 })),
-        h('input', {
-          type: 'search', 'data-mind-memory-search': true, value: query ?? '',
-          placeholder: '搜索记忆标题…', 'aria-label': '搜索记忆标题',
-          onChange: (e) => onSearch?.(e.target.value),
-          style: { flex: '1 1 auto', minWidth: 0, border: 'none', outline: 'none', background: 'transparent', color: T.text, fontFamily: T.font, fontSize: 12.5, lineHeight: '20px' },
-        }),
-        query ? h(Button, { variant: 'ghost', size: 'sm', 'data-mind-memory-clear': true, onClick: () => onSearch?.('') }, '清空') : null),
-        h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
-          h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' } },
-            h('span', { style: { fontSize: 11.5, color: T.text3, minWidth: 32 } }, '类型'),
+        h('div', { 'data-mind-ui': 'query-toolbar' },
+          h('div', { 'data-mind-ui': 'search', style: { flex: '1 1 260px' } },
+            h('span', { style: { color: T.text3, display: 'inline-flex' } }, h(Icon, { name: 'search', size: 15 })),
+            h('input', {
+              type: 'search', 'data-mind-memory-search': true, 'data-mind-ui': 'search-input', value: query ?? '',
+              placeholder: '搜索记忆标题…', 'aria-label': '搜索记忆标题',
+              onChange: (e) => onSearch?.(e.target.value),
+            }),
+            query ? h(Button, { variant: 'ghost', size: 'sm', 'data-mind-memory-clear': true, 'aria-label': '清除搜索关键字', onClick: clearQuery }, '清除') : null)),
+        h('div', { 'data-mind-ui': 'filter-groups' },
+          h('div', { 'data-mind-ui': 'filter-group' },
+            h('span', { 'data-mind-ui': 'filter-label' }, '类型'),
             h(FilterChip, { active: kind === 'all', 'data-mind-memory-kind': 'all', onClick: () => setKind('all') }, `全部 ${liveTotal}`),
             kinds.map((k) => h(FilterChip, { key: k.kind, active: kind === k.kind, 'data-mind-memory-kind': k.kind, onClick: () => setKind(k.kind) }, `${k.kind} ${k.n}`))),
-          h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
-            h('span', { style: { fontSize: 11.5, color: T.text3, minWidth: 32 } }, '范围'),
+          h('div', { 'data-mind-ui': 'filter-group' },
+            h('span', { 'data-mind-ui': 'filter-label' }, '范围'),
             h('select', {
-              'data-mind-memory-scope-select': true, 'aria-label': '按范围筛选记忆',
+              'data-mind-memory-scope-select': true, 'aria-label': '按范围筛选记忆', 'data-mind-ui': 'input',
               value: scope, onChange: (e) => setScope(e.target.value), style: selectStyle,
             },
             h('option', { value: 'all' }, `全部范围（${liveTotal}）`),
-            scopes.map((sc) => h('option', { key: sc.scope, value: sc.scope }, `${shortMiddle(sc.scope, 38)} · ${sc.n}`))))),
+            scopes.map((sc) => h('option', { key: sc.scope, value: sc.scope }, `${shortMiddle(sc.scope, 38)} · ${sc.n}`)),
+            query || hasFilter ? h(Button, { variant: 'ghost', size: 'sm', 'data-mind-memory-reset': true, onClick: resetAll }, '重置条件') : null))),
         filtered.length === 0
-          ? h(Empty, { icon: 'search' }, recent.length === 0 ? (query ? `没有标题包含「${query}」的记忆。` : '当前筛选没有匹配的可读记忆。') : '当前筛选没有匹配的记忆，换个类型或范围试试。')
+          ? h(Empty, { icon: 'search', actions: emptyActions.length ? emptyActions : null }, emptyText)
           : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } }, filtered.map((r) => {
             const open = openId === r.id;
             const d = open && detail && detail.id === r.id ? detail : null;
             const it = d?.status === 'ready' ? d.item : null;
             return h(Card, {
-              key: r.id, style: { display: 'flex', flexDirection: 'column', gap: 6, padding: '10px 12px', borderColor: open ? T.brand : T.border },
+              key: r.id, 'data-mind-memory-item': r.id, 'data-mind-interactive': 'true',
+              style: { display: 'flex', flexDirection: 'column', gap: 5, padding: '9px 12px', borderColor: open ? T.brand : T.border },
             },
-            h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 } },
-              h(Badge, { tone: r.kind === 'lesson' || r.kind === 'method' ? 'brand' : 'neutral' }, r.kind),
+            h('div', { 'data-mind-ui': 'memory-head' },
+              h(Badge, { tone: kindTone(r.kind), 'data-mind-kind': r.kind }, r.kind),
               h('button', {
-                type: 'button', 'data-mind-memory-row': r.id, 'aria-expanded': open ? 'true' : 'false',
+                type: 'button', 'data-mind-memory-row': r.id, 'data-mind-ui': 'row-title', 'aria-expanded': open ? 'true' : 'false',
                 onClick: () => setOpenId(open ? null : r.id),
+                style: { textAlign: 'left', fontSize: 13, fontWeight: 550, lineHeight: 1.5 },
+              },
+              h('span', {
+                'data-mind-ui': 'memory-title',
                 style: {
-                  flex: '1 1 auto', minWidth: 0, textAlign: 'left', background: 'transparent', border: 'none', padding: 0,
-                  color: T.text, fontFamily: T.font, fontSize: 13, fontWeight: 500, lineHeight: 1.5, cursor: 'pointer',
+                  flex: '1 1 auto', minWidth: 0,
                   ...(open ? { whiteSpace: 'normal', overflowWrap: 'anywhere' } : { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }),
                 },
               }, r.title),
-              h('span', { style: { fontSize: 11, color: T.text3, flex: '0 0 auto' } }, ago(r.updatedAt))),
-            h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', fontSize: 11.5, color: T.text3 } },
-              h('span', { style: { fontFamily: T.mono, fontSize: 11 } }, r.scope),
+              h('span', { 'data-mind-ui': 'row-chevron', 'aria-hidden': true }, h(Icon, { name: 'chevronRight', size: 14 }))),
+              h('span', { 'data-mind-ui': 'memory-time' }, ago(r.updatedAt))),
+            h('div', { 'data-mind-ui': 'memory-meta' },
+              h('span', { 'data-mind-ui': 'memory-scope' }, r.scope),
               r.state && r.state !== 'active' ? h(Badge, { tone: stateTone(r.state) }, r.state) : null,
-              r.recommendationPaused ? h(Badge, { tone: 'warn' }, '暂停推荐') : null,
-              h('span', { style: { marginLeft: 'auto' } }, open ? '点击标题收起' : '点击标题看详情')),
+              r.recommendationPaused ? h(Badge, { tone: 'warn' }, '暂停推荐') : null),
             open ? h('div', {
-              'data-mind-memory-detail': r.id,
-              style: { display: 'flex', flexDirection: 'column', gap: 7, marginTop: 2, paddingTop: 8, borderTop: `1px solid ${T.border}`, fontSize: 12, color: T.text2, lineHeight: 1.6 },
+              'data-mind-memory-detail': r.id, 'data-mind-ui': 'memory-detail',
             },
             it ? h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' } },
               h('span', { style: { fontFamily: T.mono, fontSize: 11, color: T.text3 } }, it.id),
               it.trust ? h(Badge, { tone: 'neutral' }, `trust ${it.trust}`) : null,
               it.state && it.state !== 'active' ? h(Badge, { tone: stateTone(it.state) }, it.state) : null) : null,
-            it ? h('div', {
-              style: {
-                background: T.layer2, borderRadius: T.radiusSm, padding: '8px 10px', color: T.text,
-                whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', lineHeight: 1.65,
-              },
-            }, it.body || '（这条记忆没有额外正文，标题即全部内容。）') : null,
-            it && it.evidence ? h('div', { style: { overflowWrap: 'anywhere' } }, h('span', { style: { color: T.text3 } }, '证据摘录：'), it.evidence) : null,
-            it ? h('div', { style: { overflowWrap: 'anywhere' } }, h('span', { style: { color: T.text3 } }, '错了会怎样：'), it.ifWrong || '未填写') : null,
-            it && it.sourceRef ? h('div', { style: { overflowWrap: 'anywhere' } }, h('span', { style: { color: T.text3 } }, '来源定位：'), h('span', { style: { fontFamily: T.mono, fontSize: 11.5 } }, it.sourceRef)) : null,
+            it ? h('div', { 'data-mind-ui': 'memory-body' }, it.body || '（这条记忆没有额外正文，标题即全部内容。）') : null,
+            it && it.evidence ? h('div', { 'data-mind-ui': 'memory-field' }, h('span', { 'data-mind-ui': 'memory-field-label' }, '证据摘录：'), it.evidence) : null,
+            it ? h('div', { 'data-mind-ui': 'memory-field' }, h('span', { 'data-mind-ui': 'memory-field-label' }, '错了会怎样：'), it.ifWrong || '未填写') : null,
+            it && it.sourceRef ? h('div', { 'data-mind-ui': 'memory-field' }, h('span', { 'data-mind-ui': 'memory-field-label' }, '来源定位：'), h('span', { style: { fontFamily: T.mono, fontSize: 11.5 } }, it.sourceRef)) : null,
             !it && d?.status === 'loading' ? h('span', { style: { color: T.text3 } }, '正在经认证接口读取正文…') : null,
             !it && (!d || d.status === 'fallback') ? h('span', { style: { color: T.text3 } }, `当前环境未开放认证详情接口，先显示元数据；正文可在对话用 recall(ids) 按 ${r.id} 核对。`) : null) : null);
           }))),
@@ -779,7 +989,7 @@ window.__ModuleLoader__.load({
           title: '记忆健康', icon: 'shield', subtitle: health ? '只诊断，不自动改数据' : '当前快照未提供健康信息',
           actions: health ? h(Badge, { tone: health.summary?.status === 'attention' ? 'danger' : 'success', dot: true }, health.summary?.status === 'attention' ? '需要处理' : '正常') : null,
         },
-        !health ? h(Empty, { icon: 'shield' }, '未见健康信息。')
+        !health ? h(Empty, { icon: 'shield', variant: 'inline' }, '未见健康信息。')
           : issues.length === 0
             ? h('div', { style: { fontSize: 12, color: T.text3 } }, '未见需要处理的记忆问题。')
             : h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } }, issues.map(([label, n]) => h(Badge, { key: label, tone: 'warn' }, `${label} ${n}`)))));
@@ -2547,12 +2757,11 @@ window.__ModuleLoader__.load({
           }),
         }, '新建文档'),
       },
-      h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0, padding: '6px 10px', borderRadius: T.radiusSm, background: T.layer1, border: `1px solid ${T.border2}` } },
+      h('div', { 'data-mind-ui': 'search', style: { flexShrink: 0 } },
         h(Icon, { name: 'search', size: 14, style: { color: T.text3 } }),
         h('input', {
-          type: 'search', 'data-mind-doc-search': true, value: ui.query ?? '', placeholder: '筛选标题 / 范围…',
+          type: 'search', 'data-mind-doc-search': true, 'data-mind-ui': 'search-input', value: ui.query ?? '', placeholder: '筛选标题 / 范围…',
           onChange: (e) => patch({ query: e.target.value }),
-          style: { flex: '1 1 auto', minWidth: 0, border: 'none', outline: 'none', background: 'transparent', color: T.text, fontFamily: T.font, fontSize: 12.5 },
         })),
       recent.length === 0
         ? h(Empty, { icon: 'folder' }, docs.total === 0 ? '还没有档案。点「新建文档」或在对话里用 document 写入。' : '当前筛选没有文档，换个关键字试试。')
@@ -2754,12 +2963,16 @@ window.__ModuleLoader__.load({
       const exportedSkills = meta.drafts.filter((d) => d.status === 'accepted');
       const externalSkills = Array.isArray(meta.external) ? meta.external : [];
       const skillRow = (d) => h(Card, {
-        key: d.id, 'data-mind-skill-item': d.id,
-        style: { display: 'flex', flexDirection: 'column', gap: 6, padding: '10px 12px', cursor: 'pointer', borderColor: ui.selectedId === d.id ? T.brand : T.border },
+        key: d.id, 'data-mind-skill-item': d.id, 'data-mind-interactive': 'true',
+        style: { display: 'flex', flexDirection: 'column', gap: 6, padding: '10px 12px', borderColor: ui.selectedId === d.id ? T.brand : T.border },
         onClick: () => openSkill(d.id),
       },
       h('div', { style: { display: 'flex', alignItems: 'center', gap: 7 } },
-        h('span', { style: { fontSize: 13, fontWeight: 600, color: T.text, flex: '1 1 auto', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, d.name),
+        h('button', {
+          type: 'button', 'data-mind-skill-open': d.id, 'data-mind-ui': 'row-title',
+          style: { textAlign: 'left', fontSize: 13, fontWeight: 600, lineHeight: 1.5 },
+          onClick: (e) => { if (e?.stopPropagation) e.stopPropagation(); openSkill(d.id); },
+        }, h('span', { style: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, d.name)),
         h(Badge, { tone: skillStatusTone(d.status) }, d.status === 'draft' ? '草稿（未安装）' : d.status === 'accepted' ? '已导出' : '已拒绝')),
       h('div', { style: { fontSize: 11.5, color: T.text2, lineHeight: 1.55 } }, d.description),
       h('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap' } },
@@ -2780,6 +2993,67 @@ window.__ModuleLoader__.load({
         ...seats.flatMap((x) => (Array.isArray(x.effectiveSkills) ? x.effectiveSkills : [])),
         ...seats.flatMap((x) => (Array.isArray(x.skillOverrides) ? x.skillOverrides.map((o) => o.name) : [])),
       ].filter(Boolean))];
+      /** 岗位 / 席位装载共用一张表单：字段标签、说明、按钮可用态与状态行只维护这一处。 */
+      const skillLoaderForm = (cfg) => {
+        const idVal = String(cfg.idValue ?? '');
+        const skillVal = String(cfg.skillValue ?? '');
+        const filled = Boolean(idVal.trim() && skillVal.trim());
+        const ready = filled && !cfg.busy;
+        const status = cfg.busy ? '正在提交…'
+          : filled ? `目标：${idVal.trim()} · 技能 ${skillVal.trim()}`
+            : `填写${cfg.scopeLabel}与技能后，装载/卸载按钮才可用`;
+        const inputStyle = {
+          width: '100%', boxSizing: 'border-box', padding: '6px 9px',
+          fontFamily: T.mono, fontSize: 12, lineHeight: '18px',
+        };
+        return h('div', { 'data-mind-form': cfg.form, 'data-mind-ui': 'form-grid' },
+          h('label', { 'data-mind-ui': 'field' },
+            h('span', { 'data-mind-ui': 'field-label' }, cfg.idLabel),
+            h('input', {
+              ...cfg.idAttrs, 'data-mind-ui': 'input', list: cfg.idList, value: idVal,
+              placeholder: cfg.idPlaceholder, onChange: (e) => cfg.onId(e.target.value), style: inputStyle,
+            }),
+            h('span', { 'data-mind-ui': 'field-hint' }, cfg.idHint)),
+          h('label', { 'data-mind-ui': 'field' },
+            h('span', { 'data-mind-ui': 'field-label' }, cfg.skillLabel),
+            h('input', {
+              ...cfg.skillAttrs, 'data-mind-ui': 'input', list: cfg.skillList, value: skillVal,
+              placeholder: cfg.skillPlaceholder, onChange: (e) => cfg.onSkill(e.target.value), style: inputStyle,
+            }),
+            h('span', { 'data-mind-ui': 'field-hint' }, cfg.skillHint)),
+          h('div', { 'data-mind-ui': 'form-actions' },
+            h(Button, { variant: 'primary', size: 'sm', ...cfg.mountAttrs, disabled: !ready, onClick: cfg.onMount }, cfg.mountLabel),
+            h(Button, { variant: 'secondary', size: 'sm', ...cfg.unmountAttrs, disabled: !ready, onClick: cfg.onUnmount }, cfg.unmountLabel)),
+          h('div', { 'data-mind-ui': 'form-status', 'data-mind-ready': ready ? 'true' : 'false' }, status));
+      };
+      const postLoader = skillLoaderForm({
+        form: 'post-skill', scopeLabel: '岗位',
+        idLabel: '岗位 ID', skillLabel: '技能 ID',
+        idAttrs: { 'data-mind-post-id': true }, skillAttrs: { 'data-mind-post-skill': true },
+        idList: 'mind-post-id-list', skillList: 'mind-skill-name-list',
+        idPlaceholder: '如 plugin-eng', skillPlaceholder: '如 mind-verify',
+        idHint: '已有岗位卡可在下方点「选择」填入', skillHint: '来自技能库、内建技能或下方已有技能',
+        idValue: ui.postId, skillValue: ui.postSkill, busy: Boolean(ui.busy),
+        onId: (value) => patch({ postId: value }), onSkill: (value) => patch({ postSkill: value }),
+        mountAttrs: { 'data-mind-post-mount': true }, unmountAttrs: { 'data-mind-post-unmount': true },
+        mountLabel: '装载到岗位', unmountLabel: '从岗位卸载',
+        onMount: () => postSkill(ui.postId.trim(), ui.postSkill.trim(), true),
+        onUnmount: () => postSkill(ui.postId.trim(), ui.postSkill.trim(), false),
+      });
+      const seatLoader = skillLoaderForm({
+        form: 'seat-skill', scopeLabel: '席位',
+        idLabel: '席位 ID', skillLabel: '技能 ID',
+        idAttrs: { 'data-mind-seat-id': true }, skillAttrs: { 'data-mind-seat-skill': true },
+        idList: 'mind-seat-id-list', skillList: 'mind-skill-name-list',
+        idPlaceholder: '如 art-p1', skillPlaceholder: '如 mind-verify',
+        idHint: '已有席位可在下方点「选择」填入', skillHint: '来自岗位继承、技能库或内建技能',
+        idValue: ui.seatId, skillValue: ui.seatSkill, busy: Boolean(ui.busy),
+        onId: (value) => patch({ seatId: value }), onSkill: (value) => patch({ seatSkill: value }),
+        mountAttrs: { 'data-mind-seat-mount': true }, unmountAttrs: { 'data-mind-seat-unmount': true },
+        mountLabel: '为席位装载', unmountLabel: '从席位卸载',
+        onMount: () => seatSkill(ui.seatId.trim(), ui.seatSkill.trim(), true),
+        onUnmount: () => seatSkill(ui.seatId.trim(), ui.seatSkill.trim(), false),
+      });
       const hasFeedback = Boolean(ui.error || ui.notice);
       return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 14, minWidth: 0 } },
         h('datalist', { id: 'mind-skill-name-list' }, knownSkillNames.map((n) => h('option', { key: n, value: n }))),
@@ -2832,32 +3106,40 @@ window.__ModuleLoader__.load({
           },
           !ui.isNew && !ui.selectedId
             ? h(Empty, { icon: 'memory' }, '从左侧选一条草稿编辑，或点「新建技能」。')
-            : h(Card, { style: { display: 'flex', flexDirection: 'column', gap: 9 } },
-              h('label', { style: { display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: T.text3 } }, '技能名（kebab-case）',
+            : h(Card, { style: { display: 'flex', flexDirection: 'column', gap: 10 } },
+              h('label', { 'data-mind-ui': 'field' },
+                h('span', { 'data-mind-ui': 'field-label' }, '技能名（kebab-case）'),
                 h('input', {
-                  'data-mind-skill-name': true, value: ui.name, disabled: Boolean(ui.busy),
+                  'data-mind-skill-name': true, 'data-mind-ui': 'input', value: ui.name, disabled: Boolean(ui.busy),
                   onChange: (e) => patch({ name: e.target.value }),
-                  style: { color: T.text, background: T.layer2, border: `1px solid ${T.border2}`, borderRadius: T.radiusSm, padding: '7px 10px', fontFamily: T.mono, fontSize: 12 },
-                })),
-              h('label', { style: { display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: T.text3 } }, '描述（什么时候加载它）',
+                  style: { padding: '7px 10px', fontFamily: T.mono, fontSize: 12, boxSizing: 'border-box', width: '100%' },
+                }),
+                h('span', { 'data-mind-ui': 'field-hint' }, '小写字母与短横线，例如 deploy-check。')),
+              h('label', { 'data-mind-ui': 'field' },
+                h('span', { 'data-mind-ui': 'field-label' }, '描述（什么时候加载它）'),
                 h('input', {
-                  'data-mind-skill-description': true, value: ui.description, disabled: Boolean(ui.busy),
+                  'data-mind-skill-description': true, 'data-mind-ui': 'input', value: ui.description, disabled: Boolean(ui.busy),
                   onChange: (e) => patch({ description: e.target.value }),
-                  style: { color: T.text, background: T.layer2, border: `1px solid ${T.border2}`, borderRadius: T.radiusSm, padding: '7px 10px', fontFamily: T.font, fontSize: 12.5 },
-                })),
-              h('label', { style: { display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: T.text3 } }, '技能正文 / SKILL.md',
+                  style: { padding: '7px 10px', fontFamily: T.font, fontSize: 12.5, boxSizing: 'border-box', width: '100%' },
+                }),
+                h('span', { 'data-mind-ui': 'field-hint' }, '一句话说明什么时候该加载这张技能。')),
+              h('label', { 'data-mind-ui': 'field' },
+                h('span', { 'data-mind-ui': 'field-label' }, '技能正文 / SKILL.md'),
                 h('textarea', {
-                  'data-mind-skill-content': true, rows: 14, value: ui.content, disabled: Boolean(ui.busy),
+                  'data-mind-skill-content': true, 'data-mind-ui': 'input', rows: 14, value: ui.content, disabled: Boolean(ui.busy),
                   onChange: (e) => patch({ content: e.target.value }),
                   placeholder: '正文（以 --- front matter 开头则原样保存；否则服务端自动补 name/description）',
-                  style: { resize: 'vertical', minHeight: 240, color: T.text, background: T.layer2, border: `1px solid ${T.border2}`, borderRadius: T.radiusSm, padding: '10px 12px', fontFamily: T.mono, fontSize: 12, lineHeight: 1.65 },
-                })),
-              h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
-                h(Button, { variant: 'primary', size: 'sm', icon: 'check', 'data-mind-skill-save': true, disabled: Boolean(ui.busy), onClick: saveSkill }, ui.busy ? '保存中…' : '保存草稿'),
-                h(Button, { variant: 'primary', size: 'sm', icon: 'send', 'data-mind-skill-save-export': true, disabled: Boolean(ui.busy), onClick: saveAndExportSkill }, '保存并导出'),
-                h(Button, { variant: 'secondary', size: 'sm', icon: 'send', 'data-mind-skill-export-current': true, disabled: Boolean(ui.busy) || !ui.selectedId, onClick: () => exportSkill(false) }, '导出到宿主技能目录'),
-                h(Button, { variant: 'ghost', size: 'sm', icon: 'send', 'data-mind-skill-export-force': true, disabled: Boolean(ui.busy) || !ui.selectedId, onClick: () => patch({ forceExportArmed: true, deleteArmed: false, error: null }) }, '强制导出（覆盖文件）'),
-                h(Button, { variant: 'ghost', size: 'sm', icon: 'x', 'data-mind-skill-delete-current': true, disabled: Boolean(ui.busy) || !ui.selectedId, onClick: () => patch({ deleteArmed: true, forceExportArmed: false, error: null }) }, '删除草稿/技能')),
+                  style: { resize: 'vertical', minHeight: 240, padding: '10px 12px', fontFamily: T.mono, fontSize: 12, lineHeight: 1.65, boxSizing: 'border-box', width: '100%' },
+                }),
+                h('span', { 'data-mind-ui': 'field-hint' }, '正文写清步骤、适用边界与验收；front matter 可省略。')),
+              h('div', { 'data-mind-ui': 'form-actions', style: { alignSelf: 'stretch', justifyContent: 'space-between' } },
+                h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
+                  h(Button, { variant: 'primary', size: 'sm', icon: 'check', 'data-mind-skill-save': true, disabled: Boolean(ui.busy), onClick: saveSkill }, ui.busy ? '保存中…' : '保存草稿'),
+                  h(Button, { variant: 'primary', size: 'sm', icon: 'send', 'data-mind-skill-save-export': true, disabled: Boolean(ui.busy), onClick: saveAndExportSkill }, '保存并导出'),
+                  h(Button, { variant: 'secondary', size: 'sm', icon: 'send', 'data-mind-skill-export-current': true, disabled: Boolean(ui.busy) || !ui.selectedId, onClick: () => exportSkill(false) }, '导出到宿主技能目录')),
+                h('div', { style: { display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' } },
+                  h(Button, { variant: 'ghost', size: 'sm', icon: 'send', 'data-mind-skill-export-force': true, disabled: Boolean(ui.busy) || !ui.selectedId, onClick: () => patch({ forceExportArmed: true, deleteArmed: false, error: null }) }, '强制导出（覆盖文件）'),
+                  h(Button, { variant: 'ghost', size: 'sm', icon: 'x', 'data-mind-skill-delete-current': true, disabled: Boolean(ui.busy) || !ui.selectedId, onClick: () => patch({ deleteArmed: true, forceExportArmed: false, error: null }) }, '删除草稿/技能'))),
               ui.forceExportArmed && ui.selectedId ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 7, padding: '9px 11px', borderRadius: T.radiusSm, background: T.warnSoft, border: `1px solid ${T.warn}` } },
                 h('div', { style: { fontSize: 12, color: T.text, lineHeight: 1.6 } }, `确认强制覆盖导出 ${ui.name || ''}？已有同名 SKILL.md 会被覆盖（服务端先备份旧文件）。`),
                 h('div', { style: { display: 'flex', gap: 8, alignItems: 'center' } },
@@ -2870,43 +3152,31 @@ window.__ModuleLoader__.load({
                   h(Button, { variant: 'secondary', size: 'sm', 'data-mind-skill-delete-cancel': true, disabled: Boolean(ui.busy), onClick: () => patch({ deleteArmed: false }) }, '取消'))) : null))),
 
         h(Panel, { title: '岗位技能装载', icon: 'shield', subtitle: '岗位卡 ## 技能 是默认清单；改动会写回岗位卡并立即重扫，影响该岗位所有未覆盖的席位' },
-          h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' } },
-            h('datalist', { id: 'mind-post-id-list' }, posts.map((p) => h('option', { key: p.postId, value: p.postId }))),
-            h('input', { 'data-mind-post-id': true, list: 'mind-post-id-list', value: ui.postId, placeholder: '岗位 id', onChange: (e) => patch({ postId: e.target.value }),
-              style: { width: 140, color: T.text, background: T.layer2, border: `1px solid ${T.border2}`, borderRadius: T.radiusSm, padding: '5px 8px', fontFamily: T.mono, fontSize: 12 } }),
-            h('input', { 'data-mind-post-skill': true, list: 'mind-skill-name-list', value: ui.postSkill, placeholder: '技能 id', onChange: (e) => patch({ postSkill: e.target.value }),
-              style: { width: 170, color: T.text, background: T.layer2, border: `1px solid ${T.border2}`, borderRadius: T.radiusSm, padding: '5px 8px', fontFamily: T.mono, fontSize: 12 } }),
-            h(Button, { variant: 'primary', size: 'sm', 'data-mind-post-mount': true, disabled: Boolean(ui.busy) || !ui.postId.trim() || !ui.postSkill.trim(), onClick: () => postSkill(ui.postId.trim(), ui.postSkill.trim(), true) }, '装载到岗位'),
-            h(Button, { variant: 'secondary', size: 'sm', 'data-mind-post-unmount': true, disabled: Boolean(ui.busy) || !ui.postId.trim() || !ui.postSkill.trim(), onClick: () => postSkill(ui.postId.trim(), ui.postSkill.trim(), false) }, '从岗位卸载')),
+          h('datalist', { id: 'mind-post-id-list' }, posts.map((p) => h('option', { key: p.postId, value: p.postId }))),
+          postLoader,
           posts.length === 0
-            ? h(Empty, { icon: 'shield' }, '还没有岗位卡。')
+            ? h(Empty, { icon: 'shield', variant: 'inline' }, '还没有岗位卡。')
             : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6 } }, posts.map((p) => h(Card, {
-              key: p.postId, 'data-mind-post-skill-row': p.postId, style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', padding: '8px 12px' },
+              key: p.postId, 'data-mind-post-skill-row': p.postId, style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', padding: '9px 12px' },
             },
             h('span', { style: { fontFamily: T.mono, fontSize: 12, color: T.text, fontWeight: 600 } }, p.postId),
             h(Badge, { tone: p.status === 'ok' ? 'success' : 'danger' }, p.status === 'ok' ? '岗位卡正常' : '岗位卡无效'),
             h(Button, { variant: 'ghost', size: 'sm', 'data-mind-post-pick': p.postId, 'aria-label': `选择岗位 ${p.postId}`, onClick: () => patch({ postId: p.postId }) }, '选择'),
             (p.skills || []).length === 0 ? h('span', { style: { fontSize: 11.5, color: T.text3 } }, '未引用技能')
-              : (p.skills || []).map((s) => h('span', { key: s, style: { display: 'inline-flex', alignItems: 'center', gap: 4, padding: '1px 6px 1px 9px', borderRadius: 999, background: T.brandSoft, color: T.brand, fontSize: 11.5 } },
+              : (p.skills || []).map((s) => h('span', { key: s, 'data-mind-ui': 'tag', 'data-mind-tone': 'brand' },
                 s, h('button', {
                   type: 'button', 'aria-label': `从岗位 ${p.postId} 卸载技能 ${s}`, 'data-mind-post-skill-remove': `${p.postId}:${s}`,
+                  'data-mind-ui': 'tag-remove',
                   disabled: Boolean(ui.busy), onClick: () => postSkill(p.postId, s, false),
-                  style: { border: 'none', background: 'transparent', color: 'inherit', cursor: 'pointer', padding: '0 2px', fontSize: 12, lineHeight: 1 },
                 }, '×'))))))),
 
         h(Panel, { title: '席位技能覆盖', icon: 'people', subtitle: '有效技能 =（岗位技能 ∪ 席位追加）− 席位停用；只影响该席位，不修改岗位卡' },
-          h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' } },
-            h('datalist', { id: 'mind-seat-id-list' }, seats.map((x) => h('option', { key: x.seatId, value: x.seatId }, `${x.project}/${x.seatId}`))),
-            h('input', { 'data-mind-seat-id': true, list: 'mind-seat-id-list', value: ui.seatId, placeholder: '席位 id', onChange: (e) => patch({ seatId: e.target.value }),
-              style: { width: 140, color: T.text, background: T.layer2, border: `1px solid ${T.border2}`, borderRadius: T.radiusSm, padding: '5px 8px', fontFamily: T.mono, fontSize: 12 } }),
-            h('input', { 'data-mind-seat-skill': true, list: 'mind-skill-name-list', value: ui.seatSkill, placeholder: '技能 id', onChange: (e) => patch({ seatSkill: e.target.value }),
-              style: { width: 170, color: T.text, background: T.layer2, border: `1px solid ${T.border2}`, borderRadius: T.radiusSm, padding: '5px 8px', fontFamily: T.mono, fontSize: 12 } }),
-            h(Button, { variant: 'primary', size: 'sm', 'data-mind-seat-mount': true, disabled: Boolean(ui.busy) || !ui.seatId.trim() || !ui.seatSkill.trim(), onClick: () => seatSkill(ui.seatId.trim(), ui.seatSkill.trim(), true) }, '为席位装载'),
-            h(Button, { variant: 'secondary', size: 'sm', 'data-mind-seat-unmount': true, disabled: Boolean(ui.busy) || !ui.seatId.trim() || !ui.seatSkill.trim(), onClick: () => seatSkill(ui.seatId.trim(), ui.seatSkill.trim(), false) }, '从席位卸载')),
+          h('datalist', { id: 'mind-seat-id-list' }, seats.map((x) => h('option', { key: x.seatId, value: x.seatId }, `${x.project}/${x.seatId}`))),
+          seatLoader,
           seats.length === 0
-            ? h(Empty, { icon: 'people' }, '还没有活跃席位。')
+            ? h(Empty, { icon: 'people', variant: 'inline' }, '还没有活跃席位。')
             : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6 } }, seats.map((s) => h(Card, {
-              key: `${s.project}/${s.seatId}`, 'data-mind-seat-skill-row': s.seatId, style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', padding: '8px 12px' },
+              key: `${s.project}/${s.seatId}`, 'data-mind-seat-skill-row': s.seatId, style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', padding: '9px 12px' },
             },
             h('span', { style: { fontFamily: T.mono, fontSize: 12, color: T.text, fontWeight: 600 } }, `${s.project}/${s.seatId}`),
             h('span', { style: { fontSize: 11.5, color: T.text3 } }, `岗位 ${s.post}`),
@@ -2917,18 +3187,17 @@ window.__ModuleLoader__.load({
                 const inherited = (posts.find((p) => p.postId === s.post)?.skills || []).includes(name);
                 const extra = !inherited && ov && ov.mounted === 1;
                 return h('span', {
-                  key: name,
-                  style: { display: 'inline-flex', alignItems: 'center', gap: 4, padding: '1px 6px 1px 9px', borderRadius: 999, background: extra ? T.successSoft : T.brandSoft, color: extra ? T.success : T.brand, fontSize: 11.5 },
+                  key: name, 'data-mind-ui': 'tag', 'data-mind-tone': extra ? 'success' : 'brand',
                 }, name, extra ? '（追加）' : '', h('button', {
                   type: 'button', 'aria-label': `从席位 ${s.seatId} 卸载技能 ${name}`, 'data-mind-seat-skill-remove': `${s.seatId}:${name}`,
+                  'data-mind-ui': 'tag-remove',
                   disabled: Boolean(ui.busy), onClick: () => seatSkill(s.seatId, name, false),
-                  style: { border: 'none', background: 'transparent', color: 'inherit', cursor: 'pointer', padding: '0 2px', fontSize: 12, lineHeight: 1 },
                 }, '×'));
               }),
             (s.skillOverrides || []).filter((o) => o.mounted === 0).map((o) => h('button', {
               key: `restore-${o.name}`, type: 'button', 'data-mind-seat-skill-restore': `${s.seatId}:${o.name}`, disabled: Boolean(ui.busy),
+              'data-mind-ui': 'tag-restore',
               onClick: () => seatSkill(s.seatId, o.name, true),
-              style: { border: `1px dashed ${T.border2}`, background: 'transparent', color: T.text3, borderRadius: 999, padding: '1px 8px', fontSize: 11.5, cursor: 'pointer' },
             }, `恢复继承 ${o.name}`)))))));
     }
 
@@ -3057,7 +3326,6 @@ window.__ModuleLoader__.load({
     }
 
     const SETTINGS_INPUT_STYLE = {
-      color: T.text, background: T.bg, border: `1px solid ${T.border2}`, borderRadius: T.radiusSm,
       padding: '5px 8px', fontFamily: T.font, fontSize: 12, lineHeight: '20px', boxSizing: 'border-box', minWidth: 0,
     };
 
@@ -3175,10 +3443,11 @@ window.__ModuleLoader__.load({
       const myAvatarObj = userAvatarId ? (config.avatars || []).find((a) => a && a.id === userAvatarId) : null;
       const myAvatarUrl = myAvatarObj?.url || (userAvatarId ? `/mind-avatar/${encodeURIComponent(userAvatarId)}` : '');
 
-      return h(Card, { 'data-mind-set-lead': true, style: { display: 'flex', flexDirection: 'column', gap: 11 } },
-        h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' } },
-          h('div', { style: { fontSize: 13.5, fontWeight: 650, color: T.text } }, 'Lead 会话人设（私聊陪伴）'),
-          saving ? h(Badge, { tone: 'brand' }, '保存中…') : null),
+      return h(Panel, {
+        'data-mind-set-lead': true, icon: 'spark', title: 'Lead 会话人设（私聊陪伴）',
+        subtitle: '只对主会话日常聊天口吻生效，改完下一轮即生效；派工单、写代码正文、工具参数和 JSON 输出仍按规范执行，岗位/路由规则优先。',
+        actions: saving ? h(Badge, { tone: 'brand' }, '保存中…') : null,
+      },
         h('div', { style: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' } },
           h(Button, {
             variant: lead.enabled ? 'primary' : 'secondary', size: 'sm',
@@ -3188,7 +3457,7 @@ window.__ModuleLoader__.load({
           h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, color: T.text2 } },
             '方式',
             h('select', {
-              'data-mind-lead-mode': true, 'aria-label': 'Lead 人设方式', value: leadMode,
+              'data-mind-lead-mode': true, 'data-mind-ui': 'input', 'aria-label': 'Lead 人设方式', value: leadMode,
               onChange: (e) => saveLead({ mode: e.target.value }), style: SETTINGS_INPUT_STYLE,
             },
             h('option', { value: 'follow-model' }, '跟随下方模型挂载规则（换模型自动换人）'),
@@ -3196,7 +3465,7 @@ window.__ModuleLoader__.load({
           leadMode === 'fixed' ? h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, color: T.text2 } },
             '人设卡',
             h('select', {
-              'data-mind-lead-persona': true, 'aria-label': 'Lead 固定人设卡', value: String(leadSelectPersona),
+              'data-mind-lead-persona': true, 'data-mind-ui': 'input', 'aria-label': 'Lead 固定人设卡', value: String(leadSelectPersona),
               onChange: (e) => saveLead({ personaId: e.target.value }), style: SETTINGS_INPUT_STYLE,
             },
             h('option', { value: 'general' }, '通用（不设人设）'),
@@ -3204,7 +3473,7 @@ window.__ModuleLoader__.load({
           h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, color: T.text2 } },
             '浓度',
             h('select', {
-              'data-mind-lead-persona-mode': true, 'aria-label': 'Lead 人设浓度', value: lead.personaMode,
+              'data-mind-lead-persona-mode': true, 'data-mind-ui': 'input', 'aria-label': 'Lead 人设浓度', value: lead.personaMode,
               onChange: (e) => saveLead({ personaMode: e.target.value }), style: SETTINGS_INPUT_STYLE,
             },
             h('option', { value: 'medium' }, '适中'),
@@ -3232,9 +3501,7 @@ window.__ModuleLoader__.load({
               },
               style: { fontSize: 11.5, color: T.text2, maxWidth: 200 },
             }))),
-        pickerNode || null,
-        h('div', { style: { fontSize: 11.5, color: T.text3, lineHeight: 1.6 } },
-          '只对主会话日常聊天口吻生效，改完下一轮即生效；派工单、写代码正文、工具参数和 JSON 输出仍按规范执行，岗位/路由规则优先。'));
+        pickerNode || null);
     }
 
     function MountsSettingsSection({ ctx }) {
@@ -3300,20 +3567,18 @@ window.__ModuleLoader__.load({
       };
 
       const cardSelect = (dataAttr, value, onChange) => h('select', {
-        [dataAttr]: true, value: String(value ?? ''), onChange, style: { ...SETTINGS_INPUT_STYLE, flex: '1 1 150px' },
+        [dataAttr]: true, 'data-mind-ui': 'input', value: String(value ?? ''), onChange, style: { ...SETTINGS_INPUT_STYLE, flex: '1 1 150px' },
       }, allCards.map((c) => h('option', { key: c.id, value: c.id }, `${c.name || c.id}${c.origin === 'user' ? '（我的）' : ''}`)));
 
-      return h(Card, { 'data-mind-set-mounts': true, style: { display: 'flex', flexDirection: 'column', gap: 12 } },
-        h('div', { style: { display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' } },
-          h('div', { style: { display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0, flex: '1 1 240px' } },
-            h('div', { style: { fontSize: 13.5, fontWeight: 650, color: T.text } }, '群聊人设挂载（默认不挂载）'),
-            h('div', { style: { fontSize: 12, color: T.text3, lineHeight: 1.6 } },
-              '出厂预设不会自动挂到任何人或模型上。挂载后，群聊里对应成员在房间人设浓度非「关闭」时才套用该人设。')),
-          h(Button, {
-            variant: 'secondary', size: 'sm', 'data-mind-mounts-toggle': true,
-            'aria-expanded': open ? 'true' : 'false', 'aria-label': open ? '收起群聊人设挂载' : '展开群聊人设挂载',
-            onClick: () => setOpen((v) => !v),
-          }, open ? '收起' : '展开')),
+      return h(Panel, {
+        'data-mind-set-mounts': true, icon: 'shield', title: '群聊人设挂载（默认不挂载）',
+        subtitle: '出厂预设不会自动挂到任何人或模型上。挂载后，群聊里对应成员在房间人设浓度非「关闭」时才套用该人设。',
+        actions: h(Button, {
+          variant: 'secondary', size: 'sm', 'data-mind-mounts-toggle': true,
+          'aria-expanded': open ? 'true' : 'false', 'aria-label': open ? '收起群聊人设挂载' : '展开群聊人设挂载',
+          onClick: () => setOpen((v) => !v),
+        }, open ? '收起' : '展开'),
+      },
         open ? h('div', { 'data-mind-mounts-body': true, style: { display: 'flex', flexDirection: 'column', gap: 12 } },
         h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
           h(Button, { variant: 'primary', size: 'sm', icon: 'spark', 'data-mind-mount-recommended': true, onClick: mountRecommended }, '按推荐模型一键挂载'),
@@ -3349,7 +3614,7 @@ window.__ModuleLoader__.load({
           style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0 },
         },
         h('input', {
-          type: 'text', 'data-mind-rule-keyword': true, placeholder: '模型关键词，如 deepseek',
+          type: 'text', 'data-mind-rule-keyword': true, 'data-mind-ui': 'input', placeholder: '模型关键词，如 deepseek',
           value: row.keyword, onChange: (e) => patchRule(idx, { keyword: e.target.value }),
           style: { ...SETTINGS_INPUT_STYLE, flex: '1 1 200px' },
         }),
@@ -3378,7 +3643,7 @@ window.__ModuleLoader__.load({
             style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0 },
           },
           h('select', {
-            'data-mind-binding-seat': true, value: String(row.seatId || ''), onChange: (e) => patchBinding(idx, { seatId: e.target.value }),
+            'data-mind-binding-seat': true, 'data-mind-ui': 'input', value: String(row.seatId || ''), onChange: (e) => patchBinding(idx, { seatId: e.target.value }),
             style: { ...SETTINGS_INPUT_STYLE, flex: '1 1 180px' },
           }, h('option', { value: '' }, '选择席位'), seatOptions.map((s) => h('option', { key: s.seatId, value: s.seatId }, `${s.seatId}（${s.projectId}）`))),
           cardSelect('data-mind-binding-persona', row.personaId, (e) => patchBinding(idx, { personaId: e.target.value })),
@@ -3576,12 +3841,11 @@ window.__ModuleLoader__.load({
         onPick: (avId) => patchEditor({ avatarId: avId }),
       });
 
-      return h(Card, { 'data-mind-set-cards': true, style: { display: 'flex', flexDirection: 'column', gap: 11 } },
-        h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' } },
-          h('div', { style: { display: 'flex', flexDirection: 'column', gap: 2 } },
-            h('span', { style: { fontSize: 13.5, fontWeight: 650, color: T.text } }, '人设卡库（内置预设与我的卡）'),
-            h('span', { style: { fontSize: 11.5, color: T.text3 } }, `内置预设 ${presets.length} 张（只读，可复制为我的卡后改文案）· 我的卡 ${userCards.length} 张`)),
-          h(Button, { variant: 'primary', size: 'sm', icon: 'spark', 'data-mind-new-card': true, onClick: openNewEditor }, '+ 新建人设卡')),
+      return h(Panel, {
+        'data-mind-set-cards': true, icon: 'folder', title: '人设卡库（内置预设与我的卡）',
+        subtitle: `内置预设 ${presets.length} 张（只读，可复制为我的卡后改文案）· 我的卡 ${userCards.length} 张`,
+        actions: h(Button, { variant: 'primary', size: 'sm', icon: 'spark', 'data-mind-new-card': true, onClick: openNewEditor }, '+ 新建人设卡'),
+      },
 
         h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(240px, 1fr))', gap: 10 } },
           [
@@ -3597,18 +3861,18 @@ window.__ModuleLoader__.load({
         h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: 9 } },
           h('label', { style: { display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: T.text2 } }, '昵称（必填）',
             h('input', {
-              type: 'text', 'data-mind-editor-name': true, value: editor.name, placeholder: '给这张卡起个昵称',
+              type: 'text', 'data-mind-editor-name': true, 'data-mind-ui': 'input', value: editor.name, placeholder: '给这张卡起个昵称',
               onChange: (e) => patchEditor({ name: e.target.value }), style: SETTINGS_INPUT_STYLE,
             })),
           h('label', { style: { display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: T.text2 } }, editor.isNew ? '卡 id（留空自动生成 u- 开头）' : '卡 id（不可改）',
             h('input', {
-              type: 'text', 'data-mind-editor-id': true, value: editor.id, disabled: !editor.isNew, readOnly: !editor.isNew,
+              type: 'text', 'data-mind-editor-id': true, 'data-mind-ui': 'input', value: editor.id, disabled: !editor.isNew, readOnly: !editor.isNew,
               placeholder: '留空自动生成', onChange: (e) => patchEditor({ id: e.target.value }),
               style: { ...SETTINGS_INPUT_STYLE, fontFamily: T.mono, opacity: editor.isNew ? 1 : 0.7 },
             })),
           h('label', { style: { display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: T.text2 } }, '别名（逗号或空格分隔）',
             h('input', {
-              type: 'text', 'data-mind-editor-aliases': true, value: editor.aliasesText, placeholder: '如：阿鱼, 小鱼 deepseek',
+              type: 'text', 'data-mind-editor-aliases': true, 'data-mind-ui': 'input', value: editor.aliasesText, placeholder: '如：阿鱼, 小鱼 deepseek',
               onChange: (e) => patchEditor({ aliasesText: e.target.value }), style: SETTINGS_INPUT_STYLE,
             })),
           h('div', { style: { display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'flex-end' } },
@@ -3620,19 +3884,19 @@ window.__ModuleLoader__.load({
               })),
             h('label', { style: { display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: T.text2 } }, '保持几何头像',
               h('select', {
-                'data-mind-editor-avatar-kind': true, 'aria-label': '几何头像图形', value: editor.avatarKind || 'dot',
+                'data-mind-editor-avatar-kind': true, 'data-mind-ui': 'input', 'aria-label': '几何头像图形', value: editor.avatarKind || 'dot',
                 onChange: (e) => patchEditor({ avatarKind: e.target.value }), style: SETTINGS_INPUT_STYLE,
               }, GEOMETRY_AVATAR_OPTIONS.map(([k, label]) => h('option', { key: k, value: k }, label)))))),
         h('label', { style: { display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: T.text2 } }, '风格短句（light 淡浓度）',
           h('textarea', {
-            'data-mind-editor-short': true, rows: 2, value: editor.shortStyle,
+            'data-mind-editor-short': true, 'data-mind-ui': 'input', rows: 2, value: editor.shortStyle,
             placeholder: '一句话概括口吻，如：说话清亮简短，先给结论。',
             onChange: (e) => patchEditor({ shortStyle: e.target.value }),
             style: { ...SETTINGS_INPUT_STYLE, resize: 'vertical', width: '100%', lineHeight: 1.6 },
           })),
         h('label', { style: { display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: T.text2 } }, '完整风格（medium 适中浓度）',
           h('textarea', {
-            'data-mind-editor-style': true, rows: 4, value: editor.stylePrompt,
+            'data-mind-editor-style': true, 'data-mind-ui': 'input', rows: 4, value: editor.stylePrompt,
             placeholder: '写语气与分寸（建议 100–200 字）。不要写岗位职责；岗位卡规则与输出格式始终优先于这里。',
             onChange: (e) => patchEditor({ stylePrompt: e.target.value }),
             style: { ...SETTINGS_INPUT_STYLE, resize: 'vertical', width: '100%', lineHeight: 1.6 },
@@ -3686,18 +3950,17 @@ window.__ModuleLoader__.load({
         setNotice('已生成导出 JSON，可在文本框全选复制，或点「复制文本」');
       };
 
-      return h(Card, { 'data-mind-io': true, style: { display: 'flex', flexDirection: 'column', gap: 10 } },
-        h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' } },
-          h('div', { style: { display: 'flex', flexDirection: 'column', gap: 2 } },
-            h('span', { style: { fontSize: 13.5, fontWeight: 650, color: T.text } }, '导入 / 导出卡包'),
-            h('span', { style: { fontSize: 11.5, color: T.text3 } }, '支持单张卡对象、{ personas: [...] } 或数组 JSON；导入后成为「我的卡」，不覆盖内置预设。')),
-          h(Button, {
-            variant: 'secondary', size: 'sm', 'data-mind-io-toggle': true,
-            'aria-expanded': open ? 'true' : 'false', onClick: () => setOpen((v) => !v),
-          }, open ? '收起导入/导出' : '展开导入/导出')),
+      return h(Panel, {
+        'data-mind-io': true, icon: 'folder', title: '导入 / 导出卡包',
+        subtitle: '支持单张卡对象、{ personas: [...] } 或数组 JSON；导入后成为「我的卡」，不覆盖内置预设。',
+        actions: h(Button, {
+          variant: 'secondary', size: 'sm', 'data-mind-io-toggle': true,
+          'aria-expanded': open ? 'true' : 'false', onClick: () => setOpen((v) => !v),
+        }, open ? '收起导入/导出' : '展开导入/导出'),
+      },
         open ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
           h('textarea', {
-            'data-mind-io-text': true, rows: 8, value: text,
+            'data-mind-io-text': true, 'data-mind-ui': 'input', rows: 8, value: text,
             placeholder: '在这里粘贴人设卡 JSON 后点「导入为我的卡」，或点下方「导出我的卡与挂载配置」生成 JSON。',
             onChange: (e) => setText(e.target.value),
             style: { ...SETTINGS_INPUT_STYLE, fontFamily: T.mono, fontSize: 11.5, width: '100%', resize: 'vertical', lineHeight: 1.55 },
@@ -4241,7 +4504,9 @@ window.__ModuleLoader__.load({
       const personaMode = badge?.personaMode === 'light' ? 'light' : 'medium';
 
       const popoverSelectStyle = {
-        ...SETTINGS_INPUT_STYLE, width: '100%', fontSize: 11.5, padding: '4px 7px',
+        ...SETTINGS_INPUT_STYLE,
+        color: T.text, background: T.bg, border: `1px solid ${T.border2}`, borderRadius: T.radiusSm,
+        width: '100%', fontSize: 11.5, padding: '4px 7px',
       };
 
       return h('span', {
@@ -4437,20 +4702,17 @@ window.__ModuleLoader__.load({
           background: T.bg, color: T.text, fontFamily: T.font, fontSize: 13, lineHeight: 1.5,
         },
       },
-      h('div', { style: { flex: '0 0 auto', padding: '14px 18px 10px', display: 'flex', flexDirection: 'column', gap: 10 } },
+      h('style', { 'data-mind-ui-style': true }, MIND_UI_CSS),
+      h('div', { 'data-mind-ui': 'topbar', style: { flex: '0 0 auto' } },
         h('header', { style: { display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' } },
           h('div', { style: { display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 } },
-            h('div', {
-              style: {
-                width: 34, height: 34, borderRadius: 10, background: T.brandSoft, color: T.brand,
-                display: 'flex', alignItems: 'center', justifyContent: 'center', flex: '0 0 auto',
-              },
-            }, h(Icon, { name: tabs.find(([k]) => k === tab)?.[2] || 'overview', size: 18 })),
+            h('div', { 'data-mind-ui': 'brand-mark' },
+              h(Icon, { name: tabs.find(([k]) => k === tab)?.[2] || 'overview', size: 18 })),
             h('div', { style: { minWidth: 0 } },
-              h('h1', { style: { margin: 0, fontSize: 18, lineHeight: '24px', fontWeight: 650, letterSpacing: 0.2, color: T.text } }, '心智空间'),
+              h('h1', { 'data-mind-ui': 'title' }, '心智空间'),
               h('div', {
                 title: data ? `schema v${data.schemaVersion}` : undefined,
-                style: { fontSize: 11.5, color: T.text3, marginTop: 2 },
+                'data-mind-ui': 'subtitle',
               }, data ? `${TAB_SUBTITLES[tab] || ''} · 更新于 ${ago(data.at)}` : '还没有读到数据'))),
           h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, flex: '0 0 auto' } },
             h(Button, { variant: 'secondary', size: 'sm', icon: 'refresh', onClick: () => load(true), disabled: loading }, loading ? '刷新中…' : '刷新'),
@@ -4458,28 +4720,27 @@ window.__ModuleLoader__.load({
 
         data && h('nav', {
           'aria-label': '心智空间',
+          'data-mind-ui': 'tabs',
           style: {
             display: 'flex', alignSelf: 'stretch', gap: 2, padding: 4, borderRadius: 11, flexWrap: 'nowrap',
-            maxWidth: '100%', overflowX: 'auto', scrollbarWidth: 'none', msOverflowStyle: 'none',
+            maxWidth: '100%', overflowX: 'auto', WebkitOverflowScrolling: 'touch',
             background: T.layer1, border: `1px solid ${T.border}`,
           },
         }, tabs.map(([key, label, icon]) => {
           const on = tab === key;
           const n = countOf(key);
           return h('button', {
-            key, type: 'button', 'aria-current': on ? 'page' : undefined, onClick: () => setTab(key),
+            key, type: 'button', 'data-mind-tab': key, 'data-mind-ui': 'tab', 'data-mind-active': on ? 'true' : 'false',
+            'aria-current': on ? 'page' : undefined, onClick: () => setTab(key),
             style: {
               flex: '0 0 auto', display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12, padding: '5px 10px', borderRadius: 8,
-              border: '1px solid transparent', cursor: 'pointer', fontFamily: T.font,
-              ...(on
-                ? { background: T.brandSoft, color: T.brand, fontWeight: 650, border: `1px solid ${T.brand}` }
-                : { background: 'transparent', color: T.text2, fontWeight: 500 }),
+              cursor: 'pointer', fontFamily: T.font, whiteSpace: 'nowrap',
             },
           }, h(Icon, { name: icon, size: 14 }), label,
           typeof n === 'number' && n > 0 ? h('span', {
+            'data-mind-ui': 'tab-count',
             style: {
               fontSize: 11, padding: '0 6px', height: 18, lineHeight: '18px', borderRadius: 9,
-              background: on ? T.brand : T.layer2, color: on ? T.primaryFg : T.text3, fontWeight: 600,
             },
           }, String(n)) : null);
         })),
@@ -4488,9 +4749,10 @@ window.__ModuleLoader__.load({
         ((data && data.notices) || []).map((n, i) => h(Banner, { key: `notice-${i}`, tone: 'warn' }, n))),
 
       h('div', {
+        'data-mind-ui': 'content', 'data-mind-view': tab,
         style: tab === 'docs' || tab === 'discussion'
-          ? { flex: '1 1 auto', minHeight: 0, minWidth: 0, overflow: 'hidden', display: 'flex', flexDirection: 'column', padding: tab === 'discussion' ? '0 18px 12px' : '0 18px 14px', boxSizing: 'border-box' }
-          : { flex: '1 1 auto', minHeight: 0, minWidth: 0, overflowY: 'auto', overflowX: 'hidden', overscrollBehavior: 'contain', padding: '0 18px 16px', boxSizing: 'border-box' },
+          ? { flex: '1 1 auto', minHeight: 0, minWidth: 0, overflow: 'hidden', display: 'flex', flexDirection: 'column' }
+          : { flex: '1 1 auto', minHeight: 0, minWidth: 0, overflowY: 'auto', overflowX: 'hidden', overscrollBehavior: 'contain' },
       },
         h('div', {
           style: tab === 'docs'

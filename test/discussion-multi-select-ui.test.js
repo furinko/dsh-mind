@@ -954,6 +954,327 @@ test('命名焕新：侧栏/标题/aria-label 为「心智空间」，七个页�
   board.unmount();
 });
 
+// ───────────────────────── 心智空间 UI 优化回归 ─────────────────────────
+
+test('UI 样式注入：根作用域令牌、交互态与 reduced-motion，卸载随根移除', async () => {
+  const board = mountBoard();
+  await tick();
+  const root = q(board.host, '[data-mind-board="root"]');
+  const style = q(board.host, 'style[data-mind-ui-style]');
+  assert.ok(style, '样式表由面板根节点管理');
+  assert.ok(root && style.parentNode === root, '样式表在面板根作用域内，不写 document.body');
+  const css = style.textContent;
+  for (const ui of ['button', 'tab', 'chip', 'card', 'input', 'search', 'empty', 'section-head']) {
+    assert.ok(css.includes(`[data-mind-ui="${ui}"]`), `样式覆盖 ${ui}`);
+  }
+  for (const pseudo of [':hover', ':active', ':focus-visible']) assert.ok(css.includes(pseudo), pseudo);
+  assert.match(css, /@media \(prefers-reduced-motion: reduce\)/);
+  assert.match(css, /transition-duration: 0\.001ms !important/);
+  const variables = [...css.matchAll(/var\((--[a-z0-9-]+)/gi)].map((m) => m[1]);
+  assert.ok(variables.length > 0);
+  assert.deepEqual([...new Set(variables)].filter((v) => !v.startsWith('--dsw-')), [], '只引用宿主 --dsw-* 变量');
+  assert.doesNotMatch(css, /#[0-9a-fA-F]{3,8}\b/, '不写死浅色/深色专属色值');
+  assert.doesNotMatch(css, /(^|\n)\s*(html|body|:root|\*)\b/, '不覆盖宿主全局选择器');
+  assert.doesNotMatch(css, /\b(?:done|submitted|dispatch|receipt)\b/, '样式文本不污染界面文案断言');
+  assert.equal(qa(board.host, 'style[data-mind-ui-style]').length, 1);
+  board.unmount();
+  assert.equal(q(board.host, 'style[data-mind-ui-style]'), null, '卸载后不留样式节点');
+});
+
+test('顶栏与页签：选中态不改字重、aria-current 随页签移动、窄屏有媒体查询与横向滚动', async () => {
+  const board = mountBoard();
+  await tick();
+  const root = board.host;
+  assert.equal(q(root, 'h1[data-mind-ui="title"]').textContent, '心智空间');
+  assert.match(q(root, 'header [data-mind-ui="subtitle"]').textContent, /先处理要紧的/);
+  const nav = q(root, 'nav[aria-label="心智空间"]');
+  assert.equal(nav.getAttribute('data-mind-ui'), 'tabs');
+  const navStyle = nav.getAttribute('style') || '';
+  assert.match(navStyle, /overflow-x:auto/);
+  assert.match(navStyle, /max-width:100%/);
+  const tabs = qa(nav, 'button');
+  assert.equal(tabs.length, 7);
+  for (const tab of tabs) assert.equal(tab.getAttribute('data-mind-ui'), 'tab');
+  assert.equal(tabs[0].getAttribute('data-mind-active'), 'true');
+  assert.equal(tabs[0].getAttribute('aria-current'), 'page');
+  assert.equal(tabs.filter((b) => b.getAttribute('aria-current') === 'page').length, 1);
+  const css = q(root, 'style[data-mind-ui-style]').textContent;
+  const activeRule = css.split('\n').find((line) => line.includes('[data-mind-ui="tab"][data-mind-active="true"] {'));
+  assert.ok(activeRule, '选中态规则存在');
+  assert.doesNotMatch(activeRule, /font-weight/, '选中态不改字重，避免页签宽度跳动');
+  assert.match(css, /@media \(max-width: 1024px\)/);
+  assert.match(css, /\[data-mind-ui="content"\]/);
+  assert.equal(q(root, 'header button').getAttribute('data-mind-ui'), 'button');
+  tabButton(root, '记忆').click();
+  await tick();
+  assert.equal(tabButton(root, '记忆').getAttribute('aria-current'), 'page');
+  assert.equal(tabButton(root, '记忆').getAttribute('data-mind-active'), 'true');
+  assert.equal(tabButton(root, '近况').getAttribute('aria-current'), null);
+  board.unmount();
+});
+
+test('近况：指标卡强调、任务/项目分层、合并空态去重与行动按钮层级', async () => {
+  const base = snapshot();
+  const board = mountBoard({
+    snapshotData: {
+      now: {
+        ...base.now,
+        totals: { ...base.now.totals, submitted: 1, delegated: 1, staleDelegated: 1, rejected: 1 },
+        submitted: [{ id: 't-ui-hier', title: '待验收任务', seat: 'dev-p1', project: 'repos', criteria: '回归通过', resultText: '已完成改动', artifacts: [], submittedAt: clock }],
+        delegated: [{ id: 't-ui-delegated', title: '在途任务', seat: 'dev-p1', project: 'repos', hours: 2, stale: true }],
+        rejected: [{ id: 't-ui-rejected', title: '打回任务', seat: 'dev-p1', lastNote: '补边界测试' }],
+        projects: [{ projectId: 'repos', state: 'active', goal: '照亮目标', owner: 'art-p1', ownerReady: true, nextAction: '补齐回归', openTasks: 2 }],
+      },
+    },
+    boardAction: async () => ({ ok: true }),
+  });
+  await tick();
+  const root = board.host;
+  assert.ok(q(root, '[data-mind-overview-summary][data-mind-ui="metrics-panel"]'));
+  assert.equal(qa(root, '[data-mind-ui="metrics-grid"] [data-mind-ui="metric"]').length, 4);
+  assert.equal(q(root, '[data-mind-ui="metric"][data-mind-tone="brand"] [data-mind-ui="metric-value"]').textContent, '1');
+  const task = q(root, '[data-mind-task="t-ui-hier"]');
+  assert.equal(task.getAttribute('data-mind-tone'), 'brand');
+  assert.ok(q(task, '[data-mind-ui="result-block"]'));
+  assert.equal(q(task, '[data-mind-action="approve"]').getAttribute('data-mind-variant'), 'primary');
+  assert.equal(q(task, '[data-mind-action="reject"]').getAttribute('data-mind-variant'), 'ghost');
+  assert.equal(q(root, '[data-mind-rejected-task="t-ui-rejected"]').getAttribute('data-mind-tone'), 'warn');
+  assert.equal(q(root, '[data-mind-action="retry"]').getAttribute('data-mind-variant'), 'secondary');
+  assert.equal(q(root, '[data-mind-action="reopen"]').getAttribute('data-mind-variant'), 'secondary');
+  assert.match(q(root, '[data-mind-ui="next-step"]').textContent, /下一步：补齐回归/);
+  assert.match(q(root, '[data-mind-ui="project-foot"]').textContent, /负责人 art-p1.*未结 2 条/);
+  assert.equal(qa(root, '[data-mind-ui="empty"]').length, 0, '有任务与项目时不出现空态');
+  board.unmount();
+
+  const emptyBoard = mountBoard();
+  await tick();
+  assert.match(emptyBoard.host.textContent, /当前没有待验收、在途或打回的任务/);
+  assert.doesNotMatch(emptyBoard.host.textContent, /没有等待验收的交卷|没有在途任务/, '两类同类空态合并，不重复堆叠');
+  assert.equal(qa(emptyBoard.host, '[data-mind-ui="empty"][data-mind-variant="box"]').length, 0, '近况不再连续堆虚线空框');
+  const inlineEmpty = q(emptyBoard.host, '[data-mind-ui="empty"][data-mind-variant="inline"]');
+  assert.ok(inlineEmpty);
+  emptyBoard.unmount();
+});
+
+test('记忆：六类徽章分色、行降噪为末端箭头、清除搜索/筛选与无结果出口、详情安全渲染', async () => {
+  const kinds = ['fact', 'preference', 'decision', 'lesson', 'method', 'tool'];
+  const recent = kinds.map((kind, i) => ({
+    id: `i_${kind}`, kind, title: `记忆标题 ${kind}`, scope: i < 3 ? 'org' : 'project:repos',
+    state: 'active', updatedAt: clock - i,
+  }));
+  const board = mountBoard({
+    snapshotData: {
+      memory: {
+        totals: { live: 6, all: 6, edges: 0 },
+        health: { summary: { status: 'ok' } },
+        scopes: [{ scope: 'org', n: 3 }, { scope: 'project:repos', n: 3 }, { scope: 'seat:repos/empty', n: 0 }],
+        kinds: kinds.map((kind) => ({ kind, n: 1 })),
+        recent,
+      },
+    },
+    boardAction: async (sessionId, input) => {
+      if (input.action === 'memory_get' && input.id === 'i_lesson') {
+        return {
+          ok: true, action: 'memory_get',
+          item: {
+            id: 'i_lesson', title: '记忆标题 lesson', trust: 'A', state: 'active',
+            body: '完整正文第一行\n<b>粗体</b><script>window.__xss=1</script><img src=x onerror=alert(1)>',
+            evidence: '证据 <i>原样</i>', ifWrong: '不看边界直接改', sourceRef: 'src/a.js',
+          },
+        };
+      }
+      return { ok: false, reason: '未预期动作' };
+    },
+  });
+  await tick();
+  const root = board.host;
+  tabButton(root, '记忆').click();
+  await tick();
+  const badges = qa(root, '[data-mind-kind]');
+  assert.deepEqual(badges.map((b) => b.getAttribute('data-mind-kind')), kinds);
+  assert.deepEqual(badges.map((b) => b.getAttribute('data-mind-tone')), ['neutral', 'success', 'warn', 'brand', 'teal', 'violet']);
+  assert.equal(new Set(badges.map((b) => b.getAttribute('style') || '')).size, 6, '六类徽章色相各不相同');
+  for (const kind of ['method', 'tool']) {
+    assert.match(q(root, `[data-mind-kind="${kind}"]`).getAttribute('style'), /color-mix\(in srgb, var\(--dsw-/, '新色调仍由宿主主题变量混合');
+  }
+  assert.doesNotMatch(root.textContent, /点击标题看详情|点击标题收起/, '每行重复提示已移除');
+  assert.equal(qa(root, '[data-mind-ui="row-chevron"]').length, 6);
+  const title = q(root, '[data-mind-memory-row="i_lesson"]');
+  assert.equal(title.tagName, 'BUTTON');
+  assert.equal(title.getAttribute('aria-expanded'), 'false');
+  title.click();
+  await tick(12);
+  assert.equal(q(root, '[data-mind-memory-row="i_lesson"]').getAttribute('aria-expanded'), 'true');
+  const detail = q(root, '[data-mind-memory-detail="i_lesson"]');
+  assert.ok(detail);
+  assert.match(detail.textContent, /完整正文第一行/);
+  assert.match(detail.textContent, /<script>window\.__xss=1<\/script>/, 'HTML 只作文本展示');
+  assert.equal(detail.querySelector('script'), null);
+  assert.equal(detail.querySelector('img'), null, '详情不解析注入的 HTML');
+  assert.equal(detail.querySelector('b'), null);
+  assert.match(detail.textContent, /证据 <i>原样<\/i>/);
+  assert.match(detail.textContent, /错了会怎样：不看边界直接改/);
+  assert.match(detail.textContent, /来源定位：src\/a\.js/);
+
+  const search = q(root, '[data-mind-memory-search]');
+  assert.equal(q(root, '[data-mind-memory-clear]'), null);
+  await setValue(board, search, '边界');
+  assert.ok(board.fetchLog.some((url) => decodeURIComponent(url).includes('q=边界')));
+  assert.ok(q(root, '[data-mind-memory-clear]'));
+  q(root, '[data-mind-memory-clear]').click();
+  await tick(12);
+  assert.equal(q(root, '[data-mind-memory-search]').value, '');
+  assert.equal(q(root, '[data-mind-memory-clear]'), null);
+  assert.equal(board.fetchLog.at(-1), '/mind-board/snapshot');
+
+  await selectOption(board, q(root, '[data-mind-memory-scope-select]'), 'seat:repos/empty');
+  await tick();
+  const empty = q(root, '[data-mind-ui="empty"]');
+  assert.ok(empty && q(empty, '[data-mind-empty-clear-filters]'));
+  assert.equal(q(empty, '[data-mind-empty-clear-filters]').tagName, 'BUTTON');
+  assert.equal(q(root, '[data-mind-memory-empty-clear-search]'), null);
+  q(root, '[data-mind-empty-clear-filters]').click();
+  await tick();
+  assert.equal(q(root, '[data-mind-memory-scope-select]').value, 'all');
+  assert.ok(q(root, '[data-mind-memory-row="i_fact"]'));
+
+  await setValue(board, q(root, '[data-mind-memory-search]'), '任意');
+  q(root, '[data-mind-memory-kind="tool"]').click();
+  await tick();
+  assert.ok(q(root, '[data-mind-memory-reset]'));
+  q(root, '[data-mind-memory-reset]').click();
+  await tick();
+  assert.equal(q(root, '[data-mind-memory-search]').value, '');
+  assert.equal(q(root, '[data-mind-memory-kind="all"]').getAttribute('data-mind-active'), 'true');
+  assert.equal(q(root, '[data-mind-memory-scope-select]').value, 'all');
+  assert.equal(q(root, '[data-mind-memory-reset]'), null);
+  board.unmount();
+
+  const emptyBoard = mountBoard({
+    snapshotData: { memory: { totals: { live: 0, all: 0, edges: 0 }, health: { summary: { status: 'ok' } }, scopes: [], kinds: [], recent: [] } },
+  });
+  await tick();
+  tabButton(emptyBoard.host, '记忆').click();
+  await tick();
+  await setValue(emptyBoard, q(emptyBoard.host, '[data-mind-memory-search]'), '找不到');
+  await tick();
+  assert.match(q(emptyBoard.host, '[data-mind-ui="empty"]').textContent, /没有标题包含「找不到」的记忆/);
+  const clearSearch = q(emptyBoard.host, '[data-mind-empty-clear-search]');
+  assert.ok(clearSearch);
+  clearSearch.click();
+  await tick();
+  assert.equal(q(emptyBoard.host, '[data-mind-memory-search]').value, '');
+  emptyBoard.unmount();
+});
+
+test('技能：分区卡片统一，岗位/席位装载共用带标签、说明与状态行的表单，行标题可键盘触达', async () => {
+  const base = snapshot();
+  const calls = [];
+  const board = mountBoard({
+    snapshotData: {
+      skills: {
+        builtins: [{ name: 'mind-verify', description: '验证与取证', readOnly: true }],
+        drafts: [{ id: 'sd_demo', name: 'demo', description: '演示技能', status: 'draft' }],
+        external: [],
+      },
+      people: {
+        ...base.people,
+        posts: [{ postId: 'plugin-eng', status: 'ok', reason: null, skills: ['demo'] }],
+        seats: [{ ...base.people.seats[0], seatId: 'art-p1', effectiveSkills: ['demo'], skillOverrides: [] }],
+      },
+    },
+    boardAction: async (sessionId, input) => {
+      calls.push(input);
+      if (input.action === 'skill_get') {
+        return { ok: true, action: 'skill_get', id: input.id, name: 'demo', description: '演示技能', content: '## 正文', status: 'draft' };
+      }
+      return { ok: true, action: input.action };
+    },
+  });
+  await tick();
+  const root = board.host;
+  tabButton(root, '技能').click();
+  await tick();
+  const titles = qa(root, '[data-mind-card-kind="section"] [data-mind-ui="section-title"]').map((el) => el.textContent);
+  for (const title of ['内建技能', '技能库', '技能编辑', '岗位技能装载', '席位技能覆盖']) assert.ok(titles.includes(title), title);
+
+  for (const [form, labels] of [['post-skill', ['岗位 ID', '技能 ID']], ['seat-skill', ['席位 ID', '技能 ID']]]) {
+    const el = q(root, `[data-mind-form="${form}"]`);
+    assert.ok(el, form);
+    assert.equal(el.getAttribute('data-mind-ui'), 'form-grid');
+    assert.deepEqual(qa(el, '[data-mind-ui="field-label"]').map((x) => x.textContent), labels);
+    assert.equal(qa(el, '[data-mind-ui="field-hint"]').length, 2);
+    assert.equal(q(el, '[data-mind-ui="form-status"]').getAttribute('data-mind-ready'), 'false');
+  }
+  assert.equal(q(root, '[data-mind-post-mount]').disabled, true);
+  assert.equal(q(root, '[data-mind-post-mount]').getAttribute('data-mind-variant'), 'primary');
+  assert.equal(q(root, '[data-mind-post-unmount]').getAttribute('data-mind-variant'), 'secondary');
+  assert.match(q(root, '[data-mind-form="post-skill"] [data-mind-ui="form-status"]').textContent, /填写岗位与技能后/);
+  await setValue(board, q(root, '[data-mind-post-id]'), 'plugin-eng');
+  await setValue(board, q(root, '[data-mind-post-skill]'), 'demo');
+  assert.equal(q(root, '[data-mind-post-mount]').disabled, false);
+  assert.equal(q(root, '[data-mind-form="post-skill"] [data-mind-ui="form-status"]').getAttribute('data-mind-ready'), 'true');
+  assert.match(q(root, '[data-mind-form="post-skill"] [data-mind-ui="form-status"]').textContent, /目标：plugin-eng · 技能 demo/);
+  await setValue(board, q(root, '[data-mind-seat-id]'), 'art-p1');
+  await setValue(board, q(root, '[data-mind-seat-skill]'), 'demo');
+  assert.equal(q(root, '[data-mind-seat-mount]').disabled, false);
+  assert.equal(q(root, '[data-mind-form="seat-skill"] [data-mind-ui="form-status"]').getAttribute('data-mind-ready'), 'true');
+
+  const open = q(root, '[data-mind-skill-open="sd_demo"]');
+  assert.ok(open, '技能行标题是可聚焦按钮');
+  assert.equal(open.tagName, 'BUTTON');
+  assert.equal(open.getAttribute('data-mind-ui'), 'row-title');
+  open.click();
+  await tick(12);
+  assert.equal(calls.filter((c) => c.action === 'skill_get').length, 1, '点标题只读一次，不冒泡重复请求');
+  assert.equal(q(root, '[data-mind-skill-name]').getAttribute('data-mind-ui'), 'input');
+  assert.ok(qa(root, '[data-mind-ui="field-label"]').map((el) => el.textContent).includes('技能名（kebab-case）'));
+  assert.ok(q(root, '[data-mind-skill-item="sd_demo"]').getAttribute('data-mind-interactive') === 'true');
+  board.unmount();
+});
+
+test('设置：六个分区统一为分区卡片，收起展开保持结构与未保存草稿', async () => {
+  const board = await openSettings();
+  const { host } = board;
+  const sections = qa(host, '[data-mind-settings-root] [data-mind-ui="card"][data-mind-card-kind="section"]');
+  assert.equal(sections.length, 6, '成员学习、私聊回顾、Lead 人设、群聊挂载、卡库、导入导出统一为分区卡片');
+  for (const sel of ['[data-mind-set-lead]', '[data-mind-set-mounts]', '[data-mind-set-cards]', '[data-mind-io]']) {
+    const el = q(host, sel);
+    assert.ok(el);
+    assert.equal(el.getAttribute('data-mind-ui'), 'card');
+    assert.equal(el.getAttribute('data-mind-card-kind'), 'section');
+    assert.ok(q(el, '[data-mind-ui="section-title"]'));
+  }
+  const titles = qa(host, '[data-mind-settings-root] [data-mind-ui="section-title"]').map((el) => el.textContent);
+  for (const title of ['成员学习', 'Lead 私聊回顾', 'Lead 会话人设（私聊陪伴）', '群聊人设挂载（默认不挂载）', '人设卡库（内置预设与我的卡）', '导入 / 导出卡包']) {
+    assert.ok(titles.includes(title), title);
+  }
+
+  const toggle = q(host, '[data-mind-mounts-toggle]');
+  assert.equal(toggle.getAttribute('data-mind-variant'), 'secondary');
+  assert.equal(toggle.getAttribute('aria-expanded'), 'true');
+  q(host, '[data-mind-rule-add]').click();
+  await tick();
+  await setValue(board, q(host, '[data-mind-rule-keyword]'), 'unsaved-draft');
+  toggle.click();
+  await tick();
+  assert.equal(q(host, '[data-mind-set-mounts]').getAttribute('data-mind-card-kind'), 'section', '收起后分区卡片仍在');
+  assert.equal(q(host, '[data-mind-mounts-toggle]').getAttribute('aria-expanded'), 'false');
+  assert.equal(q(host, '[data-mind-mounts-body]'), null);
+  q(host, '[data-mind-mounts-toggle]').click();
+  await tick();
+  assert.equal(q(host, '[data-mind-rule-keyword]').value, 'unsaved-draft', '收起再展开草稿不丢');
+  assert.match(q(host, '[data-mind-model-rules]').textContent, /有未保存修改/);
+
+  const io = q(host, '[data-mind-io-toggle]');
+  assert.equal(io.getAttribute('aria-expanded'), 'false');
+  io.click();
+  await tick();
+  assert.equal(q(host, '[data-mind-io-text]').getAttribute('data-mind-ui'), 'input');
+  assert.equal(q(host, '[data-mind-io-toggle]').getAttribute('aria-expanded'), 'true');
+  board.unmount();
+});
+
 test('sessionId 为空：不发任何 discussion 请求，显示「先打开一个聊天窗口再进房间。」且禁用输入发送', async () => {
   const board = await openDiscussion({ sessionId: null });
   assert.equal(board.actionCalls.filter((c) => String(c.input.action).startsWith('discussion_')).length, 0, '无 sessionId 时不发请求');
