@@ -3144,6 +3144,49 @@ test('设置页（1）：第 7 页签「设置」发 persona_config_get 并渲�
   board.unmount();
 });
 
+test('设置页：群聊人设挂载可收起再展开，未保存草稿不丢', async () => {
+  const board = await openSettings();
+  const { host } = board;
+  const toggle = q(host, '[data-mind-mounts-toggle]');
+  assert.ok(toggle, '挂载分区有收起按钮');
+  assert.equal(toggle.getAttribute('aria-expanded'), 'true');
+  assert.equal(toggle.getAttribute('aria-label'), '收起群聊人设挂载');
+  assert.equal(toggle.textContent, '收起');
+  assert.ok(q(host, '[data-mind-model-rules]'), '默认展开显示模型规则');
+  assert.ok(q(host, '[data-mind-seat-bindings]'), '默认展开显示席位绑定');
+
+  q(host, '[data-mind-rule-add]').click();
+  await tick();
+  await setValue(board, q(host, '[data-mind-rule-keyword]'), 'unsaved-keyword');
+  assert.match(q(host, '[data-mind-model-rules]').textContent, /有未保存修改/);
+  const savesBefore = boardActionCalls(board, 'persona_mount_save').length;
+
+  toggle.click();
+  await tick();
+  const collapsed = q(host, '[data-mind-mounts-toggle]');
+  assert.equal(collapsed.getAttribute('aria-expanded'), 'false');
+  assert.equal(collapsed.getAttribute('aria-label'), '展开群聊人设挂载');
+  assert.equal(collapsed.textContent, '展开');
+  assert.equal(q(host, '[data-mind-mounts-body]'), null, '收起后隐藏挂载内容');
+  assert.equal(q(host, '[data-mind-model-rules]'), null, '收起后不渲染模型规则');
+  assert.equal(q(host, '[data-mind-seat-bindings]'), null, '收起后不渲染席位绑定');
+  assert.ok(q(host, '[data-mind-set-mounts]'), '收起后分区卡片仍在');
+  assert.match(q(host, '[data-mind-set-mounts]').textContent, /群聊人设挂载（默认不挂载）/, '收起后标题仍可见');
+  assert.equal(boardActionCalls(board, 'persona_mount_save').length, savesBefore, '收起不触发保存');
+
+  collapsed.click();
+  await tick();
+  const expanded = q(host, '[data-mind-mounts-toggle]');
+  assert.equal(expanded.getAttribute('aria-expanded'), 'true');
+  assert.equal(expanded.textContent, '收起');
+  assert.ok(q(host, '[data-mind-mounts-body]'), '再次展开恢复挂载内容');
+  assert.equal(qa(host, '[data-mind-model-rule]').length, 1, '草稿行数保留');
+  assert.equal(q(host, '[data-mind-rule-keyword]').value, 'unsaved-keyword', '未保存关键词保留');
+  assert.match(q(host, '[data-mind-model-rules]').textContent, /有未保存修改/, '未保存标记保留');
+  assert.equal(boardActionCalls(board, 'persona_mount_save').length, savesBefore, '展开不触发保存');
+  board.unmount();
+});
+
 test('设置页（2）：Lead 人设开关/方式/选卡/浓度即改即存 lead_persona_save，失败乐观回滚并提示', async () => {
   const board = await openSettings();
   const { host } = board;

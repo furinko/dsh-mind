@@ -3259,6 +3259,7 @@ window.__ModuleLoader__.load({
       React.useEffect(() => {
         setBindingsDraft((cur) => (JSON.stringify(cur) === bindingsJson ? cur : JSON.parse(bindingsJson)));
       }, [bindingsJson]);
+      const [open, setOpen] = React.useState(true);
 
       const mountRecommended = async () => {
         const seen = new Set();
@@ -3303,10 +3304,17 @@ window.__ModuleLoader__.load({
       }, allCards.map((c) => h('option', { key: c.id, value: c.id }, `${c.name || c.id}${c.origin === 'user' ? '（我的）' : ''}`)));
 
       return h(Card, { 'data-mind-set-mounts': true, style: { display: 'flex', flexDirection: 'column', gap: 12 } },
-        h('div', { style: { display: 'flex', flexDirection: 'column', gap: 4 } },
-          h('div', { style: { fontSize: 13.5, fontWeight: 650, color: T.text } }, '群聊人设挂载（默认不挂载）'),
-          h('div', { style: { fontSize: 12, color: T.text3, lineHeight: 1.6 } },
-            '出厂预设不会自动挂到任何人或模型上。挂载后，群聊里对应成员在房间人设浓度非「关闭」时才套用该人设。')),
+        h('div', { style: { display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' } },
+          h('div', { style: { display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0, flex: '1 1 240px' } },
+            h('div', { style: { fontSize: 13.5, fontWeight: 650, color: T.text } }, '群聊人设挂载（默认不挂载）'),
+            h('div', { style: { fontSize: 12, color: T.text3, lineHeight: 1.6 } },
+              '出厂预设不会自动挂到任何人或模型上。挂载后，群聊里对应成员在房间人设浓度非「关闭」时才套用该人设。')),
+          h(Button, {
+            variant: 'secondary', size: 'sm', 'data-mind-mounts-toggle': true,
+            'aria-expanded': open ? 'true' : 'false', 'aria-label': open ? '收起群聊人设挂载' : '展开群聊人设挂载',
+            onClick: () => setOpen((v) => !v),
+          }, open ? '收起' : '展开')),
+        open ? h('div', { 'data-mind-mounts-body': true, style: { display: 'flex', flexDirection: 'column', gap: 12 } },
         h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
           h(Button, { variant: 'primary', size: 'sm', icon: 'spark', 'data-mind-mount-recommended': true, onClick: mountRecommended }, '按推荐模型一键挂载'),
           h(Button, {
@@ -3388,7 +3396,7 @@ window.__ModuleLoader__.load({
               setBindingsDraft((cur) => [...cur, { seatId: firstFree?.seatId || '', personaId: defaultCardId }]);
             },
           }, '+ 添加席位绑定'),
-          h(Button, { variant: 'primary', size: 'sm', icon: 'check', 'data-mind-bindings-save': true, onClick: saveBindings }, '保存席位绑定'))));
+          h(Button, { variant: 'primary', size: 'sm', icon: 'check', 'data-mind-bindings-save': true, onClick: saveBindings }, '保存席位绑定')))) : null);
     }
 
     function PersonaLibrarySection({ ctx }) {
