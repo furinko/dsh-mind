@@ -938,8 +938,8 @@ window.__ModuleLoader__.load({
               value: scope, onChange: (e) => setScope(e.target.value), style: selectStyle,
             },
             h('option', { value: 'all' }, `全部范围（${liveTotal}）`),
-            scopes.map((sc) => h('option', { key: sc.scope, value: sc.scope }, `${shortMiddle(sc.scope, 38)} · ${sc.n}`)),
-            query || hasFilter ? h(Button, { variant: 'ghost', size: 'sm', 'data-mind-memory-reset': true, onClick: resetAll }, '重置条件') : null))),
+            scopes.map((sc) => h('option', { key: sc.scope, value: sc.scope }, `${shortMiddle(sc.scope, 38)} · ${sc.n}`))),
+            query || hasFilter ? h(Button, { variant: 'ghost', size: 'sm', 'data-mind-memory-reset': true, onClick: resetAll }, '重置条件') : null)),
         filtered.length === 0
           ? h(Empty, { icon: 'search', actions: emptyActions.length ? emptyActions : null }, emptyText)
           : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } }, filtered.map((r) => {
@@ -947,7 +947,7 @@ window.__ModuleLoader__.load({
             const d = open && detail && detail.id === r.id ? detail : null;
             const it = d?.status === 'ready' ? d.item : null;
             return h(Card, {
-              key: r.id, 'data-mind-memory-item': r.id, 'data-mind-interactive': 'true',
+              key: r.id, 'data-mind-memory-item': r.id,
               style: { display: 'flex', flexDirection: 'column', gap: 5, padding: '9px 12px', borderColor: open ? T.brand : T.border },
             },
             h('div', { 'data-mind-ui': 'memory-head' },

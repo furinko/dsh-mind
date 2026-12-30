@@ -1099,6 +1099,9 @@ test('记忆：六类徽章分色、行降噪为末端箭头、清除搜索/筛�
   }
   assert.doesNotMatch(root.textContent, /点击标题看详情|点击标题收起/, '每行重复提示已移除');
   assert.equal(qa(root, '[data-mind-ui="row-chevron"]').length, 6);
+  for (const item of qa(root, '[data-mind-memory-item]')) {
+    assert.equal(item.getAttribute('data-mind-interactive'), null, '记忆卡整卡不伪装可点，只有标题按钮可操作');
+  }
   const title = q(root, '[data-mind-memory-row="i_lesson"]');
   assert.equal(title.tagName, 'BUTTON');
   assert.equal(title.getAttribute('aria-expanded'), 'false');
@@ -1141,8 +1144,16 @@ test('记忆：六类徽章分色、行降噪为末端箭头、清除搜索/筛�
   await setValue(board, q(root, '[data-mind-memory-search]'), '任意');
   q(root, '[data-mind-memory-kind="tool"]').click();
   await tick();
-  assert.ok(q(root, '[data-mind-memory-reset]'));
-  q(root, '[data-mind-memory-reset]').click();
+  const resetBtn = q(root, '[data-mind-memory-reset]');
+  const scopeSelect = q(root, '[data-mind-memory-scope-select]');
+  assert.ok(resetBtn);
+  assert.equal(resetBtn.tagName, 'BUTTON');
+  assert.equal(resetBtn.parentElement.getAttribute('data-mind-ui'), 'filter-group');
+  assert.equal(resetBtn.parentElement, scopeSelect.parentElement, '「重置条件」与范围下拉同属 filter-group');
+  assert.notEqual(resetBtn.parentElement.tagName, 'SELECT', '重置按钮不能渲染进 select');
+  assert.ok(qa(scopeSelect, '*').every((el) => el.tagName === 'OPTION'), 'select 的直接内容只能是 option');
+  assert.equal(q(scopeSelect, '[data-mind-memory-reset]'), null);
+  resetBtn.click();
   await tick();
   assert.equal(q(root, '[data-mind-memory-search]').value, '');
   assert.equal(q(root, '[data-mind-memory-kind="all"]').getAttribute('data-mind-active'), 'true');
